@@ -460,6 +460,7 @@ _EVENT_TIME_CATEGORY = {
     "wave_started": "scheduling",
     "agent_deferred": "scheduling",
     "agent_started": "scheduling",
+    "flow_execution_completed": "tool_execution",
 }
 #: Overlap priority: when two recorded intervals cover the same second, the
 #: more specific category owns it. ``idle_unexplained`` is never an interval.

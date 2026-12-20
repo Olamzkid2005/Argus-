@@ -742,14 +742,53 @@ def _flow_request(
     _check_flow_target(runner, url, allowed_targets, guard=guard)
     import requests
 
+    # Every flow request goes through the same shared target governor as agent
+    # and tool traffic: an active pause is respected and each response is
+    # classified, so a 429 observed by a flow also changes the shared strategy.
+    limiter = None
+    host = None
+    route = None
+    try:
+        from urllib.parse import urlsplit as _urlsplit
+
+        from runtime.rate_limiter import PER_HOST_LIMITER, extract_host
+
+        limiter = PER_HOST_LIMITER
+        host = extract_host(url)
+        route = _urlsplit(url).path or None
+        if host:
+            limiter.acquire(host, route=route)
+    except Exception:  # noqa: BLE001 - the governor must never break a flow
+        limiter = None
     sender = session if session is not None else requests
-    return sender.request(
+    response = sender.request(
         method.upper(),
         url,
         timeout=timeout,
         allow_redirects=allow_redirects,
         **kwargs,
     )
+    if limiter is not None and host:
+        try:
+            retry_after = None
+            try:
+                header = response.headers.get("Retry-After") if response.headers else None
+            except Exception:  # noqa: BLE001
+                header = None
+            if header:
+                try:
+                    retry_after = float(str(header).strip())
+                except (TypeError, ValueError):
+                    retry_after = None
+            limiter.classify_response(
+                host,
+                status_code=getattr(response, "status_code", None),
+                route=route,
+                retry_after=retry_after,
+            )
+        except Exception:  # noqa: BLE001 - classification is best effort
+            pass
+    return response
 
 
 def _merge_headers(req: dict[str, Any], identity_headers: dict[str, str]) -> dict[str, str]:

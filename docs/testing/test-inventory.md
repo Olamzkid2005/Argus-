@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **662**
+- Test modules on disk: **669**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,20 +23,20 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 103 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 78 | `make test-agent` | `group_agent` |
-| `swarm` | 11 | `make test-swarm` | `group_swarm` |
+| `orchestrator` | 106 | `make test-orchestrator` | `group_orchestrator` |
+| `agent` | 83 | `make test-agent` | `group_agent` |
+| `swarm` | 12 | `make test-swarm` | `group_swarm` |
 | `workers` | 89 | `make test-workers` | `group_workers` |
-| `tools` | 147 | `make test-tools` | `group_tools` |
+| `tools` | 148 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
 | `database` | 61 | `make test-database` | `group_database` |
 | `intelligence` | 93 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 88 | `make test-scanning` | `group_scanning` |
-| `security` | 103 | `make test-security` | `group_security` |
+| `security` | 106 | `make test-security` | `group_security` |
 | `reporting` | 36 | `make test-reporting` | `group_reporting` |
 | `continuity` | 65 | `make test-continuity` | `group_continuity` |
-| `integration` | 36 | `make test-integration` | `group_integration` |
+| `integration` | 37 | `make test-integration` | `group_integration` |
 | `e2e` | 14 | `make test-e2e` | `group_e2e` |
 
 ## Inventory
@@ -78,6 +78,8 @@ to the module total.
 - `tests/test_bola_workflow_unit.py`
 - `tests/test_bounded_soak.py`
 - `tests/test_budget_persistence_service.py`
+- `tests/test_business_flow_generation.py`
+- `tests/test_business_flow_planning.py`
 - `tests/test_cli.py`
 - `tests/test_config_manager.py`
 - `tests/test_custom_rules.py`
@@ -95,6 +97,7 @@ to the module total.
 - `tests/test_graph_m5_alignment.py`
 - `tests/test_graph_planner.py`
 - `tests/test_hypothesis_planning_bridge.py`
+- `tests/test_investigation_effectiveness_integration.py`
 - `tests/test_investigation_learning.py`
 - `tests/test_investigation_learning_persistence.py`
 - `tests/test_lifecycle_boundary.py`
@@ -171,8 +174,10 @@ to the module total.
 - `tests/test_blitz_governor.py`
 - `tests/test_blitz_observability.py`
 - `tests/test_blitz_service.py`
+- `tests/test_blitz_time_accounting.py`
 - `tests/test_blitz_tool_selection_objectives.py`
 - `tests/test_bounded_soak.py`
+- `tests/test_business_flow_planning.py`
 - `tests/test_context_budget.py`
 - `tests/test_context_stages.py`
 - `tests/test_coordinator.py`
@@ -187,6 +192,7 @@ to the module total.
 - `tests/test_exceptions.py`
 - `tests/test_execution_boundary_integration.py`
 - `tests/test_fallback_target_propagation.py`
+- `tests/test_investigation_effectiveness_integration.py`
 - `tests/test_live_llm_integration.py`
 - `tests/test_llm_budget_and_failures.py`
 - `tests/test_llm_client.py`
@@ -222,7 +228,9 @@ to the module total.
 - `tests/test_spec_agent_integration.py`
 - `tests/test_spec_multi_step_procedure.py`
 - `tests/test_spec_staleness.py`
+- `tests/test_specialist_hypotheses.py`
 - `tests/test_swarm_decisions_and_fallback.py`
+- `tests/test_target_backpressure.py`
 - `tests/test_test_grouping.py`
 - `tests/test_test_tooling.py`
 - `tests/test_utils_result.py`
@@ -232,6 +240,7 @@ to the module total.
 
 - `tests/test_aee_swarm.py`
 - `tests/test_model_independence.py`
+- `tests/test_specialist_hypotheses.py`
 - `tests/test_swarm.py`
 - `tests/test_swarm_decisions_and_fallback.py`
 - `tests/test_swarm_lab_integration.py`
@@ -343,6 +352,7 @@ to the module total.
 - `tests/test_advanced_tools_regression.py`
 - `tests/test_aee_backend.py`
 - `tests/test_api_check.py`
+- `tests/test_application_model.py`
 - `tests/test_args.py`
 - `tests/test_blitz_governor.py`
 - `tests/test_browser_proof_submission.py`
@@ -822,6 +832,7 @@ to the module total.
 - `tests/test_aee_policy_recheck.py`
 - `tests/test_aee_swarm.py`
 - `tests/test_aee_workspace.py`
+- `tests/test_application_model.py`
 - `tests/test_async_tool_runner_policy.py`
 - `tests/test_auth_boundaries.py`
 - `tests/test_auth_check.py`
@@ -834,6 +845,7 @@ to the module total.
 - `tests/test_browser_scope.py`
 - `tests/test_browser_scope_authority.py`
 - `tests/test_browser_slots.py`
+- `tests/test_business_flow_generation.py`
 - `tests/test_chain_exploit_redaction.py`
 - `tests/test_dual_auth_scanner.py`
 - `tests/test_effective_scope.py`
@@ -893,6 +905,7 @@ to the module total.
 - `tests/test_strict_mode.py`
 - `tests/test_submission_gate.py`
 - `tests/test_swarm_scope_and_events.py`
+- `tests/test_target_backpressure.py`
 - `tests/test_target_egress.py`
 - `tests/test_target_egress_journal.py`
 - `tests/test_target_egress_linux.py`
@@ -1038,6 +1051,7 @@ to the module total.
 - `tests/test_execution_boundary_integration.py`
 - `tests/test_hypothesis_e2e_integration.py`
 - `tests/test_incremental_intelligence_integration.py`
+- `tests/test_investigation_effectiveness_integration.py`
 - `tests/test_lab_fixture_contract.py`
 - `tests/test_live_llm_integration.py`
 - `tests/test_mcp_server_integration.py`

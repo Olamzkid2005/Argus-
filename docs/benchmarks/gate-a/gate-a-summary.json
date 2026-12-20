@@ -1,0 +1,752 @@
+{
+  "adaptive_transport_events": [
+    {
+      "classification": "success",
+      "event": "response_classified",
+      "host": "127.0.0.1",
+      "recorded_at": 1797788368.302901,
+      "route": "/api/account/alice",
+      "status_code": 200
+    },
+    {
+      "classification": "success",
+      "event": "response_classified",
+      "host": "127.0.0.1",
+      "recorded_at": 1797788368.306381,
+      "route": "/api/account/alice",
+      "status_code": 200
+    },
+    {
+      "classification": "success",
+      "event": "response_classified",
+      "host": "127.0.0.1",
+      "recorded_at": 1797788368.3095129,
+      "route": "/api/transfer",
+      "status_code": 200
+    },
+    {
+      "classification": "success",
+      "event": "response_classified",
+      "host": "127.0.0.1",
+      "recorded_at": 1797788368.312039,
+      "route": "/api/account/alice",
+      "status_code": 200
+    }
+  ],
+  "approval": {
+    "approved_at": "2026-12-20T17:39:28.282360+00:00",
+    "approved_by": "gate-a-operator",
+    "flow_id": "gen-transfer-amount-717e7d4988",
+    "flow_sha256": "89bac7ea39e6b891e02f4992da33715f57d2b70cb26dff36218fd8944739ce10",
+    "reason": "Gate A authorized lab feature-usage evidence",
+    "target": "http://127.0.0.1:5011"
+  },
+  "artifacts": {
+    "analysis": {
+      "accounted_seconds": 0.021,
+      "available": true,
+      "bucket_seconds": 60.0,
+      "buckets": [
+        {
+          "agents": [],
+          "end": "2026-12-20T17:37:07.513535+00:00",
+          "event_types": [
+            "application_model_updated",
+            "business_flow_engine_selected",
+            "evidence_captured",
+            "flow_blocked",
+            "flow_execution_completed",
+            "flow_generated",
+            "flow_scheduled",
+            "flow_validated",
+            "operator_approval_recorded",
+            "planner_decision",
+            "verification_recorded"
+          ],
+          "events": 17,
+          "index": 0,
+          "seconds": {
+            "idle_unexplained": 60.0
+          },
+          "start": "2026-12-20T17:36:07.513535+00:00",
+          "start_ts": 1797788167.513535,
+          "tools": [],
+          "unexplained_seconds": 60.0
+        },
+        {
+          "agents": [],
+          "end": "2026-12-20T17:38:07.513535+00:00",
+          "event_types": [
+            "application_model_updated",
+            "business_flow_engine_selected",
+            "evidence_captured",
+            "flow_blocked",
+            "flow_execution_completed",
+            "flow_generated",
+            "flow_scheduled",
+            "flow_validated",
+            "operator_approval_recorded",
+            "planner_decision",
+            "verification_recorded"
+          ],
+          "events": 17,
+          "index": 1,
+          "seconds": {
+            "idle_unexplained": 60.0
+          },
+          "start": "2026-12-20T17:37:07.513535+00:00",
+          "start_ts": 1797788227.513535,
+          "tools": [],
+          "unexplained_seconds": 60.0
+        },
+        {
+          "agents": [],
+          "end": "2026-12-20T17:39:07.513535+00:00",
+          "event_types": [],
+          "events": 0,
+          "index": 2,
+          "seconds": {
+            "idle_unexplained": 60.0
+          },
+          "start": "2026-12-20T17:38:07.513535+00:00",
+          "start_ts": 1797788287.513535,
+          "tools": [],
+          "unexplained_seconds": 60.0
+        },
+        {
+          "agents": [],
+          "end": "2026-12-20T17:39:28.323620+00:00",
+          "event_types": [
+            "application_model_updated",
+            "business_flow_engine_selected",
+            "evidence_captured",
+            "flow_blocked",
+            "flow_execution_completed",
+            "flow_generated",
+            "flow_scheduled",
+            "flow_validated",
+            "operator_approval_recorded",
+            "planner_decision",
+            "verification_recorded"
+          ],
+          "events": 17,
+          "index": 3,
+          "seconds": {
+            "idle_unexplained": 20.789,
+            "tool_execution": 0.021
+          },
+          "start": "2026-12-20T17:39:07.513535+00:00",
+          "start_ts": 1797788347.513535,
+          "tools": [],
+          "unexplained_seconds": 20.789
+        }
+      ],
+      "categories": [
+        "tool_execution",
+        "model_planning",
+        "scheduling",
+        "waiting_backoff",
+        "retries",
+        "verification",
+        "idle_unexplained"
+      ],
+      "gaps": [
+        {
+          "end": "2026-12-20T17:39:28.298314+00:00",
+          "seconds": 200.785,
+          "start": "2026-12-20T17:36:07.513535+00:00",
+          "start_ts": 1797788167.513535
+        },
+        {
+          "end": "2026-12-20T17:39:28.323620+00:00",
+          "seconds": 0.004,
+          "start": "2026-12-20T17:39:28.319314+00:00",
+          "start_ts": 1797788368.319314
+        }
+      ],
+      "note": "Time is attributed only from recorded events. Unexplained time is left visibly unexplained; no activity is inferred.",
+      "span_seconds": 200.81,
+      "totals_seconds": {
+        "idle_unexplained": 200.789,
+        "model_planning": 0.0,
+        "retries": 0.0,
+        "scheduling": 0.0,
+        "tool_execution": 0.021,
+        "verification": 0.0,
+        "waiting_backoff": 0.0
+      },
+      "unexplained_ratio": 0.9999,
+      "unexplained_seconds": 200.789
+    },
+    "artifacts": {
+      "analysis": "../docs/benchmarks/gate-a/artifacts/execution-analysis.md",
+      "timeline": "../docs/benchmarks/gate-a/artifacts/execution-timeline.json"
+    },
+    "timeline": "../docs/benchmarks/gate-a/execution-timeline.json"
+  },
+  "chain": {
+    "event_count": 17,
+    "events": [
+      {
+        "event": "planner_decision",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "",
+        "result": ""
+      },
+      {
+        "event": "business_flow_engine_selected",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "",
+        "result": ""
+      },
+      {
+        "event": "flow_generated",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": ""
+      },
+      {
+        "event": "flow_validated",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": ""
+      },
+      {
+        "event": "operator_approval_recorded",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": ""
+      },
+      {
+        "event": "planner_decision",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "",
+        "result": ""
+      },
+      {
+        "event": "business_flow_engine_selected",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "",
+        "result": ""
+      },
+      {
+        "event": "flow_generated",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": ""
+      },
+      {
+        "event": "flow_validated",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": ""
+      },
+      {
+        "event": "flow_scheduled",
+        "evidence_refs": [],
+        "execution_id": "",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": ""
+      },
+      {
+        "event": "flow_execution_completed",
+        "evidence_refs": [
+          "3b7ada71b14ec6f08dcb952e92544f8873dc1aaccfccd27b061ca4c95dd23e1f"
+        ],
+        "execution_id": "flow:gen-transfer-amount-717e7d4988",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": ""
+      },
+      {
+        "event": "evidence_captured",
+        "evidence_refs": [
+          "3b7ada71b14ec6f08dcb952e92544f8873dc1aaccfccd27b061ca4c95dd23e1f"
+        ],
+        "execution_id": "flow:gen-transfer-amount-717e7d4988",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": ""
+      },
+      {
+        "event": "verification_recorded",
+        "evidence_refs": [
+          "3b7ada71b14ec6f08dcb952e92544f8873dc1aaccfccd27b061ca4c95dd23e1f"
+        ],
+        "execution_id": "flow:gen-transfer-amount-717e7d4988",
+        "flow_id": "gen-transfer-amount-717e7d4988",
+        "result": "reproduced"
+      }
+    ],
+    "order": [
+      "planner_decision",
+      "business_flow_engine_selected",
+      "flow_generated",
+      "flow_validated",
+      "operator_approval_recorded",
+      "flow_scheduled",
+      "flow_execution_completed",
+      "evidence_captured",
+      "verification_recorded"
+    ],
+    "ordered": true,
+    "positions": {
+      "business_flow_engine_selected": 3,
+      "evidence_captured": 15,
+      "flow_execution_completed": 14,
+      "flow_generated": 4,
+      "flow_scheduled": 13,
+      "flow_validated": 5,
+      "operator_approval_recorded": 7,
+      "planner_decision": 2,
+      "verification_recorded": 16
+    },
+    "traceable_ids": {
+      "evidence_refs": [
+        "3b7ada71b14ec6f08dcb952e92544f8873dc1aaccfccd27b061ca4c95dd23e1f"
+      ],
+      "execution_ids": [
+        "flow:gen-transfer-amount-717e7d4988"
+      ],
+      "flow_ids": [
+        "gen-transfer-amount-717e7d4988"
+      ]
+    }
+  },
+  "engagement_id": "ENG-GATE-A-LAB",
+  "evidence_file": "../docs/benchmarks/gate-a/flow-evidence.json",
+  "evidence_sha256": "3c223632030ae703a44f78b66581c29ab1739352295f53a05ddc3bcdbd931f90",
+  "executed_flow": {
+    "evidence_file": "/tmp/argus-gate-a/engagements/ENG-GATE-A-LAB/flows/evidence/gen-transfer-amount-717e7d4988-20261220T173928312479Z.json",
+    "evidence_sha256": "3c223632030ae703a44f78b66581c29ab1739352295f53a05ddc3bcdbd931f90",
+    "findings": 1,
+    "flow_id": "gen-transfer-amount-717e7d4988",
+    "objective_id": "amount_validation",
+    "requests_made": 4,
+    "status": "verified",
+    "verdict": {
+      "blocked": false,
+      "completed": true,
+      "control_refs": [
+        "state-readback",
+        "control-run"
+      ],
+      "error": null,
+      "evidence": {
+        "approval": {
+          "approved_at": "2026-12-20T17:39:28.282360+00:00",
+          "approved_by": "gate-a-operator",
+          "flow_id": "gen-transfer-amount-717e7d4988",
+          "flow_sha256": "89bac7ea39e6b891e02f4992da33715f57d2b70cb26dff36218fd8944739ce10",
+          "reason": "Gate A authorized lab feature-usage evidence",
+          "target": "http://127.0.0.1:5011"
+        },
+        "cleanup": {
+          "executed": false,
+          "steps": []
+        },
+        "control_run": {
+          "baseline": {
+            "readable": true,
+            "response": {
+              "body": "{\"balance\":1000,\"name\":\"alice\"}\n",
+              "body_sha256": "af0be8d1fbb36c2c15a63a4c8e7bfe13e14e63546a7c582f8c24d264e002b141",
+              "headers": {
+                "content-type": "application/json"
+              },
+              "status_code": 200,
+              "url": "http://127.0.0.1:5011/api/account/alice"
+            },
+            "status_code": 200,
+            "value": 1000
+          },
+          "baseline_readable": true,
+          "executed": true,
+          "kind": "read-only baseline",
+          "steps": []
+        },
+        "limits": {
+          "max_amount_cents": 100000,
+          "max_attempts": 3,
+          "max_number": 999999,
+          "max_parallel": 1,
+          "max_requests": 6,
+          "max_samples": 6
+        },
+        "sampling": [],
+        "steps": [
+          {
+            "captured": {},
+            "concurrency": null,
+            "decision": "violation",
+            "extract_errors": {},
+            "identity": "primary",
+            "method": "POST",
+            "request": {
+              "body": {
+                "amount": -100,
+                "from": "alice",
+                "to": "bob"
+              },
+              "json_sha256": "620438bfc446cd0fe24fc3ff46442141e52ac1ca1047281f25a4349967803742",
+              "method": "POST",
+              "url": "http://127.0.0.1:5011/api/transfer"
+            },
+            "response": {
+              "body": "{\"amount\":-100,\"from\":\"alice\",\"status\":\"accepted\",\"to\":\"bob\"}\n",
+              "body_sha256": "d6fab2db0a29d03989f46490fd798a768db5e8e03de915e395bb23eb6ecf1622",
+              "headers": {
+                "content-type": "application/json"
+              },
+              "status_code": 200,
+              "url": "http://127.0.0.1:5011/api/transfer"
+            },
+            "state_after": {
+              "readable": true,
+              "response": {
+                "body": "{\"balance\":1100,\"name\":\"alice\"}\n",
+                "body_sha256": "d1e60df42835d872dcaa867719b04726c7def270a384a5a559ced943a69d80c1",
+                "headers": {
+                  "content-type": "application/json"
+                },
+                "status_code": 200,
+                "url": "http://127.0.0.1:5011/api/account/alice"
+              },
+              "status_code": 200,
+              "value": 1100
+            },
+            "state_before": {
+              "readable": true,
+              "response": {
+                "body": "{\"balance\":1000,\"name\":\"alice\"}\n",
+                "body_sha256": "af0be8d1fbb36c2c15a63a4c8e7bfe13e14e63546a7c582f8c24d264e002b141",
+                "headers": {
+                  "content-type": "application/json"
+                },
+                "status_code": 200,
+                "url": "http://127.0.0.1:5011/api/account/alice"
+              },
+              "status_code": 200,
+              "value": 1000
+            },
+            "state_changed": true,
+            "status_code": 200,
+            "step": "invalid-amount",
+            "url": "http://127.0.0.1:5011/api/transfer",
+            "variant": null
+          }
+        ]
+      },
+      "evidence_refs": [
+        "3b7ada71b14ec6f08dcb952e92544f8873dc1aaccfccd27b061ca4c95dd23e1f"
+      ],
+      "inconclusive": false,
+      "proof_status": "reproduced",
+      "reason": "Business rule violated by gen-transfer-amount-717e7d4988 step invalid-amount",
+      "reproduced": true,
+      "supported": true
+    }
+  },
+  "execution_id": "flow:gen-transfer-amount-717e7d4988",
+  "finding": {
+    "endpoint": "http://127.0.0.1:5011/api/transfer",
+    "evidence_refs": [
+      "3b7ada71b14ec6f08dcb952e92544f8873dc1aaccfccd27b061ca4c95dd23e1f"
+    ],
+    "finding_id": "336b1201-4ad9-4785-8553-eaa7e6f4546c",
+    "proof_status": "reproduced",
+    "severity": "HIGH",
+    "title": "Business rule violated by gen-transfer-amount-717e7d4988 step invalid-amount",
+    "type": "BUSINESS_FLOW_ABUSE",
+    "verification_contract_id": "business-flow-abuse",
+    "verification_status": "confirmed",
+    "verifier_id": "security_verification.flows.verify_flow_result"
+  },
+  "flow_id": "gen-transfer-amount-717e7d4988",
+  "flow_sha256": "89bac7ea39e6b891e02f4992da33715f57d2b70cb26dff36218fd8944739ce10",
+  "generated_at": "2026-12-20T17:39:28.334294+00:00",
+  "model_summary": {
+    "actors": [
+      {
+        "evidence": 1,
+        "id": "alice",
+        "kind": "authenticated",
+        "roles": [
+          "lab-customer"
+        ]
+      }
+    ],
+    "counts": {
+      "actors": 1,
+      "dependencies": 0,
+      "invalidated_endpoints": 0,
+      "operations": 2,
+      "resources": 1
+    },
+    "dependencies": [],
+    "engagement_id": "ENG-GATE-A-LAB",
+    "operations": [
+      {
+        "action": "transfer",
+        "actors": [
+          "alice"
+        ],
+        "confidence": "observed",
+        "evidence": 1,
+        "id": "POST /api/transfer",
+        "preconditions": [],
+        "produces": [],
+        "requires_auth": null,
+        "resource": "transfer",
+        "validation": "confirmed"
+      },
+      {
+        "action": "read",
+        "actors": [
+          "alice"
+        ],
+        "confidence": "observed",
+        "evidence": 1,
+        "id": "GET /api/account/alice",
+        "preconditions": [],
+        "produces": [],
+        "requires_auth": null,
+        "resource": "transfer",
+        "validation": "confirmed"
+      }
+    ],
+    "replan_reason": "",
+    "replan_required": false,
+    "resources": [
+      {
+        "endpoints": [
+          "http://127.0.0.1:5011/api/transfer",
+          "http://127.0.0.1:5011/api/account/alice"
+        ],
+        "evidence": 1,
+        "kind": "transfer",
+        "owner_field": "",
+        "sensitive_fields": [
+          "amount",
+          "balance"
+        ]
+      }
+    ],
+    "sources": [],
+    "target": "http://127.0.0.1:5011"
+  },
+  "objective_id": "amount_validation",
+  "operator": "gate-a-operator",
+  "programme": "ARGUS-GATE-A",
+  "specialist_hypothesis_state": {
+    "deduplicated": true,
+    "record": {
+      "actor": "",
+      "agents": [
+        "business_flow_engine"
+      ],
+      "assumptions": "",
+      "claim": "Transfer accepts negative amounts",
+      "contexts": [
+        "7b5a8665e4fe1195d643",
+        "3cded93cb88b69f275a5"
+      ],
+      "created_at": "2026-12-20T17:39:28.326733+00:00",
+      "endpoint": "127.0.0.1/api/transfer",
+      "evidence_refs": [
+        "flow:gen-transfer-amount-717e7d4988"
+      ],
+      "key": "a7191670eeffe394b270a93c",
+      "reason": "Gate A controlled rejection for dedup evidence",
+      "reconsiderations": [],
+      "resource": "business_flow_abuse",
+      "seen_contexts": [
+        {
+          "actor": "",
+          "assumptions": "",
+          "endpoint": "127.0.0.1/api/transfer",
+          "evidence_refs": [
+            "flow:gen-transfer-amount-717e7d4988"
+          ],
+          "resource": "",
+          "state": ""
+        },
+        {
+          "actor": "",
+          "assumptions": "",
+          "endpoint": "127.0.0.1/api/transfer",
+          "evidence_refs": [
+            "flow:gen-transfer-amount-717e7d4988"
+          ],
+          "resource": "business_flow_abuse",
+          "state": ""
+        }
+      ],
+      "state": "",
+      "status": "rejected",
+      "updated_at": "2026-12-20T17:39:28.327718+00:00"
+    },
+    "registered_key": "a7191670eeffe394b270a93c",
+    "snapshot": {
+      "deduplicated": 0,
+      "engagement_id": "ENG-GATE-A-LAB",
+      "reconsidered": 0,
+      "record_count": 1,
+      "refused_dispatch": 1,
+      "rejected": [
+        {
+          "claim": "Transfer accepts negative amounts",
+          "endpoint": "127.0.0.1/api/transfer",
+          "reason": "Gate A controlled rejection for dedup evidence"
+        }
+      ],
+      "schema_version": 1,
+      "status_counts": {
+        "rejected": 1
+      }
+    }
+  },
+  "target": "http://127.0.0.1:5011",
+  "unapproved_pass": [
+    {
+      "blocked_reason": "state-changing flow requires recorded operator approval: state-changing flow requires recorded operator approval for this flow and target before execution",
+      "flow_id": "gen-transfer-amount-717e7d4988",
+      "objective_id": "amount_validation",
+      "requests_made": 0,
+      "status": "blocked"
+    }
+  ],
+  "verification": {
+    "contract": "business-flow-abuse",
+    "verdict": {
+      "blocked": false,
+      "completed": true,
+      "control_refs": [
+        "state-readback",
+        "control-run"
+      ],
+      "error": null,
+      "evidence": {
+        "approval": {
+          "approved_at": "2026-12-20T17:39:28.282360+00:00",
+          "approved_by": "gate-a-operator",
+          "flow_id": "gen-transfer-amount-717e7d4988",
+          "flow_sha256": "89bac7ea39e6b891e02f4992da33715f57d2b70cb26dff36218fd8944739ce10",
+          "reason": "Gate A authorized lab feature-usage evidence",
+          "target": "http://127.0.0.1:5011"
+        },
+        "cleanup": {
+          "executed": false,
+          "steps": []
+        },
+        "control_run": {
+          "baseline": {
+            "readable": true,
+            "response": {
+              "body": "{\"balance\":1000,\"name\":\"alice\"}\n",
+              "body_sha256": "af0be8d1fbb36c2c15a63a4c8e7bfe13e14e63546a7c582f8c24d264e002b141",
+              "headers": {
+                "content-type": "application/json"
+              },
+              "status_code": 200,
+              "url": "http://127.0.0.1:5011/api/account/alice"
+            },
+            "status_code": 200,
+            "value": 1000
+          },
+          "baseline_readable": true,
+          "executed": true,
+          "kind": "read-only baseline",
+          "steps": []
+        },
+        "limits": {
+          "max_amount_cents": 100000,
+          "max_attempts": 3,
+          "max_number": 999999,
+          "max_parallel": 1,
+          "max_requests": 6,
+          "max_samples": 6
+        },
+        "sampling": [],
+        "steps": [
+          {
+            "captured": {},
+            "concurrency": null,
+            "decision": "violation",
+            "extract_errors": {},
+            "identity": "primary",
+            "method": "POST",
+            "request": {
+              "body": {
+                "amount": -100,
+                "from": "alice",
+                "to": "bob"
+              },
+              "json_sha256": "620438bfc446cd0fe24fc3ff46442141e52ac1ca1047281f25a4349967803742",
+              "method": "POST",
+              "url": "http://127.0.0.1:5011/api/transfer"
+            },
+            "response": {
+              "body": "{\"amount\":-100,\"from\":\"alice\",\"status\":\"accepted\",\"to\":\"bob\"}\n",
+              "body_sha256": "d6fab2db0a29d03989f46490fd798a768db5e8e03de915e395bb23eb6ecf1622",
+              "headers": {
+                "content-type": "application/json"
+              },
+              "status_code": 200,
+              "url": "http://127.0.0.1:5011/api/transfer"
+            },
+            "state_after": {
+              "readable": true,
+              "response": {
+                "body": "{\"balance\":1100,\"name\":\"alice\"}\n",
+                "body_sha256": "d1e60df42835d872dcaa867719b04726c7def270a384a5a559ced943a69d80c1",
+                "headers": {
+                  "content-type": "application/json"
+                },
+                "status_code": 200,
+                "url": "http://127.0.0.1:5011/api/account/alice"
+              },
+              "status_code": 200,
+              "value": 1100
+            },
+            "state_before": {
+              "readable": true,
+              "response": {
+                "body": "{\"balance\":1000,\"name\":\"alice\"}\n",
+                "body_sha256": "af0be8d1fbb36c2c15a63a4c8e7bfe13e14e63546a7c582f8c24d264e002b141",
+                "headers": {
+                  "content-type": "application/json"
+                },
+                "status_code": 200,
+                "url": "http://127.0.0.1:5011/api/account/alice"
+              },
+              "status_code": 200,
+              "value": 1000
+            },
+            "state_changed": true,
+            "status_code": 200,
+            "step": "invalid-amount",
+            "url": "http://127.0.0.1:5011/api/transfer",
+            "variant": null
+          }
+        ]
+      },
+      "evidence_refs": [
+        "3b7ada71b14ec6f08dcb952e92544f8873dc1aaccfccd27b061ca4c95dd23e1f"
+      ],
+      "inconclusive": false,
+      "proof_status": "reproduced",
+      "reason": "Business rule violated by gen-transfer-amount-717e7d4988 step invalid-amount",
+      "reproduced": true,
+      "supported": true
+    },
+    "verifier": "security_verification.flows.verify_flow_result"
+  }
+}

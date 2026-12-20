@@ -99,6 +99,9 @@ _NON_RESOURCE_SEGMENTS = frozenset(
 )
 _ID_SEGMENT_RE = re.compile(r"^(?:\d+|[0-9a-f]{8,}|[A-Z]{1,4}-[A-Za-z0-9]{4,}|[A-Za-z]+_[A-Za-z0-9]{4,})$")
 _PARAM_SEGMENT_RE = re.compile(r"^(?:\{[^}]+\}|<[^>]+>|:[A-Za-z_][A-Za-z0-9_]*)$")
+_SECRET_FIELD_RE = re.compile(
+    r"(?i)(password|passwd|pwd|secret|token|authorization|cookie|api[_-]?key|session)"
+)
 _SENSITIVE_FIELD_RE = re.compile(
     r"(?i)(password|passwd|secret|token|api[_-]?key|is_admin|role|admin|limit|balance|"
     r"amount|owner|user_id|account|card|cvv|pin|funding)"
@@ -252,6 +255,9 @@ class Operation:
     state_values: list[str] = field(default_factory=list)
     request_fields: list[str] = field(default_factory=list)
     response_fields: list[str] = field(default_factory=list)
+    #: Observed non-secret request sample values for this operation (bounded).
+    #: Generated flows reuse them instead of inventing field values.
+    request_sample: dict[str, Any] = field(default_factory=dict)
     provenance: list[Provenance] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -270,6 +276,7 @@ class Operation:
             "state_values": sorted(set(self.state_values)),
             "request_fields": sorted(set(self.request_fields))[:60],
             "response_fields": sorted(set(self.response_fields))[:60],
+            "request_sample": dict(self.request_sample),
             "provenance": [item.to_dict() for item in self.provenance],
         }
 
@@ -292,6 +299,9 @@ class Operation:
             state_values=[str(item) for item in data.get("state_values") or ()],
             request_fields=[str(item) for item in data.get("request_fields") or ()],
             response_fields=[str(item) for item in data.get("response_fields") or ()],
+            request_sample=dict(data.get("request_sample") or {})
+            if isinstance(data.get("request_sample"), dict)
+            else {},
             provenance=[
                 Provenance.from_dict(item)
                 for item in data.get("provenance") or ()
@@ -554,6 +564,7 @@ class ApplicationModel:
         state_values: list[str] | None = None,
         request_fields: list[str] | None = None,
         response_fields: list[str] | None = None,
+        request_sample: dict[str, Any] | None = None,
         provenance: Provenance | None = None,
     ) -> Operation:
         method = str(method or "GET").upper()
@@ -601,6 +612,15 @@ class ApplicationModel:
             text = str(name or "").strip()
             if text and text not in operation.response_fields:
                 operation.response_fields.append(text)
+        if request_sample:
+            # Never persist secrets from an observed request body: the sample
+            # is used only to build faithful flow requests.
+            for key, value in list(request_sample.items())[:40]:
+                name = str(key)
+                if _SECRET_FIELD_RE.search(name):
+                    continue
+                if isinstance(value, (str, int, float, bool)) or value is None:
+                    operation.request_sample[name] = value
         if provenance is not None:
             operation.provenance = self._merge_provenance(operation.provenance, provenance)
         self.updated_at = _now_iso()

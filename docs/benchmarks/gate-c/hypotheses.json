@@ -1,0 +1,65 @@
+{
+  "engagement_id": "ENG-GATE-C",
+  "records": {
+    "f0f898ee0bf1d77da0913bf5": {
+      "actor": "merchant",
+      "agents": [],
+      "assumptions": "",
+      "claim": "Logout does not invalidate the old token",
+      "contexts": [
+        "2bac3f907c0549332c79",
+        "c22609cd3851e66a63ca"
+      ],
+      "created_at": "2026-12-20T17:46:15.468165+00:00",
+      "deduplicated_at": "2026-12-20T17:46:15.469416+00:00",
+      "endpoint": "app.test/api/logout",
+      "evidence_refs": [
+        "exec-logout-1"
+      ],
+      "key": "f0f898ee0bf1d77da0913bf5",
+      "last_duplicate_claim": "The old token does not invalidate on logout",
+      "previous_status": "rejected",
+      "reason": "verifier rejected: old token returned 401 after logout",
+      "reconsiderations": [
+        {
+          "agent_id": "",
+          "at": "2026-12-20T17:46:15.469979+00:00",
+          "evidence_refs": [
+            "exec-logout-2"
+          ],
+          "from_status": "rejected",
+          "new_context": "c22609cd3851e66a63ca",
+          "reason": "materially new evidence or context"
+        }
+      ],
+      "resource": "",
+      "seen_contexts": [
+        {
+          "actor": "",
+          "assumptions": "",
+          "endpoint": "app.test/api/logout",
+          "evidence_refs": [
+            "exec-logout-1"
+          ],
+          "resource": "",
+          "state": ""
+        },
+        {
+          "actor": "merchant",
+          "assumptions": "",
+          "endpoint": "app.test/api/merchant/logout",
+          "evidence_refs": [
+            "exec-logout-2"
+          ],
+          "resource": "",
+          "state": ""
+        }
+      ],
+      "state": "",
+      "status": "reconsidered",
+      "updated_at": "2026-12-20T17:46:15.469979+00:00"
+    }
+  },
+  "schema_version": 1,
+  "updated_at": "2026-12-20T17:46:15.470036+00:00"
+}

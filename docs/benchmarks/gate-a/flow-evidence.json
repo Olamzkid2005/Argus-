@@ -1,0 +1,104 @@
+{
+  "approval": {
+    "approved_at": "2026-12-20T17:39:28.282360+00:00",
+    "approved_by": "gate-a-operator",
+    "flow_id": "gen-transfer-amount-717e7d4988",
+    "flow_sha256": "89bac7ea39e6b891e02f4992da33715f57d2b70cb26dff36218fd8944739ce10",
+    "reason": "Gate A authorized lab feature-usage evidence",
+    "target": "http://127.0.0.1:5011"
+  },
+  "cleanup": [],
+  "control_run": {
+    "baseline": {
+      "readable": true,
+      "response": {
+        "body": "{\"balance\":1000,\"name\":\"alice\"}\n",
+        "body_sha256": "af0be8d1fbb36c2c15a63a4c8e7bfe13e14e63546a7c582f8c24d264e002b141",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status_code": 200,
+        "url": "http://127.0.0.1:5011/api/account/alice"
+      },
+      "status_code": 200,
+      "value": 1000
+    },
+    "baseline_readable": true,
+    "executed": true,
+    "kind": "read-only baseline",
+    "steps": []
+  },
+  "engagement_id": "ENG-GATE-A-LAB",
+  "flow_id": "gen-transfer-amount-717e7d4988",
+  "limits": {
+    "max_amount_cents": 100000,
+    "max_attempts": 3,
+    "max_number": 999999,
+    "max_parallel": 1,
+    "max_requests": 6,
+    "max_samples": 6
+  },
+  "steps": [
+    {
+      "captured": {},
+      "concurrency": null,
+      "decision": "violation",
+      "extract_errors": {},
+      "identity": "primary",
+      "method": "POST",
+      "request": {
+        "body": {
+          "amount": -100,
+          "from": "alice",
+          "to": "bob"
+        },
+        "json_sha256": "620438bfc446cd0fe24fc3ff46442141e52ac1ca1047281f25a4349967803742",
+        "method": "POST",
+        "url": "http://127.0.0.1:5011/api/transfer"
+      },
+      "response": {
+        "body": "{\"amount\":-100,\"from\":\"alice\",\"status\":\"accepted\",\"to\":\"bob\"}\n",
+        "body_sha256": "d6fab2db0a29d03989f46490fd798a768db5e8e03de915e395bb23eb6ecf1622",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status_code": 200,
+        "url": "http://127.0.0.1:5011/api/transfer"
+      },
+      "state_after": {
+        "readable": true,
+        "response": {
+          "body": "{\"balance\":1100,\"name\":\"alice\"}\n",
+          "body_sha256": "d1e60df42835d872dcaa867719b04726c7def270a384a5a559ced943a69d80c1",
+          "headers": {
+            "content-type": "application/json"
+          },
+          "status_code": 200,
+          "url": "http://127.0.0.1:5011/api/account/alice"
+        },
+        "status_code": 200,
+        "value": 1100
+      },
+      "state_before": {
+        "readable": true,
+        "response": {
+          "body": "{\"balance\":1000,\"name\":\"alice\"}\n",
+          "body_sha256": "af0be8d1fbb36c2c15a63a4c8e7bfe13e14e63546a7c582f8c24d264e002b141",
+          "headers": {
+            "content-type": "application/json"
+          },
+          "status_code": 200,
+          "url": "http://127.0.0.1:5011/api/account/alice"
+        },
+        "status_code": 200,
+        "value": 1000
+      },
+      "state_changed": true,
+      "status_code": 200,
+      "step": "invalid-amount",
+      "url": "http://127.0.0.1:5011/api/transfer",
+      "variant": null
+    }
+  ],
+  "target": "http://127.0.0.1:5011"
+}

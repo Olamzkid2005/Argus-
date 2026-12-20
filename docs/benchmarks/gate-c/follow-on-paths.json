@@ -1,0 +1,58 @@
+[
+  {
+    "created_at": "2026-12-20T17:46:15.464063+00:00",
+    "endpoint": "https://app.test/api/partner/v2/tokens",
+    "engine": "follow_on_investigation",
+    "evidence_refs": [
+      "exec-jwt-gate-c",
+      "artifact-jwt-gate-c"
+    ],
+    "id": "followon-a071f603da-identity-context",
+    "objective": "Investigate the identity context of the verified JWT weakness: which actor/claims the forged or confused token represents and what the application authorizes for that context.",
+    "reason": "a JWT weakness was verified; follow-on paths explore its identity, authorization, session and resource consequences",
+    "source_finding": "find-jwt-gate-c",
+    "status": "proposed"
+  },
+  {
+    "created_at": "2026-12-20T17:46:15.464077+00:00",
+    "endpoint": "https://app.test/api/partner/v2/tokens",
+    "engine": "follow_on_investigation",
+    "evidence_refs": [
+      "exec-jwt-gate-c",
+      "artifact-jwt-gate-c"
+    ],
+    "id": "followon-a071f603da-authorization-assumptions",
+    "objective": "Test the authorization assumptions that trusted the affected JWT claims: role, subject and scope checks on the same routes and on related administrative or payment operations.",
+    "reason": "a JWT weakness was verified; follow-on paths explore its identity, authorization, session and resource consequences",
+    "source_finding": "find-jwt-gate-c",
+    "status": "proposed"
+  },
+  {
+    "created_at": "2026-12-20T17:46:15.464081+00:00",
+    "endpoint": "https://app.test/api/partner/v2/tokens",
+    "engine": "follow_on_investigation",
+    "evidence_refs": [
+      "exec-jwt-gate-c",
+      "artifact-jwt-gate-c"
+    ],
+    "id": "followon-a071f603da-session-and-claims",
+    "objective": "Test session and claim lifecycle behaviour around the verified JWT weakness: claim tampering, key/version selection and replay after the token should have been invalidated.",
+    "reason": "a JWT weakness was verified; follow-on paths explore its identity, authorization, session and resource consequences",
+    "source_finding": "find-jwt-gate-c",
+    "status": "proposed"
+  },
+  {
+    "created_at": "2026-12-20T17:46:15.464084+00:00",
+    "endpoint": "https://app.test/api/partner/v2/tokens",
+    "engine": "follow_on_investigation",
+    "evidence_refs": [
+      "exec-jwt-gate-c",
+      "artifact-jwt-gate-c"
+    ],
+    "id": "followon-a071f603da-accessible-resources",
+    "objective": "Enumerate resources reachable with the affected identity context and check object ownership boundaries on those resources.",
+    "reason": "a JWT weakness was verified; follow-on paths explore its identity, authorization, session and resource consequences",
+    "source_finding": "find-jwt-gate-c",
+    "status": "proposed"
+  }
+]

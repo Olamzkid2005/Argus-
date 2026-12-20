@@ -253,6 +253,10 @@ def _amount_candidates(
         for name in operation.request_fields:
             if name == varied:
                 request_json[name] = "{{variables.negative_amount}}"
+            elif name in operation.request_sample:
+                # Reuse the value observed for this application rather than
+                # inventing a field value the application never saw.
+                request_json[name] = operation.request_sample[name]
             elif _is_numeric_field(name):
                 request_json[name] = 1
             else:
@@ -365,6 +369,8 @@ def _mass_assignment_candidates(
         for name in operation.request_fields:
             if name == field_name:
                 request_json[name] = "{{variables.privileged_value}}"
+            elif name in operation.request_sample:
+                request_json[name] = operation.request_sample[name]
             elif _is_numeric_field(name):
                 request_json[name] = 1
             else:
@@ -607,7 +613,10 @@ def _ownership_candidates(
         }
         create_json: dict[str, Any] = {}
         for name in create_op.request_fields:
-            create_json[name] = _default_value(name, flows.HARD_LIMITS)
+            if name in create_op.request_sample:
+                create_json[name] = create_op.request_sample[name]
+            else:
+                create_json[name] = _default_value(name, flows.HARD_LIMITS)
         flow = {
             "id": f"gen-{_slug(resource.kind)}-ownership-{_flow_hash(descriptor)}",
             "name": f"Generated cross-actor read on {resource.kind}",

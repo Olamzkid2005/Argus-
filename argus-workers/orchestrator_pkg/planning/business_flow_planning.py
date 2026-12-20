@@ -579,6 +579,9 @@ def investigate_business_flows(
             steps=len(flow.get("steps") or []),
             requires_approval=bool(plan.get("requires_approval")),
         )
+        import time as _time
+
+        _flow_started = _time.monotonic()
         outcome = execute_candidate_flow(
             candidate,
             target=target,
@@ -588,6 +591,7 @@ def investigate_business_flows(
             runner=runner,
             lab_targets=lab_targets,
         )
+        _flow_duration_ms = int((_time.monotonic() - _flow_started) * 1000)
         result = outcome.get("flow_result") or {}
         verdict = outcome.get("verdict") or {}
         reproduced = verdict.get("reproduced") is True
@@ -599,6 +603,7 @@ def investigate_business_flows(
             executed=bool(outcome.get("executed")),
             executed_steps=outcome.get("executed_steps", 0),
             requests_made=outcome.get("requests_made", 0),
+            duration_ms=_flow_duration_ms,
             evidence_file=outcome.get("evidence_file", ""),
             evidence_sha256=outcome.get("evidence_sha256", ""),
             evidence_refs=outcome.get("evidence_refs", []),

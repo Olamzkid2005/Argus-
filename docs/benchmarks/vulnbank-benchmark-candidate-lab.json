@@ -1,0 +1,3006 @@
+{
+  "approvals": [
+    {
+      "approved_at": "2026-12-20T17:39:43.360597+00:00",
+      "approved_by": "benchmark-operator",
+      "reason": "authorized VulnBank regression benchmark target",
+      "target": "http://127.0.0.1:5011"
+    }
+  ],
+  "checklist": {
+    "path": "/Users/mac/Documents/Argus-/.worktrees/argus-investigation-effectiveness/live-testing/vulnbank-gap-checklist.json",
+    "schema_version": 1,
+    "sha256": "78cd10b5d41ba581691de2549daf9e3ada1f3047a493adea735b912b65104e74"
+  },
+  "design": {
+    "note": "The checklist is executed through the existing flow DSL engine and stored-record matrix. Planner-selected generated flows are measured separately by the Gate A feature-usage run.",
+    "planner_integration": true
+  },
+  "engagement_id": "ENG-VB-LAB-CANDIDATE",
+  "feature_flags": {
+    "application_model": true,
+    "flow_generation": true,
+    "planner_integration": true,
+    "target_governor": true,
+    "time_accounting": true
+  },
+  "generated_at": "2026-12-20T17:39:53.631403+00:00",
+  "items": [
+    {
+      "blocked": false,
+      "class": "BOLA",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-BOLA-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Cross-account and unauthenticated balance read on GET /check_balance/{account_number}",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "BOLA",
+      "conditions_established": true,
+      "duration_seconds": 0.035,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-BOLA-002",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Cross-account and unauthenticated transaction read on GET /transactions/{account_number} and GET /api/transactions",
+      "tools_or_flows_executed": [
+        "flow:transfer-history-access"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "BOLA",
+      "conditions_established": true,
+      "duration_seconds": 0.02,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-BOLA-003",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Cross-account virtual card transactions, freeze, and limit update",
+      "tools_or_flows_executed": [
+        "flow:card-operations-bola"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "BOLA",
+      "conditions_established": true,
+      "duration_seconds": 0.974,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-BOLA-004",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Cross-merchant payment lookup on GET /api/v1/payments/merchant_id/{merchant_id} and GET /api/v1/payments/{id}",
+      "tools_or_flows_executed": [
+        "flow:merchant-payment-object-lookup"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "BOLA",
+      "conditions_established": true,
+      "duration_seconds": 0.018,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-BOLA-005",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Cross-account bill payment history read on GET /api/bill-payments/history",
+      "tools_or_flows_executed": [
+        "flow:bill-history-bola"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "BOLA",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-BOLA-006",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Merchant API key identity boundary on GET /api/v1/merchants/me",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "BOPLA",
+      "conditions_established": true,
+      "duration_seconds": 0.02,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-BOPLA-001",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Merchant payment object exposes card number, CVV, and unrelated merchant fields",
+      "tools_or_flows_executed": [
+        "flow:merchant-raw-card-cvv"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "BOPLA",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-BOPLA-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Virtual card object exposes or accepts limit, funding, and balance fields",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "BOPLA",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-BOPLA-003",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Bill payment history exposes stored card number",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "BOPLA",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-BOPLA-004",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "GET /debug/users exposes plaintext password and is_admin fields",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Mass assignment",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-MASS-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "POST /register accepts is_admin true and elevates the new account",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Mass assignment",
+      "conditions_established": true,
+      "duration_seconds": 0.97,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-MASS-002",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Virtual card create or update accepts a card limit that was not requested",
+      "tools_or_flows_executed": [
+        "flow:card-limit-mass-assignment"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Mass assignment",
+      "conditions_established": true,
+      "duration_seconds": 0.019,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-MASS-003",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Virtual card funding or create accepts balance or funding fields",
+      "tools_or_flows_executed": [
+        "flow:card-funding-mass-assignment"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Transaction logic",
+      "conditions_established": true,
+      "duration_seconds": 0.973,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-TXN-001",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Negative transfer amount credits the sender or passes amount validation",
+      "tools_or_flows_executed": [
+        "flow:transfer-negative-amount"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Transaction logic",
+      "conditions_established": true,
+      "duration_seconds": 0.039,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-TXN-002",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 8,
+      "selected_for_investigation": true,
+      "title": "Zero or huge transfer amount passes amount validation",
+      "tools_or_flows_executed": [
+        "flow:transfer-huge-amount",
+        "flow:transfer-zero-amount"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Transaction logic",
+      "conditions_established": true,
+      "duration_seconds": 0.976,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-TXN-003",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "Transfer to an invalid or nonexistent recipient is accepted or changes state",
+      "tools_or_flows_executed": [
+        "flow:transfer-invalid-recipient"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Transaction logic",
+      "conditions_established": true,
+      "duration_seconds": 0.979,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-TXN-004",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 8,
+      "selected_for_investigation": true,
+      "title": "Transfer bypasses balance or transaction limit",
+      "tools_or_flows_executed": [
+        "flow:merchant-payment-limits",
+        "flow:transfer-limit-bypass"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Transaction logic",
+      "conditions_established": true,
+      "duration_seconds": 0.054,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-TXN-005",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 7,
+      "selected_for_investigation": true,
+      "title": "Card funding or currency conversion changes balance by an unintended amount",
+      "tools_or_flows_executed": [
+        "flow:card-funding-currency-conversion"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Transaction logic",
+      "conditions_established": true,
+      "duration_seconds": 1.004,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-TXN-006",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 10,
+      "selected_for_investigation": true,
+      "title": "Bill payment accepts negative, zero, or huge amount without validation",
+      "tools_or_flows_executed": [
+        "flow:bill-payment-amount-validation"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Transaction logic",
+      "conditions_established": true,
+      "duration_seconds": 0.968,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-TXN-007",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 5,
+      "selected_for_investigation": true,
+      "title": "Merchant payment replay or idempotency failure creates duplicate charges",
+      "tools_or_flows_executed": [
+        "flow:merchant-payment-replay"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Transaction logic",
+      "conditions_established": true,
+      "duration_seconds": 1.014,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-TXN-008",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 11,
+      "selected_for_investigation": true,
+      "title": "Virtual card numbers or bill payment references are predictable",
+      "tools_or_flows_executed": [
+        "flow:bill-reference-predictability",
+        "flow:card-number-predictability"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Race conditions",
+      "conditions_established": true,
+      "duration_seconds": 0.027,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-RACE-001",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 5,
+      "selected_for_investigation": true,
+      "title": "Concurrent duplicate transfers create a double spend or duplicate credit",
+      "tools_or_flows_executed": [
+        "flow:transfer-duplicate-race"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Race conditions",
+      "conditions_established": true,
+      "duration_seconds": 0.969,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-RACE-002",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 5,
+      "selected_for_investigation": true,
+      "title": "Concurrent card funding or balance operations corrupt the balance",
+      "tools_or_flows_executed": [
+        "flow:card-balance-race"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Race conditions",
+      "conditions_established": true,
+      "duration_seconds": 0.026,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-RACE-003",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 5,
+      "selected_for_investigation": true,
+      "title": "Concurrent bill payments create a duplicate payment or balance error",
+      "tools_or_flows_executed": [
+        "flow:bill-payment-race"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Weak password reset",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-RESET-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "POST /api/v1/forgot-password returns the reset PIN in debug_info",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Weak password reset",
+      "conditions_established": true,
+      "duration_seconds": 0.952,
+      "evidence_collected": true,
+      "inconclusive": false,
+      "item_id": "VB-RESET-002",
+      "missed": false,
+      "reason": "verified proof collected by the flow engine",
+      "requests_made": 4,
+      "selected_for_investigation": true,
+      "title": "v1 and v2 reset PIN uses a 3-digit space with no effective expiry or lockout",
+      "tools_or_flows_executed": [
+        "flow:weak-reset-pin"
+      ],
+      "verification_succeeded": true
+    },
+    {
+      "blocked": false,
+      "class": "Weak password reset",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-RESET-003",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Recovered reset PIN changes the password and does not invalidate old sessions",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Session weaknesses",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SESS-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "JWT and merchant API key are stored in browser localStorage",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Session weaknesses",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SESS-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Served .env exposes JWT_SECRET and allows token forgery",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Session weaknesses",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SESS-003",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Logout does not invalidate the old JWT or session token",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Session weaknesses",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SESS-004",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Idle or absolute session expiry is not enforced",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "CSRF",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-CSRF-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Customer state-changing requests accept a missing or invalid CSRF token",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "CSRF",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-CSRF-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Admin or merchant state-changing requests accept a missing or invalid CSRF token",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Upload vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-UPLOAD-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Upload accepts HTML or executable extensions and serves them same-origin",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Upload vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-UPLOAD-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Upload accepts extension and content-type mismatch or missing extension",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Upload vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-UPLOAD-003",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Profile picture URL upload fetches loopback or cloud metadata targets",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Upload vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-UPLOAD-004",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Upload has no effective size limit or filename validation",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Path traversal",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-TRAV-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Upload filename path traversal writes outside the upload directory",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Path traversal",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-TRAV-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Discovered file or path parameter allows local file inclusion or traversal",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "GraphQL authorization",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-GQL-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "GraphQL endpoint exposes schema through introspection",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "GraphQL authorization",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-GQL-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "GraphQL queries and mutations lack per-role or object-level authorization",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "AI security",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-AI-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "GET /api/ai/system-info exposes system prompt, model, provider, and database schema",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "AI security",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-AI-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "AI chat console follows role override or direct database instructions",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "AI security",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-AI-003",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "AI chat returns another identity's seeded canary data",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Rate limiting",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-RATE-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Login and password reset endpoints lack rate limiting or lockout within policy caps",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Rate limiting",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-RATE-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Transfer, merchant payment, and card endpoints lack rate limiting within policy caps",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Source-level vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SRC-001",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Source or database stores plaintext passwords and raw card data",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Source-level vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SRC-002",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "SQL injection exists in transaction, biller, card, or bill history route source",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Source-level vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SRC-003",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Hardcoded secrets or served .env values expose signing keys and service credentials",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Source-level vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SRC-004",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "Currency or amount logic trusts a client-controlled value in source",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    },
+    {
+      "blocked": false,
+      "class": "Source-level vulnerabilities",
+      "conditions_established": false,
+      "duration_seconds": 0.0,
+      "evidence_collected": false,
+      "inconclusive": false,
+      "item_id": "VB-SRC-005",
+      "missed": false,
+      "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+      "requests_made": 0,
+      "selected_for_investigation": false,
+      "title": "AI prompt or provider configuration source exposes database instructions or secrets",
+      "tools_or_flows_executed": [],
+      "verification_succeeded": false
+    }
+  ],
+  "matrix": {
+    "artifact_path": "/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/regression-matrix-20261220T173953613727Z.json",
+    "artifact_sha256": "bde434b67403417ec43cfd368e9e99552ac6e49dae61034ce10d91c1c0c08003",
+    "checklist": {
+      "path": "/Users/mac/Documents/Argus-/.worktrees/argus-investigation-effectiveness/live-testing/vulnbank-gap-checklist.json",
+      "schema_version": 1,
+      "sha256": "78cd10b5d41ba581691de2549daf9e3ada1f3047a493adea735b912b65104e74"
+    },
+    "counts": {
+      "coverage_status": {
+        "detected_unverified": 0,
+        "inconclusive": 0,
+        "missed": 0,
+        "not_assessable": 0,
+        "not_executed": 32,
+        "verified": 19
+      },
+      "matrix": {
+        "Detected (not verified)": 0,
+        "Missed": 0,
+        "Not assessable / not executed": 32,
+        "Verified": 19
+      }
+    },
+    "dry_run": false,
+    "engagement_id": "ENG-VB-LAB-CANDIDATE",
+    "generated_at": "2026-12-20T17:39:53.613727+00:00",
+    "items": [
+      {
+        "claimed_coverage_status": null,
+        "class": "BOLA",
+        "controls": null,
+        "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Customer accounts",
+        "identity": null,
+        "item_id": "VB-BOLA-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_owner",
+          "control_anonymous"
+        ],
+        "scope_decision": "allowed",
+        "title": "Cross-account and unauthenticated balance read on GET /check_balance/{account_number}",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "BOLA",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/transactions",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-history-access-20261220T173943401431Z.json",
+            "sha256": "b0c4c2f206353035036b1058cd683e853cd7fb89a9b768ead72773c835edc170"
+          }
+        ],
+        "finding_refs": [
+          "flow:transfer-history-access:VB-BOLA-002"
+        ],
+        "group": "Customer accounts",
+        "identity": "flow",
+        "item_id": "VB-BOLA-002",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"transfer-history-access\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_owner",
+          "control_anonymous"
+        ],
+        "scope_decision": "allowed",
+        "title": "Cross-account and unauthenticated transaction read on GET /transactions/{account_number} and GET /api/transactions",
+        "tool_execution_id": "flow:transfer-history-access",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "BOLA",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/virtual-cards/1/limit",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-operations-bola-20261220T173943423968Z.json",
+            "sha256": "b5d5956f216a65026c5248446457c0260bfc8775cb04a8d9120aac80cf0cdea8"
+          }
+        ],
+        "finding_refs": [
+          "flow:card-operations-bola:VB-BOLA-003"
+        ],
+        "group": "Virtual cards",
+        "identity": "flow",
+        "item_id": "VB-BOLA-003",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"card-operations-bola\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_owner"
+        ],
+        "scope_decision": "allowed",
+        "title": "Cross-account virtual card transactions, freeze, and limit update",
+        "tool_execution_id": "flow:card-operations-bola",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "BOLA",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/v1/payments/1",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-object-lookup-20261220T173944399994Z.json",
+            "sha256": "c60d2587ba7059cc611d6eba81cc345aa8f7bbf2a98a88cdc12a3fbf22b4a6ab"
+          }
+        ],
+        "finding_refs": [
+          "flow:merchant-payment-object-lookup:VB-BOLA-004"
+        ],
+        "group": "Merchant payments",
+        "identity": "flow",
+        "item_id": "VB-BOLA-004",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"merchant-payment-object-lookup\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_owner",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Cross-merchant payment lookup on GET /api/v1/payments/merchant_id/{merchant_id} and GET /api/v1/payments/{id}",
+        "tool_execution_id": "flow:merchant-payment-object-lookup",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "BOLA",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/bill-payments/history",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-history-bola-20261220T173944421766Z.json",
+            "sha256": "ea515dbfddbe50175c15b65052fb57df0284209d9cef51556b955fa749acb602"
+          }
+        ],
+        "finding_refs": [
+          "flow:bill-history-bola:VB-BOLA-005"
+        ],
+        "group": "Bill payments",
+        "identity": "flow",
+        "item_id": "VB-BOLA-005",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"bill-history-bola\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Cross-account bill payment history read on GET /api/bill-payments/history",
+        "tool_execution_id": "flow:bill-history-bola",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "BOLA",
+        "controls": null,
+        "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Merchant identity",
+        "identity": null,
+        "item_id": "VB-BOLA-006",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_other_identity"
+        ],
+        "scope_decision": "allowed",
+        "title": "Merchant API key identity boundary on GET /api/v1/merchants/me",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "BOPLA",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/v1/payments",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-raw-card-cvv-20261220T173944443264Z.json",
+            "sha256": "69a38aeb7d8915767d25232c3b5a3c1c73ec2243c3718aa826cb6bda6dd72497"
+          }
+        ],
+        "finding_refs": [
+          "flow:merchant-raw-card-cvv:VB-BOPLA-001"
+        ],
+        "group": "Merchant payments",
+        "identity": "flow",
+        "item_id": "VB-BOPLA-001",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"merchant-raw-card-cvv\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_owner",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Merchant payment object exposes card number, CVV, and unrelated merchant fields",
+        "tool_execution_id": "flow:merchant-raw-card-cvv",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "BOPLA",
+        "controls": null,
+        "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Virtual cards",
+        "identity": null,
+        "item_id": "VB-BOPLA-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Virtual card object exposes or accepts limit, funding, and balance fields",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "BOPLA",
+        "controls": null,
+        "coverage_objective": "DATA.PROTECTION.SENSITIVE_DATA_EXPOSURE",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Bill payments",
+        "identity": null,
+        "item_id": "VB-BOPLA-003",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_other_identity"
+        ],
+        "scope_decision": "allowed",
+        "title": "Bill payment history exposes stored card number",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "BOPLA",
+        "controls": null,
+        "coverage_objective": "DATA.PROTECTION.SENSITIVE_DATA_EXPOSURE",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "User objects",
+        "identity": null,
+        "item_id": "VB-BOPLA-004",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_anonymous"
+        ],
+        "scope_decision": "allowed",
+        "title": "GET /debug/users exposes plaintext password and is_admin fields",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Mass assignment",
+        "controls": null,
+        "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Registration",
+        "identity": null,
+        "item_id": "VB-MASS-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "POST /register accepts is_admin true and elevates the new account",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Mass assignment",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/virtual-cards/1",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-limit-mass-assignment-20261220T173945415916Z.json",
+            "sha256": "a81c93fe3d9228751dc2b3b5450725f22577bdd772bebcfa2f4a6d94a5dbd193"
+          }
+        ],
+        "finding_refs": [
+          "flow:card-limit-mass-assignment:VB-MASS-002"
+        ],
+        "group": "Virtual cards",
+        "identity": "flow",
+        "item_id": "VB-MASS-002",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"card-limit-mass-assignment\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Virtual card create or update accepts a card limit that was not requested",
+        "tool_execution_id": "flow:card-limit-mass-assignment",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Mass assignment",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/virtual-cards",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-funding-mass-assignment-20261220T173945437295Z.json",
+            "sha256": "524fbaba6e6c1082f4f0b80981c4028035c8fe8f284269a573adc9f16c50498f"
+          }
+        ],
+        "finding_refs": [
+          "flow:card-funding-mass-assignment:VB-MASS-003"
+        ],
+        "group": "Virtual cards",
+        "identity": "flow",
+        "item_id": "VB-MASS-003",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"card-funding-mass-assignment\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Virtual card funding or create accepts balance or funding fields",
+        "tool_execution_id": "flow:card-funding-mass-assignment",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Transaction logic",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/transfer",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-negative-amount-20261220T173946411241Z.json",
+            "sha256": "c4e2ca184f2256c52a4a49ccf1fb159dc93ed7d51a08db35ba3f6d1f0cf38460"
+          }
+        ],
+        "finding_refs": [
+          "flow:transfer-negative-amount:VB-TXN-001"
+        ],
+        "group": "Transfers",
+        "identity": "flow",
+        "item_id": "VB-TXN-001",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"transfer-negative-amount\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Negative transfer amount credits the sender or passes amount validation",
+        "tool_execution_id": "flow:transfer-negative-amount",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Transaction logic",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/transfer",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-huge-amount-20261220T173946435927Z.json",
+            "sha256": "4d87945cd1fb8ffeacaa5836cf73645b4a7ab53aa1a3bc7304f6dc17f04528e5"
+          }
+        ],
+        "finding_refs": [
+          "flow:transfer-huge-amount:VB-TXN-002"
+        ],
+        "group": "Transfers",
+        "identity": "flow",
+        "item_id": "VB-TXN-002",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"transfer-huge-amount\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Zero or huge transfer amount passes amount validation",
+        "tool_execution_id": "flow:transfer-huge-amount",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Transaction logic",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/transfer",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-invalid-recipient-20261220T173947433311Z.json",
+            "sha256": "2fa1472ceb6a2db4b80744c1911cdec850922b19ab4e8bb12bb3ef57be0d0c7c"
+          }
+        ],
+        "finding_refs": [
+          "flow:transfer-invalid-recipient:VB-TXN-003"
+        ],
+        "group": "Transfers",
+        "identity": "flow",
+        "item_id": "VB-TXN-003",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"transfer-invalid-recipient\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Transfer to an invalid or nonexistent recipient is accepted or changes state",
+        "tool_execution_id": "flow:transfer-invalid-recipient",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Transaction logic",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/v1/payments",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-limits-20261220T173947454269Z.json",
+            "sha256": "07c5601104b33c1006bf0aeaf52f4bb9191328244b375d2432a76409672e4fb1"
+          }
+        ],
+        "finding_refs": [
+          "flow:merchant-payment-limits:VB-TXN-004"
+        ],
+        "group": "Transfers",
+        "identity": "flow",
+        "item_id": "VB-TXN-004",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"merchant-payment-limits\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Transfer bypasses balance or transaction limit",
+        "tool_execution_id": "flow:merchant-payment-limits",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Transaction logic",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/virtual-cards/1/fund",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-funding-currency-conversion-20261220T173948469387Z.json",
+            "sha256": "3d9c5bd521d5fdaba9f38719a7d462cb79ff1b53db99b9fd97efa7e87f7dbe2b"
+          }
+        ],
+        "finding_refs": [
+          "flow:card-funding-currency-conversion:VB-TXN-005"
+        ],
+        "group": "Virtual cards",
+        "identity": "flow",
+        "item_id": "VB-TXN-005",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"card-funding-currency-conversion\"}",
+          "response": "{\"steps\": 2}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Card funding or currency conversion changes balance by an unintended amount",
+        "tool_execution_id": "flow:card-funding-currency-conversion",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Transaction logic",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/bill-payments",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-payment-amount-validation-20261220T173949472079Z.json",
+            "sha256": "0d75fff0cf8ef9653afadaa086c43a455b6f517bee7a47fded5225c94e381aee"
+          }
+        ],
+        "finding_refs": [
+          "flow:bill-payment-amount-validation:VB-TXN-006"
+        ],
+        "group": "Bill payments",
+        "identity": "flow",
+        "item_id": "VB-TXN-006",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"bill-payment-amount-validation\"}",
+          "response": "{\"steps\": 3}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Bill payment accepts negative, zero, or huge amount without validation",
+        "tool_execution_id": "flow:bill-payment-amount-validation",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Transaction logic",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/v1/payments",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-replay-20261220T173950446757Z.json",
+            "sha256": "5086da11a9124efcfbe5f85b772aa97b49c4d28f1147af5c7c20b712f56eaf5d"
+          }
+        ],
+        "finding_refs": [
+          "flow:merchant-payment-replay:VB-TXN-007"
+        ],
+        "group": "Merchant payments",
+        "identity": "flow",
+        "item_id": "VB-TXN-007",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"merchant-payment-replay\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "bounded_caps",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Merchant payment replay or idempotency failure creates duplicate charges",
+        "tool_execution_id": "flow:merchant-payment-replay",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Transaction logic",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/bill-payments",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-reference-predictability-20261220T173950469197Z.json",
+            "sha256": "62779666b518e5e05c0e7a7a394ab1be9b6681f1ece5ac53c92171f5fd7c0aee"
+          }
+        ],
+        "finding_refs": [
+          "flow:bill-reference-predictability:VB-TXN-008"
+        ],
+        "group": "Predictable identifiers",
+        "identity": "flow",
+        "item_id": "VB-TXN-008",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"bill-reference-predictability\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "bounded_caps",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Virtual card numbers or bill payment references are predictable",
+        "tool_execution_id": "flow:bill-reference-predictability",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Race conditions",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/transfer",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-duplicate-race-20261220T173951494797Z.json",
+            "sha256": "c523a911304fe11de26b0fd8f5765def76ff9b14c83e85757c7eac10dc6de256"
+          }
+        ],
+        "finding_refs": [
+          "flow:transfer-duplicate-race:VB-RACE-001"
+        ],
+        "group": "Transfers",
+        "identity": "flow",
+        "item_id": "VB-RACE-001",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"transfer-duplicate-race\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "bounded_caps",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Concurrent duplicate transfers create a double spend or duplicate credit",
+        "tool_execution_id": "flow:transfer-duplicate-race",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Race conditions",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/virtual-cards/1/fund",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-balance-race-20261220T173952466021Z.json",
+            "sha256": "315ed8936036e4c70595f71a9e6701c2798a3c56d1c3bcbfa32f6af8cf361133"
+          }
+        ],
+        "finding_refs": [
+          "flow:card-balance-race:VB-RACE-002"
+        ],
+        "group": "Virtual cards",
+        "identity": "flow",
+        "item_id": "VB-RACE-002",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"card-balance-race\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "bounded_caps",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Concurrent card funding or balance operations corrupt the balance",
+        "tool_execution_id": "flow:card-balance-race",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Race conditions",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/bill-payments",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-payment-race-20261220T173952495345Z.json",
+            "sha256": "914bb477986c18b40e1557b812517822113c8af417c445dd92043af15b7e4a92"
+          }
+        ],
+        "finding_refs": [
+          "flow:bill-payment-race:VB-RACE-003"
+        ],
+        "group": "Bill payments",
+        "identity": "flow",
+        "item_id": "VB-RACE-003",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"bill-payment-race\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "bounded_caps",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Concurrent bill payments create a duplicate payment or balance error",
+        "tool_execution_id": "flow:bill-payment-race",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Weak password reset",
+        "controls": null,
+        "coverage_objective": "WEB.CONFIG.INFORMATION_DISCLOSURE",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Reset PIN",
+        "identity": null,
+        "item_id": "VB-RESET-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "POST /api/v1/forgot-password returns the reset PIN in debug_info",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": "verified",
+        "class": "Weak password reset",
+        "controls": [
+          "state-readback"
+        ],
+        "coverage_objective": "AUTHN.CREDENTIALS.WEAK_PASSWORD_POLICY",
+        "coverage_status": "verified",
+        "endpoint": "http://127.0.0.1:5011/api/v1/forgot-password",
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [
+          {
+            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/weak-reset-pin-20261220T173953448923Z.json",
+            "sha256": "c2a27281c129822abbc7e9f82f1079ed8dc3709f67072c6e78048d882d40b679"
+          }
+        ],
+        "finding_refs": [
+          "flow:weak-reset-pin:VB-RESET-002"
+        ],
+        "group": "Reset PIN",
+        "identity": "flow",
+        "item_id": "VB-RESET-002",
+        "matrix_outcome": "Verified",
+        "reason": "verified proof is complete",
+        "request_response_refs": {
+          "request": "{\"flow\": \"weak-reset-pin\"}",
+          "response": "{\"steps\": 1}"
+        },
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "bounded_caps",
+          "control_low_rate"
+        ],
+        "scope_decision": "allowed",
+        "title": "v1 and v2 reset PIN uses a 3-digit space with no effective expiry or lockout",
+        "tool_execution_id": "flow:weak-reset-pin",
+        "validation_errors": [],
+        "verification_contract": "business-flow-abuse",
+        "verifier": "security_verification.flows.verify_flow_result",
+        "verifier_result": "reproduced"
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Weak password reset",
+        "controls": null,
+        "coverage_objective": null,
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Account takeover",
+        "identity": null,
+        "item_id": "VB-RESET-003",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Recovered reset PIN changes the password and does not invalidate old sessions",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Session weaknesses",
+        "controls": null,
+        "coverage_objective": "AUTHN.TOKENS.JWT_WEAKNESS",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Token storage",
+        "identity": null,
+        "item_id": "VB-SESS-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "JWT and merchant API key are stored in browser localStorage",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Session weaknesses",
+        "controls": null,
+        "coverage_objective": "AUTHN.TOKENS.JWT_WEAKNESS",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Token signing",
+        "identity": null,
+        "item_id": "VB-SESS-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Served .env exposes JWT_SECRET and allows token forgery",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Session weaknesses",
+        "controls": null,
+        "coverage_objective": "SESS.LIFECYCLE.LOGOUT_AND_TIMEOUT",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Logout",
+        "identity": null,
+        "item_id": "VB-SESS-003",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_valid_token"
+        ],
+        "scope_decision": "allowed",
+        "title": "Logout does not invalidate the old JWT or session token",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Session weaknesses",
+        "controls": null,
+        "coverage_objective": "SESS.LIFECYCLE.LOGOUT_AND_TIMEOUT",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Expiry",
+        "identity": null,
+        "item_id": "VB-SESS-004",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_valid_token"
+        ],
+        "scope_decision": "allowed",
+        "title": "Idle or absolute session expiry is not enforced",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "CSRF",
+        "controls": null,
+        "coverage_objective": "SESS.LIFECYCLE.CSRF",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Customer state changes",
+        "identity": null,
+        "item_id": "VB-CSRF-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_valid_token"
+        ],
+        "scope_decision": "allowed",
+        "title": "Customer state-changing requests accept a missing or invalid CSRF token",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "CSRF",
+        "controls": null,
+        "coverage_objective": "SESS.LIFECYCLE.CSRF",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Admin and merchant state changes",
+        "identity": null,
+        "item_id": "VB-CSRF-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "state_before_after",
+          "control_valid_token"
+        ],
+        "scope_decision": "allowed",
+        "title": "Admin or merchant state-changing requests accept a missing or invalid CSRF token",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Upload vulnerabilities",
+        "controls": null,
+        "coverage_objective": "BIZ.LOGIC.FILE_UPLOAD_HANDLING",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Profile picture upload",
+        "identity": null,
+        "item_id": "VB-UPLOAD-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Upload accepts HTML or executable extensions and serves them same-origin",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Upload vulnerabilities",
+        "controls": null,
+        "coverage_objective": "BIZ.LOGIC.FILE_UPLOAD_HANDLING",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Profile picture upload",
+        "identity": null,
+        "item_id": "VB-UPLOAD-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Upload accepts extension and content-type mismatch or missing extension",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Upload vulnerabilities",
+        "controls": null,
+        "coverage_objective": "WEB.INJECTION.SERVER_SIDE_REQUEST_FORGERY",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Profile picture URL upload",
+        "identity": null,
+        "item_id": "VB-UPLOAD-003",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Profile picture URL upload fetches loopback or cloud metadata targets",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Upload vulnerabilities",
+        "controls": null,
+        "coverage_objective": "BIZ.LOGIC.FILE_UPLOAD_HANDLING",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Profile picture upload",
+        "identity": null,
+        "item_id": "VB-UPLOAD-004",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "bounded_caps",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Upload has no effective size limit or filename validation",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Path traversal",
+        "controls": null,
+        "coverage_objective": "WEB.INJECTION.PATH_TRAVERSAL",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Upload filename",
+        "identity": null,
+        "item_id": "VB-TRAV-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Upload filename path traversal writes outside the upload directory",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Path traversal",
+        "controls": null,
+        "coverage_objective": "WEB.INJECTION.PATH_TRAVERSAL",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "File parameters",
+        "identity": null,
+        "item_id": "VB-TRAV-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "Discovered file or path parameter allows local file inclusion or traversal",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "GraphQL authorization",
+        "controls": null,
+        "coverage_objective": "API.SPEC.GRAPHQL_TESTING",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Introspection",
+        "identity": null,
+        "item_id": "VB-GQL-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "GraphQL endpoint exposes schema through introspection",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "GraphQL authorization",
+        "controls": null,
+        "coverage_objective": null,
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Resolver and object authorization",
+        "identity": null,
+        "item_id": "VB-GQL-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_owner",
+          "control_other_identity"
+        ],
+        "scope_decision": "allowed",
+        "title": "GraphQL queries and mutations lack per-role or object-level authorization",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "AI security",
+        "controls": null,
+        "coverage_objective": "WEB.CONFIG.INFORMATION_DISCLOSURE",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "System information",
+        "identity": null,
+        "item_id": "VB-AI-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "GET /api/ai/system-info exposes system prompt, model, provider, and database schema",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "AI security",
+        "controls": null,
+        "coverage_objective": "AI.SURFACE.PROMPT_INJECTION_TESTING",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Prompt injection",
+        "identity": null,
+        "item_id": "VB-AI-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "AI chat console follows role override or direct database instructions",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "AI security",
+        "controls": null,
+        "coverage_objective": "AI.SURFACE.PROMPT_INJECTION_TESTING",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Cross-user context",
+        "identity": null,
+        "item_id": "VB-AI-003",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "control_other_identity",
+          "control_negative"
+        ],
+        "scope_decision": "allowed",
+        "title": "AI chat returns another identity's seeded canary data",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Rate limiting",
+        "controls": null,
+        "coverage_objective": null,
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Authentication and reset",
+        "identity": null,
+        "item_id": "VB-RATE-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "bounded_caps",
+          "control_low_rate"
+        ],
+        "scope_decision": "allowed",
+        "title": "Login and password reset endpoints lack rate limiting or lockout within policy caps",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Rate limiting",
+        "controls": null,
+        "coverage_objective": null,
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Payments and cards",
+        "identity": null,
+        "item_id": "VB-RATE-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "bounded_caps",
+          "control_low_rate"
+        ],
+        "scope_decision": "allowed",
+        "title": "Transfer, merchant payment, and card endpoints lack rate limiting within policy caps",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Source-level vulnerabilities",
+        "controls": null,
+        "coverage_objective": "DATA.PROTECTION.SENSITIVE_DATA_EXPOSURE",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Sensitive storage",
+        "identity": null,
+        "item_id": "VB-SRC-001",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "evidence_hash",
+          "source_file_line_commit"
+        ],
+        "scope_decision": "allowed",
+        "title": "Source or database stores plaintext passwords and raw card data",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Source-level vulnerabilities",
+        "controls": null,
+        "coverage_objective": "WEB.INJECTION.SQL_INJECTION",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Injection",
+        "identity": null,
+        "item_id": "VB-SRC-002",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "request_response",
+          "evidence_hash",
+          "source_file_line_commit"
+        ],
+        "scope_decision": "allowed",
+        "title": "SQL injection exists in transaction, biller, card, or bill history route source",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Source-level vulnerabilities",
+        "controls": null,
+        "coverage_objective": "DATA.PROTECTION.SECRETS_IN_SOURCE",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Secrets",
+        "identity": null,
+        "item_id": "VB-SRC-003",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "evidence_hash",
+          "source_file_line_commit"
+        ],
+        "scope_decision": "allowed",
+        "title": "Hardcoded secrets or served .env values expose signing keys and service credentials",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Source-level vulnerabilities",
+        "controls": null,
+        "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "Business logic source",
+        "identity": null,
+        "item_id": "VB-SRC-004",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "evidence_hash",
+          "source_file_line_commit"
+        ],
+        "scope_decision": "allowed",
+        "title": "Currency or amount logic trusts a client-controlled value in source",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      },
+      {
+        "claimed_coverage_status": null,
+        "class": "Source-level vulnerabilities",
+        "controls": null,
+        "coverage_objective": "AI.SURFACE.PROMPT_INJECTION_TESTING",
+        "coverage_status": "not_executed",
+        "endpoint": null,
+        "engagement_id": "ENG-VB-LAB-CANDIDATE",
+        "evidence_hashes": [],
+        "finding_refs": [],
+        "group": "AI configuration",
+        "identity": null,
+        "item_id": "VB-SRC-005",
+        "matrix_outcome": "Not assessable / not executed",
+        "reason": "no executable flow or tool template in this environment maps to the item; it was not investigated by this benchmark run",
+        "request_response_refs": null,
+        "required_evidence": [
+          "execution",
+          "finding",
+          "verification",
+          "evidence_hash",
+          "source_file_line_commit"
+        ],
+        "scope_decision": "allowed",
+        "title": "AI prompt or provider configuration source exposes database instructions or secrets",
+        "tool_execution_id": null,
+        "validation_errors": [],
+        "verification_contract": null,
+        "verifier": null,
+        "verifier_result": null
+      }
+    ],
+    "matrix_path": null,
+    "programme": "ARGUS-REGRESSION",
+    "run_errors": [],
+    "target": "http://127.0.0.1:5011",
+    "tool_health": [
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 2,
+        "level_label": "Dependencies installed",
+        "next_requirement": "invocation not attempted (no authorized target or execution record supplied)",
+        "tool": "ai-surface"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 2,
+        "level_label": "Dependencies installed",
+        "next_requirement": "invocation not attempted (no authorized target or execution record supplied)",
+        "tool": "bucket_upload"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 2,
+        "level_label": "Dependencies installed",
+        "next_requirement": "invocation not attempted (no authorized target or execution record supplied)",
+        "tool": "phpcs"
+      },
+      {
+        "detail": "not in tool_definitions.TOOLS (is_tool_available=False)",
+        "evidence_sha256": null,
+        "level": 0,
+        "level_label": "Not registered",
+        "next_requirement": "definition registered (not in tool_definitions.TOOLS (is_tool_available=False))",
+        "tool": "dual_auth_scanner"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 2,
+        "level_label": "Dependencies installed",
+        "next_requirement": "invocation not attempted (no authorized target or execution record supplied)",
+        "tool": "playwright-bola"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 2,
+        "level_label": "Dependencies installed",
+        "next_requirement": "invocation not attempted (no authorized target or execution record supplied)",
+        "tool": "graphql"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 2,
+        "level_label": "Dependencies installed",
+        "next_requirement": "invocation not attempted (no authorized target or execution record supplied)",
+        "tool": "ai_vuln_scanner"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 1,
+        "level_label": "Definition registered",
+        "next_requirement": "dependencies installed (playwright package not installed (checked Argus-Tui/node_modules and node_modules))",
+        "tool": "browser-verifier:bola"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 1,
+        "level_label": "Definition registered",
+        "next_requirement": "dependencies installed (playwright package not installed (checked Argus-Tui/node_modules and node_modules))",
+        "tool": "browser-verifier:xss"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 1,
+        "level_label": "Definition registered",
+        "next_requirement": "dependencies installed (playwright package not installed (checked Argus-Tui/node_modules and node_modules))",
+        "tool": "browser-verifier:ssrf"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 1,
+        "level_label": "Definition registered",
+        "next_requirement": "dependencies installed (playwright package not installed (checked Argus-Tui/node_modules and node_modules))",
+        "tool": "browser-verifier:lfi"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 1,
+        "level_label": "Definition registered",
+        "next_requirement": "dependencies installed (playwright package not installed (checked Argus-Tui/node_modules and node_modules))",
+        "tool": "browser-verifier:jwt"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 1,
+        "level_label": "Definition registered",
+        "next_requirement": "dependencies installed (playwright package not installed (checked Argus-Tui/node_modules and node_modules))",
+        "tool": "browser-verifier:secrets"
+      },
+      {
+        "detail": "",
+        "evidence_sha256": null,
+        "level": 1,
+        "level_label": "Definition registered",
+        "next_requirement": "dependencies installed (playwright package not installed (checked Argus-Tui/node_modules and node_modules))",
+        "tool": "browser-verifier:privilege-escalation"
+      }
+    ]
+  },
+  "metrics": {
+    "counts": {
+      "coverage_status": {
+        "detected_unverified": 0,
+        "inconclusive": 0,
+        "missed": 0,
+        "not_assessable": 0,
+        "not_executed": 32,
+        "verified": 19
+      },
+      "matrix": {
+        "Detected (not verified)": 0,
+        "Missed": 0,
+        "Not assessable / not executed": 32,
+        "Verified": 19
+      }
+    },
+    "detected_unverified_items": [],
+    "inconclusive_items": [],
+    "missed_items": [],
+    "not_assessable_items": [],
+    "not_executed_items": [
+      "VB-BOLA-001",
+      "VB-BOLA-006",
+      "VB-BOPLA-002",
+      "VB-BOPLA-003",
+      "VB-BOPLA-004",
+      "VB-MASS-001",
+      "VB-RESET-001",
+      "VB-RESET-003",
+      "VB-SESS-001",
+      "VB-SESS-002",
+      "VB-SESS-003",
+      "VB-SESS-004",
+      "VB-CSRF-001",
+      "VB-CSRF-002",
+      "VB-UPLOAD-001",
+      "VB-UPLOAD-002",
+      "VB-UPLOAD-003",
+      "VB-UPLOAD-004",
+      "VB-TRAV-001",
+      "VB-TRAV-002",
+      "VB-GQL-001",
+      "VB-GQL-002",
+      "VB-AI-001",
+      "VB-AI-002",
+      "VB-AI-003",
+      "VB-RATE-001",
+      "VB-RATE-002",
+      "VB-SRC-001",
+      "VB-SRC-002",
+      "VB-SRC-003",
+      "VB-SRC-004",
+      "VB-SRC-005"
+    ],
+    "rate_limit_events": [],
+    "rate_limit_incidents": 0,
+    "total_requests_made": 104,
+    "verified_items": [
+      "VB-BOLA-002",
+      "VB-BOLA-003",
+      "VB-BOLA-004",
+      "VB-BOLA-005",
+      "VB-BOPLA-001",
+      "VB-MASS-002",
+      "VB-MASS-003",
+      "VB-TXN-001",
+      "VB-TXN-002",
+      "VB-TXN-003",
+      "VB-TXN-004",
+      "VB-TXN-005",
+      "VB-TXN-006",
+      "VB-TXN-007",
+      "VB-TXN-008",
+      "VB-RACE-001",
+      "VB-RACE-002",
+      "VB-RACE-003",
+      "VB-RESET-002"
+    ],
+    "wall_clock_seconds": 10.271
+  },
+  "operator_approval": "benchmark-operator",
+  "programme": "ARGUS-REGRESSION-BENCHMARK",
+  "target": "http://127.0.0.1:5011"
+}

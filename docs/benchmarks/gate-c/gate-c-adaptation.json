@@ -1,0 +1,647 @@
+{
+  "engagement_id": "ENG-GATE-C",
+  "generated_at": "2026-12-20T17:46:14.741665+00:00",
+  "programme": "ARGUS-GATE-C",
+  "scenarios": [
+    {
+      "agents": 2,
+      "classification_parse": {
+        "classification": "rate_limited",
+        "retry_after": 5.0,
+        "status_code": 429
+      },
+      "persisted_state_exists": true,
+      "persisted_state_file": "/Users/mac/Documents/Argus-/.worktrees/argus-investigation-effectiveness/docs/benchmarks/gate-c/rate-state.json",
+      "rate_limit_events": [
+        {
+          "agent_id": "agent-one",
+          "defer_seconds": 0.3,
+          "event": "http_response_classified",
+          "status_code": 429,
+          "strategy": ""
+        },
+        {
+          "agent_id": "agent-one",
+          "defer_seconds": 0.3,
+          "event": "rate_limit_observed",
+          "status_code": 429,
+          "strategy": "shared_target_backpressure"
+        },
+        {
+          "agent_id": "agent-one",
+          "defer_seconds": 0.3,
+          "event": "backoff_scheduled",
+          "status_code": null,
+          "strategy": ""
+        },
+        {
+          "agent_id": "agent-two",
+          "defer_seconds": 0.296,
+          "event": "agent_deferred",
+          "status_code": null,
+          "strategy": ""
+        },
+        {
+          "agent_id": "agent-two",
+          "defer_seconds": 0.3,
+          "event": "http_response_classified",
+          "status_code": 429,
+          "strategy": ""
+        },
+        {
+          "agent_id": "agent-two",
+          "defer_seconds": 0.3,
+          "event": "rate_limit_observed",
+          "status_code": 429,
+          "strategy": "shared_target_backpressure"
+        },
+        {
+          "agent_id": "agent-two",
+          "defer_seconds": 0.3,
+          "event": "backoff_scheduled",
+          "status_code": null,
+          "strategy": ""
+        }
+      ],
+      "restored_after_restart": {
+        "concurrency_limit": 1,
+        "loaded_reduced_state": true,
+        "wait_seconds": 0.29331302642822266
+      },
+      "scenario": "rate_limiting",
+      "shared_state": {
+        "backpressure_active": true,
+        "base_rps": 10,
+        "concurrency": 1,
+        "consecutive_429s": 2,
+        "effective_rps": 2.5,
+        "host": "127.0.0.1",
+        "paused_until": 1797788775.751591,
+        "wait_seconds": 0.2933669090270996
+      },
+      "target": "http://127.0.0.1:5011",
+      "tool_executions": 2
+    },
+    {
+      "classification": {
+        "classification": "not_found",
+        "defer_seconds": 0.0,
+        "host": "127.0.0.1",
+        "retry_after": null,
+        "route": "/api/does-not-exist",
+        "status_code": 404
+      },
+      "model_path": "/tmp/argus-gate-c/engagements/ENG-GATE-C/application-model.json",
+      "model_replan_reason": "endpoint http://127.0.0.1:5011/api/does-not-exist classified not_found; revisit the application model for alternative routes or dependencies",
+      "model_replan_required": true,
+      "model_update": {
+        "changed": [
+          "operation_marked_invalidated"
+        ],
+        "classification": "not_found",
+        "endpoint": "http://127.0.0.1:5011/api/does-not-exist",
+        "invalidated": true,
+        "method": "GET",
+        "replan_required": true,
+        "status_code": 404
+      },
+      "planner_decision": {
+        "candidates": [
+          {
+            "flow_id": "gen-transfer-amount-717e7d4988",
+            "objective_id": "amount_validation",
+            "rationale": "POST /api/transfer exposes numeric field 'amount' and GET /api/account/alice reads 'balance' back",
+            "requires_approval": true,
+            "source_operations": [
+              "POST /api/transfer",
+              "GET /api/account/alice"
+            ],
+            "tags": [
+              "generated",
+              "application_model",
+              "amount_validation",
+              "operation:POST /api/transfer",
+              "confidence:observed"
+            ]
+          }
+        ],
+        "considered": true,
+        "decision_fingerprint": "3a1f8374df65791e",
+        "engine": "business_flow",
+        "model_summary": {
+          "actors": [],
+          "counts": {
+            "actors": 0,
+            "dependencies": 0,
+            "invalidated_endpoints": 1,
+            "operations": 4,
+            "resources": 2
+          },
+          "dependencies": [],
+          "engagement_id": "ENG-GATE-C",
+          "operations": [
+            {
+              "action": "read",
+              "actors": [],
+              "confidence": "observed",
+              "evidence": 1,
+              "id": "GET /api/does-not-exist",
+              "preconditions": [],
+              "produces": [],
+              "requires_auth": null,
+              "resource": "missing",
+              "validation": "invalidated"
+            },
+            {
+              "action": "create",
+              "actors": [],
+              "confidence": "inferred",
+              "evidence": 0,
+              "id": "POST /api/does-not-exist",
+              "preconditions": [],
+              "produces": [],
+              "requires_auth": null,
+              "resource": "missing",
+              "validation": "unconfirmed"
+            },
+            {
+              "action": "transfer",
+              "actors": [
+                "alice"
+              ],
+              "confidence": "observed",
+              "evidence": 0,
+              "id": "POST /api/transfer",
+              "preconditions": [],
+              "produces": [],
+              "requires_auth": null,
+              "resource": "transfer",
+              "validation": "confirmed"
+            },
+            {
+              "action": "read",
+              "actors": [],
+              "confidence": "observed",
+              "evidence": 0,
+              "id": "GET /api/account/alice",
+              "preconditions": [],
+              "produces": [],
+              "requires_auth": null,
+              "resource": "transfer",
+              "validation": "confirmed"
+            }
+          ],
+          "replan_reason": "endpoint http://127.0.0.1:5011/api/does-not-exist classified not_found; revisit the application model for alternative routes or dependencies",
+          "replan_required": true,
+          "resources": [
+            {
+              "endpoints": [
+                "http://127.0.0.1:5011/api/does-not-exist"
+              ],
+              "evidence": 1,
+              "kind": "missing",
+              "owner_field": "",
+              "sensitive_fields": [
+                "amount",
+                "balance"
+              ]
+            },
+            {
+              "endpoints": [
+                "http://127.0.0.1:5011/api/transfer"
+              ],
+              "evidence": 1,
+              "kind": "transfer",
+              "owner_field": "",
+              "sensitive_fields": [
+                "amount",
+                "balance"
+              ]
+            }
+          ],
+          "sources": [],
+          "target": "http://127.0.0.1:5011"
+        },
+        "reason": "application model has 4 operations and 0 dependencies; 1 flow candidate(s) justified by observed operations: amount_validation(gen-transfer-amount-717e7d4988)",
+        "selected": true,
+        "skipped": [
+          {
+            "flow_id": "gen-missing-amount-05fa557236",
+            "objective_id": "amount_validation",
+            "reason": "endpoint is invalidated in the application model; the planner revisits the model instead of re-issuing the flow"
+          }
+        ]
+      },
+      "request": {
+        "method": "GET",
+        "status_code": 404,
+        "url": "http://127.0.0.1:5011/api/does-not-exist"
+      },
+      "scenario": "invalid_endpoint"
+    },
+    {
+      "paths": [
+        {
+          "created_at": "2026-12-20T17:46:15.464063+00:00",
+          "endpoint": "https://app.test/api/partner/v2/tokens",
+          "engine": "follow_on_investigation",
+          "evidence_refs": [
+            "exec-jwt-gate-c",
+            "artifact-jwt-gate-c"
+          ],
+          "id": "followon-a071f603da-identity-context",
+          "objective": "Investigate the identity context of the verified JWT weakness: which actor/claims the forged or confused token represents and what the application authorizes for that context.",
+          "reason": "a JWT weakness was verified; follow-on paths explore its identity, authorization, session and resource consequences",
+          "source_finding": "find-jwt-gate-c",
+          "status": "proposed"
+        },
+        {
+          "created_at": "2026-12-20T17:46:15.464077+00:00",
+          "endpoint": "https://app.test/api/partner/v2/tokens",
+          "engine": "follow_on_investigation",
+          "evidence_refs": [
+            "exec-jwt-gate-c",
+            "artifact-jwt-gate-c"
+          ],
+          "id": "followon-a071f603da-authorization-assumptions",
+          "objective": "Test the authorization assumptions that trusted the affected JWT claims: role, subject and scope checks on the same routes and on related administrative or payment operations.",
+          "reason": "a JWT weakness was verified; follow-on paths explore its identity, authorization, session and resource consequences",
+          "source_finding": "find-jwt-gate-c",
+          "status": "proposed"
+        },
+        {
+          "created_at": "2026-12-20T17:46:15.464081+00:00",
+          "endpoint": "https://app.test/api/partner/v2/tokens",
+          "engine": "follow_on_investigation",
+          "evidence_refs": [
+            "exec-jwt-gate-c",
+            "artifact-jwt-gate-c"
+          ],
+          "id": "followon-a071f603da-session-and-claims",
+          "objective": "Test session and claim lifecycle behaviour around the verified JWT weakness: claim tampering, key/version selection and replay after the token should have been invalidated.",
+          "reason": "a JWT weakness was verified; follow-on paths explore its identity, authorization, session and resource consequences",
+          "source_finding": "find-jwt-gate-c",
+          "status": "proposed"
+        },
+        {
+          "created_at": "2026-12-20T17:46:15.464084+00:00",
+          "endpoint": "https://app.test/api/partner/v2/tokens",
+          "engine": "follow_on_investigation",
+          "evidence_refs": [
+            "exec-jwt-gate-c",
+            "artifact-jwt-gate-c"
+          ],
+          "id": "followon-a071f603da-accessible-resources",
+          "objective": "Enumerate resources reachable with the affected identity context and check object ownership boundaries on those resources.",
+          "reason": "a JWT weakness was verified; follow-on paths explore its identity, authorization, session and resource consequences",
+          "source_finding": "find-jwt-gate-c",
+          "status": "proposed"
+        }
+      ],
+      "persisted_paths_file": "/Users/mac/Documents/Argus-/.worktrees/argus-investigation-effectiveness/docs/benchmarks/gate-c/follow-on-paths.json",
+      "planner_records": [
+        {
+          "agent_id": "",
+          "considered": true,
+          "engagement_id": "ENG-GATE-C",
+          "engine": "follow_on_investigation",
+          "event": "planner_decision",
+          "evidence_refs": [],
+          "execution_id": "",
+          "paths": [
+            {
+              "id": "followon-a071f603da-identity-context",
+              "objective": "Investigate the identity context of the verified JWT weakness: which actor/claims the forged or confused token represents and what the application authorizes for that context.",
+              "source_finding": "find-jwt-gate-c"
+            },
+            {
+              "id": "followon-a071f603da-authorization-assumptions",
+              "objective": "Test the authorization assumptions that trusted the affected JWT claims: role, subject and scope checks on the same routes and on related administrative or payment operations.",
+              "source_finding": "find-jwt-gate-c"
+            },
+            {
+              "id": "followon-a071f603da-session-and-claims",
+              "objective": "Test session and claim lifecycle behaviour around the verified JWT weakness: claim tampering, key/version selection and replay after the token should have been invalidated.",
+              "source_finding": "find-jwt-gate-c"
+            },
+            {
+              "id": "followon-a071f603da-accessible-resources",
+              "objective": "Enumerate resources reachable with the affected identity context and check object ownership boundaries on those resources.",
+              "source_finding": "find-jwt-gate-c"
+            }
+          ],
+          "phase": "verification",
+          "reason": "a verified JWT weakness justifies follow-on investigation paths",
+          "selected": true,
+          "source_finding": "find-jwt-gate-c",
+          "timestamp": "2026-12-20T17:46:15.464503+00:00",
+          "tool": "",
+          "ts": 1797788775.464503,
+          "wave": null
+        },
+        {
+          "agent_id": "",
+          "engagement_id": "ENG-GATE-C",
+          "engine": "follow_on_investigation",
+          "event": "follow_on_path_proposed",
+          "evidence_refs": [
+            "exec-jwt-gate-c",
+            "artifact-jwt-gate-c"
+          ],
+          "execution_id": "",
+          "objective": "Investigate the identity context of the verified JWT weakness: which actor/claims the forged or confused token represents and what the application authorizes for that context.",
+          "path_id": "followon-a071f603da-identity-context",
+          "phase": "verification",
+          "source_finding": "find-jwt-gate-c",
+          "timestamp": "2026-12-20T17:46:15.465728+00:00",
+          "tool": "",
+          "ts": 1797788775.465728,
+          "wave": null
+        },
+        {
+          "agent_id": "",
+          "engagement_id": "ENG-GATE-C",
+          "engine": "follow_on_investigation",
+          "event": "follow_on_path_proposed",
+          "evidence_refs": [
+            "exec-jwt-gate-c",
+            "artifact-jwt-gate-c"
+          ],
+          "execution_id": "",
+          "objective": "Test the authorization assumptions that trusted the affected JWT claims: role, subject and scope checks on the same routes and on related administrative or payment operations.",
+          "path_id": "followon-a071f603da-authorization-assumptions",
+          "phase": "verification",
+          "source_finding": "find-jwt-gate-c",
+          "timestamp": "2026-12-20T17:46:15.466147+00:00",
+          "tool": "",
+          "ts": 1797788775.4661472,
+          "wave": null
+        },
+        {
+          "agent_id": "",
+          "engagement_id": "ENG-GATE-C",
+          "engine": "follow_on_investigation",
+          "event": "follow_on_path_proposed",
+          "evidence_refs": [
+            "exec-jwt-gate-c",
+            "artifact-jwt-gate-c"
+          ],
+          "execution_id": "",
+          "objective": "Test session and claim lifecycle behaviour around the verified JWT weakness: claim tampering, key/version selection and replay after the token should have been invalidated.",
+          "path_id": "followon-a071f603da-session-and-claims",
+          "phase": "verification",
+          "source_finding": "find-jwt-gate-c",
+          "timestamp": "2026-12-20T17:46:15.466565+00:00",
+          "tool": "",
+          "ts": 1797788775.4665651,
+          "wave": null
+        },
+        {
+          "agent_id": "",
+          "engagement_id": "ENG-GATE-C",
+          "engine": "follow_on_investigation",
+          "event": "follow_on_path_proposed",
+          "evidence_refs": [
+            "exec-jwt-gate-c",
+            "artifact-jwt-gate-c"
+          ],
+          "execution_id": "",
+          "objective": "Enumerate resources reachable with the affected identity context and check object ownership boundaries on those resources.",
+          "path_id": "followon-a071f603da-accessible-resources",
+          "phase": "verification",
+          "source_finding": "find-jwt-gate-c",
+          "timestamp": "2026-12-20T17:46:15.466972+00:00",
+          "tool": "",
+          "ts": 1797788775.4669719,
+          "wave": null
+        }
+      ],
+      "scenario": "verified_jwt_follow_on",
+      "suspicion_paths": [],
+      "verified_finding": {
+        "endpoint": "https://app.test/api/partner/v2/tokens",
+        "evidence_refs": [
+          "exec-jwt-gate-c",
+          "artifact-jwt-gate-c"
+        ],
+        "finding_id": "find-jwt-gate-c",
+        "proof_status": "reproduced",
+        "title": "JWT key confusion accepts HS256 with the published public key",
+        "type": "AUTHENTICATION",
+        "verification_contract_id": "jwt-key-confusion",
+        "verification_status": "confirmed"
+      }
+    },
+    {
+      "duplicate_record": {
+        "actor": "",
+        "agents": [],
+        "assumptions": "",
+        "claim": "Logout does not invalidate the old token",
+        "contexts": [
+          "2bac3f907c0549332c79"
+        ],
+        "created_at": "2026-12-20T17:46:15.468165+00:00",
+        "endpoint": "app.test/api/logout",
+        "evidence_refs": [
+          "exec-logout-1"
+        ],
+        "key": "f0f898ee0bf1d77da0913bf5",
+        "reason": "verifier rejected: old token returned 401 after logout",
+        "reconsiderations": [
+          {
+            "agent_id": "",
+            "at": "2026-12-20T17:46:15.469979+00:00",
+            "evidence_refs": [
+              "exec-logout-2"
+            ],
+            "from_status": "rejected",
+            "new_context": "c22609cd3851e66a63ca",
+            "reason": "materially new evidence or context"
+          }
+        ],
+        "resource": "",
+        "seen_contexts": [
+          {
+            "actor": "",
+            "assumptions": "",
+            "endpoint": "app.test/api/logout",
+            "evidence_refs": [
+              "exec-logout-1"
+            ],
+            "resource": "",
+            "state": ""
+          },
+          {
+            "actor": "merchant",
+            "assumptions": "",
+            "endpoint": "app.test/api/merchant/logout",
+            "evidence_refs": [
+              "exec-logout-2"
+            ],
+            "resource": "",
+            "state": ""
+          }
+        ],
+        "state": "",
+        "status": "rejected",
+        "updated_at": "2026-12-20T17:46:15.468647+00:00"
+      },
+      "duplicate_refused": true,
+      "persisted_after_reload": {
+        "reconsiderations": [
+          {
+            "agent_id": "",
+            "at": "2026-12-20T17:46:15.469979+00:00",
+            "evidence_refs": [
+              "exec-logout-2"
+            ],
+            "from_status": "rejected",
+            "new_context": "c22609cd3851e66a63ca",
+            "reason": "materially new evidence or context"
+          }
+        ],
+        "snapshot": {
+          "deduplicated": 0,
+          "engagement_id": "ENG-GATE-C",
+          "reconsidered": 0,
+          "record_count": 1,
+          "refused_dispatch": 0,
+          "rejected": [],
+          "schema_version": 1,
+          "status_counts": {
+            "reconsidered": 1
+          }
+        }
+      },
+      "persisted_file": "/Users/mac/Documents/Argus-/.worktrees/argus-investigation-effectiveness/docs/benchmarks/gate-c/hypotheses.json",
+      "persisted_rejection_before_reconsideration": true,
+      "reconsideration_with_new_context": {
+        "duplicate": false,
+        "key": "f0f898ee0bf1d77da0913bf5",
+        "reconsidered": true,
+        "record": {
+          "actor": "merchant",
+          "agents": [],
+          "assumptions": "",
+          "claim": "Logout does not invalidate the old token",
+          "contexts": [
+            "2bac3f907c0549332c79",
+            "c22609cd3851e66a63ca"
+          ],
+          "created_at": "2026-12-20T17:46:15.468165+00:00",
+          "deduplicated_at": "2026-12-20T17:46:15.469416+00:00",
+          "endpoint": "app.test/api/logout",
+          "evidence_refs": [
+            "exec-logout-1"
+          ],
+          "key": "f0f898ee0bf1d77da0913bf5",
+          "last_duplicate_claim": "The old token does not invalidate on logout",
+          "previous_status": "rejected",
+          "reason": "verifier rejected: old token returned 401 after logout",
+          "reconsiderations": [
+            {
+              "agent_id": "",
+              "at": "2026-12-20T17:46:15.469979+00:00",
+              "evidence_refs": [
+                "exec-logout-2"
+              ],
+              "from_status": "rejected",
+              "new_context": "c22609cd3851e66a63ca",
+              "reason": "materially new evidence or context"
+            }
+          ],
+          "resource": "",
+          "seen_contexts": [
+            {
+              "actor": "",
+              "assumptions": "",
+              "endpoint": "app.test/api/logout",
+              "evidence_refs": [
+                "exec-logout-1"
+              ],
+              "resource": "",
+              "state": ""
+            },
+            {
+              "actor": "merchant",
+              "assumptions": "",
+              "endpoint": "app.test/api/merchant/logout",
+              "evidence_refs": [
+                "exec-logout-2"
+              ],
+              "resource": "",
+              "state": ""
+            }
+          ],
+          "state": "",
+          "status": "reconsidered",
+          "updated_at": "2026-12-20T17:46:15.469979+00:00"
+        }
+      },
+      "reworded_same_evidence": {
+        "duplicate": true,
+        "key": "f0f898ee0bf1d77da0913bf5",
+        "reconsidered": false,
+        "record": {
+          "actor": "",
+          "agents": [],
+          "assumptions": "",
+          "claim": "Logout does not invalidate the old token",
+          "contexts": [
+            "2bac3f907c0549332c79"
+          ],
+          "created_at": "2026-12-20T17:46:15.468165+00:00",
+          "deduplicated_at": "2026-12-20T17:46:15.469416+00:00",
+          "endpoint": "app.test/api/logout",
+          "evidence_refs": [
+            "exec-logout-1"
+          ],
+          "key": "f0f898ee0bf1d77da0913bf5",
+          "last_duplicate_claim": "The old token does not invalidate on logout",
+          "reason": "verifier rejected: old token returned 401 after logout",
+          "reconsiderations": [
+            {
+              "agent_id": "",
+              "at": "2026-12-20T17:46:15.469979+00:00",
+              "evidence_refs": [
+                "exec-logout-2"
+              ],
+              "from_status": "rejected",
+              "new_context": "c22609cd3851e66a63ca",
+              "reason": "materially new evidence or context"
+            }
+          ],
+          "resource": "",
+          "seen_contexts": [
+            {
+              "actor": "",
+              "assumptions": "",
+              "endpoint": "app.test/api/logout",
+              "evidence_refs": [
+                "exec-logout-1"
+              ],
+              "resource": "",
+              "state": ""
+            },
+            {
+              "actor": "merchant",
+              "assumptions": "",
+              "endpoint": "app.test/api/merchant/logout",
+              "evidence_refs": [
+                "exec-logout-2"
+              ],
+              "resource": "",
+              "state": ""
+            }
+          ],
+          "state": "",
+          "status": "rejected",
+          "updated_at": "2026-12-20T17:46:15.468647+00:00"
+        }
+      },
+      "scenario": "rejected_hypothesis"
+    }
+  ],
+  "target": "http://127.0.0.1:5011"
+}
