@@ -265,6 +265,7 @@ def _suggested_todos(
     hypotheses: list[dict[str, Any]],
     selected_objectives: list[dict[str, Any]],
     planner_todos: list[dict[str, str]],
+    ctf: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -279,6 +280,21 @@ def _suggested_todos(
         todos.append(
             {"content": text, "status": "pending", "priority": priority}
         )
+
+    if isinstance(ctf, dict) and ctf.get("tracked"):
+        for flag in ctf.get("flags") or []:
+            if not isinstance(flag, dict):
+                continue
+            if flag.get("status") == "captured":
+                continue
+            flag_id = str(flag.get("flag_id") or "").strip()
+            label = str(flag.get("label") or "").strip()
+            if not flag_id:
+                continue
+            name = f"{flag_id} ({label})" if label and label != flag_id else flag_id
+            add(f"Find and capture CTF flag {name}", "high")
+        if not ctf.get("flags") and ctf.get("objective") and not ctf.get("complete"):
+            add(f"CTF objective: {ctf['objective']}", "high")
 
     for hypothesis in hypotheses:
         if not isinstance(hypothesis, dict):
@@ -333,6 +349,9 @@ def build_brief(
     db_path: Path | str | None = None,
     graph: Any = _UNSET,
     activation: Any = _UNSET,
+    ctf_objective: str = "",
+    flags_total: int | None = None,
+    flag_updates: object = None,
 ) -> dict[str, Any]:
     """Build the bounded planning brief for one engagement."""
     engagement_id = str(engagement_id or "").strip()
@@ -470,11 +489,59 @@ def build_brief(
                 "reason": str(exc)[:200],
             }
 
+    from tools.ctf_ledger import (
+        apply_updates,
+        ledger_summary,
+        load_ledger,
+        looks_like_ctf_objective,
+    )
+
+    ctf_update: dict[str, Any] = {"applied": [], "errors": []}
+    try:
+        objective_text = str(ctf_objective or "").strip()
+        should_write_ctf = bool(
+            objective_text
+            or flags_total is not None
+            or flag_updates is not None
+            or (str(objective or "").strip() and looks_like_ctf_objective(objective))
+        )
+        if should_write_ctf:
+            ledger = apply_updates(
+                engagement_id,
+                objective=objective_text
+                or (str(objective).strip() if looks_like_ctf_objective(objective) else None),
+                flags_total=flags_total,
+                flag_updates=flag_updates,
+                db_path=explicit_db_path,
+            )
+            ctf_update = {
+                "applied": ledger.get("applied") or [],
+                "errors": ledger.get("errors") or [],
+            }
+        else:
+            ledger = load_ledger(engagement_id, db_path=explicit_db_path)
+        ctf_block = {**ledger_summary(ledger), "update": ctf_update}
+    except Exception as exc:  # noqa: BLE001 - brief must survive
+        ctf_block = {
+            "available": False,
+            "tracked": False,
+            "reason": str(exc)[:200],
+            "objective": "",
+            "status": "active",
+            "total_flags": 0,
+            "captured_flags": 0,
+            "remaining_flags": 0,
+            "complete": False,
+            "flags": [],
+            "update": ctf_update,
+        }
+
     planner_todos = _planner_todos(runtime, engagement_id)
     suggested = _suggested_todos(
         hypotheses=hypotheses,
         selected_objectives=selected_objectives,
         planner_todos=planner_todos,
+        ctf=ctf_block,
     )
 
     graph_block: dict[str, Any] = {
@@ -528,6 +595,7 @@ def build_brief(
         "focus": str(objective or "").strip(),
         "spec": spec_block,
         "graph": graph_block,
+        "ctf": ctf_block,
         "planner_todos": planner_todos[:10],
         "suggested_todos": suggested,
         "local_findings_count": len(findings),
@@ -550,8 +618,21 @@ def main() -> int:
     parser.add_argument("--objective", default="")
     parser.add_argument("--max-objectives", type=int, default=5)
     parser.add_argument("--db", default="")
+    parser.add_argument("--ctf-objective", default="")
+    parser.add_argument("--flags-total", type=int, default=None)
+    parser.add_argument("--flag-updates", default="")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
+
+    flag_updates = None
+    if args.flag_updates:
+        raw = args.flag_updates.strip()
+        if raw.startswith("@"):
+            raw = Path(raw[1:]).read_text(encoding="utf-8")
+        try:
+            flag_updates = json.loads(raw)
+        except ValueError:
+            flag_updates = args.flag_updates
 
     brief = build_brief(
         args.engagement_id,
@@ -559,6 +640,9 @@ def main() -> int:
         objective=args.objective,
         max_objectives=args.max_objectives,
         db_path=args.db or None,
+        ctf_objective=args.ctf_objective,
+        flags_total=args.flags_total,
+        flag_updates=flag_updates,
     )
     print(json.dumps(brief, indent=2, sort_keys=True, default=str))
     return 0 if brief.get("available") else 1

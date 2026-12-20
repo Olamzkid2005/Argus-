@@ -27,13 +27,31 @@ const DESCRIPTION = `Inspect the current Argus engagement intelligence before or
 Returns a bounded JSON brief with:
 - SPEC objective coverage (outstanding objectives, required evidence, usable native tools)
 - dual-graph assets, unverified hypotheses, contradictions and suggested objectives
+- CTF objective and per-flag ledger (declared, captured and remaining flags with values/evidence)
 - outstanding planner todos and suggested next items
 and, unless sync_todos is false, seeds todowrite with the suggested items.
+
+For a CTF, pass ctf_objective and flags_total on first use, then pass
+flag_updates to record each flag separately (flag_id, status, value or
+evidence_ref). A captured flag needs a value or evidence_ref.
 
 Call this first when starting security work on a target, and again after major
 findings or verification. Graph hypotheses and SPEC objectives are planning
 data only: they are not confirmed findings and never authorize actions outside
 the engagement scope.`
+
+export const FlagUpdate = Schema.Struct({
+  flag_id: Schema.optional(Schema.String.annotate({ description: "Stable flag or challenge id, for example flag-1" })),
+  label: Schema.optional(Schema.String.annotate({ description: "Challenge name or short label" })),
+  status: Schema.optional(
+    Schema.String.annotate({ description: "not_started, in_progress, captured or blocked" }),
+  ),
+  value: Schema.optional(Schema.String.annotate({ description: "Captured flag string; required to capture" })),
+  evidence_ref: Schema.optional(
+    Schema.String.annotate({ description: "Evidence artifact path or reference for the flag" }),
+  ),
+  note: Schema.optional(Schema.String.annotate({ description: "Short progress note" })),
+})
 
 export const Parameters = Schema.Struct({
   target: Schema.optional(
@@ -50,6 +68,17 @@ export const Parameters = Schema.Struct({
   sync_todos: Schema.optional(
     Schema.Boolean.annotate({
       description: "Seed the session todo list with suggested_todos (default true)",
+    }),
+  ),
+  ctf_objective: Schema.optional(
+    Schema.String.annotate({ description: "Set or update the CTF objective text in the durable ledger" }),
+  ),
+  flags_total: Schema.optional(
+    Schema.Number.annotate({ description: "Known number of CTF flags/challenges (1-50)" }),
+  ),
+  flag_updates: Schema.optional(
+    Schema.Array(FlagUpdate).annotate({
+      description: "Record per-flag progress; a captured flag needs a value or evidence_ref",
     }),
   ),
 })
@@ -172,6 +201,9 @@ export function runIntelligenceBrief(
     target: string
     objective: string
     maxObjectives: number
+    ctfObjective?: string
+    flagsTotal?: number
+    flagUpdates?: unknown[]
   },
   options?: { env?: Record<string, string>; workers?: string },
 ): Promise<IntelBrief> {
@@ -188,8 +220,15 @@ export function runIntelligenceBrief(
     args.objective,
     "--max-objectives",
     String(args.maxObjectives),
-    "--json",
   ]
+  if (args.ctfObjective) argv.push("--ctf-objective", args.ctfObjective)
+  if (typeof args.flagsTotal === "number" && Number.isFinite(args.flagsTotal)) {
+    argv.push("--flags-total", String(Math.max(1, Math.min(50, Math.floor(args.flagsTotal)))))
+  }
+  if (Array.isArray(args.flagUpdates)) {
+    argv.push("--flag-updates", JSON.stringify(args.flagUpdates))
+  }
+  argv.push("--json")
   return new Promise((resolve, reject) => {
     const child = execFile(
       resolveIntelligencePython(env, workers),
@@ -367,6 +406,13 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
 
           const objective = typeof params.objective === "string" ? params.objective.trim() : ""
           const maxObjectives = resolveMaxObjectives(params.max_objectives)
+          const ctfObjective =
+            typeof params.ctf_objective === "string" ? params.ctf_objective.trim() : ""
+          const flagsTotal =
+            typeof params.flags_total === "number" && Number.isFinite(params.flags_total)
+              ? Math.max(1, Math.min(50, Math.floor(params.flags_total)))
+              : undefined
+          const flagUpdates = Array.isArray(params.flag_updates) ? params.flag_updates : undefined
 
           let brief: IntelBrief
           if (!engagementId) {
@@ -385,6 +431,9 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
                   target,
                   objective,
                   maxObjectives,
+                  ctfObjective: ctfObjective || undefined,
+                  flagsTotal,
+                  flagUpdates,
                 }),
               )
             } catch (error) {

@@ -155,6 +155,95 @@ def test_build_brief_prioritizes_graph_hypotheses_and_planner_todos():
     assert spec and spec[0]["objective_id"] == "WEB.INJECTION.SQL_INJECTION"
 
 
+def test_build_brief_tracks_ctf_flags_across_restarts(tmp_path):
+    db_path = _seed_db(tmp_path)
+
+    first = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        ctf_objective="Capture all 4 CTF flags on the target",
+        flags_total=4,
+        max_objectives=2,
+    )
+    assert first["available"] is True
+    ctf = first["ctf"]
+    assert ctf["tracked"] is True
+    assert ctf["total_flags"] == 4
+    assert ctf["captured_flags"] == 0
+    assert ctf["complete"] is False
+    assert [flag["status"] for flag in ctf["flags"]] == ["not_started"] * 4
+    assert any("flag-1" in todo["content"] for todo in first["suggested_todos"])
+
+    # The objective string alone also creates the ledger and seeds the flags.
+    auto = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        objective="Capture 4 CTF flags",
+        max_objectives=2,
+    )
+    assert auto["ctf"]["total_flags"] == 4
+
+    updated = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        flag_updates=[
+            {
+                "flag_id": "flag-1",
+                "label": "Key confusion",
+                "status": "captured",
+                "value": "flag{one}",
+                "evidence_ref": "evidence/flag-1.txt",
+            },
+            {"flag_id": "flag-2", "status": "in_progress"},
+        ],
+        max_objectives=2,
+    )
+    assert updated["ctf"]["update"]["errors"] == []
+    assert updated["ctf"]["captured_flags"] == 1
+    assert updated["ctf"]["remaining_flags"] == 3
+    captured_todos = [todo["content"] for todo in updated["suggested_todos"]]
+    assert not any("flag-1" in content for content in captured_todos)
+    assert any("flag-2" in content for content in captured_todos)
+
+    # A new brief call reads the same durable SQLite ledger.
+    reloaded = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        max_objectives=2,
+    )
+    ctf = reloaded["ctf"]
+    assert ctf["captured_flags"] == 1
+    flag = next(item for item in ctf["flags"] if item["flag_id"] == "flag-1")
+    assert flag["status"] == "captured"
+    assert flag["value"] == "flag{one}"
+    assert flag["evidence_ref"] == "evidence/flag-1.txt"
+    assert "update" in ctf
+
+
+def test_build_brief_refuses_ctf_capture_without_proof(tmp_path):
+    db_path = _seed_db(tmp_path)
+    brief = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        ctf_objective="Capture 2 CTF flags",
+        flag_updates=[{"flag_id": "flag-1", "status": "captured"}],
+        max_objectives=1,
+    )
+    assert brief["ctf"]["update"]["errors"]
+    assert brief["ctf"]["captured_flags"] == 0
+    assert brief["ctf"]["complete"] is False
+
+
 def test_build_brief_requires_engagement_id():
     brief = build_brief("", graph=None)
     assert brief["available"] is False

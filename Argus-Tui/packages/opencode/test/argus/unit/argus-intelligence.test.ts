@@ -111,6 +111,34 @@ describe("argus-intelligence environment", () => {
     ).rejects.toThrow()
     delete process.env.ARGUS_PYTHON
   })
+
+  test("runIntelligenceBrief forwards CTF objective, flag total and flag updates", async () => {
+    const dir = tempDir()
+    const echo = join(dir, "echo-python")
+    writeFileSync(
+      echo,
+      `#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({"available": True, "argv": sys.argv[1:]}))\n`,
+    )
+    chmodSync(echo, 0o755)
+    process.env.ARGUS_PYTHON = echo
+    const brief = await runIntelligenceBrief({
+      engagementId: "eng-ctf",
+      target: "https://ctf.example.test",
+      objective: "capture flags",
+      maxObjectives: 3,
+      ctfObjective: "Capture 2 CTF flags",
+      flagsTotal: 2,
+      flagUpdates: [{ flag_id: "flag-1", status: "in_progress" }],
+    })
+    const argv = brief.argv as string[]
+    expect(argv).toContain("--ctf-objective")
+    expect(argv[argv.indexOf("--ctf-objective") + 1]).toBe("Capture 2 CTF flags")
+    expect(argv[argv.indexOf("--flags-total") + 1]).toBe("2")
+    expect(JSON.parse(argv[argv.indexOf("--flag-updates") + 1])).toEqual([
+      { flag_id: "flag-1", status: "in_progress" },
+    ])
+    delete process.env.ARGUS_PYTHON
+  })
 })
 
 describe("argus-intelligence todo sync", () => {
