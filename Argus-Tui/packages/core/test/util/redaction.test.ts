@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import { detectSecrets, isSensitiveKey, redactText, redactValue } from "../../src/util/redaction"
+import {
+  detectSecrets,
+  isSensitiveKey,
+  redactExecutableText,
+  redactText,
+  redactToolInput,
+  redactValue,
+} from "../../src/util/redaction"
 
 describe("redactText", () => {
   test("redacts authorization and proxy authorization headers", () => {
@@ -148,6 +155,66 @@ describe("redactValue", () => {
     expect(isSensitiveKey("aws_secret_access_key")).toBe(true)
     expect(isSensitiveKey("token_count")).toBe(false)
     expect(isSensitiveKey("keyboard")).toBe(false)
+  })
+})
+
+describe("executable tool input redaction", () => {
+  const bearer = "synthetic-bearer-0123456789"
+  const query = "synthetic-query-token-0123456789"
+
+  test("preserves header names, heredocs and code that references an auth header", () => {
+    const script = [
+      "cat > /tmp/auth_flow.py <<'PY'",
+      "import urllib.request",
+      'headers = {"Authorization": token}',
+      'headers["Authorization"] = f"Bearer {token}"',
+      'print("Authorization: Bearer {token}")',
+      "request = urllib.request.Request(url, headers=headers)",
+      "PY",
+    ].join("\n")
+    expect(redactExecutableText(script)).toBe(script)
+    const value = { command: script }
+    expect(redactToolInput(value)).toEqual(value)
+    expect(redactToolInput(value)).not.toBe(value)
+    expect(value.command).toBe(script)
+  })
+
+  test("keeps JavaScript request code intact when it contains auth tokens as variables", () => {
+    const script = [
+      "const headers = {",
+      '  Authorization: `Bearer ${session.token}`,',
+      '  "Content-Type": "application/json",',
+      "}",
+      "const url = `https://api.example.test/v1/users?access_token=${session.token}`",
+      "await fetch(url, { headers })",
+    ].join("\n")
+    expect(redactExecutableText(script)).toBe(script)
+  })
+
+  test("masks literal authorization and query credentials while keeping the syntax", () => {
+    const command = `curl -s -H "Authorization: Bearer ${bearer}" "https://api.example.test/v1/users/42?token=${query}&page=2"`
+    const redacted = redactExecutableText(command)
+    expect(redacted).not.toContain(bearer)
+    expect(redacted).not.toContain(query)
+    expect(redacted).toContain('"Authorization: Bearer __REDACTED__"')
+    expect(redacted).toContain("?token=__REDACTED__&page=2")
+    expect(redacted).toContain("/v1/users/42")
+  })
+
+  test("masks literal sensitive object values for display without mutating the input", () => {
+    const input = {
+      headers: { Authorization: `Bearer ${bearer}`, "X-Trace-Id": "keep-me" },
+      nested: { password: "synthetic-password-value", token: "$SESSION_TOKEN" },
+      command: `curl -H "Authorization: Bearer ${bearer}" https://api.example.test`,
+    }
+    const redacted = redactToolInput(input)
+    expect(redacted.headers.Authorization).toBe("Bearer __REDACTED__")
+    expect(redacted.headers["X-Trace-Id"]).toBe("keep-me")
+    expect(redacted.nested.password).toBe("__REDACTED__")
+    expect(redacted.nested.token).toBe("$SESSION_TOKEN")
+    expect(redacted.command).not.toContain(bearer)
+    expect(input.headers.Authorization).toBe(`Bearer ${bearer}`)
+    expect(input.nested.password).toBe("synthetic-password-value")
   })
 })
 

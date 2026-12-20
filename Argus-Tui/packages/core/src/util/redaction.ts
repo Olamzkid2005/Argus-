@@ -398,6 +398,117 @@ export function redactValue<T>(value: T): T {
 }
 
 /**
+ * Safe text redaction for executable tool input shown in a transcript.
+ *
+ * Tool arguments are commands and code. The general redactor rewrites
+ * structured credential values and assignments, which is right for reports but
+ * wrong for a heredoc or a script: it turns `"Authorization": token` into
+ * `"Authorization": "__REDACTED__"` and the command no longer parses. This
+ * function keeps names, schemes, quotes, braces, variables and code structure
+ * intact. It masks only high-confidence literal credentials (JWTs, provider
+ * keys, private keys, literal tokens after an auth scheme, literal query
+ * credentials, and literal connection-string passwords).
+ *
+ * The goal is a safe display copy, never the value passed to a tool.
+ */
+export function redactExecutableText(input: string): string {
+  if (!input) return input
+  let next = input
+  const literal = "[A-Za-z0-9._~+/=-]{8,}"
+  const safeRules: Rule[] = [
+    {
+      kind: "private-key",
+      pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi,
+      replacement: "__REDACTED_PRIVATE_KEY__",
+    },
+    {
+      kind: "jwt",
+      pattern: /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?\b/g,
+      replacement: "__REDACTED_JWT__",
+    },
+    { kind: "api-key", pattern: /\bsk-proj-[A-Za-z0-9_-]{20,}\b/g, replacement: "__REDACTED_API_KEY__" },
+    { kind: "api-key", pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g, replacement: "__REDACTED_API_KEY__" },
+    { kind: "api-key", pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g, replacement: "__REDACTED_API_KEY__" },
+    { kind: "api-key", pattern: /\b(?:rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g, replacement: "__REDACTED_API_KEY__" },
+    { kind: "api-key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g, replacement: "__REDACTED_API_KEY__" },
+    { kind: "api-key", pattern: /\bAKIA[0-9A-Z]{16}\b/g, replacement: "__REDACTED_AWS_KEY__" },
+    { kind: "api-key", pattern: /\bgh[pousr]_[A-Za-z0-9]{36,}\b/g, replacement: "__REDACTED_GITHUB_TOKEN__" },
+    { kind: "api-key", pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, replacement: "__REDACTED_GITHUB_TOKEN__" },
+    {
+      kind: "authorization",
+      pattern: new RegExp(`\\b((?:Authorization|Proxy-Authorization)\\b["']?\\s*:\\s*["']?(?:Bearer|Basic)\\s+)${literal}`, "gi"),
+      replacement: (_match, prefix) => `${prefix}__REDACTED__`,
+    },
+    {
+      kind: "authorization",
+      pattern: new RegExp(`\\b((?:Authorization|Proxy-Authorization)\\b["']?\\s*:\\s*["']?(?!Bearer\\b|Basic\\b)[A-Za-z][A-Za-z0-9_-]*\\s+)${literal}`, "gi"),
+      replacement: (_match, prefix) => `${prefix}__REDACTED__`,
+    },
+    {
+      kind: "auth-header",
+      pattern: new RegExp(`\\b((?:X-API-Key|X-Api-Key|API-Key|Api-Key|X-Auth-Token|Auth-Token|X-Access-Token|X-CSRF-Token)\\b["']?\\s*:\\s*["']?)${literal}`, "gi"),
+      replacement: (_match, prefix) => prefix + PLACEHOLDER,
+    },
+    {
+      kind: "bearer",
+      pattern: new RegExp(`\\bBearer\\s+${literal}`, "gi"),
+      replacement: "Bearer " + PLACEHOLDER,
+    },
+    {
+      kind: "query-credential",
+      pattern: /([?&](?:access_token|refresh_token|id_token|auth_token|session_token|api_key|apikey|api-key|token|password|passwd|pwd|secret|client_secret|signature|sig|session|sessionid|sid|PHPSESSID|JSESSIONID)=)[A-Za-z0-9._~+/=-]{8,}/gi,
+      replacement: (_match, prefix) => prefix + PLACEHOLDER,
+    },
+    {
+      kind: "connection-string",
+      pattern: /\b((?:jdbc:)?(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|smtps?|ftps?|ldaps?|mssql|sqlserver|oracle|clickhouse|couchdb)):\/\/([A-Za-z0-9._-]+):([A-Za-z0-9._~+/=-]{8,})@/gi,
+      replacement: (_match, prefix) => `${prefix}://__REDACTED_CREDS__@`,
+    },
+  ]
+  for (const rule of safeRules) next = applyRule(rule, next)
+  return next
+}
+
+function redactToolInputAny(value: unknown, depth: number, seen: WeakSet<object>): unknown {
+  if (typeof value === "string") return redactExecutableText(value)
+  if (typeof value !== "object" || value === null) return value
+  if (value instanceof Date || value instanceof Uint8Array || value instanceof ArrayBuffer) return value
+  if (depth >= MAX_DEPTH) return "[truncated:max-depth]"
+  if (seen.has(value)) return "[truncated:circular]"
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) return value.map((item) => redactToolInputAny(item, depth + 1, seen))
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(value)) {
+      if (
+        isSensitiveKey(key) &&
+        typeof item === "string" &&
+        !isInternalSessionReference(key, item) &&
+        item.length >= 8 &&
+        !/[{}$`\\\n]/.test(item) &&
+        !item.includes(PLACEHOLDER)
+      ) {
+        out[key] = item.includes(" ") && /^(?:Bearer|Basic)\s+/i.test(item) ? redactExecutableText(item) : PLACEHOLDER
+      } else {
+        out[key] = redactToolInputAny(item, depth + 1, seen)
+      }
+    }
+    return out
+  } finally {
+    seen.delete(value)
+  }
+}
+
+/**
+ * Redact a tool argument value for persistence/display without changing the
+ * executable input kept in memory. Names, code, heredocs and header names stay
+ * intact; secrets are masked only where their value is literal.
+ */
+export function redactToolInput<T>(value: T): T {
+  return redactToolInputAny(value, 0, new WeakSet()) as T
+}
+
+/**
  * Redact a process argument vector the way a shell reads it.
  *
  * Structured logging redacts values it is handed, but the session header and

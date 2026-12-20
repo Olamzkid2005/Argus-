@@ -10,7 +10,7 @@ import { WorkspaceTable } from "../control-plane/workspace.sql"
 import { SessionMessage } from "./message"
 import { SessionMessageUpdater } from "./message-updater"
 import { MessageTable, PartTable, SessionMessageTable, SessionTable } from "./sql"
-import { redactValue } from "../util/redaction"
+import { PLACEHOLDER, isInternalSessionReference, isSensitiveKey, redactText, redactToolInput, redactValue } from "../util/redaction"
 import type { DeepMutable } from "../schema"
 import { PROCESS_PID, PROCESS_START, PROCESS_TOKEN } from "../util/process-identity"
 
@@ -20,7 +20,58 @@ const decodeMessage = Schema.decodeUnknownSync(SessionMessage.Message)
 const encodeMessageSchema = Schema.encodeSync(SessionMessage.Message)
 // The v2 session message table is a second persistence surface. Sanitize the
 // encoded copy so both tables agree on what gets stored.
-const encodeMessage = (message: SessionMessage.Message) => redactValue(encodeMessageSchema(message))
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Redact one session value. Tool-state inputs use the executable-safe redactor
+ * so persisted commands and heredocs remain readable, while every other field
+ * uses the full redactor. Tool output and errors can still contain secrets and
+ * are fully redacted.
+ */
+function redactSessionNode(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === "string") return redactText(value)
+  if (typeof value !== "object" || value === null) return value
+  if (value instanceof Date || value instanceof Uint8Array || value instanceof ArrayBuffer) return value
+  if (seen.has(value)) return "[truncated:circular]"
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) return value.map((item) => redactSessionNode(item, seen))
+    if (value instanceof Error) return redactValue(value)
+    const obj = value as Record<string, unknown>
+    if (obj.type === "tool" && isRecord(obj.state) && "input" in obj.state) {
+      const { state, ...rest } = obj
+      const stateObj = state as Record<string, unknown>
+      const { input, ...stateRest } = stateObj
+      const outRest: Record<string, unknown> = {}
+      for (const [key, item] of Object.entries(rest)) outRest[key] = redactSessionNode(item, seen)
+      const outState: Record<string, unknown> = {}
+      for (const [key, item] of Object.entries(stateRest)) outState[key] = redactSessionNode(item, seen)
+      if (input !== undefined) outState.input = redactToolInput(input)
+      return { ...outRest, state: outState }
+    }
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(obj)) {
+      if (isSensitiveKey(key) && typeof item === "string" && !isInternalSessionReference(key, item)) {
+        out[key] = PLACEHOLDER
+      } else {
+        out[key] = redactSessionNode(item, seen)
+      }
+    }
+    if (typeof (obj as { toJSON?: unknown }).toJSON === "function") {
+      const json = (obj as { toJSON: () => unknown }).toJSON()
+      if (json !== value) return redactSessionNode(json, seen)
+    }
+    return out
+  } finally {
+    seen.delete(value)
+  }
+}
+
+const redactSessionValue = <T>(value: T): T => redactSessionNode(value, new WeakSet()) as T
+
+const encodeMessage = (message: SessionMessage.Message) => redactSessionValue(encodeMessageSchema(message))
 
 type Usage = {
   cost: number
@@ -115,7 +166,7 @@ function partOwner(
 
 function partData(part: (typeof SessionV1.Event.PartUpdated.Type)["data"]["part"]): typeof PartTable.$inferInsert.data {
   const { id: _, messageID: __, sessionID: ___, ...rest } = part
-  return redactValue(rest) as DeepMutable<typeof rest>
+  return redactSessionValue(rest) as DeepMutable<typeof rest>
 }
 
 function applyUsage(

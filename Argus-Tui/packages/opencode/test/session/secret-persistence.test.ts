@@ -202,6 +202,55 @@ describe("session secret redaction at persistence", () => {
     }),
   )
 
+  t.live("keeps persisted tool commands executable while redacting literal secrets", () =>
+    Effect.gen(function* () {
+      yield* persist()
+      const events = yield* EventV2.Service
+      const heredocPartID = PartID.make("prt_secret_persistence_heredoc")
+      const script = [
+        "cat > /tmp/auth_flow.py <<'PY'",
+        "import requests",
+        'headers = {"Authorization": token}',
+        'headers["Authorization"] = f"Bearer {token}"',
+        'print("Authorization: Bearer {token}")',
+        'requests.get("https://api.example.test/v1/users/42?token=${SUBAGENT_TOKEN}", headers=headers)',
+        "PY",
+        `curl -s -H "Authorization: Bearer ${BEARER}" https://api.example.test/v1/users/42`,
+      ].join("\n")
+      yield* events.publish(SessionV1.Event.PartUpdated, {
+        sessionID,
+        time: 21,
+        part: {
+          id: heredocPartID,
+          sessionID,
+          messageID: assistantID,
+          type: "tool",
+          callID: "call_secret_persistence_heredoc",
+          tool: "bash",
+          state: {
+            status: "completed",
+            input: { command: script },
+            output: "ok",
+            title: "write auth flow",
+            metadata: { exit: 0 },
+            time: { start: 20, end: 21 },
+          },
+        },
+      })
+      const stored = yield* raw("part", heredocPartID)
+      expect(stored).not.toContain(BEARER)
+      expect(stored).not.toContain(SUBAGENT_TOKEN)
+      // Script structure, variable names and header names survive.
+      expect(stored).toContain("cat > /tmp/auth_flow.py <<'PY'")
+      expect(stored).toContain("headers = {")
+      expect(stored).toContain(": token}")
+      expect(stored).toContain('Bearer {token}')
+      expect(stored).toContain("Authorization: Bearer {token}")
+      expect(stored).toContain("?token=${SUBAGENT_TOKEN}")
+      expect(stored).toContain("Authorization: Bearer __REDACTED__")
+    }),
+  )
+
   t.live("redacts the persisted session title and metadata", () =>
     Effect.gen(function* () {
       yield* persist()
