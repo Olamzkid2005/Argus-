@@ -212,3 +212,77 @@ def emit_phase_completed(
         findings=findings,
         duration_ms=duration_ms,
     )
+
+
+def emit_phase_interrupted(
+    engagement_id: str,
+    phase: str,
+    *,
+    reason: str,
+    duration_ms: int = 0,
+) -> None:
+    emit_blitz_event(
+        engagement_id,
+        phase,
+        "blitz_interrupted",
+        reason=reason[:500],
+        duration_ms=duration_ms,
+    )
+
+
+def emit_phase_failed(engagement_id: str, phase: str, reason: str) -> None:
+    emit_blitz_event(engagement_id, phase, "blitz_failed", reason=reason[:500])
+
+
+def emit_wave_completed(
+    engagement_id: str,
+    phase: str,
+    *,
+    wave: int,
+    agents: int,
+    findings: int,
+    duration_ms: int,
+) -> None:
+    emit_blitz_event(
+        engagement_id,
+        phase,
+        "wave_completed",
+        wave=wave,
+        agents=agents,
+        findings=findings,
+        duration_ms=duration_ms,
+    )
+
+
+def emit_agent_created(
+    engagement_id: str, phase: str, agent_id: str, role: str, objective: str
+) -> None:
+    emit_blitz_event(
+        engagement_id,
+        phase,
+        "agent_created",
+        agent_id=agent_id,
+        role=role,
+        objective=objective[:300],
+    )
+
+
+def emit_tool_event(
+    engagement_id: str,
+    phase: str,
+    event: str,
+    *,
+    agent_id: str = "",
+    execution_id: str = "",
+    tool: str = "",
+    **fields: Any,
+) -> None:
+    emit_blitz_event(
+        engagement_id,
+        phase,
+        event,
+        agent_id=agent_id,
+        execution_id=execution_id,
+        tool=tool,
+        **fields,
+    )

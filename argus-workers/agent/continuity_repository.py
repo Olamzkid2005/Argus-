@@ -97,6 +97,10 @@ CONTEXT_RECORDED = "context_recorded"
 # Stage 3: an action whose outcome nobody recorded. Distinct from failed: the
 # tool may have run, and nothing about the target was proven either way.
 ACTION_AMBIGUOUS = "action_ambiguous"
+#: One structured Blitz orchestration/execution event. The payload carries the
+#: Blitz event name and attribution; the journal's phase/tool/action columns
+#: carry the phase, tool and real AEE execution id. No migration is needed.
+BLITZ_EVENT = "blitz_event"
 
 EVENT_TYPES: tuple[str, ...] = (
     AGENT_STARTED,
@@ -118,6 +122,7 @@ EVENT_TYPES: tuple[str, ...] = (
     PLAN_STEP_SKIPPED,
     CONTEXT_RECORDED,
     ACTION_AMBIGUOUS,
+    BLITZ_EVENT,
 )
 
 #: Event types that must name the tool they concern.
@@ -139,6 +144,7 @@ _REQUIRED_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
     PLAN_STEP_SKIPPED: ("plan_id", "step_index", "reason"),
     CONTEXT_RECORDED: ("context_digest",),
     ACTION_AMBIGUOUS: ("reason",),
+    BLITZ_EVENT: ("event",),
 }
 
 #: Longest text field kept verbatim. Tool output can be megabytes; a journal
