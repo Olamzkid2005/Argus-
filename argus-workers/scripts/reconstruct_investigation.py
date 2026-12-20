@@ -111,8 +111,8 @@ def reconstruct_engagement(argus_home: Path, engagement_id: str) -> dict[str, An
     events.sort(key=lambda item: item["ts_ms"])
 
     gaps: list[dict[str, Any]] = []
-    if self_span := [item["timestamp"] for item in events]:
-        for previous, current in zip(events, events[1:]):
+    if events:
+        for previous, current in zip(events, events[1:], strict=False):
             delta = (current["ts_ms"] - previous["ts_ms"]) / 1000.0
             if delta > GAP_THRESHOLD_SECONDS:
                 gaps.append(

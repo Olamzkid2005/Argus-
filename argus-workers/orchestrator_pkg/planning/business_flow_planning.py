@@ -226,11 +226,11 @@ class BusinessFlowPlanner:
         max_candidates: int = 4,
     ) -> BusinessFlowDecision:
         summary = model.planner_summary()
-        base = dict(
-            considered=True,
-            engine=ENGINE_NAME,
-            model_summary=summary,
-        )
+        base = {
+            "considered": True,
+            "engine": ENGINE_NAME,
+            "model_summary": summary,
+        }
         if not model.operations:
             return BusinessFlowDecision(
                 **base,
@@ -702,11 +702,11 @@ def _finding_is_verified(finding: dict[str, Any]) -> bool:
         if str(finding.get(key) or "").lower() in _CONFIRMED_SCOPES:
             return True
     verification = finding.get("verification")
-    if isinstance(verification, dict):
-        if verification.get("verified") is True or str(
-            verification.get("status") or ""
-        ).lower() in _CONFIRMED_SCOPES:
-            return True
+    if isinstance(verification, dict) and (
+        verification.get("verified") is True
+        or str(verification.get("status") or "").lower() in _CONFIRMED_SCOPES
+    ):
+        return True
     return bool(str(finding.get("verification_result_id") or "").strip())
 
 

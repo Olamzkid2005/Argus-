@@ -328,7 +328,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "evidence_captured",
         "verification_recorded",
     ]
-    event_names = [event["event"] for event in events]
     chain_positions = {
         name: next(
             (index for index, event in enumerate(events) if event["event"] == name), None

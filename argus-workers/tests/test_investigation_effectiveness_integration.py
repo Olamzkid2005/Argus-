@@ -18,7 +18,7 @@ WORKERS = Path(__file__).resolve().parent.parent
 if str(WORKERS) not in sys.path:
     sys.path.insert(0, str(WORKERS))
 
-from agent.blitz.models import BlitzLimits, BlitzPlanError  # noqa: E402
+from agent.blitz.models import BlitzLimits  # noqa: E402
 from agent.blitz.supervisor import PhaseSupervisor  # noqa: E402
 from agent.blitz.telemetry import BlitzTelemetry  # noqa: E402
 from runtime.rate_limiter import PerHostRateLimiter  # noqa: E402
@@ -156,7 +156,7 @@ def _make_supervisor(llm, executed, limiter, telemetry, *, agent_limit=3):
 def _rate_limit_handler(agent_one_objective: str, agent_two_objective: str):
     def handler(system: str, user: str):
         if "Return the next JSON decision" in user:
-            if f"fact-agent-one" in user or agent_one_objective in user:
+            if "fact-agent-one" in user or agent_one_objective in user:
                 if "No tool has run yet." in user:
                     return _decision("httpx", target="https://target.test")
                 return _decision(complete=True)
@@ -212,8 +212,7 @@ def test_429_by_one_agent_changes_shared_strategy_for_the_next_agent():
     assert status["consecutive_429s"] >= 1
     assert status["concurrency"] < limiter.base_concurrency or status["backpressure_active"]
 
-    # The deferred agent started only after the pause elapsed.
-    starts = {item["tool"]: item["at"] for item in executed}
+    # Both agents still executed after respecting the pause.
     assert executed, "both agents must still have executed after the pause"
     # The 429 event is inside the persisted telemetry timeline with a strategy.
     rate_event = next(event for event in events if event["event"] == "rate_limit_observed")
@@ -244,7 +243,7 @@ def test_backpressure_survives_a_process_restart_boundary(tmp_path):
             return {"phase": "recon", "delegate": False, "reasoning": "done", "agents": []}
         return _plan([_agent_spec("agent-restored", "Check the endpoint after restart")])
 
-    supervisor = _make_supervisor(handler_llm := ScriptedLLM(handler), executed, restored, telemetry)
+    supervisor = _make_supervisor(ScriptedLLM(handler), executed, restored, telemetry)
     started = time.monotonic()
     result = supervisor.run()
     elapsed = time.monotonic() - started

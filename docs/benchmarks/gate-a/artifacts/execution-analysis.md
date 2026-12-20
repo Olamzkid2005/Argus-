@@ -2,42 +2,43 @@
 
 - Phase: `scanning`
 - Source: `continuity_journal` (durable journal; events survive a restart)
-- Duration: 200.81 seconds
-- Events recorded: 51
+- Duration: 8051.347 seconds
+- Events recorded: 68
 - Agents: 0
 - Tool executions: 0
 - Findings accepted: 0
-- Verified discoveries: 2
-- Verified discoveries per minute: 0.5976
+- Verified discoveries: 3
+- Verified discoveries per minute: 0.0224
 - Time to first discovery (seconds): None
 - Time to first verified finding (seconds): 72.73
 - Objective completion rate: None
 
 ## Time accounting
 
-- Recorded span: 200.81 seconds
-- Accounted: 0.021 seconds
-- Unexplained: 200.789 seconds (ratio 0.9999)
+- Recorded span: 8051.347 seconds
+- Accounted: 0.039 seconds
+- Unexplained: 8051.308 seconds (ratio 1.0)
 
 | Category | Seconds |
 |---|---:|
-| tool_execution | 0.021 |
+| tool_execution | 0.039 |
 | model_planning | 0.0 |
 | scheduling | 0.0 |
 | waiting_backoff | 0.0 |
 | retries | 0.0 |
 | verification | 0.0 |
-| idle_unexplained | 200.789 |
+| idle_unexplained | 8051.308 |
 
 ### Unexplained gaps
 
 - 2026-12-20T17:36:07.513535+00:00 → 2026-12-20T17:39:28.298314+00:00: 200.785s (no recorded activity; unexplained)
-- 2026-12-20T17:39:28.319314+00:00 → 2026-12-20T17:39:28.323620+00:00: 0.004s (no recorded activity; unexplained)
+- 2026-12-20T17:39:28.319314+00:00 → 2026-12-20T19:50:18.838221+00:00: 7850.519s (no recorded activity; unexplained)
+- 2026-12-20T19:50:18.856221+00:00 → 2026-12-20T19:50:18.860319+00:00: 0.004s (no recorded activity; unexplained)
 
 ### Time buckets
 
-- Buckets: 4 (size 60.0s)
-- Empty buckets with unexplained time: 1
+- Buckets: 135 (size 60.0s)
+- Empty buckets with unexplained time: 131
 
 ## Tool utilization
 
@@ -78,4 +79,4 @@ No agent events were recorded.
 ## Evidence and usage
 
 - Tool executions with a real execution id: 0/0- Unattributed execution ids: 0
-- Findings: 0 | Verified: 2
+- Findings: 0 | Verified: 3

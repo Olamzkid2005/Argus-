@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -15,7 +14,6 @@ if str(WORKERS) not in sys.path:
 from agent.blitz.hypotheses import (
     HypothesisStore,
     canonical_claim_key,
-    material_context_hash,
 )
 from agent.blitz.models import BlitzLimits
 from agent.blitz.supervisor import PhaseSupervisor

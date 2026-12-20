@@ -1,6 +1,6 @@
 {
   "engagement_id": "ENG-GATE-C",
-  "generated_at": "2026-12-20T17:46:14.741665+00:00",
+  "generated_at": "2026-12-20T19:50:19.968318+00:00",
   "programme": "ARGUS-GATE-C",
   "scenarios": [
     {
@@ -66,7 +66,7 @@
       "restored_after_restart": {
         "concurrency_limit": 1,
         "loaded_reduced_state": true,
-        "wait_seconds": 0.29331302642822266
+        "wait_seconds": 0.2926170825958252
       },
       "scenario": "rate_limiting",
       "shared_state": {
@@ -76,8 +76,8 @@
         "consecutive_429s": 2,
         "effective_rps": 2.5,
         "host": "127.0.0.1",
-        "paused_until": 1797788775.751591,
-        "wait_seconds": 0.2933669090270996
+        "paused_until": 1797796221.229657,
+        "wait_seconds": 0.2926609516143799
       },
       "target": "http://127.0.0.1:5011",
       "tool_executions": 2
@@ -242,7 +242,7 @@
     {
       "paths": [
         {
-          "created_at": "2026-12-20T17:46:15.464063+00:00",
+          "created_at": "2026-12-20T19:50:20.942535+00:00",
           "endpoint": "https://app.test/api/partner/v2/tokens",
           "engine": "follow_on_investigation",
           "evidence_refs": [
@@ -256,7 +256,7 @@
           "status": "proposed"
         },
         {
-          "created_at": "2026-12-20T17:46:15.464077+00:00",
+          "created_at": "2026-12-20T19:50:20.942548+00:00",
           "endpoint": "https://app.test/api/partner/v2/tokens",
           "engine": "follow_on_investigation",
           "evidence_refs": [
@@ -270,7 +270,7 @@
           "status": "proposed"
         },
         {
-          "created_at": "2026-12-20T17:46:15.464081+00:00",
+          "created_at": "2026-12-20T19:50:20.942553+00:00",
           "endpoint": "https://app.test/api/partner/v2/tokens",
           "engine": "follow_on_investigation",
           "evidence_refs": [
@@ -284,7 +284,7 @@
           "status": "proposed"
         },
         {
-          "created_at": "2026-12-20T17:46:15.464084+00:00",
+          "created_at": "2026-12-20T19:50:20.942556+00:00",
           "endpoint": "https://app.test/api/partner/v2/tokens",
           "engine": "follow_on_investigation",
           "evidence_refs": [
@@ -334,9 +334,9 @@
           "reason": "a verified JWT weakness justifies follow-on investigation paths",
           "selected": true,
           "source_finding": "find-jwt-gate-c",
-          "timestamp": "2026-12-20T17:46:15.464503+00:00",
+          "timestamp": "2026-12-20T19:50:20.942959+00:00",
           "tool": "",
-          "ts": 1797788775.464503,
+          "ts": 1797796220.942959,
           "wave": null
         },
         {
@@ -353,9 +353,9 @@
           "path_id": "followon-a071f603da-identity-context",
           "phase": "verification",
           "source_finding": "find-jwt-gate-c",
-          "timestamp": "2026-12-20T17:46:15.465728+00:00",
+          "timestamp": "2026-12-20T19:50:20.944199+00:00",
           "tool": "",
-          "ts": 1797788775.465728,
+          "ts": 1797796220.9441988,
           "wave": null
         },
         {
@@ -372,9 +372,9 @@
           "path_id": "followon-a071f603da-authorization-assumptions",
           "phase": "verification",
           "source_finding": "find-jwt-gate-c",
-          "timestamp": "2026-12-20T17:46:15.466147+00:00",
+          "timestamp": "2026-12-20T19:50:20.944632+00:00",
           "tool": "",
-          "ts": 1797788775.4661472,
+          "ts": 1797796220.944632,
           "wave": null
         },
         {
@@ -391,9 +391,9 @@
           "path_id": "followon-a071f603da-session-and-claims",
           "phase": "verification",
           "source_finding": "find-jwt-gate-c",
-          "timestamp": "2026-12-20T17:46:15.466565+00:00",
+          "timestamp": "2026-12-20T19:50:20.945068+00:00",
           "tool": "",
-          "ts": 1797788775.4665651,
+          "ts": 1797796220.9450681,
           "wave": null
         },
         {
@@ -410,9 +410,9 @@
           "path_id": "followon-a071f603da-accessible-resources",
           "phase": "verification",
           "source_finding": "find-jwt-gate-c",
-          "timestamp": "2026-12-20T17:46:15.466972+00:00",
+          "timestamp": "2026-12-20T19:50:20.946168+00:00",
           "tool": "",
-          "ts": 1797788775.4669719,
+          "ts": 1797796220.946168,
           "wave": null
         }
       ],
@@ -441,7 +441,7 @@
         "contexts": [
           "2bac3f907c0549332c79"
         ],
-        "created_at": "2026-12-20T17:46:15.468165+00:00",
+        "created_at": "2026-12-20T19:50:20.947520+00:00",
         "endpoint": "app.test/api/logout",
         "evidence_refs": [
           "exec-logout-1"
@@ -451,7 +451,7 @@
         "reconsiderations": [
           {
             "agent_id": "",
-            "at": "2026-12-20T17:46:15.469979+00:00",
+            "at": "2026-12-20T19:50:20.949368+00:00",
             "evidence_refs": [
               "exec-logout-2"
             ],
@@ -485,14 +485,14 @@
         ],
         "state": "",
         "status": "rejected",
-        "updated_at": "2026-12-20T17:46:15.468647+00:00"
+        "updated_at": "2026-12-20T19:50:20.947938+00:00"
       },
       "duplicate_refused": true,
       "persisted_after_reload": {
         "reconsiderations": [
           {
             "agent_id": "",
-            "at": "2026-12-20T17:46:15.469979+00:00",
+            "at": "2026-12-20T19:50:20.949368+00:00",
             "evidence_refs": [
               "exec-logout-2"
             ],
@@ -529,8 +529,8 @@
             "2bac3f907c0549332c79",
             "c22609cd3851e66a63ca"
           ],
-          "created_at": "2026-12-20T17:46:15.468165+00:00",
-          "deduplicated_at": "2026-12-20T17:46:15.469416+00:00",
+          "created_at": "2026-12-20T19:50:20.947520+00:00",
+          "deduplicated_at": "2026-12-20T19:50:20.948660+00:00",
           "endpoint": "app.test/api/logout",
           "evidence_refs": [
             "exec-logout-1"
@@ -542,7 +542,7 @@
           "reconsiderations": [
             {
               "agent_id": "",
-              "at": "2026-12-20T17:46:15.469979+00:00",
+              "at": "2026-12-20T19:50:20.949368+00:00",
               "evidence_refs": [
                 "exec-logout-2"
               ],
@@ -576,7 +576,7 @@
           ],
           "state": "",
           "status": "reconsidered",
-          "updated_at": "2026-12-20T17:46:15.469979+00:00"
+          "updated_at": "2026-12-20T19:50:20.949368+00:00"
         }
       },
       "reworded_same_evidence": {
@@ -591,8 +591,8 @@
           "contexts": [
             "2bac3f907c0549332c79"
           ],
-          "created_at": "2026-12-20T17:46:15.468165+00:00",
-          "deduplicated_at": "2026-12-20T17:46:15.469416+00:00",
+          "created_at": "2026-12-20T19:50:20.947520+00:00",
+          "deduplicated_at": "2026-12-20T19:50:20.948660+00:00",
           "endpoint": "app.test/api/logout",
           "evidence_refs": [
             "exec-logout-1"
@@ -603,7 +603,7 @@
           "reconsiderations": [
             {
               "agent_id": "",
-              "at": "2026-12-20T17:46:15.469979+00:00",
+              "at": "2026-12-20T19:50:20.949368+00:00",
               "evidence_refs": [
                 "exec-logout-2"
               ],
@@ -637,7 +637,7 @@
           ],
           "state": "",
           "status": "rejected",
-          "updated_at": "2026-12-20T17:46:15.468647+00:00"
+          "updated_at": "2026-12-20T19:50:20.947938+00:00"
         }
       },
       "scenario": "rejected_hypothesis"

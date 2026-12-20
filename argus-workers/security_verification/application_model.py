@@ -421,9 +421,11 @@ def _action_for(method: str, path: str) -> str:
 def _path_requires_auth(path: str) -> bool | None:
     lowered = path.lower()
     if any(hint in lowered for hint in _AUTH_PATH_HINTS):
-        return False if any(
-            token in lowered for token in ("login", "signin", "register", "signup", "token", "forgot")
-        ) else True
+        public_hint = any(
+            token in lowered
+            for token in ("login", "signin", "register", "signup", "token", "forgot")
+        )
+        return not public_hint
     return None
 
 
@@ -693,7 +695,7 @@ class ApplicationModel:
 
     # ── derivation from existing evidence ─────────────────────────────────
 
-    def derive_from_recon(self, recon: dict[str, Any] | None) -> "ApplicationModel":
+    def derive_from_recon(self, recon: dict[str, Any] | None) -> ApplicationModel:
         """Learn operations and actors from reconnaissance output."""
         if not isinstance(recon, dict):
             return self
@@ -728,7 +730,7 @@ class ApplicationModel:
                 )
                 self.record_resource(
                     resource_kind,
-                    fields=[segment for segment in _segments(resource_path)],
+                    fields=_segments(resource_path),
                     endpoints=[endpoint[:300]],
                     provenance=provenance,
                 )
@@ -767,13 +769,13 @@ class ApplicationModel:
             )
         return self
 
-    def derive_from_object_map(self, raw_map: Any) -> "ApplicationModel":
+    def derive_from_object_map(self, raw_map: Any) -> ApplicationModel:
         """Learn resources, owners and operations from the engagement object map."""
         if raw_map is None:
             return self
         objects = raw_map
         if not isinstance(raw_map, dict) and hasattr(raw_map, "objects"):
-            objects = getattr(raw_map, "objects")
+            objects = raw_map.objects
         if isinstance(objects, dict):
             objects = objects.get("objects") or ()
         if not isinstance(objects, (list, tuple)):
@@ -838,7 +840,7 @@ class ApplicationModel:
                 )
         return self
 
-    def derive_from_findings(self, findings: list[dict[str, Any]] | None) -> "ApplicationModel":
+    def derive_from_findings(self, findings: list[dict[str, Any]] | None) -> ApplicationModel:
         """Use already-recorded findings as evidence without promoting them."""
         for finding in findings or ():
             if not isinstance(finding, dict):
@@ -1032,14 +1034,11 @@ class ApplicationModel:
                 endpoint=operation.endpoint,
                 method=operation.method,
                 resource=operation.resource_kind,
-                evidence_refs=[
-                    ref
-                    for ref in (
-                        operation.provenance[-1].evidence_refs
-                        if operation.provenance
-                        else []
-                    )
-                ][:3],
+                evidence_refs=list(
+                    operation.provenance[-1].evidence_refs
+                    if operation.provenance
+                    else []
+                )[:3],
                 confidence="inferred",
                 validation="unconfirmed",
                 note=(
@@ -1238,7 +1237,7 @@ class ApplicationModel:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ApplicationModel":
+    def from_dict(cls, data: dict[str, Any]) -> ApplicationModel:
         model = cls(
             engagement_id=str(data.get("engagement_id") or ""),
             target=str(data.get("target") or ""),
@@ -1287,7 +1286,7 @@ class ApplicationModel:
     @classmethod
     def load(
         cls, engagement_id: str, *, path: Path | None = None
-    ) -> "ApplicationModel | None":
+    ) -> ApplicationModel | None:
         target = Path(path) if path is not None else application_model_path(engagement_id)
         if not target.exists():
             return None

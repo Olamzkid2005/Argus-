@@ -40,6 +40,7 @@ for _path in (str(_WORKERS_DIR), str(_WORKERS_DIR / "tools")):
         sys.path.insert(0, _path)
 
 import run_engagement  # noqa: E402
+
 from security_verification import flows  # noqa: E402
 from security_verification.common import build_guard  # noqa: E402
 from tools import regression_matrix  # noqa: E402
@@ -248,7 +249,7 @@ def run_benchmark(
         for entry in templates:
             flow = entry["flow"]
             try:
-                validate_info = flows.validate_flow(flow)
+                flows.validate_flow(flow)
                 metric["conditions_established"] = True
             except Exception as exc:  # noqa: BLE001 - invalid template is reported
                 metric["blocked"] = True

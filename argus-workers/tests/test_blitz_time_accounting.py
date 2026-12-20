@@ -9,10 +9,9 @@ WORKERS = Path(__file__).resolve().parent.parent
 if str(WORKERS) not in sys.path:
     sys.path.insert(0, str(WORKERS))
 
-from agent.blitz import telemetry
 from agent.blitz.telemetry import (
-    BlitzTelemetry,
     TIME_CATEGORIES,
+    BlitzTelemetry,
     account_time,
     build_execution_timeline,
     render_execution_analysis,

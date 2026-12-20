@@ -2309,10 +2309,10 @@ class Orchestrator:
         engagement telemetry journal with the flow and evidence identifiers.
         Non-fatal: a failure degrades visibly and contributes no findings.
         """
+        from agent.blitz.telemetry import default_artifact_dir
         from orchestrator_pkg.planning.business_flow_planning import (
             investigate_business_flows,
         )
-        from agent.blitz.telemetry import default_artifact_dir
 
         target = ""
         if recon_context is not None:
@@ -2342,6 +2342,7 @@ class Orchestrator:
                 target=target,
                 recon=recon,
                 findings=[dict(f) for f in findings[:40] if isinstance(f, dict)],
+                object_map=object_map,
                 guard=guard,
                 runner=self.tool_runner,
                 telemetry=telemetry,

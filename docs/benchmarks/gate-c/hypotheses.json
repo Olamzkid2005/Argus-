@@ -10,8 +10,8 @@
         "2bac3f907c0549332c79",
         "c22609cd3851e66a63ca"
       ],
-      "created_at": "2026-12-20T17:46:15.468165+00:00",
-      "deduplicated_at": "2026-12-20T17:46:15.469416+00:00",
+      "created_at": "2026-12-20T19:50:20.947520+00:00",
+      "deduplicated_at": "2026-12-20T19:50:20.948660+00:00",
       "endpoint": "app.test/api/logout",
       "evidence_refs": [
         "exec-logout-1"
@@ -23,7 +23,7 @@
       "reconsiderations": [
         {
           "agent_id": "",
-          "at": "2026-12-20T17:46:15.469979+00:00",
+          "at": "2026-12-20T19:50:20.949368+00:00",
           "evidence_refs": [
             "exec-logout-2"
           ],
@@ -57,9 +57,9 @@
       ],
       "state": "",
       "status": "reconsidered",
-      "updated_at": "2026-12-20T17:46:15.469979+00:00"
+      "updated_at": "2026-12-20T19:50:20.949368+00:00"
     }
   },
   "schema_version": 1,
-  "updated_at": "2026-12-20T17:46:15.470036+00:00"
+  "updated_at": "2026-12-20T19:50:20.949432+00:00"
 }

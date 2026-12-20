@@ -342,7 +342,9 @@ def _scenario_verified_jwt(engagement_id: str, outdir: Path) -> dict[str, Any]:
     suspicion = dict(verified, verification_status="suspected")
     suspicion.pop("proof_status")
     try:
-        from orchestrator_pkg.planning.business_flow_planning import follow_on_paths_path
+        from orchestrator_pkg.planning.business_flow_planning import (
+            follow_on_paths_path,
+        )
 
         follow_on_paths_path(engagement_id).unlink(missing_ok=True)
     except OSError:

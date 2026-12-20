@@ -161,7 +161,7 @@ def test_investigate_business_flows_records_the_full_chain_and_skips_unapproved(
     lab = fixture_url("banking-lab")
     engagement_id = "ENG-PLAN-LIVE"
     try:
-        model = _lab_model(engagement_id, lab)
+        _lab_model(engagement_id, lab)
         guard = build_guard(engagement_id=engagement_id, allowed_targets=[lab])
         telemetry = BlitzTelemetry(engagement_id, "scanning", emit_log=False, persist=False)
         identities = {"primary": "alice@test"}

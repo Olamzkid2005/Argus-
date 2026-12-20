@@ -592,7 +592,7 @@ def account_time(
             "available": False,
             "reason": "no timestamped events were recorded",
             "categories": list(TIME_CATEGORIES),
-            "totals_seconds": {category: 0.0 for category in TIME_CATEGORIES},
+            "totals_seconds": dict.fromkeys(TIME_CATEGORIES, 0.0),
             "span_seconds": 0.0,
             "accounted_seconds": 0.0,
             "unexplained_seconds": 0.0,
@@ -620,9 +620,9 @@ def account_time(
         boundaries.add(start)
         boundaries.add(end)
     points = sorted(boundaries)
-    totals = {category: 0.0 for category in TIME_CATEGORIES}
+    totals = dict.fromkeys(TIME_CATEGORIES, 0.0)
     attributed_segments: list[tuple[float, float, str]] = []
-    for left, right in zip(points, points[1:]):
+    for left, right in zip(points, points[1:], strict=False):
         if right <= left:
             continue
         covering = [
@@ -646,7 +646,7 @@ def account_time(
     for index in range(bucket_count):
         b_start = first_ts + index * bucket
         b_end = min(b_start + bucket, span_end)
-        seconds = {category: 0.0 for category in TIME_CATEGORIES}
+        seconds = dict.fromkeys(TIME_CATEGORIES, 0.0)
         covered = 0.0
         for left, right, category in attributed_segments:
             overlap = min(right, b_end) - max(left, b_start)

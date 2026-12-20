@@ -5,22 +5,22 @@
     "127.0.0.1": {
       "_reduced_concurrency": 1,
       "_reduced_rps": 2.5,
-      "backpressure_window_end": 1797788835.751591,
+      "backpressure_window_end": 1797796281.229657,
       "base_concurrency": 4,
       "base_rps": 10.0,
       "concurrency": 1,
       "consecutive_429s": 2,
       "current_rps": 2.5,
-      "last_backpressure_time": 1797788775.451591,
+      "last_backpressure_time": 1797796220.929657,
       "last_retry_after": 0.3,
       "last_status": 429,
-      "paused_until": 1797788775.751591,
-      "retry_after_until": 1797788775.751591,
+      "paused_until": 1797796221.229657,
+      "retry_after_until": 1797796221.229657,
       "successes_since_backpressure": 0,
-      "updated_at": 1797788775.451591
+      "updated_at": 1797796220.929657
     }
   },
   "routes": {},
-  "saved_at": 1797788775.451691,
+  "saved_at": 1797796220.929743,
   "schema_version": 1
 }

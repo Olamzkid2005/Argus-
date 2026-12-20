@@ -426,6 +426,8 @@ class BlitzSubAgent:
             from runtime.rate_limiter import (
                 PER_HOST_LIMITER,
                 classify_tool_output,
+            )
+            from runtime.rate_limiter import (
                 extract_host as _extract_rate_host,
             )
 
