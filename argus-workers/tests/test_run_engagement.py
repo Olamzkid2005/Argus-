@@ -242,6 +242,72 @@ def test_reattaching_the_same_finding_upserts_instead_of_duplicating(store):
     assert len(rows) == 1, f"a re-run produced {len(rows)} rows for one finding"
 
 
+def _verified_proof() -> dict:
+    return {
+        "proof_status": "reproduced",
+        "proof_evidence_refs": ["evidence/f-1.png"],
+        "verification_status": "CONFIRMED",
+        "verification_contract_id": "sql-injection-differential-response",
+        "verification_contract_version": "1.0.0",
+        "verifier_id": "finding_verifier.sqli_differential",
+        "verifier_version": "1.0.0",
+        "verification_timestamp": "2026-12-03T00:00:00+00:00",
+        "real_http": True,
+        "artifacts": [{"path": "evidence/f-1.png", "type": "response"}],
+    }
+
+
+def test_attach_run_writes_the_verifier_verdict_onto_the_original_row(store):
+    """A verified result updates the scanner row and sets the SQLite flag."""
+    engagement_id = run_engagement.create_engagement("https://target.test")
+    scan = {
+        "title": "SQL injection in search",
+        "type": "SQL_INJECTION",
+        "severity": "HIGH",
+        "endpoint": "https://target.test/search?q=1",
+        "source_tool": "nuclei",
+        "evidence": {"payload": "' OR 1=1"},
+    }
+    run_engagement.attach_run(engagement_id, "nuclei", "https://target.test", [scan])
+    rows = _rows(store, engagement_id)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "UNVERIFIED"
+    assert not rows[0]["verified"]
+
+    verdict = {
+        **scan,
+        "source_tool": "nuclei",
+        "status": "CONFIRMED",
+        "verification_status": "CONFIRMED",
+        "evidence": {**scan["evidence"], **_verified_proof()},
+    }
+    run_engagement.attach_run(engagement_id, "verification_agent", "https://target.test", [verdict])
+    rows = _rows(store, engagement_id)
+    assert len(rows) == 1, "the verdict created a detached duplicate row"
+    assert rows[0]["status"] == "CONFIRMED"
+    assert rows[0]["verified"] is True
+
+    # A later scanner re-report without a verdict must not erase the proof.
+    run_engagement.attach_run(engagement_id, "nuclei", "https://target.test", [dict(scan)])
+    rows = _rows(store, engagement_id)
+    assert rows[0]["status"] == "CONFIRMED"
+    assert rows[0]["verified"] is True
+
+    # A newer authoritative verifier verdict may downgrade the row.
+    rejected = {
+        **scan,
+        "source_tool": "nuclei",
+        "status": "REJECTED",
+        "verification_status": "REJECTED",
+        "evidence": {**scan["evidence"], "proof_status": "not_reproduced"},
+    }
+    run_engagement.attach_run(engagement_id, "verification_agent", "https://target.test", [rejected])
+    rows = _rows(store, engagement_id)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "REJECTED"
+    assert rows[0]["verified"] is False
+
+
 def test_attach_run_accepts_numeric_parser_severity(store):
     """The parser pipeline emits numeric severities (0-4); they map to labels."""
     engagement_id = run_engagement.create_engagement("https://target.test")

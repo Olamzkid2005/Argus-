@@ -43,6 +43,40 @@ if _WORKERS_DIR not in sys.path:
 #: Confidence words the shims use, mapped to the store's numeric column.
 _CONFIDENCE = {"high": 0.85, "medium": 0.65, "low": 0.35}
 
+#: Finding statuses this writer recognises. A verifier verdict uses one of
+#: these; a scanner result with no status stays UNVERIFIED at the store.
+_FINDING_STATUSES = frozenset({"UNVERIFIED", "PENDING", "CONFIRMED", "VERIFIED", "REJECTED"})
+_VERIFIER_TOOLS = frozenset({"verification_agent", "finding_verifier"})
+
+
+def _finding_status(entry: dict) -> str | None:
+    """Return the explicit finding status, or None when the producer gave none."""
+    for key in ("status", "verification_status"):
+        raw = entry.get(key)
+        if isinstance(raw, str):
+            text = raw.strip().upper()
+            if text in _FINDING_STATUSES:
+                return text
+    return None
+
+
+def _status_is_authoritative(entry: dict, source_tool: str, status: str | None) -> bool:
+    """Whether this row carries a verifier verdict, not a scanner self-report."""
+    if status is None:
+        return False
+    if str(source_tool or "").strip().lower() in _VERIFIER_TOOLS:
+        return True
+    if entry.get("verification_status") or entry.get("verification_result_id"):
+        return True
+    evidence = entry.get("evidence")
+    if isinstance(evidence, dict) and (
+        evidence.get("verification_result_id")
+        or evidence.get("verification_status")
+        or evidence.get("proof_status")
+    ):
+        return True
+    return False
+
 #: Severity levels the parser pipeline emits numerically (0-4, INFO..CRITICAL).
 _SEVERITY_LABEL_BY_LEVEL = {0: "INFO", 1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "CRITICAL"}
 
@@ -216,6 +250,8 @@ def attach_run(
             confidence = float(confidence)
         except (TypeError, ValueError):
             confidence = 0.5
+        source_tool = entry.get("source_tool") or entry.get("tool") or tool
+        status = _finding_status(entry)
         rows.append(
             {
                 "type": entry.get("type") or "UNKNOWN",
@@ -224,7 +260,11 @@ def attach_run(
                 "endpoint": entry.get("endpoint") or target,
                 "evidence": evidence,
                 "confidence": confidence,
-                "source_tool": entry.get("tool") or tool,
+                "source_tool": source_tool,
+                "status": status,
+                "status_authoritative": _status_is_authoritative(
+                    entry, str(source_tool), status
+                ),
             }
         )
 

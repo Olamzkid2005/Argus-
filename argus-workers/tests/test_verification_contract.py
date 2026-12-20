@@ -122,6 +122,16 @@ def test_verification_agent_carries_status_and_proof_into_the_finding():
     assert "proof_status" in finding["evidence"]
 
 
+def test_verification_agent_keeps_the_producer_source_tool():
+    ctx = ToolContext(target="http://lab.local", engagement_id="eng-d1")
+    ctx._verification_input = [{**FINDING, "source_tool": "nuclei"}]
+    result = VerificationAgent().execute(ctx)
+
+    verified = [f for f in result.findings if f["type"] != "VERIFICATION_SUMMARY"]
+    assert len(verified) == 1
+    assert verified[0]["source_tool"] == "nuclei"
+
+
 def test_persistence_canonicalises_a_verifier_verdict():
     svc = FindingPersistenceService("eng-d1", finding_repo=None)
     proof = {

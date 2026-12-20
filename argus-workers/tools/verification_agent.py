@@ -185,7 +185,17 @@ class VerificationAgent(AbstractTool):
                 ),
                 "verification_result_id": verification_result_id,
                 "confidence": promoted.get("confidence", confidence),
-                "source_tool": self.tool_name,
+                # Keep the producer's source_tool when the verifier was handed
+                # an existing finding. The verification evidence carries the
+                # complete contract block, so the persistence gate accepts the
+                # verdict while the upsert updates the producer's row instead
+                # of inserting a detached duplicate row.
+                "source_tool": (
+                    promoted.get("source_tool")
+                    or finding.get("source_tool")
+                    or finding.get("tool")
+                    or self.tool_name
+                ),
                 "status": promoted_status,
                 "verification_status": promoted_status,
                 "verification_reason": promoted.get("reason", ""),

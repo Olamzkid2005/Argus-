@@ -341,6 +341,7 @@ class SQLiteFindingRepo:
         from database.verification_provenance import guard_persisted_status
 
         status = guard_persisted_status(status, evidence, source_tool=source_tool)
+        verified = 1 if str(status or "").strip().upper() in ("CONFIRMED", "VERIFIED") else 0
         with self._lock:
             # Upsert: try update first, then insert
             cursor = self._conn.execute(
@@ -351,13 +352,18 @@ class SQLiteFindingRepo:
                        WHEN status IN ('CONFIRMED', 'VERIFIED') THEN status
                        ELSE COALESCE(?, status)
                    END,
+                   verified=CASE
+                       WHEN status IN ('CONFIRMED', 'VERIFIED') THEN 1
+                       WHEN ? IN ('CONFIRMED', 'VERIFIED') THEN 1
+                       ELSE verified
+                   END,
                    updated_at=?
                    WHERE engagement_id=? AND endpoint=? AND type=? AND source_tool=?
                    RETURNING id""",
                 (
                     severity, confidence, json.dumps(evidence) if isinstance(evidence, dict) else evidence,
                     cvss_score, owasp_category, cwe_id,
-                    title or "", status, now,
+                    title or "", status, status, now,
                     engagement_id, endpoint or "", finding_type or "", source_tool or "",
                 ),
             )
@@ -371,7 +377,7 @@ class SQLiteFindingRepo:
                     evidence, source_tool, cvss_score, owasp_category, cwe_id,
                     evidence_strength, tool_agreement_level, fp_likelihood,
                     verified, created_at, updated_at, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?,
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                            COALESCE(?, 'UNVERIFIED'))""",
                 (
                     finding_id, engagement_id, finding_type or "", title or "", severity,
@@ -379,7 +385,7 @@ class SQLiteFindingRepo:
                     json.dumps(evidence) if isinstance(evidence, dict) else evidence,
                     source_tool or "", cvss_score, owasp_category, cwe_id,
                     evidence_strength, tool_agreement_level, fp_likelihood,
-                    now, now, status,
+                    verified, now, now, status,
                 ),
             )
             self._conn.commit()
@@ -417,6 +423,8 @@ class SQLiteFindingRepo:
                 f_status = guard_persisted_status(
                     f.get("status"), f_evidence, source_tool=f_tool or None
                 )
+                f_verified = 1 if str(f_status or "").strip().upper() in ("CONFIRMED", "VERIFIED") else 0
+                f_authoritative = 1 if f.get("status_authoritative") else 0
 
                 # Upsert — SQLite doesn't distinguish insert vs update
                 # (no xmax equivalent), so we return approximate counts.
@@ -425,7 +433,7 @@ class SQLiteFindingRepo:
                        (id, engagement_id, type, title, severity, confidence, endpoint,
                         evidence, source_tool, cvss_score, verified, created_at,
                         updated_at, status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?,
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                                COALESCE(?, 'UNVERIFIED'))
                        ON CONFLICT(engagement_id, endpoint, type, source_tool)
                        DO UPDATE SET
@@ -453,17 +461,33 @@ class SQLiteFindingRepo:
                            END,
                            cvss_score=excluded.cvss_score,
                            title=COALESCE(NULLIF(excluded.title, ''), title),
-                           -- A re-report must not erase a verifier's verdict.
+                           -- A scanner re-report with no verdict keeps a
+                           -- verifier's verdict. An authoritative verifier
+                           -- result may replace it, including a newer
+                           -- PENDING/REJECTED verdict.
                            status=CASE
+                               WHEN ? = 1 THEN COALESCE(excluded.status, status)
+                               WHEN excluded.status IN ('CONFIRMED', 'VERIFIED') THEN excluded.status
                                WHEN status IN ('CONFIRMED', 'VERIFIED') THEN status
                                ELSE COALESCE(excluded.status, status)
+                           END,
+                           verified=CASE
+                               WHEN ? = 1 THEN CASE
+                                   WHEN COALESCE(excluded.status, status) IN ('CONFIRMED', 'VERIFIED') THEN 1 ELSE 0
+                               END
+                               WHEN excluded.status IN ('CONFIRMED', 'VERIFIED') THEN 1
+                               WHEN status IN ('CONFIRMED', 'VERIFIED') THEN 1
+                               ELSE CASE
+                                   WHEN COALESCE(excluded.status, status) IN ('CONFIRMED', 'VERIFIED') THEN 1 ELSE 0
+                               END
                            END,
                            updated_at=excluded.updated_at""",
                     (
                         f_id, engagement_id, f_type, f_title, f_severity, f_confidence,
                         f_endpoint,
                         json.dumps(f_evidence) if isinstance(f_evidence, dict) else f_evidence,
-                        f_tool, f_cvss, now, now, f_status,
+                        f_tool, f_cvss, f_verified, now, now, f_status,
+                        f_authoritative, f_authoritative,
                     ),
                 )
             self._conn.commit()
