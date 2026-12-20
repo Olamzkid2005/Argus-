@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -132,7 +133,11 @@ def record_flow_history(engagement_id: str, entry: dict[str, Any]) -> None:
     entries.append({**entry, "recorded_at": _now_iso()})
     path = flow_history_path(engagement_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(entries[-200:], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(entries[-200:], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    os.replace(temporary, path)
 
 
 def follow_on_paths_path(engagement_id: str) -> Path:

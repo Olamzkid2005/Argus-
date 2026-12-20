@@ -1,7 +1,7 @@
 # VulnBank checklist benchmark — ENG-VB-LAB-BASELINE
 
 - Target: `http://127.0.0.1:5011`
-- Checklist: `/private/tmp/argus-bench-base/live-testing/vulnbank-gap-checklist.json` (sha256 `78cd10b5d41ba581…`)
+- Checklist: `<baseline-worktree>/live-testing/vulnbank-gap-checklist.json` (sha256 `78cd10b5d41ba581…`)
 - Operator approval: `benchmark-operator`
 - Generated: 2026-12-20T17:34:51.342095+00:00
 - Feature flags: {"application_model": false, "flow_generation": false, "planner_integration": false, "target_governor": false, "time_accounting": false}

@@ -786,6 +786,15 @@ def plan_flow_execution(
                 + str(requirement["reason"])
             )
             return plan
+        if not flows.is_approved_lab_target(
+            base,
+            engagement_id=engagement_id,
+            lab_targets=lab_targets,
+        ):
+            plan["blocked_reason"] = (
+                "flow is lab-only and the target is not an explicitly approved lab target"
+            )
+            return plan
         try:
             flows.resolve_flow_identities(
                 flow, identities or {}, engagement_id
@@ -855,8 +864,10 @@ def execute_candidate_flow(
     )
     verdict = flows.verify_flow_result(result)
     verdict_payload = verdict.to_dict() if hasattr(verdict, "to_dict") else dict(verdict)
+    blocked_reason = str(result.get("blocked_reason") or "")
+    executed = not bool(blocked_reason)
     return {
-        "executed": True,
+        "executed": executed,
         "flow_id": plan["flow_id"],
         "plan": plan,
         "flow_result": result,
@@ -866,6 +877,6 @@ def execute_candidate_flow(
         "evidence_file": result.get("evidence_file", ""),
         "evidence_sha256": result.get("evidence_sha256", ""),
         "evidence_refs": list(result.get("evidence_refs") or []),
-        "findings": list(result.get("findings") or []),
-        "blocked_reason": result.get("blocked_reason", ""),
+        "findings": list(result.get("findings") or []) if executed else [],
+        "blocked_reason": blocked_reason,
     }

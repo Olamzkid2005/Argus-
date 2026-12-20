@@ -1020,8 +1020,16 @@ def approve_flow(
         "reason": reason,
     }
     approvals.append(approval)
-    path.write_text(json.dumps(approvals, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_json_atomic(path, approvals)
     return approval
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    os.replace(temporary, path)
 
 
 def load_flow_approvals(engagement_id: str) -> list[dict[str, Any]]:
@@ -1031,6 +1039,45 @@ def load_flow_approvals(engagement_id: str) -> list[dict[str, Any]]:
         return data if isinstance(data, list) else []
     except (OSError, json.JSONDecodeError):
         return []
+
+
+def consume_flow_approval(
+    engagement_id: str, approval: dict[str, Any] | None
+) -> bool:
+    """Retire one recorded approval after the flow has executed.
+
+    An approval authorises one execution of one exact flow definition on one
+    target. Removing it after use means a later assessment scan cannot
+    re-execute the state-changing flow without a new operator approval.
+    """
+    if not engagement_id or not isinstance(approval, dict):
+        return False
+    recorded = load_flow_approvals(engagement_id)
+    wanted = {
+        "flow_id": str(approval.get("flow_id") or ""),
+        "flow_sha256": str(approval.get("flow_sha256") or ""),
+        "target": _normalize_target(str(approval.get("target") or "")),
+        "approved_by": str(approval.get("approved_by") or "").strip(),
+        "approved_at": str(approval.get("approved_at") or ""),
+    }
+    kept: list[dict[str, Any]] = []
+    removed = False
+    for item in recorded:
+        if isinstance(item, dict) and not removed and all(
+            (
+                str(item.get("flow_id") or "") == wanted["flow_id"],
+                str(item.get("flow_sha256") or "") == wanted["flow_sha256"],
+                _normalize_target(str(item.get("target") or "")) == wanted["target"],
+                str(item.get("approved_by") or "").strip() == wanted["approved_by"],
+                str(item.get("approved_at") or "") == wanted["approved_at"],
+            )
+        ):
+            removed = True
+            continue
+        kept.append(item)
+    if removed:
+        _write_json_atomic(_flows_dir(engagement_id) / "approvals.json", kept)
+    return removed
 
 
 def lab_targets_path(engagement_id: str) -> Path:
@@ -1067,7 +1114,7 @@ def approve_lab_target(
         )
     ]
     records.append(record)
-    path.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_json_atomic(path, records)
     return record
 
 
@@ -1097,6 +1144,24 @@ def _is_lab_target(
         return False
     candidates = list(extra_lab_targets or [])
     return any(candidate and _normalize_target(candidate) == wanted for candidate in candidates)
+
+
+def is_approved_lab_target(
+    target: str,
+    *,
+    engagement_id: str = "",
+    lab_targets: list[str] | None = None,
+) -> bool:
+    """True only when the target is an explicitly approved lab target."""
+    approved = [str(item or "") for item in (lab_targets or [])]
+    if engagement_id:
+        approved.extend(
+            str(item.get("target") or "")
+            for item in load_lab_targets(engagement_id)
+            if isinstance(item, dict)
+            and str(item.get("approved_by") or "").strip()
+        )
+    return _is_lab_target(target, approved)
 
 
 def _state_changing(flow: dict[str, Any]) -> bool:
@@ -1132,6 +1197,7 @@ def _resolve_approval(
             and str(item.get("flow_id") or "") == flow["id"]
             and _normalize_target(str(item.get("target") or "")) == _normalize_target(target)
             and str(item.get("approved_by") or "").strip()
+            and not item.get("consumed_at")
         ]
         matching = [
             item
@@ -2308,6 +2374,11 @@ def _finalize_flow_result(
     if engagement_id:
         _attach_flow_findings(result, base, engagement_id)
         _record_flow_verdict(result, base, engagement_id, verification_repo)
+        if (
+            result.get("approved")
+            and int(result.get("requests_made") or 0) > 0
+        ):
+            consume_flow_approval(engagement_id, result.get("approval"))
     return result
 
 

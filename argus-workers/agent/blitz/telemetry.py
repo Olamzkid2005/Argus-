@@ -539,7 +539,7 @@ def _recorded_intervals(
             if start_ts is None or ts <= start_ts:
                 continue
             classification = str(item.get("classification") or "").lower()
-            if classification in ("rate_limited", "backoff", "waiting_backoff"):
+            if classification in ("backoff", "waiting_backoff"):
                 category = "waiting_backoff"
             elif item.get("retried") is True or classification == "retry":
                 category = "retries"

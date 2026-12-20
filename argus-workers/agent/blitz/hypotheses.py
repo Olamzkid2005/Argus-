@@ -6,9 +6,10 @@ store (persisted as ``hypotheses.json`` beside the engagement's other records)
 and deduplicates claims canonically rather than by exact wording:
 
 * wording, case, punctuation, word order and filler verbs are normalised;
-* the actor / resource / endpoint context is part of the key;
-* a rejected hypothesis is not repeated merely because a later agent rewrote
-  the same claim or changed its tool arguments;
+* the key is derived from the canonical claim text only;
+* actor / resource / endpoint are stored as context, not as part of the key:
+  a rejected hypothesis is not repeated merely because a later agent rewrote
+  the same claim, changed its tool arguments or changed context;
 * the hypothesis becomes eligible for reconsideration only when *materially
   new* evidence or context is recorded (new evidence refs, a different actor,
   resource or application state).

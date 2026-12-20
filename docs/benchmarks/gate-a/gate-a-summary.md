@@ -9,6 +9,13 @@
 - Evidence file: `../docs/benchmarks/gate-a/flow-evidence.json`
 - Evidence sha256: `a7126894ac71ef2d8b478b4873184ca41ad404140e54f0d1e4149bf800aacd8a`
 
+## Scope
+
+- Entry point: `investigate_business_flows` called directly.
+- Outer assessment entry point (`_run_scan_with_fallback`): not exercised.
+- The application model is built by the script from three recorded lab observations.
+- The script makes three observation requests before approval; the zero-request result applies only to the blocked first generated-flow pass.
+
 ## Execution chain
 
 | Position | Event | Flow id | Execution id | Result |

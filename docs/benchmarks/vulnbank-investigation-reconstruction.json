@@ -601,9 +601,9 @@
       "target_class": "vulnbank",
       "records_available": {
         "audit_bundle": "",
-        "report": "/Users/mac/.argus/engagements/ENG-mx15ocmf-1y/report.md",
+        "report": "<argus-home>/engagements/ENG-mx15ocmf-1y/report.md",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mx15ocmf-1y/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mx15ocmf-1y/engagement.db"
       },
       "recorded_span_seconds": 0.0,
       "event_count": 0,
@@ -634,9 +634,9 @@
       "target_class": "vulnbank",
       "records_available": {
         "audit_bundle": "",
-        "report": "/Users/mac/.argus/engagements/ENG-mx19aab7-1z/report.md",
+        "report": "<argus-home>/engagements/ENG-mx19aab7-1z/report.md",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mx19aab7-1z/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mx19aab7-1z/engagement.db"
       },
       "recorded_span_seconds": 0.0,
       "event_count": 0,
@@ -667,9 +667,9 @@
       "target_class": "vulnbank",
       "records_available": {
         "audit_bundle": "",
-        "report": "/Users/mac/.argus/engagements/ENG-mx6pa12j-29/report.md",
+        "report": "<argus-home>/engagements/ENG-mx6pa12j-29/report.md",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mx6pa12j-29/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mx6pa12j-29/engagement.db"
       },
       "recorded_span_seconds": 0.0,
       "event_count": 0,
@@ -699,10 +699,10 @@
       "target": "www.vulnbank.org",
       "target_class": "vulnbank",
       "records_available": {
-        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxbq8ejm-2c/audit-bundle.json",
-        "report": "/Users/mac/.argus/engagements/ENG-mxbq8ejm-2c/report.md",
+        "audit_bundle": "<argus-home>/engagements/ENG-mxbq8ejm-2c/audit-bundle.json",
+        "report": "<argus-home>/engagements/ENG-mxbq8ejm-2c/report.md",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxbq8ejm-2c/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mxbq8ejm-2c/engagement.db"
       },
       "recorded_span_seconds": 10.731,
       "event_count": 8,
@@ -836,10 +836,10 @@
       "target": "https://www.vulnbank.org/",
       "target_class": "vulnbank",
       "records_available": {
-        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxcfbfrw-2e/audit-bundle.json",
-        "report": "/Users/mac/.argus/engagements/ENG-mxcfbfrw-2e/report.md",
+        "audit_bundle": "<argus-home>/engagements/ENG-mxcfbfrw-2e/audit-bundle.json",
+        "report": "<argus-home>/engagements/ENG-mxcfbfrw-2e/report.md",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxcfbfrw-2e/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mxcfbfrw-2e/engagement.db"
       },
       "recorded_span_seconds": 530.541,
       "event_count": 9,
@@ -1005,7 +1005,7 @@
         "audit_bundle": "",
         "report": "",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxcewl4v-2d/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mxcewl4v-2d/engagement.db"
       },
       "recorded_span_seconds": 0.0,
       "event_count": 0,
@@ -1038,7 +1038,7 @@
         "audit_bundle": "",
         "report": "",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxqf5uqs-2f/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mxqf5uqs-2f/engagement.db"
       },
       "recorded_span_seconds": 0.0,
       "event_count": 0,
@@ -1068,10 +1068,10 @@
       "target": "https://www.vulnbank.org",
       "target_class": "vulnbank",
       "records_available": {
-        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxrkq46r-2g/audit-bundle.json",
-        "report": "/Users/mac/.argus/engagements/ENG-mxrkq46r-2g/report.md",
+        "audit_bundle": "<argus-home>/engagements/ENG-mxrkq46r-2g/audit-bundle.json",
+        "report": "<argus-home>/engagements/ENG-mxrkq46r-2g/report.md",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxrkq46r-2g/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mxrkq46r-2g/engagement.db"
       },
       "recorded_span_seconds": 2.192,
       "event_count": 5,
@@ -1167,10 +1167,10 @@
       "target": "https://www.vulnbank.org",
       "target_class": "vulnbank",
       "records_available": {
-        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxrku0pu-2h/audit-bundle.json",
-        "report": "/Users/mac/.argus/engagements/ENG-mxrku0pu-2h/report.md",
+        "audit_bundle": "<argus-home>/engagements/ENG-mxrku0pu-2h/audit-bundle.json",
+        "report": "<argus-home>/engagements/ENG-mxrku0pu-2h/report.md",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxrku0pu-2h/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mxrku0pu-2h/engagement.db"
       },
       "recorded_span_seconds": 316.067,
       "event_count": 9,
@@ -1329,10 +1329,10 @@
       "target": "https://www.vulnbank.org",
       "target_class": "vulnbank",
       "records_available": {
-        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxrnkzkb-2i/audit-bundle.json",
-        "report": "/Users/mac/.argus/engagements/ENG-mxrnkzkb-2i/report.md",
+        "audit_bundle": "<argus-home>/engagements/ENG-mxrnkzkb-2i/audit-bundle.json",
+        "report": "<argus-home>/engagements/ENG-mxrnkzkb-2i/report.md",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxrnkzkb-2i/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mxrnkzkb-2i/engagement.db"
       },
       "recorded_span_seconds": 2275.045,
       "event_count": 17,
@@ -1599,7 +1599,7 @@
         "phase-partial: replan-content_discovery finished partially: Tool ffuf failed after 1 retry (retry once then skip): Request call_tool timed out after 300000ms",
         "phase-failed: replan-auth_detection failed and was skipped: Tool login failed after 1 retry (retry once then skip): Tool execution timed out after 60s; Tool register failed after 1 retry (retry once then skip): Request call_tool timed out after 120000ms",
         "phase-partial: replan-vulnerability_scanning finished partially: Tool nuclei failed after 1 retry (retry once then skip):",
-        "phase-partial: replan-browser_verification finished partially: Tool playwright-bola failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_bola.py\", line 204, in <module>\n    findings = check_bola(\n               ^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_bola.py\", line 73, in check_bola\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"\n\n; Tool playwright-privesc failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_privesc.py\", line 178, in <module>\n    findings = check_privesc(\n               ^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_privesc.py\", line 101, in check_privesc\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"\n\n; Tool playwright-xss failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_xss.py\", line 435, in <module>\n    findings = check_stored_xss(\n               ^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_xss.py\", line 299, in check_stored_xss\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"",
+        "phase-partial: replan-browser_verification finished partially: Tool playwright-bola failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"argus-workers/tools/scripts/playwright_bola.py\", line 204, in <module>\n    findings = check_bola(\n               ^^^^^^^^^^^\n  File \"argus-workers/tools/scripts/playwright_bola.py\", line 73, in check_bola\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"\n\n; Tool playwright-privesc failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"argus-workers/tools/scripts/playwright_privesc.py\", line 178, in <module>\n    findings = check_privesc(\n               ^^^^^^^^^^^^^^\n  File \"argus-workers/tools/scripts/playwright_privesc.py\", line 101, in check_privesc\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"\n\n; Tool playwright-xss failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"argus-workers/tools/scripts/playwright_xss.py\", line 435, in <module>\n    findings = check_stored_xss(\n               ^^^^^^^^^^^^^^^^^\n  File \"argus-workers/tools/scripts/playwright_xss.py\", line 299, in check_stored_xss\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"",
         "phase-failed: auth_detection: target unreachable (preflight)",
         "phase-partial: api_discovery finished partially: Tool api-spec failed after no retry (skip and continue): Request call_tool timed out after 300000ms",
         "phase-skipped: replan-command_injection was skipped: TUI \u2014 destructive gate auto-skipped",
@@ -1629,7 +1629,7 @@
         "audit_bundle": "",
         "report": "",
         "blitz_timeline_documents": 0,
-        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxs9v8az-2j/engagement.db"
+        "encrypted_engagement_db": "<argus-home>/engagements/ENG-mxs9v8az-2j/engagement.db"
       },
       "recorded_span_seconds": 0.0,
       "event_count": 0,

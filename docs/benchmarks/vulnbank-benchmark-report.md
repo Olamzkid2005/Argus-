@@ -7,7 +7,7 @@ Base commit: `7e8815cbb` (baseline)
 ## Checklist (unchanged)
 
 - Authoritative checklist: `live-testing/vulnbank-gap-checklist.json`
-  (programme `ARGUS-REGRESSION`, schema version 1, 52 items, 14 classes).
+  (programme `ARGUS-REGRESSION`, schema version 1, 51 items, 14 classes).
 - The benchmark runner validates it with the existing
   `tools.regression_matrix.load_checklist` and preserves every item id.
 - The matrix is computed only by `tools.regression_matrix.run_regression`
@@ -35,7 +35,7 @@ coverage cannot substitute for the live run.
 
 | | Baseline | Candidate |
 |---|---|---|
-| Code | `7e8815cbb` (worktree `/tmp/argus-bench-base`) | `feat/argus-investigation-effectiveness` |
+| Code | `7e8815cbb` (worktree `<baseline-worktree>`) | `feat/argus-investigation-effectiveness` |
 | Target | `http://127.0.0.1:5011` (local banking-lab fixture) | same |
 | Lab reset | `POST /api/reset` before every item | same |
 | Operator approval | `benchmark-operator` (lab target + each flow definition) | same |
@@ -60,8 +60,9 @@ copied unchanged into the baseline worktree for the comparison run).
 | Rate-limit incidents | 0 | 0 |
 | Wall-clock | 0.87 s | 10.27 s |
 
-Verified items (identical in both runs, because both runs were driven by the
-same pre-existing flow templates):
+The 51 checklist items split into 19 verified and 32 not executed in both
+runs. Verified items (identical in both runs, because both runs were driven by
+the same pre-existing flow templates):
 
 `VB-BOLA-002`, `VB-BOLA-003`, `VB-BOLA-004`, `VB-BOLA-005`, `VB-BOPLA-001`,
 `VB-MASS-002`, `VB-MASS-003`, `VB-TXN-001` … `VB-TXN-008`, `VB-RACE-001` …
@@ -72,29 +73,37 @@ Mass assignment 2/3, BOPLA 1/4, Weak password reset 1/3.
 
 ## What the comparison shows and does not show
 
-- **Does not show** a coverage gain on the local lab: the flow DSL and the 22
-  banking templates already existed at the base commit, and both runs used the
-  benchmark harness to drive those templates. This is the honest result.
-- **Shows** that the 19 verified items remain verified through the unchanged
-  matrix proof rules after the programme's changes (no regression), and that
-  the 32 unmapped items stay visibly `not_executed` with an explicit reason
-  instead of being reported as clean.
-- The candidate wall-clock increase (0.87 s → 10.27 s for the same 104
-  requests) is the shared target governor applying the 10 rps per-host rate
-  limit and response classification to flow traffic. It is a deliberate cost
-  of coordinated rate control, not a functional regression.
-- The improvement this programme adds is not template execution but the
-  *selection* path: the candidate's normal planner observes the application,
-  builds an evidence-backed model, generates a flow, validates it, and executes
-  it only with recorded approval — demonstrated separately in
-  `docs/benchmarks/gate-a/gate-a-summary.json` (flow
-  `gen-transfer-amount-717e7d4988` → verified finding
-  `336b1201-4ad9-4785-8553-eaa7e6f4546c`), which the baseline cannot do
-  (planner integration, application model and flow generation are absent).
+The honest conclusion is:
+
+- The existing 19 mapped cases still pass with the unchanged matrix proof
+  rules.
+- The new flow-selection and execution path has a separate successful
+  demonstration in Gate A (`gen-transfer-amount-717e7d4988` → verified finding
+  `336b1201-4ad9-4785-8553-eaa7e6f4546c`). Gate A calls the planner entry point
+  directly and builds the model from three recorded observations; it does not
+  exercise the outer assessment entry point.
+- The local regression benchmark has **not** shown improved checklist
+  coverage: baseline and candidate both verify 19/51 items.
+- The 32 unmapped checklist items remain an important discovery-coverage gap.
+
+Additional details:
+
+- **No coverage gain on the local lab:** the flow DSL and the 22 banking
+  templates already existed at the base commit, and both runs used the
+  benchmark harness to drive those templates.
+- **No regression:** the 19 verified items remain verified, and the 32
+  unmapped items stay visibly `not_executed` with an explicit reason instead
+  of being reported as clean.
+- **Throughput trade-off:** the candidate takes 10.27 s versus 0.87 s for
+  baseline, about 11.8 times longer, with the same 104 requests in each run.
+  The shared target governor applies the 10 rps per-host rate limit and
+  response classification to flow traffic. This is a material cost of
+  coordinated rate control.
+- Do not read this benchmark as evidence of improved vulnerability discovery.
 
 ## Remaining misses / not-executed reasons
 
-- 32 of 52 checklist items have no executable flow or tool mapping in this
+- 32 of 51 checklist items have no executable flow or tool mapping in this
   environment (no fixture endpoint for payments, GraphQL, AI surface, uploads,
   source-level checks, CSRF, session expiry, GraphQL authorization, rate
   limiting, path traversal, etc.). They are recorded `not_executed` with that

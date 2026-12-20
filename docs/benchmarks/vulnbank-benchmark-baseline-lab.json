@@ -8,7 +8,7 @@
     }
   ],
   "checklist": {
-    "path": "/private/tmp/argus-bench-base/live-testing/vulnbank-gap-checklist.json",
+    "path": "<baseline-worktree>/live-testing/vulnbank-gap-checklist.json",
     "schema_version": 1,
     "sha256": "78cd10b5d41ba581691de2549daf9e3ada1f3047a493adea735b912b65104e74"
   },
@@ -885,10 +885,10 @@
     }
   ],
   "matrix": {
-    "artifact_path": "/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/regression-matrix-20261220T173451292691Z.json",
+    "artifact_path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/regression-matrix-20261220T173451292691Z.json",
     "artifact_sha256": "00dd52f6205beb9c6392d0b92244a022c4a1146ec61d826ad1284fcf23d3ecd9",
     "checklist": {
-      "path": "/private/tmp/argus-bench-base/live-testing/vulnbank-gap-checklist.json",
+      "path": "<baseline-worktree>/live-testing/vulnbank-gap-checklist.json",
       "schema_version": 1,
       "sha256": "78cd10b5d41ba581691de2549daf9e3ada1f3047a493adea735b912b65104e74"
     },
@@ -957,7 +957,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/transfer-history-access-20261220T173450564382Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/transfer-history-access-20261220T173450564382Z.json",
             "sha256": "14e8af194ff62b05ce661e653f905b9531883974025ae172dac26a87e1f9fc90"
           }
         ],
@@ -1002,7 +1002,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/card-operations-bola-20261220T173450595520Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/card-operations-bola-20261220T173450595520Z.json",
             "sha256": "94205d219a03f7de2f4da416c5e998c8b77af11120d6763bd3c82cece53f76b6"
           }
         ],
@@ -1047,7 +1047,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/merchant-payment-object-lookup-20261220T173450624268Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/merchant-payment-object-lookup-20261220T173450624268Z.json",
             "sha256": "29462e1d98ed7544cea3282afc3d2806a11e0ae0a36dad89dcc773a06095eeeb"
           }
         ],
@@ -1092,7 +1092,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/bill-history-bola-20261220T173450647841Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/bill-history-bola-20261220T173450647841Z.json",
             "sha256": "6c104a6820ae4ae381a0c82ee4316a677644b3acfd732eba0162fcdf6d2ae8a4"
           }
         ],
@@ -1167,7 +1167,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/merchant-raw-card-cvv-20261220T173450674703Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/merchant-raw-card-cvv-20261220T173450674703Z.json",
             "sha256": "e201046a9833cb8827ff6f1d3024f36d3b88afea55419b73c328463746e938c0"
           }
         ],
@@ -1342,7 +1342,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/card-limit-mass-assignment-20261220T173450694193Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/card-limit-mass-assignment-20261220T173450694193Z.json",
             "sha256": "071c3aa1f9c8f02af1a551b1b2b55e00106f8a7b64c23b1e5d0cc3dbbf06d2b8"
           }
         ],
@@ -1387,7 +1387,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/card-funding-mass-assignment-20261220T173450715357Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/card-funding-mass-assignment-20261220T173450715357Z.json",
             "sha256": "28e802f3c3d32743e2fcda5c9bd97ae30937b014eccc1a87756705b9b35204da"
           }
         ],
@@ -1432,7 +1432,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/transfer-negative-amount-20261220T173450739283Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/transfer-negative-amount-20261220T173450739283Z.json",
             "sha256": "fe63af1ef3e21a6bedf20f8a3f713598c77a6f26f0bd7714221cb84625e46f57"
           }
         ],
@@ -1477,7 +1477,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/transfer-huge-amount-20261220T173450760106Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/transfer-huge-amount-20261220T173450760106Z.json",
             "sha256": "f16e343f61f85f6d23c179c174085b4386ae4f290ed9f8db847c4684a59ccea7"
           }
         ],
@@ -1522,7 +1522,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/transfer-invalid-recipient-20261220T173450809242Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/transfer-invalid-recipient-20261220T173450809242Z.json",
             "sha256": "a71952f9161ac808296cf9221b7d506df4a798a0f42f7fb1336738e4a4d91aae"
           }
         ],
@@ -1567,7 +1567,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/merchant-payment-limits-20261220T173450828542Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/merchant-payment-limits-20261220T173450828542Z.json",
             "sha256": "d5acc5c05a1b0f940668249b4aef20213924920b4beca5c58afdbc932bb022ae"
           }
         ],
@@ -1612,7 +1612,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/card-funding-currency-conversion-20261220T173450884302Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/card-funding-currency-conversion-20261220T173450884302Z.json",
             "sha256": "29097ae64965646d75b04fadfd3e7050672d3404a2ae2a680e30c42d66f0ffd7"
           }
         ],
@@ -1657,7 +1657,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/bill-payment-amount-validation-20261220T173450935718Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/bill-payment-amount-validation-20261220T173450935718Z.json",
             "sha256": "9074dc51532ccc546fae960b4a48bc63d748091f1b716aafc89bd86fb38415b4"
           }
         ],
@@ -1702,7 +1702,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/merchant-payment-replay-20261220T173450959094Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/merchant-payment-replay-20261220T173450959094Z.json",
             "sha256": "8dfc7b88d1c327ea06980c8cb9433636a3c69c3c0b29edcf166128d480ff2681"
           }
         ],
@@ -1748,7 +1748,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/bill-reference-predictability-20261220T173450984986Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/bill-reference-predictability-20261220T173450984986Z.json",
             "sha256": "7a925d941b7350caa73d433698f1c76a2ebcc8a6d127da4fccf75bde896c9eb6"
           }
         ],
@@ -1793,7 +1793,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/transfer-duplicate-race-20261220T173451041401Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/transfer-duplicate-race-20261220T173451041401Z.json",
             "sha256": "709ea327afb1f952b63d62eab07441f01ca817f82982c20b4a6ca4b08888f5b3"
           }
         ],
@@ -1839,7 +1839,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/card-balance-race-20261220T173451062888Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/card-balance-race-20261220T173451062888Z.json",
             "sha256": "407d7f58bd75d1c8b6e5d696bcc82817b316abd411b83130763d103f1ce15e1c"
           }
         ],
@@ -1885,7 +1885,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/bill-payment-race-20261220T173451091461Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/bill-payment-race-20261220T173451091461Z.json",
             "sha256": "94af00af4943690ea96899816a4d2581eb9016fa5b693e7cae56dfb7eddc4416"
           }
         ],
@@ -1963,7 +1963,7 @@
         "engagement_id": "ENG-VB-LAB-BASELINE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-base-data/evidence/ENG-VB-LAB-BASELINE/flows/weak-reset-pin-20261220T173451115679Z.json",
+            "path": "<baseline-data-dir>/evidence/ENG-VB-LAB-BASELINE/flows/weak-reset-pin-20261220T173451115679Z.json",
             "sha256": "38822060192d90f6e221468334ad1f8d8b7b7d7caaf70c6924c881d19ce44ecc"
           }
         ],

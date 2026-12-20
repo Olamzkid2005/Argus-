@@ -1119,7 +1119,6 @@ class PhaseSupervisor:
                 and str(finding.get("verification_contract_id") or "").strip()
             ):
                 continue
-            self._verified_finding_keys.add(finding_key)
             try:
                 outcome = verifier(dict(finding), self.engagement_id)
                 if inspect.isawaitable(outcome):
@@ -1132,6 +1131,9 @@ class PhaseSupervisor:
                     reason=f"verifier failed: {exc}"[:300],
                 )
                 continue
+            # Only mark the finding as attempted after the verifier actually
+            # returned, so a verifier failure can be retried at finalisation.
+            self._verified_finding_keys.add(finding_key)
             verification: Any = None
             if isinstance(outcome, dict):
                 nested = outcome.get("verification")

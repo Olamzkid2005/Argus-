@@ -2177,7 +2177,7 @@
   "evidence_file": "../docs/benchmarks/gate-a/flow-evidence.json",
   "evidence_sha256": "a7126894ac71ef2d8b478b4873184ca41ad404140e54f0d1e4149bf800aacd8a",
   "executed_flow": {
-    "evidence_file": "/tmp/argus-gate-a/engagements/ENG-GATE-A-LAB/flows/evidence/gen-transfer-amount-717e7d4988-20261220T195018850641Z.json",
+    "evidence_file": "<gate-a-data-dir>/engagements/ENG-GATE-A-LAB/flows/evidence/gen-transfer-amount-717e7d4988-20261220T195018850641Z.json",
     "evidence_sha256": "a7126894ac71ef2d8b478b4873184ca41ad404140e54f0d1e4149bf800aacd8a",
     "findings": 1,
     "flow_id": "gen-transfer-amount-717e7d4988",
@@ -2398,6 +2398,13 @@
   "objective_id": "amount_validation",
   "operator": "gate-a-operator",
   "programme": "ARGUS-GATE-A",
+  "scope": {
+    "entry_point": "orchestrator_pkg.planning.business_flow_planning.investigate_business_flows",
+    "model_source": "manual construction from three recorded lab observations",
+    "observation_requests_before_approval": 3,
+    "outer_assessment_entry_point_exercised": false,
+    "zero_request_claim_applies_to": "blocked first generated-flow pass only"
+  },
   "specialist_hypothesis_state": {
     "deduplicated": true,
     "record": {

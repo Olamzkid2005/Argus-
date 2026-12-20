@@ -8,7 +8,7 @@
     }
   ],
   "checklist": {
-    "path": "/Users/mac/Documents/Argus-/.worktrees/argus-investigation-effectiveness/live-testing/vulnbank-gap-checklist.json",
+    "path": "live-testing/vulnbank-gap-checklist.json",
     "schema_version": 1,
     "sha256": "78cd10b5d41ba581691de2549daf9e3ada1f3047a493adea735b912b65104e74"
   },
@@ -885,10 +885,10 @@
     }
   ],
   "matrix": {
-    "artifact_path": "/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/regression-matrix-20261220T173953613727Z.json",
+    "artifact_path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/regression-matrix-20261220T173953613727Z.json",
     "artifact_sha256": "bde434b67403417ec43cfd368e9e99552ac6e49dae61034ce10d91c1c0c08003",
     "checklist": {
-      "path": "/Users/mac/Documents/Argus-/.worktrees/argus-investigation-effectiveness/live-testing/vulnbank-gap-checklist.json",
+      "path": "live-testing/vulnbank-gap-checklist.json",
       "schema_version": 1,
       "sha256": "78cd10b5d41ba581691de2549daf9e3ada1f3047a493adea735b912b65104e74"
     },
@@ -957,7 +957,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-history-access-20261220T173943401431Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-history-access-20261220T173943401431Z.json",
             "sha256": "b0c4c2f206353035036b1058cd683e853cd7fb89a9b768ead72773c835edc170"
           }
         ],
@@ -1002,7 +1002,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-operations-bola-20261220T173943423968Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/card-operations-bola-20261220T173943423968Z.json",
             "sha256": "b5d5956f216a65026c5248446457c0260bfc8775cb04a8d9120aac80cf0cdea8"
           }
         ],
@@ -1047,7 +1047,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-object-lookup-20261220T173944399994Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-object-lookup-20261220T173944399994Z.json",
             "sha256": "c60d2587ba7059cc611d6eba81cc345aa8f7bbf2a98a88cdc12a3fbf22b4a6ab"
           }
         ],
@@ -1092,7 +1092,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-history-bola-20261220T173944421766Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-history-bola-20261220T173944421766Z.json",
             "sha256": "ea515dbfddbe50175c15b65052fb57df0284209d9cef51556b955fa749acb602"
           }
         ],
@@ -1167,7 +1167,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-raw-card-cvv-20261220T173944443264Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-raw-card-cvv-20261220T173944443264Z.json",
             "sha256": "69a38aeb7d8915767d25232c3b5a3c1c73ec2243c3718aa826cb6bda6dd72497"
           }
         ],
@@ -1342,7 +1342,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-limit-mass-assignment-20261220T173945415916Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/card-limit-mass-assignment-20261220T173945415916Z.json",
             "sha256": "a81c93fe3d9228751dc2b3b5450725f22577bdd772bebcfa2f4a6d94a5dbd193"
           }
         ],
@@ -1387,7 +1387,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-funding-mass-assignment-20261220T173945437295Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/card-funding-mass-assignment-20261220T173945437295Z.json",
             "sha256": "524fbaba6e6c1082f4f0b80981c4028035c8fe8f284269a573adc9f16c50498f"
           }
         ],
@@ -1432,7 +1432,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-negative-amount-20261220T173946411241Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-negative-amount-20261220T173946411241Z.json",
             "sha256": "c4e2ca184f2256c52a4a49ccf1fb159dc93ed7d51a08db35ba3f6d1f0cf38460"
           }
         ],
@@ -1477,7 +1477,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-huge-amount-20261220T173946435927Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-huge-amount-20261220T173946435927Z.json",
             "sha256": "4d87945cd1fb8ffeacaa5836cf73645b4a7ab53aa1a3bc7304f6dc17f04528e5"
           }
         ],
@@ -1522,7 +1522,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-invalid-recipient-20261220T173947433311Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-invalid-recipient-20261220T173947433311Z.json",
             "sha256": "2fa1472ceb6a2db4b80744c1911cdec850922b19ab4e8bb12bb3ef57be0d0c7c"
           }
         ],
@@ -1567,7 +1567,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-limits-20261220T173947454269Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-limits-20261220T173947454269Z.json",
             "sha256": "07c5601104b33c1006bf0aeaf52f4bb9191328244b375d2432a76409672e4fb1"
           }
         ],
@@ -1612,7 +1612,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-funding-currency-conversion-20261220T173948469387Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/card-funding-currency-conversion-20261220T173948469387Z.json",
             "sha256": "3d9c5bd521d5fdaba9f38719a7d462cb79ff1b53db99b9fd97efa7e87f7dbe2b"
           }
         ],
@@ -1657,7 +1657,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-payment-amount-validation-20261220T173949472079Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-payment-amount-validation-20261220T173949472079Z.json",
             "sha256": "0d75fff0cf8ef9653afadaa086c43a455b6f517bee7a47fded5225c94e381aee"
           }
         ],
@@ -1702,7 +1702,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-replay-20261220T173950446757Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/merchant-payment-replay-20261220T173950446757Z.json",
             "sha256": "5086da11a9124efcfbe5f85b772aa97b49c4d28f1147af5c7c20b712f56eaf5d"
           }
         ],
@@ -1748,7 +1748,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-reference-predictability-20261220T173950469197Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-reference-predictability-20261220T173950469197Z.json",
             "sha256": "62779666b518e5e05c0e7a7a394ab1be9b6681f1ece5ac53c92171f5fd7c0aee"
           }
         ],
@@ -1793,7 +1793,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-duplicate-race-20261220T173951494797Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/transfer-duplicate-race-20261220T173951494797Z.json",
             "sha256": "c523a911304fe11de26b0fd8f5765def76ff9b14c83e85757c7eac10dc6de256"
           }
         ],
@@ -1839,7 +1839,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/card-balance-race-20261220T173952466021Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/card-balance-race-20261220T173952466021Z.json",
             "sha256": "315ed8936036e4c70595f71a9e6701c2798a3c56d1c3bcbfa32f6af8cf361133"
           }
         ],
@@ -1885,7 +1885,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-payment-race-20261220T173952495345Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/bill-payment-race-20261220T173952495345Z.json",
             "sha256": "914bb477986c18b40e1557b812517822113c8af417c445dd92043af15b7e4a92"
           }
         ],
@@ -1963,7 +1963,7 @@
         "engagement_id": "ENG-VB-LAB-CANDIDATE",
         "evidence_hashes": [
           {
-            "path": "/private/tmp/argus-bench-candidate/evidence/ENG-VB-LAB-CANDIDATE/flows/weak-reset-pin-20261220T173953448923Z.json",
+            "path": "<candidate-worktree>/evidence/ENG-VB-LAB-CANDIDATE/flows/weak-reset-pin-20261220T173953448923Z.json",
             "sha256": "c2a27281c129822abbc7e9f82f1079ed8dc3709f67072c6e78048d882d40b679"
           }
         ],

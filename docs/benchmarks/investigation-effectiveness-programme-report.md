@@ -1,7 +1,7 @@
 # Argus Investigation Effectiveness Programme — final report
 
 Branch: `feat/argus-investigation-effectiveness`
-Worktree: `/Users/mac/Documents/Argus-/.worktrees/argus-investigation-effectiveness`
+Worktree: `.worktrees/argus-investigation-effectiveness` (relative to the repository root)
 
 ## A. Git isolation
 
@@ -126,22 +126,36 @@ Shared identifiers: flow `gen-transfer-amount-717e7d4988`, execution id
 `flow:gen-transfer-amount-717e7d4988`, evidence sha256 in the summary, finding
 `336b1201-4ad9-4785-8553-eaa7e6f4546c` (`proof_status: reproduced`,
 contract `business-flow-abuse`, verifier
-`security_verification.flows.verify_flow_result`). Unapproved pass blocked with
-`requests_made: 0`. Application model updated (model path persisted). Specialist
-hypothesis store and target-governor response classification events recorded in
-the same run.
+`security_verification.flows.verify_flow_result`).
+
+**Scope of this evidence:** the script calls `investigate_business_flows`
+directly twice and builds the application model itself from three recorded lab
+observations. It does **not** call `_run_scan_with_fallback`. Gate A therefore
+proves that the planner/generator/flow engine can generate, validate, approve,
+execute and verify a flow. It does **not** prove that an ordinary Argus
+assessment discovers the model, reaches the new integration and selects the
+flow through the real outer assessment pipeline.
+
+The first pass was blocked with `requests_made: 0` for the generated flow. The
+script also made three application-observation requests before approval, so the
+zero-request claim applies only to that blocked generated-flow attempt, not to
+the whole Gate A run. The script then records approval and runs a second pass.
+Specialist hypothesis store and target-governor response classification events
+were recorded in the same run.
 
 ## E. Gate B — VulnBank benchmark
 
 See `docs/benchmarks/vulnbank-benchmark-report.md`. Checklist:
-`live-testing/vulnbank-gap-checklist.json` unchanged (52 items). Live
-`www.vulnbank.org` is unreachable here (connection timeout, no credentials), so
-the run was against the authorized local `banking-lab` fixture with the same
-checklist/matrix rules: baseline and candidate both verified 19/52 mapped
-items; 32 items `not_executed` with reason; 0 missed, 0 detected-unverified,
-0 false positives; 104 requests each; candidate wall-clock 10.3 s vs 0.87 s due
-to the shared governor. No coverage gain is claimed on the lab; the selection
-path improvement is proven in Gate A.
+`live-testing/vulnbank-gap-checklist.json` unchanged (51 items, 14 classes).
+Live `www.vulnbank.org` is unreachable here (connection timeout, no
+credentials), so the run was against the authorized local `banking-lab`
+fixture with the same checklist/matrix rules: baseline and candidate both
+verified 19/51 mapped items; 32 items `not_executed` with reason; 0 missed,
+0 detected-unverified, 0 false positives; 104 requests each; candidate
+wall-clock 10.27 s vs 0.87 s (about 11.8 times longer) due to the shared
+governor. The benchmark has not shown improved checklist coverage. The new
+flow-selection and execution path has a separate successful demonstration in
+Gate A, with the scope limit stated in section D.
 
 ## F. Gate C — adaptation evidence
 
@@ -173,7 +187,13 @@ path improvement is proven in Gate A.
   (expected); no autonomous coverage gain was measured on a real target.
 - Planner selection of generated flows requires an operator to approve the
   deterministic generated flow definition (by design), so a fresh model change
-  needs a new approval.
+  needs a new approval. Each recorded approval is consumed after the flow has
+  executed, so a later normal scan must obtain a new approval before it can
+  execute the state-changing flow again.
+- Gate A does not exercise the outer assessment entry point
+  (`_run_scan_with_fallback`); it calls the planner entry point directly and
+  builds the model from recorded lab observations. A full assessment-path
+  demonstration is still needed.
 - Semantic hypothesis dedup is lexical/morphological canonicalisation, not
   embedding-based; differently-worded same-meaning claims can still pass.
 - 9 tests skipped (PostgreSQL unavailable); not hidden, listed in outputs.
@@ -188,19 +208,24 @@ path improvement is proven in Gate A.
    on a fresh target it still depends on recon/object-map coverage.
 2. **Can it autonomously construct and execute meaningful business flows?**
    Yes, from evidence-backed model facts through the existing DSL, approval and
-   verification — demonstrated on the laboratory fixture.
-3. **Does the normal planner select them?** Yes: `run_scan_with_fallback` calls
-   the planner-selected flow investigation and records the decision; selection
-   requires model evidence and resolvable identities.
+   verification — demonstrated on the laboratory fixture in Gate A. Gate A
+   builds the model from recorded observations and calls the planner entry
+   point directly, not the outer assessment entry point.
+3. **Does the normal planner select them?** The code is wired: the orchestrator
+   calls the planner-selected flow investigation from `_run_scan_with_fallback`
+   and records the decision, and selection requires model evidence and
+   resolvable identities. Gate A does not exercise that outer entry point, so
+   end-to-end assessment-path selection remains unverified.
 4. **Adaptation without overwhelming the target?** Yes: shared governor with
    Retry-After, bounded backoff, concurrency/rate reduction, agent deferral,
    persistence and gradual recovery; demonstrated by tests and Gate C.
 5. **Do independent agents coordinate without duplicating?** Yes within an
    engagement: shared hypothesis store, per-wave rejection recording, refused
    reworded objectives, shared target governor.
-6. **Did verified VulnBank coverage improve?** Not demonstrated live — blocked
-   by no reachable live target; on the local authorized lab, verified coverage
-   is 19/52 identical to baseline while the new selection chain works.
+6. **Did verified VulnBank coverage improve?** No: not demonstrated live
+   (blocked by no reachable live target), and on the local authorized lab
+   verified coverage is 19/51, identical to baseline. The benchmark has not
+   shown improved checklist coverage.
 7. **What still prevents competitive vulnerability discovery?** No live
    validation, incomplete application-model observation (no OpenAPI/crawl merge
    into model yet), deterministic generation limited to four flow families,

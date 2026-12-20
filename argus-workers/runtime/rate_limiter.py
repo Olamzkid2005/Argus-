@@ -136,8 +136,6 @@ def classify_tool_output(
     if status_code is None and _BARE_429_RE.search(sample):
         status_code = 429
     classification = classify_status(status_code)
-    if classification == "unknown" and returncode == 0 and not sample.strip():
-        classification = "unknown"
     return {
         "classification": classification,
         "status_code": status_code,
@@ -334,7 +332,8 @@ class PerHostRateLimiter:
         at = self._now(now)
         with self._lock:
             bp = self._host_backpressure[host]
-            # Keep the pre-reduction ceiling so recovery can be gradual.
+            # Track the lowest reduced ceiling across incidents; recovery
+            # raises current_rps gradually towards the base rate.
             bp.setdefault("_reduced_rps", float(bp.get("current_rps") or self.base_rps))
             bp.setdefault(
                 "_reduced_concurrency",

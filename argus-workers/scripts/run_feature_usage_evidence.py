@@ -13,6 +13,12 @@ in-repo ``banking-lab`` fixture) and writes independently inspectable artifacts:
 Nothing in this script is a substitute for a live VulnBank run; it exists to
 prove the integrated chain is actually selected and executed by the product
 code, not only asserted by unit tests.
+
+Scope limit: the script calls ``investigate_business_flows`` directly and
+builds the application model itself from three recorded lab observations. It
+does not call ``_run_scan_with_fallback``. The zero-request result applies to
+the blocked first generated-flow pass; the observation requests before
+approval are part of the script run.
 """
 
 from __future__ import annotations
@@ -355,6 +361,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "evidence_sha256": evidence_sha,
         "flow_sha256": approval["flow_sha256"],
         "approval": approval,
+        "scope": {
+            "entry_point": "orchestrator_pkg.planning.business_flow_planning.investigate_business_flows",
+            "outer_assessment_entry_point_exercised": False,
+            "model_source": "manual construction from three recorded lab observations",
+            "observation_requests_before_approval": 3,
+            "zero_request_claim_applies_to": "blocked first generated-flow pass only",
+        },
         "model_summary": model_summary,
         "unapproved_pass": first["flows"],
         "executed_flow": flow_outcome,
@@ -451,6 +464,13 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"- Flow definition sha256: `{summary['flow_sha256']}`",
         f"- Evidence file: `{summary['evidence_file']}`",
         f"- Evidence sha256: `{summary['evidence_sha256']}`",
+        "",
+        "## Scope",
+        "",
+        "- Entry point: `investigate_business_flows` called directly.",
+        "- Outer assessment entry point (`_run_scan_with_fallback`): not exercised.",
+        "- The application model is built by the script from three recorded lab observations.",
+        "- The script makes three observation requests before approval; the zero-request result applies only to the blocked first generated-flow pass.",
         "",
         "## Execution chain",
         "",

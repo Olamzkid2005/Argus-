@@ -100,7 +100,8 @@ _NON_RESOURCE_SEGMENTS = frozenset(
 _ID_SEGMENT_RE = re.compile(r"^(?:\d+|[0-9a-f]{8,}|[A-Z]{1,4}-[A-Za-z0-9]{4,}|[A-Za-z]+_[A-Za-z0-9]{4,})$")
 _PARAM_SEGMENT_RE = re.compile(r"^(?:\{[^}]+\}|<[^>]+>|:[A-Za-z_][A-Za-z0-9_]*)$")
 _SECRET_FIELD_RE = re.compile(
-    r"(?i)(password|passwd|pwd|secret|token|authorization|cookie|api[_-]?key|session)"
+    r"(?i)(password|passwd|pwd|secret|token|authorization|cookie|api[_-]?key|session|"
+    r"^pin$|pin[_-]?code|cvv|cvc|card[_-]?number|card[_-]?no|pan|ssn|otp)"
 )
 _SENSITIVE_FIELD_RE = re.compile(
     r"(?i)(password|passwd|secret|token|api[_-]?key|is_admin|role|admin|limit|balance|"
@@ -930,14 +931,15 @@ class ApplicationModel:
         operation = self.operations.get(operation_key)
 
         if classification in NOT_FOUND_CLASSIFICATIONS or status_code in (404, 410):
-            # One observation is not enough to delete an operation: mark the
-            # endpoint invalid and require a second confirmation before the
-            # operation is marked invalidated.
-            if state.observations >= 2 or status_code in (404, 410):
+            # An explicit 404/410 invalidates on its first observation. A
+            # classification without a status code is weaker evidence and
+            # needs a second observation before it invalidates anything.
+            confirmed = status_code in (404, 410) or state.observations >= 2
+            if confirmed:
                 state.valid = False
                 state.note = "observed not-found; endpoint invalidated"
                 outcome["invalidated"] = True
-            if operation is not None:
+            if operation is not None and confirmed:
                 provenance = Provenance(
                     source="http_classification",
                     endpoint=endpoint[:300],
@@ -952,14 +954,15 @@ class ApplicationModel:
                     operation.provenance, provenance
                 )
                 outcome["changed"].append("operation_marked_invalidated")
-            self.replan_required = True
-            self.replan_reason = (
-                f"endpoint {endpoint} classified {classification or status_code}; "
-                "revisit the application model for alternative routes or dependencies"
-            )
-            if endpoint not in self.replan_targets:
-                self.replan_targets.append(endpoint)
-            outcome["replan_required"] = True
+            if confirmed:
+                self.replan_required = True
+                self.replan_reason = (
+                    f"endpoint {endpoint} classified {classification or status_code}; "
+                    "revisit the application model for alternative routes or dependencies"
+                )
+                if endpoint not in self.replan_targets:
+                    self.replan_targets.append(endpoint)
+                outcome["replan_required"] = True
         elif classification in AUTH_CLASSIFICATIONS or status_code in (401, 403):
             if operation is not None:
                 if operation.requires_auth is not True:
