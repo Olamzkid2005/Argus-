@@ -189,6 +189,19 @@ class PhaseSupervisor:
         except Exception:  # noqa: BLE001 - observability is never fatal
             pass
 
+    def _timed_planner_call(self, call: str, thunk: Callable[[], Any]) -> Any:
+        """Run one planner model call and record its wall-clock duration."""
+        started = time.time()
+        try:
+            return thunk()
+        finally:
+            self._emit(
+                "planner_call_completed",
+                call=call,
+                duration_ms=int((time.time() - started) * 1000),
+                time_category="model_planning",
+            )
+
     def _record_limit(self, limit: str, value: Any, message: str) -> None:
         if limit not in self._limits_reached:
             self._limits_reached.append(limit)
@@ -762,14 +775,17 @@ class PhaseSupervisor:
                 "state": str(self._governor.evaluate(agent_id, now=self._clock())),
             }
             try:
-                plan = self.planner.replan_wave(
-                    context,
-                    wave=wave,
-                    report=report,
-                    previous_spec=previous_spec,
-                    attempts=attempts,
-                    existing_ids=existing_ids,
-                    stall=stall_payload,
+                plan = self._timed_planner_call(
+                    "replan_wave",
+                    lambda: self.planner.replan_wave(
+                        context,
+                        wave=wave,
+                        report=report,
+                        previous_spec=previous_spec,
+                        attempts=attempts,
+                        existing_ids=existing_ids,
+                        stall=stall_payload,
+                    ),
                 )
             except BlitzPlanError as exc:
                 self._emit(
@@ -1202,7 +1218,7 @@ class PhaseSupervisor:
 
         # ── wave 0: the delegation decision ──
         try:
-            plan = self.planner.plan_wave(context)
+            plan = self._timed_planner_call("plan_wave", lambda: self.planner.plan_wave(context))
         except BlitzPlanError as exc:
             result.degraded = True
             result.degraded_reason = f"delegation planning failed: {exc}"
@@ -1466,13 +1482,16 @@ class PhaseSupervisor:
                 continue
 
             try:
-                plan = self.planner.review_wave(
-                    context,
-                    wave=wave,
-                    reports=wave_reports,
-                    synthesis=result.synthesis,
-                    existing_ids=spawned,
-                    cancelled=self._cancelled(),
+                plan = self._timed_planner_call(
+                    "review_wave",
+                    lambda: self.planner.review_wave(
+                        context,
+                        wave=wave,
+                        reports=wave_reports,
+                        synthesis=result.synthesis,
+                        existing_ids=spawned,
+                        cancelled=self._cancelled(),
+                    ),
                 )
             except BlitzPlanError as exc:
                 # A failed review is not a failed phase: the evidence collected

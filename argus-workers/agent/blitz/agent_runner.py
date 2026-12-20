@@ -846,6 +846,7 @@ class BlitzSubAgent:
                         "starting new investigation"
                     )
                     break
+                call_started = time.time()
                 if self.usage is not None:
                     payload = self.usage.call(
                         self.llm_service,
@@ -859,6 +860,12 @@ class BlitzSubAgent:
                         user_prompt=self._user_prompt(),
                         max_tokens=self.max_tokens,
                     )
+                self._emit(
+                    "model_call_completed",
+                    iteration=iteration,
+                    duration_ms=int((time.time() - call_started) * 1000),
+                    time_category="model_planning",
+                )
                 if isinstance(payload, dict) and payload.get("_fallback"):
                     status = "partial" if self._executions else "failed"
                     self._errors.append(

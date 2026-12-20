@@ -437,6 +437,318 @@ def load_events(
     return events, meta
 
 
+TIME_CATEGORIES = (
+    "tool_execution",
+    "model_planning",
+    "scheduling",
+    "waiting_backoff",
+    "retries",
+    "verification",
+    "idle_unexplained",
+)
+
+#: Events whose own ``duration_ms`` belongs to a non-tool category. Tool
+#: execution time comes from the started/completed pair, never from this map.
+_EVENT_TIME_CATEGORY = {
+    "planner_call_completed": "model_planning",
+    "model_call_completed": "model_planning",
+    "delegation_decision": "model_planning",
+    "synthesis": "model_planning",
+    "verification_recorded": "verification",
+    "verification_failed": "verification",
+    "agent_created": "scheduling",
+    "wave_started": "scheduling",
+    "agent_deferred": "scheduling",
+    "agent_started": "scheduling",
+}
+#: Overlap priority: when two recorded intervals cover the same second, the
+#: more specific category owns it. ``idle_unexplained`` is never an interval.
+_TIME_PRIORITY = (
+    "tool_execution",
+    "waiting_backoff",
+    "retries",
+    "verification",
+    "model_planning",
+    "scheduling",
+)
+
+
+def _float(value: Any) -> float | None:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result == result else None
+
+
+def _event_duration_seconds(item: dict[str, Any]) -> float | None:
+    for key, scale in (("duration_ms", 0.001), ("duration_seconds", 1.0)):
+        raw = _float(item.get(key))
+        if raw is not None and raw > 0:
+            return raw * scale
+    return None
+
+
+def _recorded_intervals(
+    events: list[dict[str, Any]],
+) -> list[tuple[float, float, str, dict[str, Any]]]:
+    """Intervals explicitly bracketed by recorded events, per category.
+
+    Nothing is inferred from silence: an interval exists only when a start and
+    an end event were recorded, when an event reports its own duration, or
+    when an event declares a wait it scheduled (backoff/retry/deferral).
+    """
+    intervals: list[tuple[float, float, str, dict[str, Any]]] = []
+    open_tools: dict[tuple[str, str], dict[str, Any]] = {}
+    open_tool_by_agent: dict[str, list[tuple[str, str]]] = {}
+
+    for item in events:
+        ts = _float(item.get("ts"))
+        if ts is None:
+            continue
+        name = str(item.get("event") or "")
+        agent_id = str(item.get("agent_id") or "")
+        tool = str(item.get("tool") or "")
+        fingerprint = str(item.get("fingerprint") or "")
+
+        if name == "tool_execution_started":
+            key = (agent_id, fingerprint or tool)
+            if key not in open_tools:
+                open_tools[key] = item
+                open_tool_by_agent.setdefault(agent_id, []).append(key)
+            continue
+        if name in ("tool_execution_completed", "tool_execution_failed"):
+            key = (agent_id, fingerprint or tool)
+            start_event = open_tools.pop(key, None)
+            if start_event is None:
+                # The stream may be missing the start event (e.g. a partial
+                # journal). Fall back to one open execution of the same agent,
+                # never inventing a start timestamp.
+                candidates = open_tool_by_agent.get(agent_id) or []
+                for candidate in list(candidates):
+                    same_tool = str(open_tools.get(candidate, {}).get("tool") or "") == tool
+                    if same_tool or not tool:
+                        start_event = open_tools.pop(candidate, None)
+                        if candidate in candidates:
+                            candidates.remove(candidate)
+                        break
+            if start_event is None:
+                continue
+            start_ts = _float(start_event.get("ts"))
+            if start_ts is None or ts <= start_ts:
+                continue
+            classification = str(item.get("classification") or "").lower()
+            if classification in ("rate_limited", "backoff", "waiting_backoff"):
+                category = "waiting_backoff"
+            elif item.get("retried") is True or classification == "retry":
+                category = "retries"
+            else:
+                category = "tool_execution"
+            intervals.append((start_ts, ts, category, item))
+            continue
+
+        # An event that reports its own duration.
+        duration = _event_duration_seconds(item)
+        if duration:
+            category = str(item.get("time_category") or "").strip()
+            if category not in TIME_CATEGORIES:
+                category = _EVENT_TIME_CATEGORY.get(name, "")
+            if category in TIME_CATEGORIES and category != "idle_unexplained":
+                intervals.append((max(ts - duration, 0.0), ts, category, item))
+
+        # A wait the system scheduled for itself (backoff, retry delay, deferral).
+        defer = _float(item.get("defer_seconds"))
+        if defer and defer > 0:
+            intervals.append((ts, ts + defer, "waiting_backoff", item))
+        retry_delay = _float(item.get("delay_seconds"))
+        if name in ("retry_scheduled", "retry_backoff") and retry_delay and retry_delay > 0:
+            intervals.append((ts, ts + retry_delay, "retries", item))
+
+    return intervals
+
+
+def account_time(
+    events: list[dict[str, Any]],
+    *,
+    bucket_seconds: float = 60.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Reconstruct how investigation time was spent, minute by minute.
+
+    Time is attributed only from recorded events. Anything not bracketed by a
+    recorded start/end, a reported duration or a scheduled wait stays in
+    ``idle_unexplained``: the document never invents an explanation for a gap.
+    """
+    ordered = sorted(
+        [dict(item) for item in (events or ()) if isinstance(item, dict)],
+        key=lambda item: _float(item.get("ts")) or 0.0,
+    )
+    stamps = [ts for ts in (_float(item.get("ts")) for item in ordered) if ts is not None]
+    first_ts = stamps[0] if stamps else None
+    last_ts = stamps[-1] if stamps else None
+    if first_ts is None or last_ts is None:
+        return {
+            "available": False,
+            "reason": "no timestamped events were recorded",
+            "categories": list(TIME_CATEGORIES),
+            "totals_seconds": {category: 0.0 for category in TIME_CATEGORIES},
+            "span_seconds": 0.0,
+            "accounted_seconds": 0.0,
+            "unexplained_seconds": 0.0,
+            "buckets": [],
+            "gaps": [],
+        }
+    span_end = max(last_ts, float(now)) if now is not None else last_ts
+    span = max(span_end - first_ts, 0.0)
+    bucket = max(float(bucket_seconds), 1.0)
+
+    raw_intervals = _recorded_intervals(ordered)
+    # Clip to the recorded span and drop empty/degenerate intervals.
+    intervals: list[tuple[float, float, str, dict[str, Any]]] = []
+    for start, end, category, item in raw_intervals:
+        start = max(start, first_ts)
+        end = min(end, span_end)
+        if end > start and category in TIME_CATEGORIES:
+            intervals.append((start, end, category, item))
+
+    # Attribution per category with overlap resolution by priority so one
+    # second is never counted in two categories.
+    priority = {name: index for index, name in enumerate(_TIME_PRIORITY)}
+    boundaries = {first_ts, span_end}
+    for start, end, _category, _item in intervals:
+        boundaries.add(start)
+        boundaries.add(end)
+    points = sorted(boundaries)
+    totals = {category: 0.0 for category in TIME_CATEGORIES}
+    attributed_segments: list[tuple[float, float, str]] = []
+    for left, right in zip(points, points[1:]):
+        if right <= left:
+            continue
+        covering = [
+            (priority[category], category)
+            for start, end, category, _item in intervals
+            if start <= left and end >= right
+        ]
+        if not covering:
+            continue
+        covering.sort()
+        category = covering[0][1]
+        totals[category] += right - left
+        attributed_segments.append((left, right, category))
+
+    accounted = sum(totals[category] for category in _TIME_PRIORITY)
+    totals["idle_unexplained"] = max(span - accounted, 0.0)
+
+    # Minute (or configured) buckets across the whole span.
+    bucket_count = int(span // bucket) + (1 if span % bucket else 0) if span > 0 else 0
+    buckets: list[dict[str, Any]] = []
+    for index in range(bucket_count):
+        b_start = first_ts + index * bucket
+        b_end = min(b_start + bucket, span_end)
+        seconds = {category: 0.0 for category in TIME_CATEGORIES}
+        covered = 0.0
+        for left, right, category in attributed_segments:
+            overlap = min(right, b_end) - max(left, b_start)
+            if overlap > 0:
+                seconds[category] += overlap
+                covered += overlap
+        seconds["idle_unexplained"] = max((b_end - b_start) - covered, 0.0)
+        last_bucket = index == bucket_count - 1
+        bucket_events = [
+            item
+            for item in ordered
+            if (ts := _float(item.get("ts"))) is not None
+            and (
+                b_start <= ts < b_end
+                or (last_bucket and ts == b_end)
+            )
+        ]
+        event_types = sorted({str(item.get("event") or "") for item in bucket_events})
+        buckets.append(
+            {
+                "index": index,
+                "start": _iso_timestamp(b_start),
+                "end": _iso_timestamp(b_end),
+                "start_ts": b_start,
+                "seconds": {
+                    key: round(value, 3) for key, value in seconds.items() if value > 0
+                },
+                "unexplained_seconds": round(seconds["idle_unexplained"], 3),
+                "events": len(bucket_events),
+                "event_types": event_types,
+                "agents": sorted(
+                    {
+                        str(item.get("agent_id") or "")
+                        for item in bucket_events
+                        if item.get("agent_id")
+                    }
+                ),
+                "tools": sorted(
+                    {
+                        str(item.get("tool") or "")
+                        for item in bucket_events
+                        if item.get("tool")
+                    }
+                ),
+            }
+        )
+
+    # Unexplained gaps: contiguous unexplained time between recorded events.
+    gaps: list[dict[str, Any]] = []
+    covered_segments = sorted(attributed_segments)
+    cursor = first_ts
+    for left, right, _category in covered_segments:
+        if left > cursor:
+            gaps.append(
+                {
+                    "start": _iso_timestamp(cursor),
+                    "end": _iso_timestamp(left),
+                    "start_ts": cursor,
+                    "seconds": round(left - cursor, 3),
+                }
+            )
+        cursor = max(cursor, right)
+    if cursor < span_end:
+        gaps.append(
+            {
+                "start": _iso_timestamp(cursor),
+                "end": _iso_timestamp(span_end),
+                "start_ts": cursor,
+                "seconds": round(span_end - cursor, 3),
+            }
+        )
+    # Merge gaps that have no recorded event boundary between them.
+    merged: list[dict[str, Any]] = []
+    for gap in gaps:
+        if merged and merged[-1]["end"] == gap["start"]:
+            merged[-1]["end"] = gap["end"]
+            merged[-1]["seconds"] = round(
+                float(merged[-1]["seconds"]) + float(gap["seconds"]), 3
+            )
+            continue
+        merged.append(dict(gap))
+    gaps = merged
+
+    return {
+        "available": True,
+        "bucket_seconds": bucket,
+        "categories": list(TIME_CATEGORIES),
+        "span_seconds": round(span, 3),
+        "accounted_seconds": round(accounted, 3),
+        "unexplained_seconds": round(totals["idle_unexplained"], 3),
+        "unexplained_ratio": (
+            round(totals["idle_unexplained"] / span, 4) if span > 0 else None
+        ),
+        "totals_seconds": {key: round(value, 3) for key, value in totals.items()},
+        "buckets": buckets,
+        "gaps": gaps,
+        "note": (
+            "Time is attributed only from recorded events. Unexplained time is "
+            "left visibly unexplained; no activity is inferred."
+        ),
+    }
+
+
 def _unique_tools(events: list[dict[str, Any]], event_name: str) -> list[str]:
     seen: list[str] = []
     for event in events:
@@ -448,7 +760,9 @@ def _unique_tools(events: list[dict[str, Any]], event_name: str) -> list[str]:
     return seen
 
 
-def _analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
+def _analyze(
+    events: list[dict[str, Any]], *, now: float | None = None
+) -> dict[str, Any]:
     """Deterministic summary derived only from recorded events."""
     by_type = Counter(str(item.get("event") or "") for item in events)
     tools_selected = _unique_tools(events, "tool_selected")
@@ -642,6 +956,7 @@ def _analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "duration_seconds": round(duration_seconds, 3),
+        "time_accounting": account_time(events, now=now),
         "event_counts": dict(sorted(by_type.items())),
         "agents": agent_stats,
         "tools": {
@@ -782,6 +1097,7 @@ def build_execution_timeline(
     journal: Any = None,
     fallback_events: list[dict[str, Any]] | None = None,
     use_journal: bool = True,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Build the authoritative timeline document for one engagement/phase."""
     events, meta = load_events(
@@ -813,7 +1129,7 @@ def build_execution_timeline(
         "phase": phase,
         "event_count": len(events),
         "events": events,
-        "analysis": _analyze(events),
+        "analysis": _analyze(events, now=now),
     }
 
 
@@ -831,6 +1147,7 @@ def render_execution_analysis(timeline: dict[str, Any]) -> str:
     replanning = analysis.get("replanning") or {}
     evidence = analysis.get("evidence") or {}
     usage = analysis.get("usage") or {}
+    time_accounting = analysis.get("time_accounting") or {}
     lines = [
         f"# Execution analysis — {timeline.get('engagement_id', '')}",
         "",
@@ -856,16 +1173,69 @@ def render_execution_analysis(timeline: dict[str, Any]) -> str:
         "- Objective completion rate: "
         f"{productivity.get('objective_completion_rate')}",
         "",
-        "## Tool utilization",
+        "## Time accounting",
         "",
-        f"- Registered tools: {len(tools.get('registered') or [])}",
+    ]
+    if not time_accounting.get("available"):
+        lines.append(
+            "- Time accounting unavailable: "
+            f"{_md(time_accounting.get('reason', 'no timestamped events'))}"
+        )
+    else:
+        totals = time_accounting.get("totals_seconds") or {}
+        lines.extend(
+            [
+                f"- Recorded span: {time_accounting.get('span_seconds', 0)} seconds",
+                f"- Accounted: {time_accounting.get('accounted_seconds', 0)} seconds",
+                "- Unexplained: "
+                f"{time_accounting.get('unexplained_seconds', 0)} seconds "
+                f"(ratio {time_accounting.get('unexplained_ratio')})",
+                "",
+                "| Category | Seconds |",
+                "|---|---:|",
+            ]
+        )
+        for category in TIME_CATEGORIES:
+            lines.append(f"| {category} | {totals.get(category, 0)} |")
+        gaps = time_accounting.get("gaps") or []
+        if gaps:
+            lines.extend(["", "### Unexplained gaps", ""])
+            for gap in gaps[:40]:
+                lines.append(
+                    f"- {gap.get('start')} → {gap.get('end')}: {gap.get('seconds')}s "
+                    "(no recorded activity; unexplained)"
+                )
+        buckets = time_accounting.get("buckets") or []
+        quiet = [
+            bucket
+            for bucket in buckets
+            if bucket.get("events") == 0 and bucket.get("unexplained_seconds", 0) > 0
+        ]
+        if buckets:
+            lines.extend(
+                [
+                    "",
+                    "### Time buckets",
+                    "",
+                    f"- Buckets: {len(buckets)} "
+                    f"(size {time_accounting.get('bucket_seconds')}s)",
+                    f"- Empty buckets with unexplained time: {len(quiet)}",
+                ]
+            )
+    lines.extend(
+        [
+            "",
+            "## Tool utilization",
+            "",
+            f"- Registered tools: {len(tools.get('registered') or [])}",
         f"- Operationally available: {len(tools.get('available') or [])}",
         f"- Eligible for this objective: {len(tools.get('eligible') or [])}",
         f"- Selected: {', '.join(tools.get('selected') or []) or 'none'}",
         f"- Actually executed: {', '.join(tools.get('executed') or []) or 'none'}",
         f"- Failed: {', '.join(tools.get('failed') or []) or 'none'}",
-        f"- Eligible-tool utilization: {tools.get('utilization')}",
-    ]
+            f"- Eligible-tool utilization: {tools.get('utilization')}",
+        ]
+    )
     skipped = tools.get("skipped") or []
     if skipped:
         lines.append("- Relevant tools skipped:")
