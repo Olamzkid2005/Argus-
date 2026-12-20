@@ -308,6 +308,61 @@ def test_attach_run_writes_the_verifier_verdict_onto_the_original_row(store):
     assert rows[0]["verified"] is False
 
 
+def test_attach_run_records_outcome_class_and_persists_hypotheses(store):
+    import sqlite3
+
+    engagement_id = run_engagement.create_engagement("https://target.test")
+    attached = run_engagement.attach_run(
+        engagement_id,
+        "httpx",
+        "https://target.test",
+        [],
+        hypotheses=[
+            {
+                "id": "hyp-1",
+                "description": "Partner API v1 may accept HS256 with the public PEM",
+                "suggested_objective_ids": ["jwt", "verification"],
+                "confidence": 0.7,
+                "status": "UNVERIFIED",
+            }
+        ],
+    )
+    assert attached["outcome_class"] == "TESTED_NO_FINDINGS"
+    assert attached["hypotheses"] == 1
+    evidence = json.loads(Path(attached["evidence_file"]).read_text(encoding="utf-8"))
+    assert evidence["outcome_class"] == "TESTED_NO_FINDINGS"
+    assert evidence["hypotheses"][0]["id"] == "hyp-1"
+
+    # The same hypothesis id updates in place instead of duplicating.
+    run_engagement.attach_run(
+        engagement_id,
+        "verification-agent",
+        "https://target.test",
+        [],
+        hypotheses=[
+            {
+                "id": "hyp-1",
+                "description": "Confirmed: v1 accepts HS256 with the public PEM",
+                "confidence": 0.95,
+                "status": "CONFIRMED",
+            }
+        ],
+    )
+    conn = sqlite3.connect(str(store))
+    try:
+        rows = conn.execute(
+            "SELECT id, description, confidence, status FROM hypotheses WHERE engagement_id = ?",
+            (engagement_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 1
+    assert rows[0][0] == "hyp-1"
+    assert rows[0][1].startswith("Confirmed:")
+    assert rows[0][2] == pytest.approx(0.95)
+    assert rows[0][3] == "CONFIRMED"
+
+
 def test_attach_run_accepts_numeric_parser_severity(store):
     """The parser pipeline emits numeric severities (0-4); they map to labels."""
     engagement_id = run_engagement.create_engagement("https://target.test")

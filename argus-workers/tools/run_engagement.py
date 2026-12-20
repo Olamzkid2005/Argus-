@@ -195,12 +195,111 @@ def evidence_path(engagement_id: str, tool: str) -> Path:
     return data_dir() / "evidence" / engagement_id / f"{safe_tool}-{stamp}.json"
 
 
+def _tool_outcome_class(rows: list[dict]) -> str:
+    """Classify one tool run so a clean test is distinguishable from no run."""
+    if not rows:
+        return "TESTED_NO_FINDINGS"
+    statuses = {
+        str(row.get("status") or "").strip().upper() for row in rows
+    }
+    if statuses & {"CONFIRMED", "VERIFIED"}:
+        return "VERIFIED_FINDING"
+    if statuses <= {"REJECTED"}:
+        return "TESTED_AND_NEGATIVE"
+    return "FINDING"
+
+
+def persist_hypotheses(
+    engagement_id: str,
+    hypotheses: list[dict],
+    *,
+    db_path: Path | None = None,
+) -> int:
+    """Durably insert or update hypotheses for *engagement_id*.
+
+    A hypothesis is investigation state, not a finding. Re-sending the same id
+    updates it in place so repeated steps do not duplicate rows.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id or not hypotheses:
+        return 0
+    path = db_path or default_db_path()
+    ensure_engagement(engagement_id, "", db_path=path)
+    now = datetime.now(UTC).isoformat()
+    conn = _open(path)
+    try:
+        saved = 0
+        for raw in hypotheses:
+            if not isinstance(raw, dict):
+                continue
+            description = str(
+                raw.get("description") or raw.get("hypothesis") or ""
+            ).strip()
+            if not description:
+                continue
+            hypothesis_id = str(
+                raw.get("id") or raw.get("hypothesis_id") or uuid.uuid4()
+            ).strip()
+            suggested = raw.get("suggested_objective_ids")
+            if suggested is None:
+                suggested = raw.get("suggested_tools")
+            if isinstance(suggested, (list, tuple)):
+                suggested_json = json.dumps([str(item) for item in suggested])
+            elif isinstance(suggested, str):
+                try:
+                    parsed = json.loads(suggested)
+                    suggested_json = json.dumps(parsed) if isinstance(parsed, list) else "[]"
+                except ValueError:
+                    suggested_json = "[]"
+            else:
+                suggested_json = "[]"
+            confidence = raw.get("confidence", 0.5)
+            try:
+                confidence = float(confidence)
+            except (TypeError, ValueError):
+                confidence = 0.5
+            status = str(raw.get("status") or "UNVERIFIED").strip().upper()
+            root_cause_key = raw.get("root_cause_key")
+            source_finding_id = raw.get("source_finding_id")
+            conn.execute(
+                """INSERT INTO hypotheses
+                   (id, engagement_id, description, root_cause_key,
+                    source_finding_id, confidence, status, suggested_tools,
+                    created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       description=excluded.description,
+                       confidence=excluded.confidence,
+                       status=excluded.status,
+                       suggested_tools=excluded.suggested_tools,
+                       updated_at=excluded.updated_at""",
+                (
+                    hypothesis_id,
+                    engagement_id,
+                    description,
+                    str(root_cause_key) if root_cause_key else None,
+                    str(source_finding_id) if source_finding_id else None,
+                    confidence,
+                    status,
+                    suggested_json,
+                    now,
+                    now,
+                ),
+            )
+            saved += 1
+        conn.commit()
+        return saved
+    finally:
+        conn.close()
+
+
 def attach_run(
     engagement_id: str,
     tool: str,
     target: str,
     findings: list[dict],
     *,
+    hypotheses: list[dict] | None = None,
     db_path: Path | None = None,
 ) -> dict:
     """Write *findings* and their raw output under *engagement_id*.
@@ -218,23 +317,6 @@ def attach_run(
     ensure_engagement(engagement_id, target, db_path=path)
 
     evidence_file = evidence_path(engagement_id, tool)
-    evidence_file.parent.mkdir(parents=True, exist_ok=True)
-    evidence_file.write_text(
-        json.dumps(
-            {
-                "engagement_id": engagement_id,
-                "tool": tool,
-                "target": target,
-                "recorded_at": datetime.now(UTC).isoformat(),
-                "findings": findings,
-            },
-            indent=2,
-            sort_keys=True,
-            default=str,
-        ),
-        encoding="utf-8",
-    )
-
     rows = []
     for entry in findings:
         if not isinstance(entry, dict):
@@ -268,6 +350,38 @@ def attach_run(
             }
         )
 
+    outcome_class = _tool_outcome_class(rows)
+    evidence_file.parent.mkdir(parents=True, exist_ok=True)
+    evidence_file.write_text(
+        json.dumps(
+            {
+                "engagement_id": engagement_id,
+                "tool": tool,
+                "target": target,
+                "outcome_class": outcome_class,
+                "finding_count": len(rows),
+                "hypotheses": list(hypotheses or []),
+                "recorded_at": datetime.now(UTC).isoformat(),
+                "findings": findings,
+            },
+            indent=2,
+            sort_keys=True,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+    hypotheses_saved = 0
+    if hypotheses:
+        try:
+            hypotheses_saved = persist_hypotheses(
+                engagement_id, hypotheses, db_path=path
+            )
+        except Exception as exc:  # noqa: BLE001 - findings still persist
+            print(
+                f"run_engagement: could not persist hypotheses: {exc}",
+                file=sys.stderr,
+            )
+
     from database.sqlite_backend import SQLiteFindingRepo
 
     repo = SQLiteFindingRepo(str(path))
@@ -297,8 +411,10 @@ def attach_run(
     return {
         "engagement_id": engagement_id,
         "evidence_file": str(evidence_file),
+        "outcome_class": outcome_class,
         "findings": len(rows),
         "finding_ids": finding_ids,
+        "hypotheses": hypotheses_saved,
         "db": str(path),
     }
 

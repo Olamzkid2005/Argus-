@@ -190,7 +190,7 @@ def _findings_already_attached(findings) -> bool:
     return False
 
 
-def _attach_to_engagement(engagement_id, tool_name, target, findings):
+def _attach_to_engagement(engagement_id, tool_name, target, findings, hypotheses=None):
     """Record this run and its findings under the engagement, if there is one.
 
     Native tool classes (``assessment_orchestrator``, ``verification_agent`` …)
@@ -212,7 +212,11 @@ def _attach_to_engagement(engagement_id, tool_name, target, findings):
         from tools import run_engagement
 
         attached = run_engagement.attach_run(
-            engagement_id, tool_name, target, findings
+            engagement_id,
+            tool_name,
+            target,
+            findings,
+            hypotheses=hypotheses,
         )
     except Exception as exc:  # noqa: BLE001 - the tool result is still valid
         print(
@@ -414,7 +418,11 @@ def main():
     )
 
     attachment = _attach_to_engagement(
-        engagement_id, args.tool_name, args.target, result.findings
+        engagement_id,
+        args.tool_name,
+        args.target,
+        result.findings,
+        hypotheses=getattr(result, "hypotheses", None),
     )
 
     # ── Strict SPEC learning for verified free-form runs ──
