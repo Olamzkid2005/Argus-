@@ -262,7 +262,7 @@ def _tampered_signature_jwt(token: str) -> str:
     return f"{parts[0]}.{parts[1]}.argus-invalid-signature"
 
 
-def _b64url_decode(part: __REDACTED__):
+def _b64url_decode(part: str):
     return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
 
 

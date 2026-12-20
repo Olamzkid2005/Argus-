@@ -15,7 +15,6 @@ from spec.store import (
     is_postgres_tenant,
 )
 
-
 LOCAL_TENANT = "local"
 UUID_TENANT = "00000000-0000-0000-0000-00000000c00a"
 
