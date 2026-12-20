@@ -363,6 +363,39 @@ class PhaseSupervisor:
         self._objective_eligibility[spec.id] = eligibility
         return eligibility
 
+    def _defer_for_backpressure(self, spec: BlitzAgentSpec) -> None:
+        """Wait out a shared target pause before starting a queued agent.
+
+        A rate limit observed by any agent or tool pauses the host in the
+        shared governor; every other agent must respect that pause rather than
+        immediately repeating the same request.
+        """
+        limiter = self.rate_limiter
+        if limiter is None or not hasattr(limiter, "wait_seconds"):
+            return
+        try:
+            from runtime.rate_limiter import extract_host
+
+            host = extract_host(self.target)
+            wait = float(limiter.wait_seconds(host) or 0.0)
+        except Exception:  # noqa: BLE001 - backpressure check never breaks dispatch
+            return
+        if wait <= 0:
+            return
+        wait = min(wait, 300.0)
+        self._emit(
+            "agent_deferred",
+            agent_id=spec.id,
+            host=host or "",
+            defer_seconds=round(wait, 3),
+            reason="target backpressure pause shared across agents",
+        )
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if self._cancelled():
+                return
+            time.sleep(min(0.25, max(deadline - time.monotonic(), 0.0)))
+
     def _run_agent(
         self,
         spec: BlitzAgentSpec,
@@ -376,6 +409,7 @@ class PhaseSupervisor:
         self._governor.register_agent(
             spec.id, objective=spec.objective, now=self._clock()
         )
+        self._defer_for_backpressure(spec)
         with self._started_lock:
             self._started_agents.add(spec.id)
         eligibility = self._eligibility_for(spec)
@@ -402,6 +436,7 @@ class PhaseSupervisor:
             ),
             clock=self.clock,
             wave=wave,
+            rate_limiter=self.rate_limiter,
         )
         return agent.run()
 
@@ -486,7 +521,20 @@ class PhaseSupervisor:
     ) -> list[BlitzAgentReport]:
         if not agents:
             return []
-        workers = max(1, min(self.limits.max_concurrent_agents, len(agents)))
+        concurrency_cap = int(self.limits.max_concurrent_agents)
+        limiter = self.rate_limiter
+        if limiter is not None and hasattr(limiter, "concurrency_limit"):
+            try:
+                from runtime.rate_limiter import extract_host
+
+                host = extract_host(self.target)
+                if host:
+                    concurrency_cap = min(
+                        concurrency_cap, int(limiter.concurrency_limit(host))
+                    )
+            except Exception:  # noqa: BLE001 - fall back to the configured cap
+                pass
+        workers = max(1, min(concurrency_cap, len(agents)))
         reports: list[BlitzAgentReport] = []
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         futures = {

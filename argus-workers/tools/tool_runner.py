@@ -1321,14 +1321,31 @@ class ToolRunner:
                 )
                 tool_result.mark_finished()
 
-                # Cross-tool backpressure: detect 429/rate-limit responses (blocker 44)
+                # Cross-tool backpressure: classify the tool's HTTP outcome and
+                # let the shared governor apply the strategy (blocker 44).
+                # Retry-After is respected; a timeout or 5xx is never treated as
+                # proof the endpoint does not exist.
                 if _target_host:
-                    if _is_rate_limited_output(_combined_output):
-                        PER_HOST_LIMITER.record_backpressure(
+                    from runtime.rate_limiter import classify_tool_output
+
+                    _outcome = classify_tool_output(
+                        proc_result.stderr + "\n" + proc_result.stdout,
+                        returncode=proc_result.returncode,
+                    )
+                    _classification = _outcome.get("classification")
+                    if _classification == "rate_limited":
+                        PER_HOST_LIMITER.classify_response(
+                            _target_host,
+                            status_code=_outcome.get("status_code") or 429,
+                            retry_after=_outcome.get("retry_after"),
+                            engagement_id=self.engagement_id,
+                        )
+                    elif _classification == "success" and proc_result.returncode == 0:
+                        # Non-429 success — recover backpressure gradually.
+                        PER_HOST_LIMITER.note_success(
                             _target_host, engagement_id=self.engagement_id
                         )
-                    elif proc_result.returncode == 0:
-                        # Non-429 success — clear backpressure if active
+                    elif _classification == "unknown" and proc_result.returncode == 0:
                         PER_HOST_LIMITER.clear_backpressure(
                             _target_host, engagement_id=self.engagement_id
                         )

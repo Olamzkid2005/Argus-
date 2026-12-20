@@ -156,6 +156,9 @@ class BlitzSubAgent:
     #: Injectable monotonic clock, shared with the governor for deterministic tests.
     clock: Callable[[], float] | None = None
     wave: int | None = None
+    #: Shared target governor. When omitted the process-wide PER_HOST_LIMITER
+    #: is used, so standalone agents still honour the same target state.
+    rate_limiter: Any = None
 
     _executions: list[BlitzToolExecution] = field(default_factory=list)
     _findings: list[dict[str, Any]] = field(default_factory=list)
@@ -388,6 +391,66 @@ class BlitzSubAgent:
         status = str(getattr(result, "status", "") or ("success" if success else "failed"))
         output = getattr(result, "stdout", "") or getattr(result, "output", "") or ""
         error = getattr(result, "error_message", "") or getattr(result, "stderr", "") or ""
+        # Classify the HTTP outcome through the shared target governor. A 429
+        # changes the shared strategy (pause + reduced concurrency) instead of
+        # letting the next agent repeat the same request; a timeout or 5xx is
+        # recorded as transient and never as proof the endpoint is invalid.
+        classification = "unknown"
+        status_code = None
+        defer_seconds = 0.0
+        try:
+            from runtime.rate_limiter import (
+                PER_HOST_LIMITER,
+                classify_tool_output,
+                extract_host as _extract_rate_host,
+            )
+
+            outcome = classify_tool_output(
+                f"{output}\n{error}",
+                returncode=0 if success else None,
+                timed_out=status == "timeout",
+            )
+            classification = str(outcome.get("classification") or "unknown")
+            status_code = outcome.get("status_code")
+            host = _extract_rate_host(str(arguments.get("target") or self.target))
+            limiter = self.rate_limiter if self.rate_limiter is not None else PER_HOST_LIMITER
+            if host and classification != "unknown":
+                applied = limiter.classify_response(
+                    host,
+                    status_code=status_code,
+                    retry_after=outcome.get("retry_after"),
+                    error=error,
+                    timed_out=classification == "timeout",
+                )
+                defer_seconds = float(applied.get("defer_seconds") or 0.0)
+        except Exception:  # noqa: BLE001 - classification never breaks execution
+            classification = "unknown"
+        self._emit(
+            "http_response_classified",
+            tool=tool,
+            target=str(arguments.get("target") or self.target),
+            classification=classification,
+            status_code=status_code,
+            defer_seconds=defer_seconds,
+            fingerprint=fingerprint,
+        )
+        if classification == "rate_limited":
+            self._emit(
+                "rate_limit_observed",
+                tool=tool,
+                target=str(arguments.get("target") or self.target),
+                status_code=status_code or 429,
+                defer_seconds=defer_seconds,
+                retry_after=defer_seconds,
+                strategy="shared_target_backpressure",
+                fingerprint=fingerprint,
+            )
+            self._emit(
+                "backoff_scheduled",
+                tool=tool,
+                target=str(arguments.get("target") or self.target),
+                defer_seconds=defer_seconds,
+            )
         # The evidence reference must be the id the AEE attached to this exact
         # execution record, never a local label: that is what lets the report
         # resolve to a persisted execution. A result without one (a test double
@@ -446,6 +509,8 @@ class BlitzSubAgent:
             fingerprint=fingerprint,
             success=success,
             status=status,
+            classification=classification,
+            status_code=status_code,
             duration_ms=duration_ms,
             findings=findings_count,
             evidence_refs=[aee_execution_id] if evidence_ok else [],
@@ -464,8 +529,18 @@ class BlitzSubAgent:
         signal = governor.end_tool(
             self.spec.id,
             fingerprint,
-            success=success,
-            error=_bounded(error, 300),
+            success=success
+            and classification
+            not in ("rate_limited", "timeout", "server_error", "auth_failure"),
+            error=_bounded(
+                error
+                or (
+                    f"transient {classification} response"
+                    if classification in ("rate_limited", "timeout", "server_error")
+                    else ""
+                ),
+                300,
+            ),
             execution_id=aee_execution_id,
             findings_count=findings_count,
             endpoints=endpoints,

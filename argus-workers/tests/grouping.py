@@ -118,6 +118,21 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # Strict-egress configuration is an authorization decision shared by the
     # workers and the browser; a disagreement is a safety regression.
     "test_strict_mode.py": ("security",),
+    # Investigation-effectiveness programme: shared target backpressure is
+    # transport safety and agent coordination; telemetry time accounting and
+    # hypothesis state are agent; the application model and flow generation
+    # are security verification of application behaviour.
+    "test_target_backpressure.py": ("security", "agent"),
+    "test_blitz_time_accounting.py": ("agent",),
+    "test_application_model.py": ("security", "tools"),
+    "test_business_flow_generation.py": ("security", "orchestrator"),
+    "test_business_flow_planning.py": ("orchestrator", "agent"),
+    "test_specialist_hypotheses.py": ("agent", "swarm"),
+    "test_investigation_effectiveness_integration.py": (
+        "integration",
+        "orchestrator",
+        "agent",
+    ),
     # Browser egress confinement is one claim spread over several files. The
     # pre-V2 boundary suite is security (proxy/authority enforcement and the
     # attestation lifecycle), workers (the proxy is worker runtime) and
