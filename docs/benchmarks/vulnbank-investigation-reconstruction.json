@@ -1,0 +1,1658 @@
+{
+  "programme": "ARGUS-INVESTIGATION-RECONSTRUCTION",
+  "generated_at": "2026-12-20T17:01:01.804423+00:00",
+  "gap_threshold_seconds": 60.0,
+  "totals": {
+    "engagements": 28,
+    "events": 48,
+    "recorded_span_seconds": 3134.576,
+    "unexplained_gap_seconds": 2962.279,
+    "engagements_without_audit_bundle": [
+      "ENG-mpzn0enz-dc06efd8",
+      "ENG-mpzn5iov-f64c4a35",
+      "ENG-mpzn5nan-e310b709",
+      "ENG-mpzoldhw-1d56e78c",
+      "ENG-mpzolija-c5ed1e15",
+      "ENG-mpzopm29-d21c3833",
+      "ENG-mpzopt89-4dfaf7b1",
+      "ENG-mpzoxxnl-30d077d7",
+      "ENG-mpzpiu90-ec3c2952",
+      "ENG-mpzplfzi-e0967a9d",
+      "ENG-mpzrjfqj-50e19bf9",
+      "ENG-mpzs0ku8-52acc124",
+      "ENG-mpzrm1sb-371faf36",
+      "ENG-mpzt6aph-cb2fc37a",
+      "ENG-mpztd2wy-cbae368b",
+      "ENG-mpzsdnib-9bb5f08d",
+      "ENG-mq12ar9s-bbf8a346",
+      "ENG-mx15ocmf-1y",
+      "ENG-mx19aab7-1z",
+      "ENG-mx6pa12j-29",
+      "ENG-mxcewl4v-2d",
+      "ENG-mxqf5uqs-2f",
+      "ENG-mxs9v8az-2j"
+    ]
+  },
+  "engagements": [
+    {
+      "engagement_id": "ENG-mpzn0enz-dc06efd8",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzn5iov-f64c4a35",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzn5nan-e310b709",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzoldhw-1d56e78c",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzolija-c5ed1e15",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzopm29-d21c3833",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzopt89-4dfaf7b1",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzoxxnl-30d077d7",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzpiu90-ec3c2952",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzplfzi-e0967a9d",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzrjfqj-50e19bf9",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzs0ku8-52acc124",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzrm1sb-371faf36",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzt6aph-cb2fc37a",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpztd2wy-cbae368b",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mpzsdnib-9bb5f08d",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mq12ar9s-bbf8a346",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": ""
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mx15ocmf-1y",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "/Users/mac/.argus/engagements/ENG-mx15ocmf-1y/report.md",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mx15ocmf-1y/engagement.db"
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mx19aab7-1z",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "/Users/mac/.argus/engagements/ENG-mx19aab7-1z/report.md",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mx19aab7-1z/engagement.db"
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mx6pa12j-29",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "/Users/mac/.argus/engagements/ENG-mx6pa12j-29/report.md",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mx6pa12j-29/engagement.db"
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mxbq8ejm-2c",
+      "target": "www.vulnbank.org",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxbq8ejm-2c/audit-bundle.json",
+        "report": "/Users/mac/.argus/engagements/ENG-mxbq8ejm-2c/report.md",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxbq8ejm-2c/engagement.db"
+      },
+      "recorded_span_seconds": 10.731,
+      "event_count": 8,
+      "events": [
+        {
+          "ts_ms": 1796554617295.0,
+          "timestamp": "2026-12-06T10:56:57.295000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "CREDS_LOADED",
+          "detail": "Loaded credentials for roles: admin, editor",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796554617381.0,
+          "timestamp": "2026-12-06T10:56:57.381000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "registries loaded at 2026-12-06T10:56:57.380Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796554617382.0,
+          "timestamp": "2026-12-06T10:56:57.382000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "LLM planning call started at 2026-12-06T10:56:57.382Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796554626152.0,
+          "timestamp": "2026-12-06T10:57:06.152000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "plan ready: 9 phase(s) at 2026-12-06T10:57:06.151Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796554626153.0,
+          "timestamp": "2026-12-06T10:57:06.153000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_SKIPPED",
+          "detail": "code_analysis (semgrep, bandit, gosec, brakeman, eslint, spotbugs, phpcs, secure_code_intelligence_engine, gitleaks, trivy, pip-audit, npm-audit need a repository target (supports_web: false); attach one for source-code analysis)",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796554627996.0,
+          "timestamp": "2026-12-06T10:57:07.996000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "TOOL_AVAILABILITY",
+          "detail": "intelligence-engine: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; attack-graph: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; post_exploitation: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; credential_replay: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as ",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796554628017.0,
+          "timestamp": "2026-12-06T10:57:08.017000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "BLITZ_START",
+          "detail": "Adaptive multi-agent execution requested; the LLM decides per-phase fan-out",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796554628026.0,
+          "timestamp": "2026-12-06T10:57:08.026000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "BLITZ_STARTED",
+          "detail": "Blitz phase recon starting \u2014 the LLM decides the delegation plan",
+          "phase": ""
+        }
+      ],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [
+        {
+          "name": "recon",
+          "status": "RUNNING"
+        },
+        {
+          "name": "auth_detection",
+          "status": "PENDING"
+        },
+        {
+          "name": "api_discovery",
+          "status": "PENDING"
+        },
+        {
+          "name": "vuln_scan",
+          "status": "PENDING"
+        },
+        {
+          "name": "web_exploitation",
+          "status": "PENDING"
+        },
+        {
+          "name": "api_exploitation",
+          "status": "PENDING"
+        },
+        {
+          "name": "cloud_enum",
+          "status": "PENDING"
+        },
+        {
+          "name": "verification",
+          "status": "PENDING"
+        },
+        {
+          "name": "reporting",
+          "status": "PENDING"
+        }
+      ],
+      "findings": {
+        "in_memory_reported": 1,
+        "persisted": 0,
+        "verified": null
+      },
+      "degradations": [
+        "blitz: recon: blitz RPC failed: Process exited with code null"
+      ],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mxcfbfrw-2e",
+      "target": "https://www.vulnbank.org/",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxcfbfrw-2e/audit-bundle.json",
+        "report": "/Users/mac/.argus/engagements/ENG-mxcfbfrw-2e/report.md",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxcfbfrw-2e/engagement.db"
+      },
+      "recorded_span_seconds": 530.541,
+      "event_count": 9,
+      "events": [
+        {
+          "ts_ms": 1796596749237.0,
+          "timestamp": "2026-12-06T22:39:09.237000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "CREDS_LOADED",
+          "detail": "Loaded credentials for roles: admin, editor",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796596749316.0,
+          "timestamp": "2026-12-06T22:39:09.316000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "registries loaded at 2026-12-06T22:39:09.315Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796596749318.0,
+          "timestamp": "2026-12-06T22:39:09.318000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "LLM planning call started at 2026-12-06T22:39:09.317Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796596764051.0,
+          "timestamp": "2026-12-06T22:39:24.051000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "plan ready: 9 phase(s) at 2026-12-06T22:39:24.051Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796596764053.0,
+          "timestamp": "2026-12-06T22:39:24.053000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_SKIPPED",
+          "detail": "code_analysis (semgrep, bandit, gosec, brakeman, eslint, spotbugs, phpcs, secure_code_intelligence_engine, gitleaks, trivy, pip-audit, npm-audit need a repository target (supports_web: false); attach one for source-code analysis)",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796596765994.0,
+          "timestamp": "2026-12-06T22:39:25.994000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "TOOL_AVAILABILITY",
+          "detail": "intelligence-engine: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; attack-graph: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; post_exploitation: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; credential_replay: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as ",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796597261013.0,
+          "timestamp": "2026-12-06T22:47:41.013000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_COMPLETE_LLM",
+          "detail": "Phase recon complete \u2014 LLM suggests VULN_SCAN, AUTH_TEST: Deterministic phase progression from 'recon': 2 next capability(ies)",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796597279769.0,
+          "timestamp": "2026-12-06T22:47:59.769000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "REPLAN_INSERT",
+          "detail": "Inserting 3 replan phase(s) at position 1",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1796597279778.0,
+          "timestamp": "2026-12-06T22:47:59.778000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "REPLAN_CHECKPOINT",
+          "detail": "Persisted 3 inserted phase(s) with usage rule=1 llm=1 before executing them",
+          "phase": ""
+        }
+      ],
+      "gaps": [
+        {
+          "start": "2026-12-06T22:39:25.994000+00:00",
+          "end": "2026-12-06T22:47:41.013000+00:00",
+          "seconds": 495.019,
+          "between_events": [
+            "TOOL_AVAILABILITY",
+            "PHASE_COMPLETE_LLM"
+          ],
+          "note": "no recorded event; unexplained"
+        }
+      ],
+      "gaps_total_seconds": 495.019,
+      "phases": [
+        {
+          "name": "recon",
+          "status": "COMPLETED"
+        },
+        {
+          "name": "auth_detection",
+          "status": "PENDING"
+        },
+        {
+          "name": "api_discovery",
+          "status": "PENDING"
+        },
+        {
+          "name": "vuln_scan",
+          "status": "PENDING"
+        },
+        {
+          "name": "web_exploitation",
+          "status": "PENDING"
+        },
+        {
+          "name": "api_exploitation",
+          "status": "PENDING"
+        },
+        {
+          "name": "cloud_enum",
+          "status": "PENDING"
+        },
+        {
+          "name": "verification",
+          "status": "PENDING"
+        },
+        {
+          "name": "reporting",
+          "status": "PENDING"
+        },
+        {
+          "name": "replan-content_discovery",
+          "status": "RUNNING"
+        },
+        {
+          "name": "replan-template_scanning",
+          "status": "PENDING"
+        },
+        {
+          "name": "replan-vulnerability_scanning",
+          "status": "PENDING"
+        }
+      ],
+      "findings": {
+        "in_memory_reported": 23,
+        "persisted": 20,
+        "verified": null
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mxcewl4v-2d",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxcewl4v-2d/engagement.db"
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mxqf5uqs-2f",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxqf5uqs-2f/engagement.db"
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mxrkq46r-2g",
+      "target": "https://www.vulnbank.org",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxrkq46r-2g/audit-bundle.json",
+        "report": "/Users/mac/.argus/engagements/ENG-mxrkq46r-2g/report.md",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxrkq46r-2g/engagement.db"
+      },
+      "recorded_span_seconds": 2.192,
+      "event_count": 5,
+      "events": [
+        {
+          "ts_ms": 1797512824793.0,
+          "timestamp": "2026-12-17T13:07:04.793000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "CREDS_LOADED",
+          "detail": "Loaded credentials for roles: admin, editor",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797512824884.0,
+          "timestamp": "2026-12-17T13:07:04.884000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "registries loaded at 2026-12-17T13:07:04.883Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797512824886.0,
+          "timestamp": "2026-12-17T13:07:04.886000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "deterministic planning started at 2026-12-17T13:07:04.885Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797512824993.0,
+          "timestamp": "2026-12-17T13:07:04.993000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "plan ready: 6 phase(s) at 2026-12-17T13:07:04.992Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797512826985.0,
+          "timestamp": "2026-12-17T13:07:06.985000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "TOOL_AVAILABILITY",
+          "detail": "intelligence-engine: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; attack-graph: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; post_exploitation: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; credential_replay: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as ",
+          "phase": ""
+        }
+      ],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [
+        {
+          "name": "recon",
+          "status": "RUNNING"
+        },
+        {
+          "name": "auth_detection",
+          "status": "PENDING"
+        },
+        {
+          "name": "vuln_scan",
+          "status": "PENDING"
+        },
+        {
+          "name": "ai_testing",
+          "status": "PENDING"
+        },
+        {
+          "name": "verification",
+          "status": "PENDING"
+        },
+        {
+          "name": "reporting",
+          "status": "PENDING"
+        }
+      ],
+      "findings": {
+        "in_memory_reported": 8,
+        "persisted": 0,
+        "verified": null
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mxrku0pu-2h",
+      "target": "https://www.vulnbank.org",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxrku0pu-2h/audit-bundle.json",
+        "report": "/Users/mac/.argus/engagements/ENG-mxrku0pu-2h/report.md",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxrku0pu-2h/engagement.db"
+      },
+      "recorded_span_seconds": 316.067,
+      "event_count": 9,
+      "events": [
+        {
+          "ts_ms": 1797513006912.0,
+          "timestamp": "2026-12-17T13:10:06.912000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "CREDS_LOADED",
+          "detail": "Loaded credentials for roles: admin, editor",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797513007146.0,
+          "timestamp": "2026-12-17T13:10:07.146000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "registries loaded at 2026-12-17T13:10:07.146Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797513007147.0,
+          "timestamp": "2026-12-17T13:10:07.147000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "deterministic planning started at 2026-12-17T13:10:07.147Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797513007267.0,
+          "timestamp": "2026-12-17T13:10:07.267000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "plan ready: 6 phase(s) at 2026-12-17T13:10:07.266Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797513009170.0,
+          "timestamp": "2026-12-17T13:10:09.170000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "TOOL_AVAILABILITY",
+          "detail": "intelligence-engine: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; attack-graph: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; post_exploitation: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; credential_replay: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as ",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797513254271.0,
+          "timestamp": "2026-12-17T13:14:14.271000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_COMPLETE_SKIPPED",
+          "detail": "Phase recon: deterministic mode \u2014 no LLM phase analysis requested",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797513266784.0,
+          "timestamp": "2026-12-17T13:14:26.784000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "REPLAN_INSERT",
+          "detail": "Inserting 5 replan phase(s) at position 1",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797513266793.0,
+          "timestamp": "2026-12-17T13:14:26.793000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "REPLAN_CHECKPOINT",
+          "detail": "Persisted 5 inserted phase(s) with usage rule=1 llm=1 before executing them",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797513322979.0,
+          "timestamp": "2026-12-17T13:15:22.979000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_COMPLETE_SKIPPED",
+          "detail": "Phase replan-content_discovery: deterministic mode \u2014 no LLM phase analysis requested",
+          "phase": ""
+        }
+      ],
+      "gaps": [
+        {
+          "start": "2026-12-17T13:10:09.170000+00:00",
+          "end": "2026-12-17T13:14:14.271000+00:00",
+          "seconds": 245.101,
+          "between_events": [
+            "TOOL_AVAILABILITY",
+            "PHASE_COMPLETE_SKIPPED"
+          ],
+          "note": "no recorded event; unexplained"
+        }
+      ],
+      "gaps_total_seconds": 245.101,
+      "phases": [
+        {
+          "name": "recon",
+          "status": "COMPLETED"
+        },
+        {
+          "name": "auth_detection",
+          "status": "PENDING"
+        },
+        {
+          "name": "vuln_scan",
+          "status": "PENDING"
+        },
+        {
+          "name": "ai_testing",
+          "status": "PENDING"
+        },
+        {
+          "name": "verification",
+          "status": "PENDING"
+        },
+        {
+          "name": "reporting",
+          "status": "PENDING"
+        },
+        {
+          "name": "replan-api_docs_analysis",
+          "status": "RUNNING"
+        },
+        {
+          "name": "replan-browser_verification",
+          "status": "PENDING"
+        },
+        {
+          "name": "replan-content_discovery",
+          "status": "COMPLETED"
+        },
+        {
+          "name": "replan-jwt_analysis",
+          "status": "PENDING"
+        },
+        {
+          "name": "replan-vulnerability_scanning",
+          "status": "PENDING"
+        }
+      ],
+      "findings": {
+        "in_memory_reported": 80,
+        "persisted": 34,
+        "verified": null
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mxrnkzkb-2i",
+      "target": "https://www.vulnbank.org",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "/Users/mac/.argus/engagements/ENG-mxrnkzkb-2i/audit-bundle.json",
+        "report": "/Users/mac/.argus/engagements/ENG-mxrnkzkb-2i/report.md",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxrnkzkb-2i/engagement.db"
+      },
+      "recorded_span_seconds": 2275.045,
+      "event_count": 17,
+      "events": [
+        {
+          "ts_ms": 1797517628457.0,
+          "timestamp": "2026-12-17T14:27:08.457000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "CREDENTIALS_PROVISIONED",
+          "detail": "Auto-provisioned test accounts for roles: attacker, victim",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797517628460.0,
+          "timestamp": "2026-12-17T14:27:08.460000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "CREDS_LOADED",
+          "detail": "Loaded credentials for roles: attacker, victim",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797517629249.0,
+          "timestamp": "2026-12-17T14:27:09.249000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "registries loaded at 2026-12-17T14:27:09.245Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797517629252.0,
+          "timestamp": "2026-12-17T14:27:09.252000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "LLM planning call started at 2026-12-17T14:27:09.251Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797517654191.0,
+          "timestamp": "2026-12-17T14:27:34.191000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PLANNING_HEARTBEAT",
+          "detail": "plan ready: 9 phase(s) at 2026-12-17T14:27:34.188Z",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797517654193.0,
+          "timestamp": "2026-12-17T14:27:34.193000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_SKIPPED",
+          "detail": "code_analysis (semgrep, bandit, gosec, brakeman, eslint, spotbugs, phpcs, secure_code_intelligence_engine, gitleaks, trivy, pip-audit, npm-audit need a repository target (supports_web: false); attach one for source-code analysis)",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797517654195.0,
+          "timestamp": "2026-12-17T14:27:34.195000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "RUN_DEGRADED",
+          "detail": "capability-missing: code_analysis (semgrep, bandit, gosec, brakeman, eslint, spotbugs, phpcs, secure_code_intelligence_engine, gitleaks, trivy, pip-audit, npm-audit need a repository target (supports_web: false); attach one for source-code analysis)",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797517661283.0,
+          "timestamp": "2026-12-17T14:27:41.283000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "TOOL_AVAILABILITY",
+          "detail": "intelligence-engine: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; attack-graph: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; post_exploitation: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as an MCP tool; credential_replay: in-process pipeline step \u2014 run by the orchestrator, not dispatchable as ",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797518212036.0,
+          "timestamp": "2026-12-17T14:36:52.036000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_COMPLETE_LLM",
+          "detail": "Phase recon complete \u2014 LLM suggests VULN_SCAN, AUTH_TEST: Deterministic phase progression from 'recon': 2 next capability(ies)",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797518225594.0,
+          "timestamp": "2026-12-17T14:37:05.594000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "REPLAN_INSERT",
+          "detail": "Inserting 6 replan phase(s) at position 1",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797518225604.0,
+          "timestamp": "2026-12-17T14:37:05.604000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "REPLAN_CHECKPOINT",
+          "detail": "Persisted 6 inserted phase(s) with usage rule=1 llm=1 before executing them",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797518919901.0,
+          "timestamp": "2026-12-17T14:48:39.901000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "RUN_DEGRADED",
+          "detail": "phase-partial: replan-content_discovery finished partially: Tool ffuf failed after 1 retry (retry once then skip): Request call_tool timed out after 300000ms",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797518921644.0,
+          "timestamp": "2026-12-17T14:48:41.644000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_COMPLETE_LLM",
+          "detail": "Phase replan-content_discovery complete \u2014 LLM suggests VULN_SCAN: Deterministic phase progression from 'replan-content_discovery': 1 next capability(ies)",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797519281899.0,
+          "timestamp": "2026-12-17T14:54:41.899000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "RUN_DEGRADED",
+          "detail": "phase-failed: replan-auth_detection failed and was skipped: Tool login failed after 1 retry (retry once then skip): Tool execution timed out after 60s; Tool register failed after 1 retry (retry once then skip): Request call_tool timed out after 120000ms",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797519409115.0,
+          "timestamp": "2026-12-17T14:56:49.115000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_COMPLETE_LLM",
+          "detail": "Phase replan-auth_detection complete \u2014 LLM suggests VULN_SCAN: Deterministic phase progression from 'replan-auth_detection': 1 next capability(ies)",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797519898753.0,
+          "timestamp": "2026-12-17T15:04:58.753000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "RUN_DEGRADED",
+          "detail": "phase-partial: replan-vulnerability_scanning finished partially: Tool nuclei failed after 1 retry (retry once then skip):",
+          "phase": ""
+        },
+        {
+          "ts_ms": 1797519903502.0,
+          "timestamp": "2026-12-17T15:05:03.502000+00:00",
+          "source": "audit-bundle.auditLog",
+          "event": "PHASE_COMPLETE_LLM",
+          "detail": "Phase replan-vulnerability_scanning complete \u2014 LLM suggests VULN_SCAN: Deterministic phase progression from 'replan-vulnerability_scanning': 1 next capability(ies)",
+          "phase": ""
+        }
+      ],
+      "gaps": [
+        {
+          "start": "2026-12-17T14:27:41.283000+00:00",
+          "end": "2026-12-17T14:36:52.036000+00:00",
+          "seconds": 550.753,
+          "between_events": [
+            "TOOL_AVAILABILITY",
+            "PHASE_COMPLETE_LLM"
+          ],
+          "note": "no recorded event; unexplained"
+        },
+        {
+          "start": "2026-12-17T14:37:05.604000+00:00",
+          "end": "2026-12-17T14:48:39.901000+00:00",
+          "seconds": 694.297,
+          "between_events": [
+            "REPLAN_CHECKPOINT",
+            "RUN_DEGRADED"
+          ],
+          "note": "no recorded event; unexplained"
+        },
+        {
+          "start": "2026-12-17T14:48:41.644000+00:00",
+          "end": "2026-12-17T14:54:41.899000+00:00",
+          "seconds": 360.255,
+          "between_events": [
+            "PHASE_COMPLETE_LLM",
+            "RUN_DEGRADED"
+          ],
+          "note": "no recorded event; unexplained"
+        },
+        {
+          "start": "2026-12-17T14:54:41.899000+00:00",
+          "end": "2026-12-17T14:56:49.115000+00:00",
+          "seconds": 127.216,
+          "between_events": [
+            "RUN_DEGRADED",
+            "PHASE_COMPLETE_LLM"
+          ],
+          "note": "no recorded event; unexplained"
+        },
+        {
+          "start": "2026-12-17T14:56:49.115000+00:00",
+          "end": "2026-12-17T15:04:58.753000+00:00",
+          "seconds": 489.638,
+          "between_events": [
+            "PHASE_COMPLETE_LLM",
+            "RUN_DEGRADED"
+          ],
+          "note": "no recorded event; unexplained"
+        }
+      ],
+      "gaps_total_seconds": 2222.159,
+      "phases": [
+        {
+          "name": "recon",
+          "status": "COMPLETED"
+        },
+        {
+          "name": "auth_detection",
+          "status": "PENDING"
+        },
+        {
+          "name": "api_discovery",
+          "status": "PENDING"
+        },
+        {
+          "name": "vuln_scan",
+          "status": "PENDING"
+        },
+        {
+          "name": "web_exploitation",
+          "status": "PENDING"
+        },
+        {
+          "name": "api_exploitation",
+          "status": "PENDING"
+        },
+        {
+          "name": "cloud_enum",
+          "status": "PENDING"
+        },
+        {
+          "name": "verification",
+          "status": "PENDING"
+        },
+        {
+          "name": "reporting",
+          "status": "PENDING"
+        },
+        {
+          "name": "replan-auth_detection",
+          "status": "FAILED"
+        },
+        {
+          "name": "replan-browser_verification",
+          "status": "PENDING"
+        },
+        {
+          "name": "replan-content_discovery",
+          "status": "PARTIAL"
+        },
+        {
+          "name": "replan-sqli_detection",
+          "status": "RUNNING"
+        },
+        {
+          "name": "replan-vulnerability_scanning",
+          "status": "PARTIAL"
+        },
+        {
+          "name": "replan-xss_detection",
+          "status": "PENDING"
+        }
+      ],
+      "findings": {
+        "in_memory_reported": 36,
+        "persisted": 24,
+        "verified": null
+      },
+      "degradations": [
+        "capability-missing: code_analysis (semgrep, bandit, gosec, brakeman, eslint, spotbugs, phpcs, secure_code_intelligence_engine, gitleaks, trivy, pip-audit, npm-audit need a repository target (supports_web: false); attach one for source-code analysis)",
+        "phase-partial: replan-content_discovery finished partially: Tool ffuf failed after 1 retry (retry once then skip): Request call_tool timed out after 300000ms",
+        "phase-failed: replan-auth_detection failed and was skipped: Tool login failed after 1 retry (retry once then skip): Tool execution timed out after 60s; Tool register failed after 1 retry (retry once then skip): Request call_tool timed out after 120000ms",
+        "phase-partial: replan-vulnerability_scanning finished partially: Tool nuclei failed after 1 retry (retry once then skip):",
+        "phase-partial: replan-browser_verification finished partially: Tool playwright-bola failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_bola.py\", line 204, in <module>\n    findings = check_bola(\n               ^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_bola.py\", line 73, in check_bola\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"\n\n; Tool playwright-privesc failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_privesc.py\", line 178, in <module>\n    findings = check_privesc(\n               ^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_privesc.py\", line 101, in check_privesc\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"\n\n; Tool playwright-xss failed after 1 retry (retry once then skip): Traceback (most recent call last):\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_xss.py\", line 435, in <module>\n    findings = check_stored_xss(\n               ^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/tools/scripts/playwright_xss.py\", line 299, in check_stored_xss\n    page.goto(f\"{target}/login\", timeout=30000, wait_until=\"networkidle\")\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/sync_api/_generated.py\", line 18561, in goto\n    self._sync(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/_sync_base.py\", line 124, in _sync\n    return task.result()\n           ^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/page.py\", line 600, in goto\n    return await self._main_frame.goto(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/frame.py\", line 217, in goto\n    await self._channel.goto(\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 398, in _mapped\n    return mapper(await awaitable)\n                  ^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 387, in finish\n    raise e from None\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/channel_owner.py\", line 352, in finish\n    result = await zone.run_async(lambda: awaitable)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/mac/Documents/Argus-/argus-workers/venv/lib/python3.11/site-packages/playwright/_impl/utils/zones.py\", line 58, in run_async\n    return await func()\n           ^^^^^^^^^^^^\nplaywright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\nCall log:\n  - navigating to \"https://www.vulnbank.org/login\", waiting until \"networkidle\"",
+        "phase-failed: auth_detection: target unreachable (preflight)",
+        "phase-partial: api_discovery finished partially: Tool api-spec failed after no retry (skip and continue): Request call_tool timed out after 300000ms",
+        "phase-skipped: replan-command_injection was skipped: TUI \u2014 destructive gate auto-skipped",
+        "phase-failed: replan-template_scanning failed and was skipped: Tool nuclei failed after 1 retry (retry once then skip): ; Tool llm_polyglot failed after 1 retry (retry once then skip):",
+        "phase-skipped: vuln_scan was skipped: TUI \u2014 destructive gate auto-skipped",
+        "phase-partial: replan-api_docs_analysis finished partially: Tool api-spec failed after 1 retry (retry once then skip): ; Tool nuclei failed after 1 retry (retry once then skip):",
+        "phase-skipped: web_exploitation was skipped: TUI \u2014 destructive gate auto-skipped",
+        "phase-skipped: api_exploitation was skipped: TUI \u2014 destructive gate auto-skipped",
+        "phase-skipped: replan-post_exploitation was skipped: TUI \u2014 destructive gate auto-skipped"
+      ],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    },
+    {
+      "engagement_id": "ENG-mxs9v8az-2j",
+      "target": "",
+      "target_class": "vulnbank",
+      "records_available": {
+        "audit_bundle": "",
+        "report": "",
+        "blitz_timeline_documents": 0,
+        "encrypted_engagement_db": "/Users/mac/.argus/engagements/ENG-mxs9v8az-2j/engagement.db"
+      },
+      "recorded_span_seconds": 0.0,
+      "event_count": 0,
+      "events": [],
+      "gaps": [],
+      "gaps_total_seconds": 0,
+      "phases": [],
+      "findings": {
+        "in_memory_reported": null,
+        "persisted": null,
+        "verified": 0
+      },
+      "degradations": [],
+      "not_recorded": [
+        "per-tool invocation and completion timings",
+        "HTTP request/response classification",
+        "per-tool status and retry events",
+        "model/planning call durations",
+        "scheduler and agent waiting time",
+        "hypothesis lifecycle and verification attempts with timestamps",
+        "execution budget consumption over time"
+      ],
+      "note": "Reconstructed only from persisted audit records. Nothing is inferred for event-free windows; they remain unexplained."
+    }
+  ]
+}
