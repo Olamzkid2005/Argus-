@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **653**
+- Test modules on disk: **656**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -27,15 +27,15 @@ to the module total.
 | `agent` | 73 | `make test-agent` | `group_agent` |
 | `swarm` | 11 | `make test-swarm` | `group_swarm` |
 | `workers` | 89 | `make test-workers` | `group_workers` |
-| `tools` | 143 | `make test-tools` | `group_tools` |
+| `tools` | 145 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
 | `database` | 61 | `make test-database` | `group_database` |
-| `intelligence` | 91 | `make test-intelligence` | `group_intelligence` |
+| `intelligence` | 92 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
-| `scanning` | 86 | `make test-scanning` | `group_scanning` |
+| `scanning` | 88 | `make test-scanning` | `group_scanning` |
 | `security` | 103 | `make test-security` | `group_security` |
 | `reporting` | 36 | `make test-reporting` | `group_reporting` |
-| `continuity` | 64 | `make test-continuity` | `group_continuity` |
+| `continuity` | 65 | `make test-continuity` | `group_continuity` |
 | `integration` | 36 | `make test-integration` | `group_integration` |
 | `e2e` | 14 | `make test-e2e` | `group_e2e` |
 
@@ -372,8 +372,10 @@ to the module total.
 - `tests/test_headers_check.py`
 - `tests/test_health_checker.py`
 - `tests/test_httpx.py`
+- `tests/test_hydra.py`
 - `tests/test_infrastructure_security_analyzer.py`
 - `tests/test_injection_check.py`
+- `tests/test_injector.py`
 - `tests/test_install_tools.py`
 - `tests/test_investigation_learning_persistence.py`
 - `tests/test_jwt_tool.py`
@@ -642,6 +644,7 @@ to the module total.
 - `tests/test_spec_multi_step_procedure.py`
 - `tests/test_spec_staleness.py`
 - `tests/test_spec_tenant_isolation.py`
+- `tests/test_spec_tenant_routing.py`
 - `tests/test_spec_verification_provenance.py`
 - `tests/test_test_grouping.py`
 - `tests/test_test_tooling.py`
@@ -737,6 +740,8 @@ to the module total.
 - `tests/test_fix_gate.py`
 - `tests/test_full_scan_pipeline_e2e.py`
 - `tests/test_govulncheck.py`
+- `tests/test_hydra.py`
+- `tests/test_injector.py`
 - `tests/test_lfi_payloads.py`
 - `tests/test_llm_payload_generator.py`
 - `tests/test_model_independence.py`
@@ -996,6 +1001,7 @@ to the module total.
 - `tests/test_spec_multi_step_procedure.py`
 - `tests/test_spec_staleness.py`
 - `tests/test_spec_tenant_isolation.py`
+- `tests/test_spec_tenant_routing.py`
 - `tests/test_sqlite_checkpoint.py`
 - `tests/test_state_cache.py`
 - `tests/test_state_machine.py`
@@ -1180,6 +1186,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_spec_multi_step_procedure.py` — agent, continuity, database, intelligence, tools
 - `tests/test_spec_staleness.py` — agent, continuity, database, intelligence, tools
 - `tests/test_spec_tenant_isolation.py` — continuity, database, intelligence, tools
+- `tests/test_spec_tenant_routing.py` — continuity, intelligence
 - `tests/test_ssl_check.py` — tools
 - `tests/test_stage_plan_contract.py` — orchestrator
 - `tests/test_target_profile_service.py` — orchestrator

@@ -5,7 +5,8 @@
 >
 > Where it landed: `Argus-Tui/packages/opencode/src/argus/agents/security-roles.ts` is now the
 > single source of truth for the security roles and cites this document's Q-1/Q-2 decisions
-> (`vuln-scan` bash auto-allowed; `reporter` writes only under `evidence/` and `reports/`);
+> (`vuln-scan` bash auto-allowed; `reporter` writes only under `evidence/` and `reports/`;
+> `attacker` unrestricted across all tools, phases and risk tiers);
 > `src/agent/agent.ts` builds permission rulesets from it and
 > `src/argus/commands/doctor.ts` renders `describePermissionSurface()` from the same data.
 > Tool access is derived from the generated registry (`@/tool/argus-tools.generated`), so the
@@ -16,7 +17,7 @@
 Convert the Opencode-based TUI from a generic coding harness into Argus: a
 cybersecurity-focused console. Opening the app shows engagements and findings
 first, chat second. Generic agents (`build`, `plan`, `explore`) stay; security
-subagents (`recon`, `vuln-scan`, `verifier`, `reporter`) are added alongside.
+subagents (`recon`, `vuln-scan`, `attacker`, `verifier`, `reporter`) are added alongside.
 Prompts, `AGENTS.md`, and docs are revoiced to cyber last (cheapest slice).
 
 ## 2. Architecture decisions (locked)
@@ -25,9 +26,11 @@ Prompts, `AGENTS.md`, and docs are revoiced to cyber last (cheapest slice).
   summary; chat input stays but is secondary. Empty state points at `/scan`.
 - AD-2: Additive agents. `src/agent/agent.ts` keeps `build`/`plan`/`general`/
   `explore` (and hidden `compaction`/`title`/`summary`). New native `mode: all`
-  roles: `recon`, `vuln-scan`, `verifier`, `reporter` — selectable with Tab and
-  callable as subagents. No deletions. Amended 2026-11-26: `subagent`-only made
-  the cyber roles unreachable from the Tab cycle.
+  roles: `recon`, `vuln-scan`, `attacker`, `verifier`, `reporter` — selectable
+  with Tab and callable as subagents. No deletions. Amended 2026-11-26:
+  `subagent`-only made the cyber roles unreachable from the Tab cycle. Added
+  2026-12-20: `attacker` is the unrestricted active-exploitation role (every
+  tool, phase and risk tier, including destructive high-risk tools).
 - AD-3: Permissions per role. Each security subagent gets a least-privilege
   allowlist in `agent.ts` + `subagent-permissions.ts`; `doctor` reports them.
   Resolved 2026-11-26: `vuln-scan` bash = auto-allow (user); `reporter`
@@ -117,7 +120,7 @@ reporter writes findings/reports to evidence paths only.
 **Description:** `doctor` prints each security subagent and its allow/ask/deny
 surface so permission drift is visible.
 **Acceptance criteria:**
-- [x] `doctor` output names all four subagents with their tool classes.
+- [x] `doctor` output names all five subagents with their tool classes.
 **Verification:**
 - [x] Doctor unit tests pass.
 **Note (2026-11-26):** the surface is rendered by
@@ -136,7 +139,7 @@ actually enforces.
 ### Phase 3: Prompts + AGENTS.md (easiest — do last)
 
 #### Task 3.1: Cyber prompts for new + kept agents
-**Description:** New `src/agent/prompt/{recon,vuln-scan,verifier,reporter}.txt`;
+**Description:** New `src/agent/prompt/{recon,vuln-scan,attacker,verifier,reporter}.txt`;
 rewrite `explore.txt` in cyber voice (scope discipline, absolute evidence
 paths). Hidden `compaction`/`title`/`summary` revoiced without semantic change.
 **Acceptance criteria:**
