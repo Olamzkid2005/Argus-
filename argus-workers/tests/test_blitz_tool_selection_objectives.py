@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
-import re
-
-from agent.blitz.models import BlitzAgentReport, BlitzAgentSpec, BlitzLimits, BlitzToolExecution
+from agent.blitz.models import (
+    BlitzAgentReport,
+    BlitzAgentSpec,
+    BlitzLimits,
+    BlitzToolExecution,
+)
 from agent.blitz.objectives import (
     ObjectiveTracker,
     apply_verification_result,
     submit_verified_experiences,
 )
 from agent.blitz.supervisor import PhaseSupervisor
-from agent.blitz.tool_selection import ToolSelector, discoverable_facts, relevant_tools_for
+from agent.blitz.tool_selection import (
+    ToolSelector,
+    discoverable_facts,
+    relevant_tools_for,
+)
 
 # ── fakes ────────────────────────────────────────────────────────────────
 

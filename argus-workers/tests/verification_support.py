@@ -353,7 +353,7 @@ def jwt_key_confusion_handler(mode: str = "vulnerable", public_key: str = JWT_CO
                 "redirect",
             ):
                 if len(parts) == 3 and header.get("alg") == "HS256":
-                    signing_input = f"{parts[0]}.{parts[1]}".encode("utf-8")
+                    signing_input = f"{parts[0]}.{parts[1]}".encode()
                     expected = base64.urlsafe_b64encode(
                         hmac.new(
                             key.encode("utf-8"),

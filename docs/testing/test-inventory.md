@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **656**
+- Test modules on disk: **662**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -24,13 +24,13 @@ to the module total.
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
 | `orchestrator` | 103 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 73 | `make test-agent` | `group_agent` |
+| `agent` | 78 | `make test-agent` | `group_agent` |
 | `swarm` | 11 | `make test-swarm` | `group_swarm` |
 | `workers` | 89 | `make test-workers` | `group_workers` |
-| `tools` | 145 | `make test-tools` | `group_tools` |
+| `tools` | 147 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
 | `database` | 61 | `make test-database` | `group_database` |
-| `intelligence` | 92 | `make test-intelligence` | `group_intelligence` |
+| `intelligence` | 93 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 88 | `make test-scanning` | `group_scanning` |
 | `security` | 103 | `make test-security` | `group_security` |
@@ -168,7 +168,10 @@ to the module total.
 - `tests/test_agent_result.py`
 - `tests/test_agent_runtime.py`
 - `tests/test_automatic_context_compaction.py`
+- `tests/test_blitz_governor.py`
+- `tests/test_blitz_observability.py`
 - `tests/test_blitz_service.py`
+- `tests/test_blitz_tool_selection_objectives.py`
 - `tests/test_bounded_soak.py`
 - `tests/test_context_budget.py`
 - `tests/test_context_stages.py`
@@ -208,6 +211,8 @@ to the module total.
 - `tests/test_phase11_memory_retrieval_guard.py`
 - `tests/test_phase11_redaction_boundaries.py`
 - `tests/test_phase7_wiring.py`
+- `tests/test_progress_governor_acceptance.py`
+- `tests/test_progress_governor_benchmark.py`
 - `tests/test_react_agent.py`
 - `tests/test_reasoning_profiles.py`
 - `tests/test_register.py`
@@ -339,6 +344,7 @@ to the module total.
 - `tests/test_aee_backend.py`
 - `tests/test_api_check.py`
 - `tests/test_args.py`
+- `tests/test_blitz_governor.py`
 - `tests/test_browser_proof_submission.py`
 - `tests/test_browser_security_operator.py`
 - `tests/test_chain_sandbox_network.py`
@@ -409,6 +415,7 @@ to the module total.
 - `tests/test_polyglot_proof.py`
 - `tests/test_priority_ranker.py`
 - `tests/test_process_ownership.py`
+- `tests/test_progress_governor_benchmark.py`
 - `tests/test_proof_status.py`
 - `tests/test_redirect_check.py`
 - `tests/test_register.py`
@@ -659,6 +666,7 @@ to the module total.
 - `tests/test_verification_contract_parity.py`
 - `tests/test_verification_contracts_p6.py`
 - `tests/test_verification_http_egress.py`
+- `tests/test_verification_jwt_key_confusion_p6.py`
 - `tests/test_verification_persistence.py`
 - `tests/test_verification_persistence_p6_pg.py` — needs PostgreSQL
 - `tests/test_verification_replanning.py`
@@ -1082,7 +1090,10 @@ in `tests/grouping.py` to pin it.
 - `tests/test_api_check.py` — tools
 - `tests/test_args.py` — tools
 - `tests/test_automatic_context_compaction.py` — agent
+- `tests/test_blitz_governor.py` — agent, tools
+- `tests/test_blitz_observability.py` — agent
 - `tests/test_blitz_service.py` — agent, mcp
+- `tests/test_blitz_tool_selection_objectives.py` — agent
 - `tests/test_browser_proof_submission.py` — tools
 - `tests/test_browser_security_operator.py` — tools
 - `tests/test_budget_persistence_service.py` — orchestrator
@@ -1158,6 +1169,8 @@ in `tests/grouping.py` to pin it.
 - `tests/test_posture.py` — workers
 - `tests/test_priority_ranker.py` — tools
 - `tests/test_process_ownership.py` — tools
+- `tests/test_progress_governor_acceptance.py` — agent
+- `tests/test_progress_governor_benchmark.py` — agent, tools
 - `tests/test_progress_tracker.py` — workers
 - `tests/test_proof_status.py` — tools
 - `tests/test_redirect_check.py` — tools

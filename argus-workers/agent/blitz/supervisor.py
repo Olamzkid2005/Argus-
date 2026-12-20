@@ -1226,7 +1226,6 @@ class PhaseSupervisor:
         specs_by_id: dict[str, BlitzAgentSpec] = {}
         agent_wave: dict[str, int] = {}
         pending_replans: dict[str, dict[str, Any]] = {}
-        last_replan_plan: dict[str, Any] | None = None
         # Bounded wave loop: bounded by max_waves_per_phase, max_agents_per_phase,
         # the wall-clock deadlines, cancellation and the shared token allowance.
         while plan.delegate and plan.agents:

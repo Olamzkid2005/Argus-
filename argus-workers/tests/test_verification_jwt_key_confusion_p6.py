@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from database.verification_provenance import verifier_provenance_error
 from orchestrator_pkg.persistence.finding_persistence_service import (
     FindingPersistenceService,

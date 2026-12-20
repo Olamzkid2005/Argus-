@@ -452,9 +452,12 @@ def discoverable_facts(reports: list[Any]) -> dict[str, list[str]]:
                     break
             if finding.get("type"):
                 kind = str(finding.get("type")).lower()
-                if "jwt" in kind and finding.get("endpoint"):
-                    if finding["endpoint"] not in facts["jwt_token"]:
-                        facts["jwt_token"].append(str(finding["endpoint"]))
+                if (
+                    "jwt" in kind
+                    and finding.get("endpoint")
+                    and finding["endpoint"] not in facts["jwt_token"]
+                ):
+                    facts["jwt_token"].append(str(finding["endpoint"]))
             if finding.get("parameter") or finding.get("params"):
                 target = str(finding.get("endpoint") or finding.get("url") or "")
                 if target and target not in facts["parameter"]:

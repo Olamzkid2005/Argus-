@@ -335,14 +335,23 @@ class BlitzTelemetry:
         }
 
 
+def _safe_path_component(value: Any, fallback: str) -> str:
+    """Return a single safe path segment (never a separator or traversal)."""
+    text = str(value or "").replace("\\", "_").replace("/", "_").strip()
+    text = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in text)
+    if text in ("", ".", ".."):
+        return fallback
+    return text
+
+
 def default_artifact_dir(engagement_id: str, phase: str) -> Path:
     """Directory for Blitz execution artefacts, mirroring the AEE tree."""
     base = Path(
         os.getenv("ARGUS_BLITZ_ARTIFACT_DIR")
         or Path.home() / ".argus" / "artifacts"
     )
-    safe_engagement = str(engagement_id or "unknown").replace("/", "_")
-    safe_phase = str(phase or "phase").replace("/", "_")
+    safe_engagement = _safe_path_component(engagement_id, "unknown")
+    safe_phase = _safe_path_component(phase, "phase")
     return base / "engagements" / safe_engagement / "blitz" / safe_phase
 
 
@@ -458,10 +467,6 @@ def _analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
         for item in events
         if item.get("event") == "tool_execution_completed"
     ]
-    failed_tool_events = [
-        item for item in events if item.get("event") in ("tool_execution_failed", "tool_execution_completed")
-        and item.get("success") is False
-    ]
     tool_fingerprints = [
         str(item.get("fingerprint") or item.get("execution_id") or "")
         for item in tool_events
@@ -488,9 +493,6 @@ def _analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
         and str(item.get("result") or item.get("proof_status") or "").lower()
         in ("reproduced", "confirmed", "verified")
     )
-    endpoints = by_type.get("endpoint_discovered", 0)
-    assets = by_type.get("asset_discovered", 0)
-
     first_ts = next(
         (float(item.get("ts")) for item in events if item.get("ts") is not None),
         None,
@@ -668,7 +670,7 @@ def _analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
             "verified_discoveries_per_minute": round(
                 verified_findings / (duration_seconds / 60.0), 4
             )
-            if duration_seconds > 0
+            if duration_seconds > 0 and verified_findings > 0
             else None,
             "time_to_first_discovery_seconds": (
                 round(discovery_ts - first_ts, 3)

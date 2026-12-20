@@ -282,9 +282,12 @@ class ObjectiveTracker:
                 record.ruled_out_hypotheses.append(entry)
         for item in successes:
             execution_id = str(getattr(item, "execution_id", "") or "")
-            if execution_id and not execution_id.startswith("unattributed-"):
-                if execution_id not in record.evidence_refs:
-                    record.evidence_refs.append(execution_id)
+            if (
+                execution_id
+                and not execution_id.startswith("unattributed-")
+                and execution_id not in record.evidence_refs
+            ):
+                record.evidence_refs.append(execution_id)
         record.endpoints = _unique(record.endpoints + endpoints)
         record.assets = _unique(record.assets + assets)
         record.unresolved = _unique(

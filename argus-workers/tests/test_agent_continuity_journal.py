@@ -28,6 +28,7 @@ from agent.continuity_repository import (
     AGENT_PAUSED,
     AGENT_RESUMED,
     AGENT_STARTED,
+    BLITZ_EVENT,
     BUDGET_RECORDED,
     CONTEXT_COMPACTED,
     CONTEXT_RECORDED,
@@ -238,6 +239,7 @@ def test_all_declared_event_types_are_recordable(journal):
         PLAN_STEP_SKIPPED: {"plan_id": "plan-1", "step_index": 0, "reason": "duplicate"},
         CONTEXT_RECORDED: {"context_digest": "sha256:abc", "context_chars": 120},
         ACTION_AMBIGUOUS: {"reason": "worker restarted before the result was recorded"},
+        BLITZ_EVENT: {"event": "phase_started", "agent_id": "agent-1"},
     }
     for event_type in EVENT_TYPES:
         journal.append(

@@ -9,10 +9,10 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agent.blitz.metrics import compute_investigation_metrics
 from agent.blitz.models import BlitzLimits
 from agent.blitz.supervisor import PhaseSupervisor
 from agent.blitz.telemetry import BlitzTelemetry
-from agent.blitz.metrics import compute_investigation_metrics
 from metrics import compute_investigation_metrics as exposed_metrics
 from tests.blitz_acceptance_fixture import (
     ControlledClock,
@@ -122,7 +122,7 @@ def test_benchmark_manifest_is_documented_and_detects_verifies_persists(tmp_path
         jwt_key_confusion_handler("secure")
     ) as secure_jwt_base, serve(vulnerable_sqli_handler()) as sqli_base, serve(
         safe_handler()
-    ) as safe_base:
+    ) as _safe_base:
         clock = ControlledClock()
         journal = BlitzTelemetry(
             "ENG-BENCH", "scan", clock=clock, persist=False, emit_log=False
@@ -380,7 +380,7 @@ def test_benchmark_manifest_is_documented_and_detects_verifies_persists(tmp_path
             persisted_findings.extend([promoted])
 
         findings_db = tmp_path / "bench-findings.db"
-        stored_findings = persist_findings(findings_db, "ENG-BENCH", persisted_findings)
+        persist_findings(findings_db, "ENG-BENCH", persisted_findings)
         reloaded = reload_findings(findings_db)
         assert len(reloaded) == 3
         by_id = {row["id"]: row for row in reloaded}
@@ -393,7 +393,7 @@ def test_benchmark_manifest_is_documented_and_detects_verifies_persists(tmp_path
         control = by_id["control-secure-jwt-key-confusion"]
         assert control["status"] != "CONFIRMED"
         assert control["status"] != "VERIFIED"
-        assert "not_reproduced" == control["evidence_data"]["proof_status"]
+        assert control["evidence_data"]["proof_status"] == "not_reproduced"
 
         # Metrics from recorded events (with real verification events appended).
         metrics = compute_investigation_metrics(
@@ -443,12 +443,11 @@ def test_before_and_after_controlled_fixture_repeated_execution_and_replan(tmp_p
         reports = {report.agent_id: report for report in result.reports}
         before_stalled = reports["stalled-prober"]
         metrics = result.governor["metrics"]
-        repeated = [
-            item
-            for item in data["supervisor"]._telemetry.timeline()["analysis"][
+        repeated = list(
+            data["supervisor"]._telemetry.timeline()["analysis"][
                 "repeated_actions"
             ]
-        ]
+        )
         return {
             "agents": len(result.reports),
             "dispatched_tool_calls": len(data["executed_log"]),

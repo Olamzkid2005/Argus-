@@ -8,6 +8,7 @@ from pathlib import Path
 from agent.blitz.telemetry import (
     BlitzTelemetry,
     build_execution_timeline,
+    default_artifact_dir,
     load_events,
     render_execution_analysis,
 )
@@ -311,3 +312,19 @@ def test_timeline_for_unknown_engagement_is_empty_not_fabricated(tmp_path):
     assert timeline["event_count"] == 0
     assert timeline["analysis"]["tools"]["executed"] == []
     assert timeline["analysis"]["evidence"]["attributed_execution_ids"] == []
+
+
+def test_unverified_rate_is_unavailable_not_zero(tmp_path):
+    telemetry = BlitzTelemetry(ENG, PHASE, persist=False, emit_log=False)
+    telemetry.record("blitz_started", timestamp=100.0)
+    telemetry.record("tool_execution_completed", tool="httpx", success=True, timestamp=160.0)
+    analysis = telemetry.timeline()["analysis"]
+    assert analysis["productivity"]["verified_discoveries"] == 0
+    assert analysis["productivity"]["verified_discoveries_per_minute"] is None
+
+
+def test_default_artifact_dir_rejects_traversal(monkeypatch, tmp_path):
+    monkeypatch.setenv("ARGUS_BLITZ_ARTIFACT_DIR", str(tmp_path))
+    path = default_artifact_dir("..", "../../escape")
+    assert path.resolve().is_relative_to(tmp_path.resolve())
+    assert ".." not in path.parts
