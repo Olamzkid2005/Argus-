@@ -1320,7 +1320,25 @@ class ReActAgent:
 
         phase_tools = self.PHASE_TOOLS.get(self._phase, [])
 
-        for tool_name in phase_tools:
+        # Agent-internal engines (finding_correlation_engine,
+        # attack_path_generator, vulnerability_knowledge_engine,
+        # evidence_intelligence_engine, ...) are Python callables; their
+        # declared ``phases`` only steer the deterministic pipeline. The
+        # orchestrator creates the ReAct agent for a single phase (``scan``),
+        # so registering only ``PHASE_TOOLS[phase]`` hid every
+        # analyze/report/recon engine from the registry, from the
+        # AVAILABLE TOOLS prompt section, and therefore from the LLM's
+        # reachable set. Offer every agent-internal tool in addition to the
+        # phase's own tools so the model can actually select them.
+        try:
+            from tool_definitions import is_agent_internal_tool
+
+            agent_internal = [name for name in TOOLS if is_agent_internal_tool(name)]
+        except Exception:
+            agent_internal = []
+        offered_tools = list(dict.fromkeys([*phase_tools, *agent_internal]))
+
+        for tool_name in offered_tools:
 
             def make_runner(tn):
                 def run_tool(target: str = "", **kwargs):

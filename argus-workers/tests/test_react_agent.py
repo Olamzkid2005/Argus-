@@ -491,6 +491,32 @@ class TestPhaseFactoryDispatch:
         assert agent.registry.get_tool("register") is not None
         assert agent.registry.get_tool("arjun") is not None
 
+    def test_scan_agent_registers_agent_internal_engines(self, _arjun_stub_on_path):
+        """Analysis/report engines must be reachable by the single-phase agent.
+
+        The ReAct agent is created for one phase (the orchestrator only runs
+        ``scan``). Phase-scoped registration used to hide every engine declared
+        for analyze/report/recon phases from the registry, the AVAILABLE TOOLS
+        prompt section and therefore the LLM's reachable set.
+        """
+        agent = ReActAgent.create_for_phase("scan", tool_runner=_RecordingRunner())
+
+        for name in (
+            "finding_correlation_engine",
+            "attack_path_generator",
+            "vulnerability_knowledge_engine",
+            "evidence_intelligence_engine",
+            "verification_agent",
+            "executive_report_generator",
+            "threat_intelligence_aggregator",
+            "workflow_intelligence_engine",
+            "engagement_analytics_engine",
+            "secure_code_intelligence_engine",
+            "infrastructure_security_analyzer",
+            "assessment_orchestrator",
+        ):
+            assert agent.registry.get_tool(name) is not None, name
+
     def test_declared_parameters_reach_the_runner_as_declared_flags(
         self, _arjun_stub_on_path
     ):

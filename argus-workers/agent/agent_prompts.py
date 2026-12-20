@@ -27,6 +27,51 @@ logger = logging.getLogger(__name__)
 # Injected into the system prompt so the LLM doesn't guess from "Run nuclei".
 # ---------------------------------------------------------------------------
 
+# Agent-internal analysis/report engines. They are also registered in every
+# phase agent's tool registry (see ReActAgent.set_tool_runner), but without a
+# catalogue entry the model treats them as unknown names in AVAILABLE TOOLS and
+# never picks them. Appended to all three scan catalogues.
+_META_TOOL_CATALOGUE = """
+
+ANALYSIS / META TOOLS — agent-internal engines; use once findings or recon data exist
+finding_correlation_engine
+  Finds: semantic dedup, root-cause grouping, attack-chain detection, priority ranking
+  Use when: several findings have accumulated — correlate/rank before reporting.
+attack_path_generator
+  Finds: graph-based attack paths from entry points to high-value assets, scored
+  Use when: related findings exist and multi-step paths are plausible.
+vulnerability_knowledge_engine
+  Finds: CVE/CWE/CAPEC/OWASP/ExploitDB lookup and live CVE Finder (NVD/EPSS/KEV)
+  Use when: a finding has a CWE/type, or a detected product+version is known.
+evidence_intelligence_engine
+  Finds: evidence packaging, hashing, chain of custody, evidence scoring
+  Use when: findings need durable, verifiable evidence packages.
+verification_agent
+  Finds: independent reproduction, evidence collection, confidence scoring
+  Use when: findings exist and high-severity candidates must be confirmed.
+threat_intelligence_aggregator
+  Finds: Shodan/Censys/VirusTotal/AbuseIPDB/crt.sh/WHOIS context
+  Use when: recon exposes a domain, IP or product worth reputation context.
+executive_report_generator
+  Finds: executive report — summary, attack paths, remediation guidance
+  Use when: a report-ready finding set exists.
+workflow_intelligence_engine
+  Finds: execution metrics, bottleneck detection, workflow recommendations
+  Use when: reviewing what the engagement has done and how to improve it.
+engagement_analytics_engine
+  Finds: cross-engagement trends, benchmarks, portfolio risk scoring
+  Use when: cross-engagement comparison is the goal.
+secure_code_intelligence_engine
+  Finds: unified SAST/SCA/secrets (gitleaks, semgrep, bandit, trivy)
+  Use when: the target is a repository/source tree.
+infrastructure_security_analyzer
+  Finds: Terraform/Kubernetes/Docker misconfigurations and attack paths
+  Use when: the target is a repo containing IaC/container files.
+assessment_orchestrator
+  Finds: coordinates all phases (recon → scan → deep_scan → analyze → report)
+  Use when: a full phase-spanning run is wanted instead of individual tools.
+"""
+
 WEBAPP_TOOL_CATALOGUE = """
 TOOL CATALOGUE — WEB APPLICATION SCAN
 Format: tool_name | what it finds | when to use it | priority
@@ -98,7 +143,7 @@ nikto
   Use when: All high-priority tools (nuclei, web_scanner, dalfox/sqlmap) have run.
   Priority: LOW — high false-positive rate; lower unique coverage than nuclei.
             Only run after the critical and high priority tools are done.
-"""
+""" + _META_TOOL_CATALOGUE
 
 REPO_TOOL_CATALOGUE = """
 TOOL CATALOGUE — REPOSITORY / SOURCE CODE SCAN
@@ -167,7 +212,7 @@ npm-audit
   Finds: Node.js dependency CVEs — known vulnerabilities in npm packages
   Use when: languages_detected contains "JavaScript" or "TypeScript" AND package.json found.
   Priority: HIGH if Node.js project.
-"""
+""" + _META_TOOL_CATALOGUE
 
 BUGBOUNTY_TOOL_CATALOGUE = """
 TOOL CATALOGUE — BUG BOUNTY (Bug-Reaper Priority Order)
@@ -283,7 +328,7 @@ Test redirect parameters for unvalidated destination.
 Tools: web_scanner (open redirect checks)
 Signal: ?next=, ?redirect=, ?url=, ?return=, ?goto= parameters.
 Severity if confirmed: Low/High (High when chained with OAuth)
-"""
+""" + _META_TOOL_CATALOGUE
 
 BUGBOUNTY_STOPPING_RULES = """
 MANDATORY STOPPING RULES — BUG BOUNTY MODE:
@@ -895,8 +940,9 @@ def build_tool_selection_prompt(
     Build the user prompt for tool selection.
     Passes full tool descriptions so the LLM can make informed decisions.
 
-    Token-budget-safe: sections ordered by importance, truncated from tail
-    when exceeding ~3400 tokens (13600 chars).
+    Token-budget-safe: the AVAILABLE TOOLS section is always preserved;
+    observation history (and, if necessary, the older context before it) is
+    shortened when the prompt exceeds ~3400 tokens (13600 chars).
 
     Args:
         recon_context: Recon findings summary
@@ -1036,18 +1082,58 @@ def build_tool_selection_prompt(
     # ── Combine ────────────────────────────────────────────────────
     prompt = "\n\n".join(prompt_parts)
 
-    # ── Token budget enforcement (truncate from tail) ──────────────
-    # Approx 4 chars per token. Leave 100 tokens for response.
+    # ── Token budget enforcement ───────────────────────────────────
+    # Approx 4 chars per token. Leave 100 tokens for response. The
+    # AVAILABLE TOOLS section is the contract the model selects from, so it
+    # must survive truncation; recon context and observation history grow
+    # without bound, and cutting from the tail used to delete every tool
+    # line — including the meta engines — once they pushed the prompt over
+    # budget.
+    #
+    # The sections are taken from their prompt_parts instead of searched for
+    # by marker in the joined text: target-controlled recon/observation
+    # content can contain the markers verbatim, and find() then mistook that
+    # copy for the real section.
     max_chars = 3400 * 4
-    if len(prompt) > max_chars:
-        # Find the observation history section and truncate it
+    if (
+        len(prompt) > max_chars
+        and len(prompt_parts) >= 2
+        and prompt_parts[-1].startswith("=== AVAILABLE TOOLS ===")
+        and prompt_parts[-2].startswith("=== WHAT THOSE TOOLS FOUND ===")
+    ):
         obs_marker = "=== WHAT THOSE TOOLS FOUND ==="
-        mid = prompt.find(obs_marker)
-        if mid > 0:
-            prompt = prompt[:mid]
-            prompt += (
-                f"\n\n{obs_marker}\n[truncated — observations exceed token budget]"
-            )
+        notice = "[truncated — observations exceed token budget]"
+        tools_block = prompt_parts[-1]
+        obs_part = prompt_parts[-2]
+        observation = obs_part[len(obs_marker):].lstrip("\n")
+        head = "\n\n".join(prompt_parts[:-2])
+        head_prefix = f"{head}\n\n" if head else ""
+        # Fixed cost of the rebuilt prompt, excluding the observation body.
+        fixed = (
+            len(head_prefix)
+            + len(obs_marker)
+            + len(notice)
+            + len(tools_block)
+            + 4  # newlines around the observation body and tool block
+        )
+        room = max_chars - fixed
+        if room < len(notice):
+            # Context before the observations alone exceeds the budget: keep
+            # the tail of it (most recent) and the full tool list verbatim,
+            # dropping the observation body.
+            keep = max_chars - (fixed - len(head_prefix)) - 1
+            if keep > 0 and head_prefix:
+                head_prefix = ("[earlier context truncated]\n" + head_prefix)[-keep:]
+                if not head_prefix.endswith("\n"):
+                    head_prefix += "\n"
+            else:
+                head_prefix = ""
+            observation = ""
+        else:
+            observation = observation[:room].rstrip()
+        prompt = (
+            f"{head_prefix}{obs_marker}\n{observation}\n{notice}\n\n{tools_block}"
+        )
 
     return prompt
 

@@ -772,9 +772,11 @@ class TestCreatePhaseAgent:
             agent = create_phase_agent("recon", tool_runner=mock_runner)
             tools = agent.registry.list_tools()
             names = {tool["name"] for tool in tools}
-            # Phase tools plus the in-process web_scanner that the prompt
-            # offers and the LLM can select.
-            assert names == {"httpx", "katana", "web_scanner"}
+            # Phase tools plus the in-process web_scanner and the
+            # agent-internal engines offered to every phase agent.
+            assert {"httpx", "katana", "web_scanner"} <= names
+            assert "finding_correlation_engine" in names
+            assert "executive_report_generator" in names
         finally:
             # Restore the loaded flag too: leaving it True with restored
             # (possibly empty) tools makes _ensure_phase_tools() short-circuit
