@@ -374,8 +374,12 @@ export const layer = Layer.effect(
 
     const get: Interface["get"] = Effect.fn("BackgroundJob.get")(function* (id) {
       const job = (yield* SynchronizedRef.get((yield* InstanceState.get(state)).jobs)).get(id)
-      if (!job) return
-      return snapshot(job)
+      if (job) return snapshot(job)
+      if (!journal) return
+      const record = yield* journal.get(id).pipe(
+        Effect.catchCause((cause) => logJournalFailure(cause).pipe(Effect.as(undefined))),
+      )
+      return record ? infoFromRecord(record) : undefined
     })
 
     const start: Interface["start"] = Effect.fn("BackgroundJob.start")(function* (input: StartInput) {

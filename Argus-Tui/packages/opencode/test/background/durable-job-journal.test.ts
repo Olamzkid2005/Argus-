@@ -1125,6 +1125,49 @@ describe("durable job journal", () => {
     }),
   )
 
+  it.effect("background.get reads a completed job result after a fresh process layer", () =>
+    Effect.gen(function* () {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "argus-task-restart-"))
+      const file = path.join(dir, "state.db")
+      const id = "ses_child_result_after_restart"
+      try {
+        yield* Effect.promise(() =>
+          runWithFile(
+            file,
+            Effect.gen(function* () {
+              const background = yield* BackgroundJob.Service
+              yield* background.start({
+                id,
+                type: "task",
+                title: "specialist",
+                metadata: { objective: "probe legacy partner JWT", agent: "general" },
+                run: Effect.succeed("HS256 key confusion works on /api/partner/v1/profile"),
+              })
+              const waited = yield* background.wait({ id, timeout: 1000 })
+              expect(waited.info?.status).toBe("completed")
+            }),
+          ),
+        )
+
+        const recovered = yield* Effect.promise(() =>
+          runWithFile(
+            file,
+            Effect.gen(function* () {
+              const background = yield* BackgroundJob.Service
+              return yield* background.get(id)
+            }),
+          ),
+        )
+
+        expect(recovered?.status).toBe("completed")
+        expect(recovered?.output).toContain("HS256 key confusion")
+        expect(recovered?.metadata?.agent).toBe("general")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }),
+  )
+
   it.effect("drains a terminal backlog across bounded prune batches", () =>
     Effect.gen(function* () {
       const jobs = yield* DurableJobJournal.Service

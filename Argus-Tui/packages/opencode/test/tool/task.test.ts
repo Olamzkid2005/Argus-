@@ -965,6 +965,120 @@ describe("tool.task", () => {
     }),
   )
 
+  it.instance("foreground timeout detaches, injects, and allows result retrieval without duplicate work", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const childDone = defer<void>()
+      const injected = defer<SessionPrompt.PromptInput>()
+      let childPrompts = 0
+
+      const promptOps: TaskPromptOps = {
+        ...stubOps(),
+        prompt: (input) => {
+          if (input.sessionID === chat.id) {
+            injected.resolve(input)
+            return Effect.succeed(reply(input, "parent acknowledged"))
+          }
+          childPrompts++
+          return Effect.promise(() => childDone.promise).pipe(
+            Effect.as(reply(input, "HS256 key confusion works on /api/partner/v1/profile; v2 rejects it")),
+          )
+        },
+      }
+      const context = {
+        sessionID: chat.id,
+        messageID: assistant.id,
+        agent: "build",
+        abort: new AbortController().signal,
+        extra: { promptOps },
+        messages: [],
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+      }
+
+      const first = yield* def.execute(
+        {
+          description: "probe legacy partner JWT",
+          prompt: "probe v1 and v2",
+          subagent_type: "general",
+          wait_timeout_ms: 20,
+        },
+        context,
+      )
+
+      const taskId = String(first.metadata.sessionId)
+      expect(first.metadata.timedOut).toBe(true)
+      expect(first.metadata.state).toBe("running")
+      expect(first.output).toContain(`<task id="${taskId}" state="running">`)
+      expect(first.output).toContain("NOT cancelled")
+
+      childDone.resolve()
+      const notification = yield* Effect.promise(() => injected.promise)
+      const body = notification.parts[0]
+      expect(body?.type).toBe("text")
+      if (body?.type === "text") {
+        expect(body.text).toContain("HS256 key confusion")
+        expect(body.text).toContain("state=\"completed\"")
+      }
+
+      const retrieved = yield* def.execute(
+        {
+          description: "retrieve legacy partner JWT result",
+          prompt: "probe v1 and v2",
+          subagent_type: "general",
+          task_id: taskId,
+          retrieve: true,
+        },
+        context,
+      )
+      expect(retrieved.metadata.state).toBe("completed")
+      expect(retrieved.output).toContain(`<task id="${taskId}" state="completed">`)
+      expect(retrieved.output).toContain("HS256 key confusion")
+      // The durable result is returned; the child prompt is never launched twice.
+      expect(childPrompts).toBe(1)
+    }),
+  )
+
+  it.instance("child failure is distinguishable from a parent wait timeout", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const promptOps: TaskPromptOps = {
+        ...stubOps(),
+        prompt: (input) =>
+          input.sessionID === chat.id
+            ? Effect.succeed(reply(input, "unused"))
+            : Effect.fail(new Error("child exploded")),
+      }
+
+      const result = yield* def.execute(
+        {
+          description: "failing child",
+          prompt: "fail",
+          subagent_type: "general",
+        },
+        {
+          sessionID: chat.id,
+          messageID: assistant.id,
+          agent: "build",
+          abort: new AbortController().signal,
+          extra: { promptOps },
+          messages: [],
+          metadata: () => Effect.void,
+          ask: () => Effect.void,
+        },
+      )
+
+      expect(result.metadata.state).toBe("error")
+      expect(result.metadata.timedOut).toBeUndefined()
+      expect(result.output).toContain('state="error"')
+      expect(result.output).toContain("child exploded")
+    }),
+  )
+
   it.instance("cancelling a parent run recursively cancels descendant background tasks", () =>
     Effect.gen(function* () {
       const jobs = yield* BackgroundJob.Service

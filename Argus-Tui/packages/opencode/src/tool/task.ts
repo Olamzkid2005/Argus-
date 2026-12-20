@@ -34,13 +34,32 @@ const BACKGROUND_DESCRIPTION = [
   ].join(" "),
 ].join("\n")
 
+const DEFAULT_WAIT_TIMEOUT_MS = 120_000
+
+function waitTimeout(params: { wait_timeout_ms?: number }): number {
+  if (typeof params.wait_timeout_ms === "number" && Number.isFinite(params.wait_timeout_ms)) {
+    return Math.max(0, Math.floor(params.wait_timeout_ms))
+  }
+  const configured = Number(process.env.ARGUS_TASK_WAIT_TIMEOUT_MS ?? "")
+  if (Number.isFinite(configured) && configured > 0) return Math.floor(configured)
+  return DEFAULT_WAIT_TIMEOUT_MS
+}
+
 const BaseParameterFields = {
   description: Schema.String.annotate({ description: "A short (3-5 words) description of the task" }),
   prompt: Schema.String.annotate({ description: "The task for the agent to perform" }),
   subagent_type: Schema.String.annotate({ description: "The type of specialized agent to use for this task" }),
   task_id: Schema.optional(Schema.String).annotate({
     description:
-      "This should only be set if you mean to resume a previous task (you can pass a prior task_id and the task will continue the same subagent session as before instead of creating a fresh one)",
+      "Set to resume a previous task session, or to retrieve the durable result of a task that outlived its parent's wait. A completed task is returned without running it again.",
+  }),
+  wait_timeout_ms: Schema.optional(Schema.Number).annotate({
+    description:
+      "How long the parent waits before detaching from the child (default 120000). A timeout does not cancel the child; the task keeps its task_id and its result is injected when it finishes.",
+  }),
+  retrieve: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Set true with task_id to retrieve an already-started task's result without sending another prompt or extending its work.",
   }),
   command: Schema.optional(Schema.String).annotate({ description: "The command that triggered this task" }),
 }
@@ -56,6 +75,35 @@ export const Parameters = Schema.Struct({
 
 function output(sessionID: SessionID, text: string) {
   return [`<task id="${sessionID}" state="completed">`, "<task_result>", text, "</task_result>", "</task>"].join("\n")
+}
+
+function stateOutput(sessionID: SessionID, state: "completed" | "running" | "error" | "cancelled", text: string) {
+  const tag = state === "error" ? "task_error" : "task_result"
+  return [`<task id="${sessionID}" state="${state}">`, `<${tag}>`, text, `</${tag}>`, "</task>"].join("\n")
+}
+
+function timeoutOutput(sessionID: SessionID, waitedMs: number) {
+  return [
+    `<task id="${sessionID}" state="running">`,
+    `<summary>Parent wait timed out after ${waitedMs}ms; child task is still running</summary>`,
+    "<task_result>",
+    `The child task is still running. It was NOT cancelled and its discovery is NOT lost.`,
+    `Call task again with task_id="${sessionID}" and retrieve=true to get the durable result, or wait for the automatic completion message.`,
+    "Do not repeat the same investigation while it is running.",
+    "</task_result>",
+    "</task>",
+  ].join("\n")
+}
+
+function cancelledOutput(sessionID: SessionID) {
+  return [
+    `<task id="${sessionID}" state="cancelled">`,
+    "<summary>Task cancelled</summary>",
+    "<task_result>",
+    "The task was explicitly cancelled. This is not a negative security result.",
+    "</task_result>",
+    "</task>",
+  ].join("\n")
 }
 
 function backgroundOutput(sessionID: SessionID) {
@@ -142,6 +190,72 @@ export const TaskTool = Tool.define(
         return yield* Effect.fail(new Error(`Unknown agent type: ${params.subagent_type} is not a valid agent type`))
       }
 
+      // A task that outlived its parent's wait is still recorded in the durable
+      // job journal. Return its completed result before touching the session or
+      // starting a duplicate child. A running task is waited for (or detached
+      // again) with the same task_id.
+      if (params.task_id) {
+        const existing = yield* background.get(params.task_id)
+        if (existing) {
+          const sameObjective =
+            typeof existing.metadata?.objective === "string" &&
+            existing.metadata.objective === params.description &&
+            existing.metadata?.background !== true
+          const wantsRetrieve = params.retrieve === true || sameObjective
+          const canExtendRunning = existing.status === "running" && !wantsRetrieve
+          if (!canExtendRunning) {
+            if (existing.status === "running") {
+              const waited = yield* background.wait({ id: params.task_id, timeout: waitTimeout(params) })
+              if (waited.timedOut) {
+                return {
+                  title: params.description,
+                  metadata: { ...metadataForResume(existing), state: "running", timedOut: true },
+                  output: timeoutOutput(SessionID.make(params.task_id), waitTimeout(params)),
+                }
+              }
+              if (waited.info?.status === "completed") {
+                return {
+                  title: params.description,
+                  metadata: metadataForResume(waited.info),
+                  output: output(SessionID.make(params.task_id), waited.info.output ?? ""),
+                }
+              }
+              if (waited.info?.status === "cancelled") {
+                return {
+                  title: params.description,
+                  metadata: { ...metadataForResume(waited.info), state: "cancelled" },
+                  output: cancelledOutput(SessionID.make(params.task_id)),
+                }
+              }
+              return {
+                title: params.description,
+                metadata: { ...metadataForResume(waited.info), state: "error" },
+                output: stateOutput(SessionID.make(params.task_id), "error", waited.info?.error ?? "task failed"),
+              }
+            }
+            if (existing.status === "completed") {
+              return {
+                title: params.description,
+                metadata: { ...metadataForResume(existing), state: "completed", recovered: true },
+                output: output(SessionID.make(params.task_id), existing.output ?? ""),
+              }
+            }
+            if (existing.status === "cancelled") {
+              return {
+                title: params.description,
+                metadata: { ...metadataForResume(existing), state: "cancelled" },
+                output: cancelledOutput(SessionID.make(params.task_id)),
+              }
+            }
+            return {
+              title: params.description,
+              metadata: { ...metadataForResume(existing), state: "error" },
+              output: stateOutput(SessionID.make(params.task_id), "error", existing.error ?? "task failed"),
+            }
+          }
+        }
+      }
+
       const session = params.task_id
         ? yield* sessions.get(SessionID.make(params.task_id)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
         : undefined
@@ -178,9 +292,18 @@ export const TaskTool = Tool.define(
         modelID: msg.info.modelID,
         providerID: msg.info.providerID,
       }
+      const engagementId =
+        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim() ||
+        (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "")
+      const runId = (process.env.OPENCODE_RUN_ID ?? "").trim() || ctx.sessionID
       const metadata = {
         parentSessionId: ctx.sessionID,
+        parentTaskId: ctx.sessionID,
         sessionId: nextSession.id,
+        engagementId,
+        runId,
+        agent: next.name,
+        objective: params.description,
         model,
         ...(runInBackground ? { background: true } : {}),
       }
@@ -254,6 +377,16 @@ export const TaskTool = Tool.define(
           }),
         )
 
+      function metadataForResume(info: { id: string; metadata?: Record<string, unknown>; output?: string; error?: string }) {
+        return {
+          taskId: info.id,
+          sessionId: info.id,
+          ...(info.metadata ?? {}),
+          ...(info.output ? { hasResult: true } : {}),
+          ...(info.error ? { error: info.error } : {}),
+        }
+      }
+
       const inject = Effect.fn("TaskTool.injectBackgroundResult")(function* (
         state: "completed" | "error",
         text: string,
@@ -325,29 +458,95 @@ export const TaskTool = Tool.define(
           }
         }
 
+        // Foreground execution is durable too: the child runs as a background
+        // job, the parent waits with a bounded timeout, and a timeout detaches
+        // instead of cancelling. Explicit abort still cancels both the wait and
+        // the child process tree.
+        const started = yield* background.start({
+          id: nextSession.id,
+          type: id,
+          title: params.description,
+          metadata,
+          parentId: ctx.sessionID,
+          run: logged(runTask()),
+        })
         const runCancel = yield* EffectBridge.make()
-        const cancel = ops.cancel(nextSession.id)
+        const waitMs = waitTimeout(params)
+        let aborted = false
 
         function onAbort() {
+          if (aborted) return
+          aborted = true
+          const cancel = ops.cancel(nextSession.id).pipe(
+            Effect.ignore,
+            Effect.flatMap(() => background.cancel(started.id).pipe(Effect.ignore)),
+            Effect.asVoid,
+          )
           runCancel.fork(cancel)
         }
 
         return yield* Effect.acquireUseRelease(
           Effect.sync(() => {
             ctx.abort.addEventListener("abort", onAbort)
+            if (ctx.abort.aborted) onAbort()
           }),
           () =>
             Effect.gen(function* () {
-              const text = yield* logged(runTask())
+              const waited = yield* background.wait({ id: started.id, timeout: waitMs })
+              if (waited.timedOut) {
+                // Do not cancel. When the child finishes, inject the result into
+                // the parent so a timed-out wait cannot lose a discovery.
+                yield* background
+                  .wait({ id: started.id })
+                  .pipe(
+                    Effect.flatMap((result) => {
+                      if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
+                      if (result.info?.status === "error" || result.info?.status === "persistence_failed")
+                        return inject("error", result.info.error ?? "")
+                      return Effect.void
+                    }),
+                    Effect.forkIn(scope, { startImmediately: true }),
+                  )
+                return {
+                  title: params.description,
+                  metadata: { ...metadata, state: "running", timedOut: true },
+                  output: timeoutOutput(nextSession.id, waitMs),
+                }
+              }
+              const info = waited.info
+              if (!info) {
+                return {
+                  title: params.description,
+                  metadata: { ...metadata, state: "error" },
+                  output: stateOutput(nextSession.id, "error", "task ended without a durable result"),
+                }
+              }
+              if (info.status === "completed") {
+                return {
+                  title: params.description,
+                  metadata: { ...metadata, state: "completed" },
+                  output: output(nextSession.id, info.output ?? ""),
+                }
+              }
+              if (info.status === "cancelled") {
+                return {
+                  title: params.description,
+                  metadata: { ...metadata, state: "cancelled" },
+                  output: cancelledOutput(nextSession.id),
+                }
+              }
               return {
                 title: params.description,
-                metadata,
-                output: output(nextSession.id, text),
+                metadata: { ...metadata, state: "error", error: info.error ?? "task failed" },
+                output: stateOutput(nextSession.id, "error", info.error ?? "task failed"),
               }
             }),
           (_, exit) =>
             Effect.gen(function* () {
-              if (Exit.hasInterrupts(exit)) yield* cancel
+              if (Exit.hasInterrupts(exit)) {
+                yield* ops.cancel(nextSession.id).pipe(Effect.ignore)
+                yield* background.cancel(nextSession.id).pipe(Effect.ignore)
+              }
             }).pipe(
               Effect.ensuring(
                 Effect.sync(() => {
