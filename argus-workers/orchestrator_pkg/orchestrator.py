@@ -1916,6 +1916,13 @@ class Orchestrator:
                 recon_context=recon_context,
                 cache_mode=_cache_mode,
             )
+            # The planner-integrated application-model / business-flow /
+            # coverage-strategy pass is part of the normal assessment contract
+            # even when the CLI requests the deterministic-only scan path.
+            flow_findings = self._run_business_flow_investigation(
+                recon_context, findings, auth_config=auth_config
+            )
+            self._merge_swarm_findings(findings, flow_findings)
         else:
             # Agent-first scan with deterministic safety-net fallback.
             logger.info(
@@ -2289,7 +2296,16 @@ class Orchestrator:
         from tools.effective_scope import resolve_effective_scope
 
         effective = resolve_effective_scope(self.engagement_id)
-        targets = [str(item) for item in (getattr(effective, "scope", None) or ()) if item]
+        raw_scope = getattr(effective, "scope", None)
+        if isinstance(raw_scope, dict):
+            targets = [
+                str(item)
+                for key in ("domains", "ipRanges")
+                for item in (raw_scope.get(key) or ())
+                if item
+            ]
+        else:
+            targets = [str(item) for item in (raw_scope or ()) if item]
         return build_guard(
             engagement_id=self.engagement_id,
             allowed_targets=targets or None,
@@ -2351,6 +2367,7 @@ class Orchestrator:
             logger.warning(
                 "Business-flow investigation failed (non-fatal): %s", exc
             )
+            outcome = {}
             if telemetry is not None:
                 try:
                     telemetry.record(
@@ -2359,7 +2376,45 @@ class Orchestrator:
                     )
                 except Exception:  # noqa: BLE001
                     pass
-            return []
+        coverage_outcome: dict = {}
+        try:
+            from orchestrator_pkg.planning.coverage_planning import (
+                investigate_coverage_strategies,
+            )
+
+            coverage_max = getattr(self, "_coverage_max_strategies", None)
+            coverage_outcome = investigate_coverage_strategies(
+                engagement_id=self.engagement_id,
+                target=target,
+                recon=recon,
+                findings=[dict(f) for f in findings[:40] if isinstance(f, dict)],
+                object_map=object_map,
+                guard=guard,
+                telemetry=telemetry,
+                operator=getattr(self, "_lab_operator", None),
+                identity_headers=getattr(self, "_assessment_identities", None) or {},
+                source_repo=getattr(self, "_coverage_source_repo", None),
+                source_allowed_roots=getattr(self, "_coverage_source_roots", None),
+                max_strategies=int(coverage_max) if coverage_max else 3,
+                max_requests=int(getattr(self, "_coverage_request_budget", None) or 120),
+                intelligence=getattr(self, "_intelligence_runtime", None),
+                reset_lab_between_items=bool(
+                    getattr(self, "_coverage_reset_lab", False)
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - non-fatal, degraded visibly
+            logger.warning(
+                "Coverage strategy investigation failed (non-fatal): %s", exc
+            )
+            coverage_outcome = {}
+            if telemetry is not None:
+                try:
+                    telemetry.record(
+                        "coverage_strategy_degraded",
+                        reason=f"{type(exc).__name__}: {exc}"[:400],
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         if telemetry is not None:
             try:
                 telemetry.write_artifacts(default_artifact_dir(self.engagement_id, "scanning"))
@@ -2372,8 +2427,18 @@ class Orchestrator:
                 len(flows),
                 self.engagement_id,
             )
+        coverage_strategies = coverage_outcome.get("strategies") or []
+        if coverage_strategies:
+            logger.info(
+                "Coverage planner executed %d strategy(ies) for engagement %s",
+                len(coverage_strategies),
+                self.engagement_id,
+            )
         normalized: list[dict] = []
-        for finding in outcome.get("findings") or []:
+        merged_findings = list(outcome.get("findings") or []) + list(
+            coverage_outcome.get("findings") or []
+        )
+        for finding in merged_findings:
             norm = self._normalize_finding(
                 finding, finding.get("source_tool") or "business_flow_engine"
             )
@@ -2386,9 +2451,17 @@ class Orchestrator:
                     "verification_contract_id",
                     "verifier_id",
                     "source_agent",
+                    "strategy_id",
+                    "item_id",
+                    "verification_result",
+                    "negative_control_status",
+                    "finding_id",
+                    "evidence_refs",
                 ):
                     if finding.get(key) not in (None, ""):
                         norm.setdefault(key, finding.get(key))
+                if finding.get("id") or finding.get("finding_id"):
+                    norm.setdefault("id", finding.get("id") or finding.get("finding_id"))
                 normalized.append(norm)
         return normalized
 

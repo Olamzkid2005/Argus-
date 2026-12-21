@@ -104,6 +104,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--llm-refine", action="store_true",
         help="Enable LLM-driven replanning between phases (requires LLM API key)",
     )
+    assess_parser.add_argument(
+        "--operator", default=None,
+        help="Operator identity authorizing state-changing lab investigations",
+    )
+    assess_parser.add_argument(
+        "--identities-json", default=None,
+        help="JSON file with deterministic lab identities (role -> headers or identities map)",
+    )
+    assess_parser.add_argument(
+        "--source-repo", default=None,
+        help="Authorized local source checkout for source-level investigation strategies",
+    )
+    assess_parser.add_argument(
+        "--source-allowed-root", action="append", default=None,
+        help="Authorized root for source proof containment (repeatable)",
+    )
+    assess_parser.add_argument(
+        "--coverage-max-strategies", type=int, default=None,
+        help="Per-run cap on coverage strategies selected by the planner (default 3)",
+    )
+    assess_parser.add_argument(
+        "--coverage-request-budget", type=int, default=None,
+        help="Per-run request budget for planner-selected coverage strategies (default 120)",
+    )
+    assess_parser.add_argument(
+        "--coverage-reset-lab", action="store_true",
+        help="Reset the approved local lab (POST /api/reset) before each coverage strategy",
+    )
 
     # argus scan
     scan_parser = subparsers.add_parser(

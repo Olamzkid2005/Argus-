@@ -21,6 +21,29 @@ def _set_status(eng_repo, engagement_id: str, status: str) -> bool:
     return local_mode._set_status(eng_repo, engagement_id, status)
 
 
+def _load_identities(path: str | None) -> dict:
+    """Load deterministic lab identities from JSON (synthetic values only)."""
+    if not path:
+        return {}
+    import json
+    from pathlib import Path
+
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not read identities JSON %s: %s", path, exc)
+        return {}
+    if isinstance(raw, dict) and isinstance(raw.get("identities"), dict):
+        raw = raw["identities"]
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(role): entry
+        for role, entry in raw.items()
+        if isinstance(entry, (dict, str))
+    }
+
+
 def cmd_assess(args: argparse.Namespace) -> int:
     """Run a full assessment: recon -> scan -> analyze -> report."""
     target = args.target
@@ -66,6 +89,28 @@ def cmd_assess(args: argparse.Namespace) -> int:
     orch = local_mode._get_orchestrator(eng_id, db_path=db_path, trace_id=trace_id)
     orch.engagement_repo = eng_repo
     orch.finding_repo = finding_repo
+
+    # Optional lab investigation context for the normal assessment path.
+    # Nothing here bypasses scope, approvals, the target governor or budgets.
+    orch._lab_operator = getattr(args, "operator", None) or None
+    orch._assessment_identities = _load_identities(
+        getattr(args, "identities_json", None)
+    )
+    source_repo = getattr(args, "source_repo", None)
+    orch._coverage_source_repo = os.path.abspath(source_repo) if source_repo else None
+    allowed_roots = getattr(args, "source_allowed_root", None)
+    orch._coverage_source_roots = (
+        [os.path.abspath(item) for item in allowed_roots]
+        if allowed_roots
+        else ([os.path.dirname(orch._coverage_source_repo)] if orch._coverage_source_repo else None)
+    )
+    coverage_max = getattr(args, "coverage_max_strategies", None)
+    orch._coverage_max_strategies = coverage_max if coverage_max and coverage_max > 0 else None
+    coverage_budget = getattr(args, "coverage_request_budget", None)
+    orch._coverage_request_budget = (
+        coverage_budget if coverage_budget and coverage_budget > 0 else None
+    )
+    orch._coverage_reset_lab = bool(getattr(args, "coverage_reset_lab", False))
 
     # Checkpoint manager for crash recovery
     cp_mgr = None

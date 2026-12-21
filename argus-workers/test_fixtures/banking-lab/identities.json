@@ -1,0 +1,38 @@
+{
+  "description": "Deterministic local lab identities. Synthetic values only; never real credentials.",
+  "identities": {
+    "alice": {
+      "role": "customer",
+      "email": "alice@test.com",
+      "password": "alice-lab-password",
+      "account_number": "1001",
+      "headers": {"Authorization": "Bearer tok-alice", "X-User": "alice"}
+    },
+    "bob": {
+      "role": "customer",
+      "email": "bob@test.com",
+      "password": "bob-lab-password",
+      "account_number": "1002",
+      "headers": {"Authorization": "Bearer tok-bob", "X-User": "bob"}
+    },
+    "admin": {
+      "role": "admin",
+      "email": "admin@test.com",
+      "password": "admin-lab-password",
+      "headers": {"Authorization": "Bearer tok-admin", "X-User": "admin"}
+    },
+    "merchant-a": {
+      "role": "merchant",
+      "merchant_id": "1",
+      "email": "merchant-a@test.com",
+      "headers": {"X-API-Key": "lab-merchant-a-key", "X-User": "merchant-a"}
+    },
+    "merchant-b": {
+      "role": "merchant",
+      "merchant_id": "2",
+      "email": "merchant-b@test.com",
+      "headers": {"X-API-Key": "lab-merchant-b-key", "X-User": "merchant-b"}
+    },
+    "anonymous": {"role": "anonymous", "headers": {}}
+  }
+}

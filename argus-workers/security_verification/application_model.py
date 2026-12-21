@@ -770,6 +770,100 @@ class ApplicationModel:
             )
         return self
 
+    def derive_from_openapi(
+        self, spec: dict[str, Any] | None, *, source_url: str = ""
+    ) -> ApplicationModel:
+        """Learn declared operations from an observed OpenAPI document.
+
+        OpenAPI paths are application declarations, not runtime observations:
+        provenance is recorded as inferred/unconfirmed until a verifier or the
+        transport classifier observes the endpoint's HTTP behaviour.
+        """
+        if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+            return self
+        self.sources.append("openapi")
+        base = str(source_url or self.target or "").rstrip("/")
+        for raw_path, methods in list(spec["paths"].items())[:200]:
+            if not isinstance(raw_path, str) or not isinstance(methods, dict):
+                continue
+            if not raw_path.startswith("/"):
+                raw_path = "/" + raw_path
+            normalized, kind = _resource_and_path(raw_path)
+            endpoint = f"{base}{raw_path}" if base else raw_path
+            for method_name, operation in methods.items():
+                method = str(method_name or "").upper()
+                if method not in _ACTION_BY_METHOD:
+                    continue
+                operation = operation if isinstance(operation, dict) else {}
+                request_fields: list[str] = []
+                response_fields: list[str] = []
+                for parameter in operation.get("parameters") or ():
+                    if isinstance(parameter, dict) and parameter.get("name"):
+                        request_fields.append(str(parameter["name"]))
+                body = ((operation.get("requestBody") or {}).get("content") or {})
+                if isinstance(body, dict):
+                    for media in body.values():
+                        schema = (media or {}).get("schema") if isinstance(media, dict) else None
+                        if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+                            request_fields.extend(str(key) for key in schema["properties"])
+                responses = operation.get("responses") or {}
+                if isinstance(responses, dict):
+                    for code in ("200", "201", 200, 201):
+                        response = responses.get(code)
+                        if not isinstance(response, dict):
+                            continue
+                        content = (response.get("content") or {}).get("application/json") or {}
+                        schema = content.get("schema") if isinstance(content, dict) else None
+                        if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+                            response_fields.extend(str(key) for key in schema["properties"])
+                provenance = Provenance(
+                    source="openapi",
+                    endpoint=endpoint[:300],
+                    method=method,
+                    resource=kind,
+                    confidence="inferred",
+                    validation="unconfirmed",
+                    note=(
+                        "declared in an observed OpenAPI document; runtime behaviour "
+                        "has not been observed yet"
+                    ),
+                )
+                self.record_resource(
+                    kind,
+                    fields=request_fields + response_fields,
+                    endpoints=[endpoint[:300]],
+                    provenance=provenance,
+                )
+                self.record_operation(
+                    method=method,
+                    path=normalized,
+                    action=str(operation.get("operationId") or _action_for(method, normalized))[:80],
+                    resource_kind=kind,
+                    endpoint=endpoint[:300],
+                    requires_auth=_path_requires_auth(raw_path),
+                    request_fields=list(dict.fromkeys(request_fields)),
+                    response_fields=list(dict.fromkeys(response_fields)),
+                    produces=[kind],
+                    provenance=provenance,
+                )
+        if any(
+            _path_requires_auth(path) is True
+            for path in (spec.get("paths") or {})
+            if isinstance(path, str)
+        ):
+            self.record_actor(
+                "anonymous",
+                kind="anonymous",
+                roles=[],
+                provenance=Provenance(
+                    source="openapi",
+                    confidence="inferred",
+                    validation="unconfirmed",
+                    note="authentication endpoints are declared in the OpenAPI document",
+                ),
+            )
+        return self
+
     def derive_from_object_map(self, raw_map: Any) -> ApplicationModel:
         """Learn resources, owners and operations from the engagement object map."""
         if raw_map is None:

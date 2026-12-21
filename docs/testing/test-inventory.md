@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **674**
+- Test modules on disk: **675**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -32,7 +32,7 @@ to the module total.
 | `database` | 63 | `make test-database` | `group_database` |
 | `intelligence` | 93 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
-| `scanning` | 88 | `make test-scanning` | `group_scanning` |
+| `scanning` | 89 | `make test-scanning` | `group_scanning` |
 | `security` | 106 | `make test-security` | `group_security` |
 | `reporting` | 36 | `make test-reporting` | `group_reporting` |
 | `continuity` | 65 | `make test-continuity` | `group_continuity` |
@@ -812,6 +812,7 @@ to the module total.
 - `tests/test_trivy.py`
 - `tests/test_trufflehog.py`
 - `tests/test_update_nuclei_templates.py`
+- `tests/test_vulnbank_coverage_expansion.py`
 - `tests/test_vulnerability_knowledge_engine.py`
 - `tests/test_web_scanner.py`
 - `tests/test_web_scanner_auth_bola.py`

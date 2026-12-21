@@ -2175,6 +2175,255 @@
         "the repository is missing or unauthorized",
         "the language is unsupported"
       ]
+    },
+    {
+      "contract_id": "password-reset-weakness",
+      "version": "1.0.0",
+      "category": "password_reset",
+      "aliases": [
+        "password_reset",
+        "weak-password-reset",
+        "weak-reset-pin",
+        "AUTHN.CREDENTIALS.WEAK_PASSWORD_POLICY"
+      ],
+      "verifier_id": "security_verification.coverage_checks.verify_password_reset",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the target exposes a password reset request/confirmation flow in authorized scope",
+        "bounded request caps are supplied by the strategy"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "request a reset with a synthetic lab identity",
+          "inspect the response for PIN disclosure",
+          "exercise at most three invalid PIN attempts and one valid PIN attempt",
+          "verify against the strict reset control endpoint"
+        ],
+        "max_requests": 14,
+        "max_redirects": 0
+      },
+      "positive_oracle": "the reset response discloses the PIN, or the bounded PIN space remains usable after failed attempts without lockout",
+      "negative_oracle": "the strict reset control hides the PIN and locks the account after repeated failures",
+      "required_evidence": [
+        "request",
+        "response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "bounded-attempts",
+        "control-negative"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 90.0,
+        "max_requests": 14,
+        "max_redirects": 0
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "http_error_response": "inconclusive",
+        "reset_pin_disclosed": "reproduced",
+        "no_lockout_after_bounded_attempts": "reproduced",
+        "strict_control_locked_or_hidden": "not_reproduced",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "no reset flow is reachable in authorized scope",
+        "the reset endpoint is not an HTTP(S) target",
+        "the implementation has no password reset oracle"
+      ]
+    },
+    {
+      "contract_id": "jwt-secret-forgery-http",
+      "version": "1.0.0",
+      "category": "jwt",
+      "aliases": [
+        "jwt-secret-forgery",
+        "jwt-secret-exposure",
+        "AUTHN.TOKENS.JWT_WEAKNESS",
+        "JWT_SECRET_EXPOSURE"
+      ],
+      "verifier_id": "security_verification.coverage_checks.verify_jwt_secret_forgery",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the target serves a configuration or environment resource in authorized scope",
+        "a signed token is accepted by a protected endpoint"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "fetch the configuration resource and check for a JWT signing secret",
+          "obtain a valid token control through the login endpoint",
+          "forge an admin token using the exposed secret",
+          "send a wrong-secret forged token as the negative control"
+        ],
+        "max_requests": 8,
+        "max_redirects": 0
+      },
+      "positive_oracle": "the leaked signing secret signs a token accepted by a protected admin endpoint while a wrong-secret token is rejected",
+      "negative_oracle": "the protected endpoint rejects a token signed with the wrong secret and the config resource does not expose a signing secret",
+      "required_evidence": [
+        "request",
+        "response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "valid-token-control",
+        "wrong-secret-control"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 90.0,
+        "max_requests": 8,
+        "max_redirects": 0
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "http_error_response": "inconclusive",
+        "secret_exposed_and_forgery_accepted": "reproduced",
+        "wrong_secret_rejected_but_no_secret_exposed": "not_reproduced",
+        "secret_exposed_but_token_rejected": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "no configuration endpoint is reachable",
+        "no protected JWT endpoint exists",
+        "the implementation has no JWT secret oracle"
+      ]
+    },
+    {
+      "contract_id": "ai-configuration-exposure",
+      "version": "1.0.0",
+      "category": "ai_config_exposure",
+      "aliases": [
+        "ai-config-exposure",
+        "ai-system-info",
+        "AI.SURFACE.CONFIG",
+        "AI_CONFIGURATION_EXPOSURE"
+      ],
+      "verifier_id": "security_verification.coverage_checks.verify_ai_config_exposure",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the target exposes an AI chat or AI configuration endpoint in authorized scope",
+        "a strict control endpoint exists to prove the check is not universal"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "fetch the AI system-info endpoint",
+          "check for system prompt, model, provider and database schema values",
+          "fetch the strict control endpoint and confirm it does not expose those values"
+        ],
+        "max_requests": 4,
+        "max_redirects": 0
+      },
+      "positive_oracle": "the system-info endpoint returns sensitive AI configuration keys while the strict control denies access",
+      "negative_oracle": "the strict control hides configuration and the public endpoint returns no sensitive keys",
+      "required_evidence": [
+        "request",
+        "response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "strict-control-denied"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 90.0,
+        "max_requests": 4,
+        "max_redirects": 0
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "http_error_response": "inconclusive",
+        "config_exposed": "reproduced",
+        "config_denied_or_absent": "not_reproduced",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "no AI configuration endpoint is reachable",
+        "the endpoint is not an HTTP(S) target",
+        "the implementation has no AI configuration oracle"
+      ]
     }
   ]
 }

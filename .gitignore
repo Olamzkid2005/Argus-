@@ -121,3 +121,7 @@ argus.db
 # Engagement run artifacts (may contain live target data)
 evidence/ENG-*/
 live-testing/ENG-*/
+
+# Local coverage-expansion benchmark run data (never committed)
+argus-workers/.tmp/
+argus-workers/data/
