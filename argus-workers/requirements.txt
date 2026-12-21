@@ -20,7 +20,7 @@ requests==2.32.3
 
 # AI/LLM
 openai==1.59.5
-anthropic==0.42.0
+anthropic==2.22.0
 
 # Security Tools Integration
 python-nmap==0.7.1
