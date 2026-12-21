@@ -32,7 +32,7 @@ pypdf>=5.0.0
 
 # Runtime dependencies needed to import and test production code
 PyYAML>=6.0.2
-psutil>=6.1.0
+psutil>=7.2.2
 
 # Test fixture web apps (flask test apps used in fixture smoke/full matrix tests)
 flask>=3.1.0
