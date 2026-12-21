@@ -32,7 +32,7 @@
   "fairness_notes": [
     "Same loopback local lab target, operator approval, synthetic identities, authorized source fixture, 51-strategy ceiling and 1200-request ceiling.",
     "Both modes reset the lab before each strategy through the governed session (51 successful resets each).",
-    "Mode A drives the registry directly with lab_reset_before_item; Mode B runs the outer CLI assessment (recon, scan, coverage planner, analyze degraded, report) with the planner selecting from the observed model.",
+    "Mode A drives the registry directly; Mode B runs the outer CLI assessment (recon, scan, coverage planner, analyze degraded, report) with the planner selecting from the observed model.",
     "Request totals are identical (399 investigation + 51 resets = 450). Wall clock differs because Mode B includes full recon/scanning and local analyze degradation.",
     "Baseline 0.866 s covered only 19 flows without resets, rate-limit traffic or source scans; wall-clock ratio is not a speedup claim."
   ],
@@ -85,13 +85,13 @@
     "selected_count": 51,
     "verified_count": 51,
     "verified_delta": 32,
-    "wall_clock_ratio": 108.482,
-    "wall_clock_seconds": 93.945
+    "wall_clock_ratio": 108.77,
+    "wall_clock_seconds": 94.195
   },
   "mode_b": {
     "assess_exit_code": 2,
     "assess_timed_out": false,
-    "engagement_id": "ef8fa684-19a5-4ec9-b3ab-e1d3da3e8acf",
+    "engagement_id": "6968e795-499f-4984-9cae-4fffb233d9f7",
     "executed_count": 51,
     "history_entries": 51,
     "history_present": true,
@@ -143,8 +143,8 @@
     "requests_ratio": 4.327,
     "verified_count": 51,
     "verified_delta": 32,
-    "wall_clock_ratio": 446.058,
-    "wall_clock_seconds": 386.286
+    "wall_clock_ratio": 439.135,
+    "wall_clock_seconds": 380.291
   },
   "programme": "ARGUS-VULNBANK-COVERAGE-EXPANSION-BASELINE-COMPARISON"
 }

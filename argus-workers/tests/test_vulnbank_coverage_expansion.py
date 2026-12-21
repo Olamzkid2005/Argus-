@@ -30,7 +30,11 @@ from orchestrator_pkg.planning.coverage_planning import (  # noqa: E402
 from runtime.rate_limiter import PER_HOST_LIMITER  # noqa: E402
 from scripts import run_vulnbank_benchmark as benchmark  # noqa: E402
 from security_verification.application_model import ApplicationModel  # noqa: E402
-from security_verification.common import build_guard, redact_evidence  # noqa: E402
+from security_verification.common import (  # noqa: E402
+    build_guard,
+    redact_evidence,
+    redact_json_payload,
+)
 from security_verification.investigation_executor import (  # noqa: E402
     InvestigationContext,
     InvestigationExecutor,
@@ -213,6 +217,25 @@ def test_evidence_redacts_credentials_and_contains_no_lab_tokens(tmp_path):
     assert "alice-lab-password" not in redacted
     assert "lab-merchant-a-key" not in redacted
     assert "[redacted]" in redacted
+    structured = redact_json_payload(
+        {
+            "invalid_token": {
+                "request": {"token": "secret-csrf-token"},
+                "response": {"status_code": 200},
+            },
+            "password": "alice-lab-password",
+            "api_key": "lab-merchant-a-key",
+            "headers": {"set-cookie": "session=secret"},
+        }
+    )
+    encoded = json.dumps(structured)
+    parsed = json.loads(encoded)
+    assert parsed["invalid_token"]["response"]["status_code"] == 200
+    assert parsed["invalid_token"]["request"]["token"] == "[redacted]"
+    assert parsed["password"] == "[redacted]"
+    assert parsed["api_key"] == "[redacted]"
+    assert parsed["headers"]["set-cookie"] == "[redacted]"
+    assert "secret-csrf-token" not in encoded
 
     target = fixture_url("banking-lab")
     _reset(target)
@@ -222,6 +245,23 @@ def test_evidence_redacts_credentials_and_contains_no_lab_tokens(tmp_path):
     evidence_text = Path(result["evidence_hashes"][0]["path"]).read_text(encoding="utf-8")
     for secret in ("tok-alice", "tok-bob", "alice-lab-password", "lab-merchant-a-key"):
         assert secret not in evidence_text
+
+
+def test_flow_strategy_evidence_contains_state_snapshots_and_caps(tmp_path):
+    target = fixture_url("banking-lab")
+    _reset(target)
+    ctx = _ctx(target, data_dir=tmp_path / "data")
+    result = InvestigationExecutor(ctx).execute("VB-MASS-002")
+    assert result["coverage_status"] == "verified"
+    assert result["negative_control_status"] == "passed"
+    payload = json.loads(Path(result["evidence_hashes"][0]["path"]).read_text())
+    assert payload["state_before_after"]
+    first = payload["state_before_after"][0]
+    assert first["state_before"]["readable"] is True
+    assert first["state_after"]["readable"] is True
+    assert first["state_changed"] is True
+    assert payload["caps"]["max_requests"] >= 1
+    assert payload["caps"]["max_parallel"] >= 1
 
 
 # ── Planner selection, skips, approval, budget and dedupe ────────────────
@@ -366,6 +406,12 @@ def test_benchmark_modes_are_distinct_and_have_required_per_item_fields(tmp_path
     assert len(autonomous["items"]) == 51
     for item in document["items"] + autonomous["items"]:
         assert required_fields <= set(item)
+        assert item["required_evidence"]
+        for evidence in item["evidence_hashes"]:
+            evidence_path = Path(evidence["path"])
+            assert evidence_path.is_file()
+            assert hashlib.sha256(evidence_path.read_bytes()).hexdigest() == evidence["sha256"]
+            assert isinstance(json.loads(evidence_path.read_text(encoding="utf-8")), dict)
     assert document["metrics"]["verified_count"] == 51
     assert document["metrics"]["negative_controls_passed"] == 51
     assert document["lab"]["resets"]

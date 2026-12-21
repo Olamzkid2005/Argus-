@@ -4,7 +4,7 @@
 - Engagement: `ENG-VB-COV-MODE-A`
 - Checklist: `/Users/mac/Documents/Argus-/.worktrees/vulnbank-51-item-coverage/live-testing/vulnbank-gap-checklist.json` (51 items, sha256 `78cd10b5d41ba581…`)
 - Operator approval: `benchmark-operator`
-- Generated: 2026-12-21T20:07:31.530707+00:00
+- Generated: 2026-12-21T20:50:45.915607+00:00
 - Data directory: `/Users/mac/Documents/Argus-/.worktrees/vulnbank-51-item-coverage/argus-workers/.tmp/bench-a-data`
 - Feature flags: {"application_model": true, "coverage_checks": true, "coverage_planner": true, "investigation_registry": true, "target_governor": true, "time_accounting": true}
 
@@ -21,7 +21,7 @@
 | Not executed | 0 |
 | Not assessable | 0 |
 | Requests made | 450 |
-| Wall-clock seconds | 93.945 |
+| Wall-clock seconds | 94.195 |
 
 ## Baseline comparison
 
@@ -30,7 +30,7 @@
 - Newly verified: 32 item(s)
 - Regressed: none
 - Requests: 104 → 450 (ratio 4.327)
-- Wall-clock seconds: 0.866 → 93.945 (ratio 108.482)
+- Wall-clock seconds: 0.866 → 94.195 (ratio 108.77)
 
 ## Matrix counts
 

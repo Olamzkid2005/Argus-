@@ -17,15 +17,16 @@ This directory contains the 10 numbered deliverables (00–09) plus machine arti
 
 ## Machine artifacts
 
-- `mode-a-deterministic.json` / `.md` — Mode A direct 51-item deterministic benchmark (51/51 verified, 450 requests incl. 51 resets, 93.945 s)
-- `mode-b-autonomous.json` / `.md` — Mode B outer `argus assess` autonomous planner benchmark (51/51 verified, planner selected 51, 450 requests incl. 51 resets, 386.286 s, exit code 2 due local analyze snapshot)
+- `mode-a-deterministic.json` / `.md` — Mode A direct 51-item deterministic benchmark (51/51 verified, 450 requests incl. 51 resets, 94.195 s, post-review rerun)
+- `mode-b-autonomous.json` / `.md` — Mode B outer `argus assess` autonomous planner benchmark (51/51 verified, planner selected 51, 450 requests incl. 51 resets, 380.291 s, exit code 2 due local analyze snapshot, post-review rerun)
 - `baseline-comparison.json` — baseline vs Mode A vs Mode B comparison
-- `mode-b-autonomous.assess.log` — outer CLI log
-- `mode-b-autonomous.assess-output.json` — outer CLI JSON output
+- `mode-b-autonomous.assess.log` — outer CLI log from the refreshed Mode B run
+- `mode-b-autonomous.assess-output.json` — outer CLI JSON output from the refreshed Mode B run
 
 ## Headline
 
 - Mode A deterministic: **51/51 verified**, **51/51 negative controls passed**, baseline delta **+32**, regressions **none**.
 - Mode B autonomous (normal outer CLI): **51/51 verified**, planner **selected 51 / skipped 0**, history **51 verified entries**, baseline delta **+32**, regressions **none**.
 - Existing 19 regression cases preserved; checklist immutable (51 ids, 14 classes, same evidence vocabulary/objectives).
+- Post-review evidence validation: every strategy evidence JSON parses, every SHA-256 matches, 60 finding ids per mode exist in SQLite, and no synthetic lab tokens/passwords appear in stored evidence.
 - Local analyze phase still degrades without PostgreSQL snapshot (`DATABASE_URL`); this is documented in 09 and 06, not hidden.

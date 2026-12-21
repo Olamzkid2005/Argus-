@@ -237,6 +237,7 @@ def _item_payload(
         "required_capabilities": strategy_part["required_capabilities"],
         "preconditions": strategy_part["preconditions"],
         "identities_used": strategy_part["identities_used"],
+        "required_evidence": list(item.get("required_evidence") or []),
         "strategy_id": strategy_part["strategy_id"],
         "tool_or_flow_ids": strategy_part["tool_or_flow_ids"],
         "endpoint_hints": strategy_part["endpoint_hints"],

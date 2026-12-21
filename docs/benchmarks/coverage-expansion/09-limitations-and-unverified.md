@@ -14,7 +14,7 @@ This document separates what was implemented, what was tested, what was demonstr
 | Performance comparison | Not a speed claim | Mode A/Mode B wall-clock is dominated by the shared target governor after rate-limit tests (1 req/s backpressure), 51 lab resets and source static scan (~16 s first call). Baseline 0.866 s covered only 19 flows with no resets, no rate-limit traffic and no source scan. Request totals and wall-clock ratios are reported for fairness, not as a speedup claim. |
 | Full repository test suite | Not run in full | Focused new tests, existing flow/planning/model/matrix tests, grouping/tooling tests and lint were run (see `08-test-results.md`). The full 666-module repository suite and browser/TUI tests were not run. |
 | Fixture order dependence without reset | Limitation for ordinary assessments | Flow templates that mutate card seed state can affect later flows if an assessment does not reset the lab between strategies. An initial autonomous run without `--coverage-reset-lab` missed VB-MASS-003 for this reason; Mode B final run uses the explicit lab-reset option. This is an existing template/state coupling, not a fake result. |
-| Evidence redaction scope | Limited regex-based redaction | `redact_evidence` redacts password/secret/token/api-key fields and explicit bearer patterns in tested formats. Strategy evidence files were checked for lab token/password absence, but arbitrary nested secret formats in future strategies should be reviewed. |
+| Evidence redaction scope | Limited to known sensitive key/string patterns | String leaves use regex `redact_evidence`; structured objects use `redact_json_payload` to redact sensitive scalar fields without breaking JSON. Post-review checks parse every stored evidence file, verify hashes, and confirm no synthetic lab tokens/passwords appear. New secret field names or encodings still need review. |
 
 ## Known local logs and warnings (not hidden)
 
@@ -31,5 +31,6 @@ The checklist `live-testing/vulnbank-gap-checklist.json` was not edited. It reta
 
 - Branch: `feat/vulnbank-51-item-coverage` in isolated worktree `.worktrees/vulnbank-51-item-coverage`.
 - Base commit: `a5edd104fc87c0c0f67d814c51b4f2d566694eda`.
-- `master` was not modified; no push or merge was performed.
+- `master` was not modified; the branch was pushed to `origin/feat/vulnbank-51-item-coverage` at operator request; no merge into `master` was performed.
+- Post-review refresh: fixed JSON-corrupting redaction, added flow state/cap evidence, added `required_evidence` to benchmark items, reran Mode A and Mode B, and refreshed the evidence files and benchmark artifacts.
 - The final report is `00-final-delivery-report.md`; this package numbers its deliverables 00–09.

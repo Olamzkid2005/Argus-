@@ -36,7 +36,7 @@ import requests
 from security_verification.common import (
     Verdict,
     build_guard,
-    redact_evidence,
+    redact_json_payload,
 )
 from security_verification.coverage_checks import RUNNERS, CheckOutcome
 from security_verification.investigation_registry import (
@@ -280,7 +280,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _safe_json_text(payload: Any) -> str:
-    return redact_evidence(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    return json.dumps(redact_json_payload(payload), indent=2, sort_keys=True, default=str)
 
 
 def _now_iso() -> str:
@@ -566,11 +566,31 @@ def _run_flow_strategy(
                 },
             }
         )
+    state_snapshots: list[dict[str, Any]] = []
+    for result in results:
+        for step in result.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            state_snapshots.append(
+                {
+                    "flow_id": result.get("flow_id"),
+                    "step": step.get("step"),
+                    "identity": step.get("identity"),
+                    "state_before": step.get("state_before"),
+                    "state_after": step.get("state_after"),
+                    "state_changed": step.get("state_changed"),
+                }
+            )
+    caps: dict[str, Any] = {}
+    if results:
+        caps.update(dict(results[0].get("limits") or {}))
     return CheckOutcome(
         verdict=merged,
         negative_control=neg,
         tool_ids=tool_ids or ["security_verification.flows"],
         controls=list(merged.control_refs),
+        caps=caps,
+        state_before_after=state_snapshots or None,
         details={
             "flow_results": flow_records,
             "errors": errors,

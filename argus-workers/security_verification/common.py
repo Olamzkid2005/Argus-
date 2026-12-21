@@ -39,6 +39,35 @@ def redact_evidence(value: str, *, secrets: tuple[str, ...] = ()) -> str:
     return _SECRET_VALUE_RE.sub(lambda m: (m.group(1) or m.group(3) or "") + "[redacted]", text)
 
 
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:^|[_-])(?:password|passwd|secret|token|api[_-]?key|session(?:_id)?|"
+    r"set[_-]?cookie|authorization|cookie)$"
+)
+
+
+def redact_json_payload(value: Any, *, secrets: tuple[str, ...] = ()) -> Any:
+    """Redact an evidence object without breaking its JSON structure.
+
+    String values pass through ``redact_evidence``. Sensitive scalar fields are
+    replaced with ``[redacted]``; nested objects keep their shape so keys such
+    as ``invalid_token`` stay parseable and only their sensitive leaves change.
+    """
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            if _SENSITIVE_KEY_RE.search(name) and not isinstance(item, (dict, list)):
+                redacted[name] = "" if item in (None, "") else "[redacted]"
+            else:
+                redacted[name] = redact_json_payload(item, secrets=secrets)
+        return redacted
+    if isinstance(value, list):
+        return [redact_json_payload(item, secrets=secrets) for item in value]
+    if isinstance(value, str):
+        return redact_evidence(value, secrets=secrets)
+    return value
+
+
 def evidence_digest(payload: Any) -> str:
     """Stable SHA-256 of a JSON-serializable evidence object."""
     raw = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))

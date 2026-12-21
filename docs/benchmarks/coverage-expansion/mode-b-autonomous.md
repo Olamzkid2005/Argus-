@@ -1,10 +1,10 @@
 # VulnBank 51-item coverage benchmark — autonomous mode
 
 - Target: `http://127.0.0.1:5011` (loopback local lab enforced)
-- Engagement: `ef8fa684-19a5-4ec9-b3ab-e1d3da3e8acf`
+- Engagement: `6968e795-499f-4984-9cae-4fffb233d9f7`
 - Checklist: `/Users/mac/Documents/Argus-/.worktrees/vulnbank-51-item-coverage/live-testing/vulnbank-gap-checklist.json` (51 items, sha256 `78cd10b5d41ba581…`)
 - Operator approval: `benchmark-operator`
-- Generated: 2026-12-21T20:27:17.007233+00:00
+- Generated: 2026-12-21T21:02:39.220359+00:00
 - Data directory: `/Users/mac/Documents/Argus-/.worktrees/vulnbank-51-item-coverage/argus-workers/.tmp/bench-b-data`
 - Feature flags: {"application_model": true, "coverage_checks": true, "coverage_planner": true, "investigation_registry": true, "target_governor": true, "time_accounting": true}
 
@@ -21,7 +21,7 @@
 | Not executed | 0 |
 | Not assessable | 0 |
 | Requests made | 450 |
-| Wall-clock seconds | 386.286 |
+| Wall-clock seconds | 380.291 |
 | Planner selected | 51 |
 | Planner skipped | 0 |
 | Outer assess exit code | 2 |
@@ -35,7 +35,7 @@
 - Newly verified: 32 item(s)
 - Regressed: none
 - Requests: 104 → 450 (ratio 4.327)
-- Wall-clock seconds: 0.866 → 386.286 (ratio 446.058)
+- Wall-clock seconds: 0.866 → 380.291 (ratio 439.135)
 
 ## Matrix counts
 
