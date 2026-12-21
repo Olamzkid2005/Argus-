@@ -1051,7 +1051,7 @@ describe("tool.task", () => {
         prompt: (input) =>
           input.sessionID === chat.id
             ? Effect.succeed(reply(input, "unused"))
-            : Effect.fail(new Error("child exploded")),
+            : Effect.die(new Error("child exploded")),
       }
 
       const result = yield* def.execute(

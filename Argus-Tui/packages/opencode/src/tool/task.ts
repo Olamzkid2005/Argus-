@@ -23,6 +23,26 @@ export interface TaskPromptOps {
   prompt(input: SessionPrompt.PromptInput): Effect.Effect<SessionV1.WithParts>
 }
 
+export interface TaskMetadata {
+  [key: string]: unknown
+  taskId?: SessionID
+  sessionId: SessionID
+  hasResult?: boolean
+  error?: string
+  state?: "running" | "completed" | "cancelled" | "error"
+  timedOut?: boolean
+  recovered?: boolean
+  background?: boolean
+  jobId?: string
+  parentSessionId?: SessionID
+  parentTaskId?: SessionID
+  engagementId?: string
+  runId?: string
+  agent?: string
+  objective?: string
+  model?: { modelID: string; providerID: string }
+}
+
 const id = "task"
 const BACKGROUND_DESCRIPTION = [
   "",
@@ -210,7 +230,7 @@ export const TaskTool = Tool.define(
               if (waited.timedOut) {
                 return {
                   title: params.description,
-                  metadata: { ...metadataForResume(existing), state: "running", timedOut: true },
+                  metadata: { ...metadataForResume(existing), state: "running" as const, timedOut: true },
                   output: timeoutOutput(SessionID.make(params.task_id), waitTimeout(params)),
                 }
               }
@@ -224,33 +244,37 @@ export const TaskTool = Tool.define(
               if (waited.info?.status === "cancelled") {
                 return {
                   title: params.description,
-                  metadata: { ...metadataForResume(waited.info), state: "cancelled" },
+                  metadata: { ...metadataForResume(waited.info), state: "cancelled" as const },
                   output: cancelledOutput(SessionID.make(params.task_id)),
                 }
               }
               return {
                 title: params.description,
-                metadata: { ...metadataForResume(waited.info), state: "error" },
-                output: stateOutput(SessionID.make(params.task_id), "error", waited.info?.error ?? "task failed"),
+                metadata: { ...metadataForResume(waited.info ?? existing), state: "error" as const },
+                output: stateOutput(
+                  SessionID.make(params.task_id),
+                  "error",
+                  waited.info?.error ?? existing.error ?? "task failed",
+                ),
               }
             }
             if (existing.status === "completed") {
               return {
                 title: params.description,
-                metadata: { ...metadataForResume(existing), state: "completed", recovered: true },
+                metadata: { ...metadataForResume(existing), state: "completed" as const, recovered: true },
                 output: output(SessionID.make(params.task_id), existing.output ?? ""),
               }
             }
             if (existing.status === "cancelled") {
               return {
                 title: params.description,
-                metadata: { ...metadataForResume(existing), state: "cancelled" },
+                metadata: { ...metadataForResume(existing), state: "cancelled" as const },
                 output: cancelledOutput(SessionID.make(params.task_id)),
               }
             }
             return {
               title: params.description,
-              metadata: { ...metadataForResume(existing), state: "error" },
+              metadata: { ...metadataForResume(existing), state: "error" as const },
               output: stateOutput(SessionID.make(params.task_id), "error", existing.error ?? "task failed"),
             }
           }
@@ -297,7 +321,7 @@ export const TaskTool = Tool.define(
         (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim() ||
         (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "")
       const runId = (process.env.OPENCODE_RUN_ID ?? "").trim() || ctx.sessionID
-      const metadata = {
+      const metadata: TaskMetadata = {
         parentSessionId: ctx.sessionID,
         parentTaskId: ctx.sessionID,
         sessionId: nextSession.id,
@@ -390,10 +414,16 @@ export const TaskTool = Tool.define(
           }),
         )
 
-      function metadataForResume(info: { id: string; metadata?: Record<string, unknown>; output?: string; error?: string }) {
+      function metadataForResume(info: {
+        id: string
+        metadata?: Record<string, unknown>
+        output?: string
+        error?: string
+      }): TaskMetadata {
+        const sessionId = SessionID.make(info.id)
         return {
-          taskId: info.id,
-          sessionId: info.id,
+          taskId: sessionId,
+          sessionId,
           ...(info.metadata ?? {}),
           ...(info.output ? { hasResult: true } : {}),
           ...(info.error ? { error: info.error } : {}),
@@ -488,7 +518,7 @@ export const TaskTool = Tool.define(
         let aborted = false
 
         function onAbort() {
-          if (aborted) return
+          if (aborted || !ops) return
           aborted = true
           const cancel = ops.cancel(nextSession.id).pipe(
             Effect.ignore,
@@ -522,7 +552,7 @@ export const TaskTool = Tool.define(
                   )
                 return {
                   title: params.description,
-                  metadata: { ...metadata, state: "running", timedOut: true },
+                  metadata: { ...metadata, state: "running" as const, timedOut: true },
                   output: timeoutOutput(nextSession.id, waitMs),
                 }
               }
@@ -530,27 +560,27 @@ export const TaskTool = Tool.define(
               if (!info) {
                 return {
                   title: params.description,
-                  metadata: { ...metadata, state: "error" },
+                  metadata: { ...metadata, state: "error" as const },
                   output: stateOutput(nextSession.id, "error", "task ended without a durable result"),
                 }
               }
               if (info.status === "completed") {
                 return {
                   title: params.description,
-                  metadata: { ...metadata, state: "completed" },
+                  metadata: { ...metadata, state: "completed" as const },
                   output: output(nextSession.id, info.output ?? ""),
                 }
               }
               if (info.status === "cancelled") {
                 return {
                   title: params.description,
-                  metadata: { ...metadata, state: "cancelled" },
+                  metadata: { ...metadata, state: "cancelled" as const },
                   output: cancelledOutput(nextSession.id),
                 }
               }
               return {
                 title: params.description,
-                metadata: { ...metadata, state: "error", error: info.error ?? "task failed" },
+                metadata: { ...metadata, state: "error" as const, error: info.error ?? "task failed" },
                 output: stateOutput(nextSession.id, "error", info.error ?? "task failed"),
               }
             }),
@@ -584,7 +614,7 @@ export const TaskTool = Tool.define(
       description: flags.experimentalBackgroundSubagents ? DESCRIPTION + BACKGROUND_DESCRIPTION : DESCRIPTION,
       parameters: Parameters,
       jsonSchema: flags.experimentalBackgroundSubagents ? undefined : ToolJsonSchema.fromSchema(BaseParameters),
-      execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
+      execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context): Effect.Effect<Tool.ExecuteResult<TaskMetadata>> =>
         run(params, ctx).pipe(Effect.orDie),
     }
   }),

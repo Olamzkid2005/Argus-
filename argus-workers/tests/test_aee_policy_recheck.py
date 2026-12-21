@@ -270,7 +270,11 @@ class TestRecheckBeforeEveryScript:
         assert resolved is not None
         assert backend.calls == 0
 
-    def test_rate_limit_with_a_host_takes_the_existing_slot(self, wired, monkeypatch):
+    def test_rate_limit_with_a_host_takes_the_existing_slot(self, wired, monkeypatch, tmp_path):
+        from runtime.engagement_rate import (
+            reset_shared_budget,
+            shared_engagement_budget,
+        )
         from runtime.rate_limiter import PER_HOST_LIMITER
 
         bundle, backend = wired
@@ -282,16 +286,24 @@ class TestRecheckBeforeEveryScript:
         # before/after comparison pass or fail for reasons unrelated to this path.
         PER_HOST_LIMITER.set_rate(5)
         PER_HOST_LIMITER._host_timestamps.pop("example.com", None)
+        monkeypatch.setenv("ARGUS_RATE_BUDGET_DB", str(tmp_path / "rate-budget.sqlite"))
+        reset_shared_budget()
         try:
             result = bundle.manager.execute_script(
                 session.session_id, _script(filename="probe9.py")
             )
             assert result.status.value == "succeeded"
-            stamps = PER_HOST_LIMITER._host_timestamps.get("example.com", [])
-            assert stamps, "the AEE path must acquire the existing per-host slot"
+            # With an engagement id the AEE path takes the slot from the durable
+            # per-engagement budget (the in-process limiter is the fallback when
+            # no engagement id is known).
+            budget = shared_engagement_budget().status(session.engagement_id, "example.com", 5)
+            assert budget["used_in_window"] >= 1, (
+                "the AEE path must acquire the shared per-engagement rate slot"
+            )
         finally:
             PER_HOST_LIMITER.set_rate(original)
             PER_HOST_LIMITER._host_timestamps.pop("example.com", None)
+            reset_shared_budget()
 
 
 class TestTargetAuthorizationIsNotWidened:
@@ -347,7 +359,7 @@ class TestRateWaitCannotOutliveThePolicy:
         )
         session = _provision(bundle)
 
-        def _slow_acquire(host):
+        def _slow_acquire(host, **_kwargs):
             time.sleep(0.6)  # outlive the window
             return False
 

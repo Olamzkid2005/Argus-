@@ -83,7 +83,15 @@ describe("normalizeFinding", () => {
   })
 
   test("keeps a valid evidence package array", () => {
-    const packages = [{ packageId: "pkg-1", artifacts: [] }]
+    const packages = [
+      {
+        packageId: "pkg-1",
+        findingId: "finding-1",
+        artifacts: [],
+        packageHash: "hash-1",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]
     const result = normalizeFinding({ title: "Scanner finding", evidence: packages })
     expect(result.evidence).toBe(packages)
   })
