@@ -69,13 +69,14 @@ def _status_is_authoritative(entry: dict, source_tool: str, status: str | None) 
     if entry.get("verification_status") or entry.get("verification_result_id"):
         return True
     evidence = entry.get("evidence")
-    if isinstance(evidence, dict) and (
-        evidence.get("verification_result_id")
-        or evidence.get("verification_status")
-        or evidence.get("proof_status")
-    ):
-        return True
-    return False
+    return bool(
+        isinstance(evidence, dict)
+        and (
+            evidence.get("verification_result_id")
+            or evidence.get("verification_status")
+            or evidence.get("proof_status")
+        )
+    )
 
 #: Severity levels the parser pipeline emits numerically (0-4, INFO..CRITICAL).
 _SEVERITY_LABEL_BY_LEVEL = {0: "INFO", 1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "CRITICAL"}

@@ -364,7 +364,7 @@ def _application_dependency_model(
                 )
             if item_key:
                 chain_keys.append(item_key)
-        for previous, following in zip(chain_keys, chain_keys[1:]):
+        for previous, following in zip(chain_keys, chain_keys[1:], strict=False):
             add_dependency(previous, following, "feeds", finding_id=finding_id)
 
     for finding in findings:
