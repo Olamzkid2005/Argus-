@@ -223,6 +223,19 @@ recovery invalidates every participant token. Exclusive tasks (`collaborative=0`
 still admit exactly one live owner. The primary owner remains recorded in
 `coord_tasks.owner_agent_id`; `get_task_details` exposes all participants.
 
+**Concurrency hardening (final audit):** on PostgreSQL every write path that
+authorises an ownership change locks the task row (`SELECT ... FOR UPDATE` inside
+`_require_live_claim`, `renew_lease`, `review_submission`, `cancel_task`,
+`set_task_priority`, `force_recover_task`), expired-lease recovery uses
+`FOR UPDATE SKIP LOCKED`, dependency insertion locks both endpoints in sorted
+`task_id` order (preventing concurrent cycle creation), and recovery updates are
+guarded by `fencing_version` so a stale pass cannot overwrite a newer ownership
+change. Progress/release updates check their guarded row count and raise
+`ClaimLostError` if ownership was lost concurrently. Submission insertion uses
+`ON CONFLICT DO NOTHING RETURNING` after locking the task row, so a concurrent
+retry of the same `submission_key` waits and returns the original row instead of
+racing the partial unique index.
+
 **Engine differences are explicit:** PostgreSQL serialises claimers with
 `SKIP LOCKED` (concurrent claimers skip locked candidates instead of waiting);
 SQLite serialises with its database write lock (`BEGIN IMMEDIATE` + busy
@@ -315,6 +328,14 @@ Security model:
 * **Validation:** enum checks (`AnnouncementType`, `NoteType`, `KnowledgeType`,
   `TaskStatus`), completion-condition validation, priority clamping, dependency
   existence/cycle checks, lease bounds, evidence-ref cap, bounded context reads.
+  SQL `LIMIT` values are clamped to positive bounded values; negative limits
+  cannot become an unbounded SQLite scan.
+* **Fencing-token confidentiality:** `claim_token` is returned only to the owner
+  that claimed/renewed the task. Read APIs (`find_available_subtasks`,
+  `get_task_details`, `read_submissions`), commander observations, review
+  responses and assistant-task/priority/cancel/dependency responses strip it;
+  `coord_task_participants` read projections omit it; observability strips it
+  recursively.
 
 ---
 
@@ -359,6 +380,9 @@ Lifecycle states: `CREATED → INITIALIZING → RUNNING → WAITING/BLOCKED → 
    `FAILED`, `failure_count += 1`, every owned active task recovered via
    `force_recover_task(reason="agent_failed")` (requeued while attempts remain,
    otherwise `FAILED` with dependents propagated).
+   An idle agent that owns **no** active task is never failed by a heartbeat
+   timeout (it cannot strand work), so it can still claim work later without
+   manual lifecycle repair; its heartbeat age remains visible to operators.
 3. **Stagnation:** agent owns an active task and `now - last_progress_at >
    stagnation_grace_seconds` while heartbeats are still recent. Heartbeats never
    update `last_progress_at`, so heartbeats alone do not reset stagnation. First
@@ -448,7 +472,9 @@ clears owner/claim/lease, increments `fencing_version`, requeues or fails.
 * Events are idempotent via optional `idempotency_key` (partial unique index).
 * Polling/notification activity is bounded by the batch cap and resource limits;
   no full-table scans (queries use indexed engagement/status columns; note search
-  uses bounded `instr` substring with limit).
+  uses bounded `instr` substring with limit). Commander stagnation detection uses
+  a single `MAX(created_at)` aggregate (`latest_event_timestamp`) rather than a
+  forward page scan, so it stays correct for histories larger than one poll batch.
 * Key event vocabulary: announcement.*, assignment.*, note.*, task.created/claimed/
   lease_renewed/lease_recovered/progress/waiting/blocked/assistance_requested/
   submitted/accepted/rejected/failed/cancelled/released/priority_changed/
@@ -580,7 +606,7 @@ to UI/telemetry consumers. Metrics counters are incremented best-effort via
 | `coordination/observability.py` | operator projections (JSON/markdown), redacted |
 | `coordination/simulation.py` | deterministic 12-stage multi-agent investigation + measurements |
 | `database/migrations/065_shared_state_coordination.sql` | PostgreSQL migration |
-| `tests/test_coordination_*.py` (17 files) | 181 tests across unit/DB/concurrency/security/failure/restart/simulation |
+| `tests/test_coordination_*.py` (17 files) | 188 tests across unit/DB/concurrency/security/failure/restart/simulation |
 | `cli/cmd/coordination.py`, `cli/main.py` | `argus coordination` read-only operator dashboard over the authoritative store |
 | `tests/coordination_support.py` | real SQLite harness with injected clock |
 | `tests/grouping.py` | explicit test-group registration for the new suites |

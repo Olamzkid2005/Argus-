@@ -21,6 +21,10 @@ def _open_store(args: argparse.Namespace):
     if db_path and dsn:
         raise ValueError("choose either --db or --dsn, not both")
     if db_path:
+        from pathlib import Path
+
+        if not Path(str(db_path)).exists():
+            raise ValueError(f"coordination database not found: {db_path}")
         return CoordinationStore(sqlite_path=str(db_path))
     if dsn:
         return CoordinationStore(dsn=str(dsn))

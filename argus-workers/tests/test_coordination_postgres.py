@@ -797,5 +797,240 @@ def test_postgres_real_dual_graph_bridge_writes_asset_and_hypothesis(
         store.close()
 
 
+def test_postgres_collaborative_participants_and_rejection_correction(
+    pg_coord, pg_cleanup
+):
+    engagement_id = _new_engagement()
+    pg_cleanup.append(engagement_id)
+    clock = Clock(BASE_NOW)
+    store = _store(pg_coord, clock=clock)
+    try:
+        for agent_id in ("pg-a1", "pg-a2"):
+            store.register_agent(
+                org_id=ORG_ID,
+                engagement_id=engagement_id,
+                agent_id=agent_id,
+                role="analyst",
+                capabilities=[],
+                now=BASE_NOW,
+            )
+        task, _ = store.create_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            title="PG collaborative task",
+            created_by_agent_id="commander",
+            collaborative=True,
+            now=BASE_NOW,
+        )
+        primary = store.claim_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            agent_id="pg-a1",
+            agent_role="analyst",
+            capabilities=[],
+            task_id=task["task_id"],
+            lease_seconds=120,
+            now=BASE_NOW,
+        )
+        assert primary is not None and primary["owner_agent_id"] == "pg-a1"
+        participant = store.claim_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            agent_id="pg-a2",
+            agent_role="analyst",
+            capabilities=[],
+            task_id=task["task_id"],
+            lease_seconds=120,
+            now=BASE_NOW + 1,
+        )
+        assert participant is not None
+        assert participant["claim_kind"] == "collaborator"
+        assert participant["collaborator_agent_id"] == "pg-a2"
+
+        primary_token = primary["claim_token"]
+        participant_token = participant["claim_token"]
+        store.progress_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-a1",
+            claim_token=primary_token,
+            progress={"owner": 1},
+            now=BASE_NOW + 2,
+        )
+        progressed = store.progress_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-a2",
+            claim_token=participant_token,
+            progress={"collab": 1},
+            now=BASE_NOW + 3,
+        )
+        assert progressed["progress"] == {"owner": 1, "collab": 1}
+        renewed = store.renew_lease(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-a2",
+            claim_token=participant_token,
+            lease_seconds=120,
+            now=BASE_NOW + 4,
+        )
+        assert renewed["lease_expires_at"] > BASE_NOW + 4
+
+        submission, created = store.submit_landed(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-a1",
+            claim_token=primary_token,
+            deliverable_summary="first pass",
+            structured_output={"deliverable_summary": "first pass"},
+            now=BASE_NOW + 5,
+        )
+        assert created is True
+        reviewed, rejected_task = store.review_submission(
+            submission["submission_id"],
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            decision="REJECTED",
+            reviewer_id="commander",
+            rejection_reason="needs more evidence",
+            now=BASE_NOW + 6,
+        )
+        assert reviewed["acceptance_status"] == "REJECTED"
+        assert rejected_task["status"] == TaskStatus.REJECTED.value
+
+        # The collaborator keeps working during the correction grace window.
+        corrected_progress = store.progress_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-a2",
+            claim_token=participant_token,
+            progress={"collab": 2},
+            now=BASE_NOW + 7,
+        )
+        assert corrected_progress["progress"]["collab"] == 2
+
+        # The collaborator submits the corrected work with their own token.
+        submission2, created2 = store.submit_landed(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-a2",
+            claim_token=participant_token,
+            deliverable_summary="corrected pass",
+            structured_output={"deliverable_summary": "corrected pass"},
+            submission_key="pg-collab-sub-2",
+            now=BASE_NOW + 8,
+        )
+        assert created2 is True
+        reviewed2, accepted = store.review_submission(
+            submission2["submission_id"],
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            decision="ACCEPTED",
+            reviewer_id="commander",
+            now=BASE_NOW + 9,
+        )
+        assert reviewed2["acceptance_status"] == "ACCEPTED"
+        assert accepted["status"] == TaskStatus.ACCEPTED.value
+        with pytest.raises(ClaimLostError):
+            store.progress_task(
+                org_id=ORG_ID,
+                engagement_id=engagement_id,
+                task_id=task["task_id"],
+                agent_id="pg-a2",
+                claim_token=participant_token,
+                now=BASE_NOW + 10,
+            )
+    finally:
+        store.close()
+
+
+def test_postgres_concurrent_idempotent_submission_returns_same_row(
+    pg_coord, pg_cleanup
+):
+    engagement_id = _new_engagement()
+    pg_cleanup.append(engagement_id)
+    setup = _store(pg_coord, clock=Clock(BASE_NOW))
+    try:
+        setup.register_agent(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            agent_id="pg-a1",
+            role="analyst",
+            capabilities=[],
+            now=BASE_NOW,
+        )
+        task, _ = setup.create_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            title="PG idempotent submission",
+            created_by_agent_id="commander",
+            now=BASE_NOW,
+        )
+        claimed = setup.claim_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            agent_id="pg-a1",
+            agent_role="analyst",
+            capabilities=[],
+            task_id=task["task_id"],
+            lease_seconds=120,
+            now=BASE_NOW,
+        )
+        assert claimed is not None
+        token = claimed["claim_token"]
+    finally:
+        setup.close()
+
+    results: list[tuple[str, bool]] = []
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+
+    def submit_worker(index: int) -> None:
+        store = _store(pg_coord, clock=Clock(BASE_NOW + index))
+        try:
+            barrier.wait(timeout=10)
+            row, created = store.submit_landed(
+                org_id=ORG_ID,
+                engagement_id=engagement_id,
+                task_id=task["task_id"],
+                agent_id="pg-a1",
+                claim_token=token,
+                deliverable_summary="idempotent",
+                structured_output={"deliverable_summary": "idempotent"},
+                submission_key="pg-idem-submit-1",
+                now=BASE_NOW + 1 + index,
+            )
+            with lock:
+                results.append((row["submission_id"], created))
+        finally:
+            store.close()
+
+    threads = [threading.Thread(target=submit_worker, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert len(results) == 2
+    assert {submission_id for submission_id, _ in results} == {
+        results[0][0]
+    }
+    assert sorted(created for _, created in results) == [False, True]
+    verify = _store(pg_coord, clock=Clock(BASE_NOW + 5))
+    try:
+        submissions = verify.list_submissions(
+            engagement_id, task_id=task["task_id"]
+        )
+        assert len(submissions) == 1
+    finally:
+        verify.close()
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))

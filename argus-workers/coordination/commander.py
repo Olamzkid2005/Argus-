@@ -135,6 +135,13 @@ def _mission_key(engagement_id: str, *parts: Any) -> str:
     return "mission:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
 
 
+def _public_row(row: Any) -> dict[str, Any]:
+    """Return a row without fencing secrets when exposing observation state."""
+    if not isinstance(row, dict):
+        return {}
+    return {key: value for key, value in row.items() if key != "claim_token"}
+
+
 class CommanderService:
     """Strategic commander loop backed exclusively by the shared-state API."""
 
@@ -394,7 +401,7 @@ class CommanderService:
     def observe(self) -> dict:
         """Return an authoritative snapshot of shared state without advancing cursors."""
         engagement_id = self.ctx.engagement_id
-        tasks = self._all_tasks()
+        tasks = [_public_row(task) for task in self._all_tasks()]
         roots = [task for task in tasks if not task.get("parent_task_id")]
 
         objectives: list[dict[str, Any]] = []
@@ -427,7 +434,7 @@ class CommanderService:
 
         agents: list[dict[str, Any]] = []
         for agent in self.store.list_agents(engagement_id):
-            entry = dict(agent)
+            entry = _public_row(agent)
             entry["lifecycle"] = str(agent.get("lifecycle_state") or "")
             agents.append(entry)
 
@@ -437,7 +444,10 @@ class CommanderService:
                 engagement_id, note_types=[note_type.value]
             )
 
-        submissions = self.store.list_submissions(engagement_id, limit=100000)
+        submissions = [
+            _public_row(submission)
+            for submission in self.store.list_submissions(engagement_id, limit=100000)
+        ]
         accepted_submissions = sum(
             1
             for sub in submissions
@@ -488,34 +498,19 @@ class CommanderService:
     # ── event evaluation/stagnation ────────────────────────────────────────
 
     def _latest_meaningful_timestamp(self) -> float | None:
-        engagement_id = self.ctx.engagement_id
-        limit = max(1, int(self.store.limits.max_poll_batch))
-        max_scan = max(limit * 5, 500)
-        after = 0
-        scanned = 0
-        latest: float | None = None
-        types = sorted(MEANINGFUL_EVENT_TYPES)
-        while scanned < max_scan:
-            batch = self.store.read_events(
-                engagement_id,
-                after_event_id=after,
-                limit=limit,
-                event_types=types,
+        """Latest meaningful-progress timestamp via one bounded aggregate query.
+
+        Scanning forward page-by-page would only see the oldest events once the
+        engagement exceeds one poll batch; the database aggregate always returns
+        the real latest timestamp regardless of history length.
+        """
+        try:
+            return self.store.latest_event_timestamp(
+                self.ctx.engagement_id,
+                event_types=sorted(MEANINGFUL_EVENT_TYPES),
             )
-            if not batch:
-                break
-            for event in batch:
-                try:
-                    stamp = float(event.get("created_at") or 0.0)
-                except (TypeError, ValueError):
-                    stamp = 0.0
-                if latest is None or stamp > latest:
-                    latest = stamp
-            scanned += len(batch)
-            after = int(batch[-1].get("event_id") or after)
-            if len(batch) < limit:
-                break
-        return latest
+        except Exception:  # noqa: BLE001 - a failed read must not fake stagnation
+            return self.store.now()
 
     def evaluate_events(self, *, now=None, advance: bool = True) -> dict:
         """Consume the commander cursor and classify progress signals + stagnation."""

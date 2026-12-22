@@ -84,6 +84,23 @@ def _redact_text(value: Any) -> tuple[str, bool]:
     return redacted, redacted != text
 
 
+_SECRET_TASK_FIELDS = frozenset({"claim_token", "_claim_kind", "_participant"})
+
+
+def _public_task(row: Any) -> dict[str, Any]:
+    """Remove fencing secrets/internal markers from a task returned to a reader."""
+    if not isinstance(row, dict):
+        return {}
+    return {key: value for key, value in row.items() if key not in _SECRET_TASK_FIELDS}
+
+
+def _public_submission(row: Any) -> dict[str, Any]:
+    """Remove the submitting claim token from a landed record returned to a reader."""
+    if not isinstance(row, dict):
+        return {}
+    return {key: value for key, value in row.items() if key != "claim_token"}
+
+
 class CoordinationAPI:
     """The only supported entry point for agent coordination operations."""
 
@@ -250,15 +267,15 @@ class CoordinationAPI:
         limit: int = 50,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
-        self._context(ctx)
+        agent = self._context(ctx)
         stamp = self._now(now)
         rows = self.store.list_announcements(
             ctx.engagement_id,
             active_only=active_only,
-            roles=[ctx.role],
+            roles=None if bool(agent.get("is_commander")) else [ctx.role],
             include_superseded=include_superseded,
             now=stamp,
-            limit=min(int(limit), 200),
+            limit=min(max(1, int(limit)), 200),
         )
         acked = self.store.acknowledged_announcements(ctx.engagement_id, ctx.agent_id)
         out: list[dict[str, Any]] = []
@@ -844,7 +861,7 @@ class CoordinationAPI:
                 continue
             if not capabilities_match(task.get("required_capabilities") or [], ctx.capabilities):
                 continue
-            out.append(task)
+            out.append(_public_task(task))
         out.sort(key=lambda t: (-int(t.get("priority") or 0), float(t.get("created_at") or 0)))
         return out[: max(1, min(int(limit), 100))]
 
@@ -878,17 +895,30 @@ class CoordinationAPI:
             or str(req.get("follow_up_task_id")) == task_id
         ]
         return {
-            "task": task,
+            "task": _public_task(task),
             "dependencies": self.store.task_dependencies(task_id),
             "dependents": self.store.task_dependents(ctx.engagement_id, task_id),
-            "children": self.store.list_tasks(ctx.engagement_id, parent_task_id=task_id, limit=100),
-            "submissions": self.store.list_submissions(ctx.engagement_id, task_id=task_id, limit=50),
+            "children": [
+                _public_task(child)
+                for child in self.store.list_tasks(
+                    ctx.engagement_id, parent_task_id=task_id, limit=100
+                )
+            ],
+            "submissions": [
+                _public_submission(row)
+                for row in self.store.list_submissions(
+                    ctx.engagement_id, task_id=task_id, limit=50
+                )
+            ],
             "notes": self.store.list_notes(
                 ctx.engagement_id, source_task_id=task_id, include_superseded=True, limit=20
             ),
             "assistance_requests": assistance,
             "owner": owner,
-            "participants": self.store.list_participants(task_id),
+            "participants": [
+                {key: value for key, value in row.items() if key != "claim_token"}
+                for row in self.store.list_participants(task_id)
+            ],
         }
 
     def claim_subtask(
@@ -1034,7 +1064,10 @@ class CoordinationAPI:
         if not isinstance(priority, int) or isinstance(priority, bool):
             raise CoordinationValidationError("priority must be an integer")
         priority = max(-100, min(100, priority))
-        conditions = validate_completion_conditions(completion_conditions or [])
+        conditions = redact_value(validate_completion_conditions(completion_conditions or []))
+        if not isinstance(conditions, list):
+            raise CoordinationValidationError("completion_conditions must be a list")
+        question_value = _redact_text(question)[0] if question is not None else None
         deliverables = [str(d) for d in (required_deliverables or []) if str(d)]
         target_list = [str(t) for t in (targets or []) if str(t).strip()]
         if target_list:
@@ -1077,7 +1110,7 @@ class CoordinationAPI:
             origin_note_id=origin_note_id,
             origin_event=f"agent:{ctx.agent_id}",
             dependencies=dep_ids,
-            question=question,
+            question=question_value,
             now=stamp,
         )
         if created:
@@ -1109,7 +1142,7 @@ class CoordinationAPI:
         target = None
         if status is not None:
             target = _enum(status, TaskStatus, "task status")
-        return self._claim_guard(ctx, "progress", lambda: self.store.progress_task(
+        return _public_task(self._claim_guard(ctx, "progress", lambda: self.store.progress_task(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
@@ -1121,7 +1154,7 @@ class CoordinationAPI:
             wait_reason=_redact_text(wait_reason)[0] if wait_reason else wait_reason,
             question=_redact_text(question)[0] if question else question,
             now=self._now(now),
-        ))
+        )))
 
     def report_task_blocker(
         self,
@@ -1160,7 +1193,7 @@ class CoordinationAPI:
                 relevance=0.8,
                 now=self._now(now),
             )
-        return self._claim_guard(ctx, "progress", lambda: self.store.progress_task(
+        return _public_task(self._claim_guard(ctx, "progress", lambda: self.store.progress_task(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
@@ -1171,7 +1204,7 @@ class CoordinationAPI:
             status=TaskStatus.BLOCKED.value,
             wait_reason=clean_reason[:500],
             now=self._now(now),
-        ))
+        )))
 
     def request_task_assistance(
         self,
@@ -1218,31 +1251,34 @@ class CoordinationAPI:
             TaskStatus.ASSIGNED.value,
             TaskStatus.WAITING.value,
         ):
+            def _progress(**kwargs: Any) -> dict[str, Any]:
+                return self._claim_guard(
+                    ctx,
+                    "progress",
+                    lambda: self.store.progress_task(
+                        org_id=ctx.org_id,
+                        engagement_id=ctx.engagement_id,
+                        task_id=str(task_id),
+                        agent_id=ctx.agent_id,
+                        claim_token=str(claim_token),
+                        now=stamp,
+                        **kwargs,
+                    ),
+                )
+
             current = status
             if current == TaskStatus.ASSIGNED.value:
-                self.store.progress_task(
-                    org_id=ctx.org_id,
-                    engagement_id=ctx.engagement_id,
-                    task_id=str(task_id),
-                    agent_id=ctx.agent_id,
-                    claim_token=str(claim_token),
+                _progress(
                     note="starting task before assistance request",
                     status=TaskStatus.RUNNING.value,
-                    now=stamp,
                 )
                 current = TaskStatus.RUNNING.value
             if current != TaskStatus.WAITING.value:
-                self.store.progress_task(
-                    org_id=ctx.org_id,
-                    engagement_id=ctx.engagement_id,
-                    task_id=str(task_id),
-                    agent_id=ctx.agent_id,
-                    claim_token=str(claim_token),
+                _progress(
                     note=f"assistance requested: {capability}",
                     status=TaskStatus.WAITING.value,
                     wait_reason="assistance_requested",
                     question=clean_description[:500],
-                    now=stamp,
                 )
         request, follow_up = self.store.create_assistance_request(
             org_id=ctx.org_id,
@@ -1257,7 +1293,7 @@ class CoordinationAPI:
         )
         self._metric("argus.coordination.assistance_requested", {"capability": capability})
         latest = self.store.get_task(str(task_id), engagement_id=ctx.engagement_id) or task
-        return {"request": request, "follow_up_task": follow_up, "task": latest}
+        return {"request": request, "follow_up_task": follow_up, "task": _public_task(latest)}
 
     # ── landed (landed domain) + acceptance ────────────────────────────────
 
@@ -1323,7 +1359,7 @@ class CoordinationAPI:
             deliverable_summary=clean_summary,
             structured_output=clean_output,
             evidence_refs=refs,
-            graph_changes=list(graph_changes or []),
+            graph_changes=redact_value(list(graph_changes or [])),
             finding_ids=finding_list,
             verification_refs=verification_list,
             submission_key=submission_key,
@@ -1332,8 +1368,8 @@ class CoordinationAPI:
         if not created:
             task_now = self.store.get_task(str(task_id), engagement_id=ctx.engagement_id) or task
             return {
-                "submission": submission,
-                "task": task_now,
+                "submission": _public_submission(submission),
+                "task": _public_task(task_now),
                 "accepted": str(submission.get("acceptance_status")) == AcceptanceStatus.ACCEPTED.value,
                 "reasons": [],
                 "checks": submission.get("acceptance_checks") or {},
@@ -1364,8 +1400,8 @@ class CoordinationAPI:
         else:
             self._metric("argus.coordination.task_rejected", {"task_type": str(task.get("task_type"))})
         return {
-            "submission": reviewed_submission,
-            "task": updated_task,
+            "submission": _public_submission(reviewed_submission),
+            "task": _public_task(updated_task),
             "accepted": bool(result.passed),
             "reasons": result.reasons,
             "checks": result.checks,
@@ -1399,8 +1435,8 @@ class CoordinationAPI:
         stamp = self._now(now)
         if str(submission.get("acceptance_status")) != AcceptanceStatus.PENDING.value:
             return {
-                "submission": submission,
-                "task": task,
+                "submission": _public_submission(submission),
+                "task": _public_task(task),
                 "accepted": str(submission.get("acceptance_status")) == AcceptanceStatus.ACCEPTED.value,
                 "reasons": [],
                 "checks": submission.get("acceptance_checks") or {},
@@ -1428,8 +1464,8 @@ class CoordinationAPI:
             now=stamp,
         )
         return {
-            "submission": reviewed,
-            "task": updated_task,
+            "submission": _public_submission(reviewed),
+            "task": _public_task(updated_task),
             "accepted": decided == AcceptanceStatus.ACCEPTED.value and result.passed,
             "reasons": result.reasons,
             "checks": result.checks,
@@ -1448,12 +1484,15 @@ class CoordinationAPI:
             acceptance_status = _enum(acceptance_status, AcceptanceStatus, "acceptance_status")
         if task_id:
             self._require_task_in_scope(ctx, task_id)
-        return self.store.list_submissions(
-            ctx.engagement_id,
-            task_id=str(task_id) if task_id else None,
-            acceptance_status=acceptance_status,
-            limit=limit,
-        )
+        return [
+            _public_submission(row)
+            for row in self.store.list_submissions(
+                ctx.engagement_id,
+                task_id=str(task_id) if task_id else None,
+                acceptance_status=acceptance_status,
+                limit=limit,
+            )
+        ]
 
     # ── agents + events ────────────────────────────────────────────────────
 
@@ -1475,11 +1514,13 @@ class CoordinationAPI:
         except IdentityError as exc:
             self._audit_denial(ctx, "identity.rejected", str(exc))
             raise
+        if resource_usage is not None and not isinstance(resource_usage, dict):
+            raise CoordinationValidationError("resource_usage must be an object")
         agent = self.store.heartbeat_agent(
             ctx.engagement_id,
             ctx.agent_id,
             session_id=ctx.session_id or None,
-            resource_usage=resource_usage,
+            resource_usage=redact_value(dict(resource_usage or {})) or {},
             current_task_id=current_task_id,
             now=self._now(now),
         )
@@ -1560,14 +1601,14 @@ class CoordinationAPI:
     ) -> dict[str, Any]:
         self._commander(ctx)
         self._require_task_in_scope(ctx, task_id)
-        return self.store.cancel_task(
+        return _public_task(self.store.cancel_task(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
             actor_id=ctx.agent_id,
             reason=_redact_text(reason)[0],
             now=self._now(now),
-        )
+        ))
 
     def set_task_priority(
         self,
@@ -1582,7 +1623,7 @@ class CoordinationAPI:
         self._require_task_in_scope(ctx, task_id)
         if not isinstance(priority, int) or isinstance(priority, bool):
             raise CoordinationValidationError("priority must be an integer")
-        return self.store.set_task_priority(
+        return _public_task(self.store.set_task_priority(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
@@ -1590,7 +1631,7 @@ class CoordinationAPI:
             actor_id=ctx.agent_id,
             reason=_redact_text(reason)[0],
             now=self._now(now),
-        )
+        ))
 
     def add_task_dependency(
         self,
@@ -1605,7 +1646,7 @@ class CoordinationAPI:
         self._require_task_in_scope(ctx, task_id)
         self._require_task_in_scope(ctx, depends_on_task_id)
         try:
-            return self.store.add_dependency(
+            return _public_task(self.store.add_dependency(
                 org_id=ctx.org_id,
                 engagement_id=ctx.engagement_id,
                 task_id=str(task_id),
@@ -1613,7 +1654,7 @@ class CoordinationAPI:
                 actor_id=ctx.agent_id,
                 dependency_kind=str(dependency_kind or "REQUIRED"),
                 now=self._now(now),
-            )
+            ))
         except DependencyCycleError as exc:
             self._audit_denial(ctx, "dependency.cycle", str(exc))
             raise
@@ -1626,16 +1667,17 @@ class CoordinationAPI:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         self._commander(ctx)
+        bounded = max(1, min(int(limit), self.store.limits.max_tasks_per_engagement))
         recovered = self.store.recover_expired_leases(
             ctx.engagement_id,
             org_id=ctx.org_id,
             now=self._now(now),
-            limit=limit,
+            limit=bounded,
             actor_id=ctx.agent_id,
         )
         if recovered:
             self._metric("argus.coordination.lease_recovered", {"count": len(recovered)})
-        return recovered
+        return [_public_task(task) for task in recovered]
 
     def expire_assignments(self, ctx: AgentContext, *, now: float | None = None) -> int:
         self._commander(ctx)

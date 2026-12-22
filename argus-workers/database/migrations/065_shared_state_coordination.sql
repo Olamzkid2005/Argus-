@@ -18,9 +18,9 @@
 -- queried structurally.
 --
 -- Rollback: DROP TABLE IF EXISTS coord_assistance_requests, coord_cursors,
--- coord_events, coord_agents, coord_landed, coord_task_dependencies,
--- coord_tasks, coord_notes, coord_assignments, coord_announcement_acks,
--- coord_announcements CASCADE;
+-- coord_events, coord_agents, coord_landed, coord_task_participants,
+-- coord_task_dependencies, coord_tasks, coord_notes, coord_assignments,
+-- coord_announcement_acks, coord_announcements CASCADE;
 
 CREATE TABLE IF NOT EXISTS coord_announcements (
     announcement_id TEXT PRIMARY KEY,
@@ -173,6 +173,26 @@ CREATE TABLE IF NOT EXISTS coord_task_dependencies (
 );
 CREATE INDEX IF NOT EXISTS idx_coord_deps_dependency
     ON coord_task_dependencies (engagement_id, depends_on_task_id);
+
+CREATE TABLE IF NOT EXISTS coord_task_participants (
+    task_id TEXT NOT NULL,
+    engagement_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    claim_token TEXT,
+    lease_expires_at DOUBLE PRECISION,
+    lease_heartbeat_at DOUBLE PRECISION,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    joined_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (task_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_coord_participants_task
+    ON coord_task_participants (task_id, status);
+CREATE INDEX IF NOT EXISTS idx_coord_participants_engagement
+    ON coord_task_participants (engagement_id, agent_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_coord_participants_claim_token
+    ON coord_task_participants (claim_token) WHERE claim_token IS NOT NULL;
+COMMENT ON TABLE coord_task_participants IS
+    'Explicit collaborators on collaborative subtasks: own fenced claim token and lease per agent.';
 
 CREATE TABLE IF NOT EXISTS coord_landed (
     submission_id TEXT PRIMARY KEY,

@@ -1070,3 +1070,101 @@ def test_forged_cross_tenant_context_does_not_write_audit_into_victim_engagement
     assert harness.store.read_events(
         harness.engagement_id, event_types=["security.rejection"], limit=50
     ) == []
+
+
+def test_claim_tokens_are_never_exposed_by_read_or_other_agent_responses(harness):
+    team = _team(harness)
+    api = harness.api
+    commander = team["commander"]
+    recon = team["recon"]
+    web = team["web"]
+
+    # Collaborative task: another agent discovers it but never sees the primary token.
+    collab, _ = api.create_subtask(
+        commander, title="Shared analysis", collaborative=True
+    )
+    primary = api.claim_subtask(recon, task_id=collab["task_id"], lease_seconds=120)
+    assert primary is not None
+    primary_token = primary["claim_token"]
+
+    details = api.get_task_details(web, collab["task_id"])
+    assert "claim_token" not in details["task"]
+    assert primary_token not in json.dumps(details, default=str)
+
+    available = api.find_available_subtasks(web, limit=50)
+    assert all("claim_token" not in row for row in available)
+    assert primary_token not in json.dumps(available, default=str)
+
+    participant = api.claim_subtask(web, task_id=collab["task_id"], lease_seconds=120)
+    assert participant is not None
+    participant_token = participant["claim_token"]
+    assert participant_token != primary_token
+    details_after = api.get_task_details(web, collab["task_id"])
+    assert "claim_token" not in details_after["task"]
+    assert primary_token not in json.dumps(details_after, default=str)
+    assert participant_token not in json.dumps(details_after, default=str)
+    assert all("claim_token" not in row for row in details_after["participants"])
+
+    # Expired exclusive claim: discovery exposes the task without the old token.
+    expiring, _ = api.create_subtask(commander, title="Expiring exclusive")
+    expiring_claim = api.claim_subtask(recon, task_id=expiring["task_id"], lease_seconds=5)
+    assert expiring_claim is not None
+    old_token = expiring_claim["claim_token"]
+    harness.advance(10)
+    available_after_expiry = api.find_available_subtasks(web, limit=50)
+    assert all("claim_token" not in row for row in available_after_expiry)
+    assert old_token not in json.dumps(available_after_expiry, default=str)
+
+    # Submissions: submit/review/read responses never expose the claim token.
+    harness.add_finding()
+    task, _ = api.create_subtask(
+        commander,
+        title="Evidence task",
+        required_evidence=1,
+        completion_conditions=[{"type": "min_evidence", "count": 1}],
+        required_deliverables=["deliverable_summary"],
+    )
+    live_claim = api.claim_subtask(recon, task_id=task["task_id"], lease_seconds=120)
+    assert live_claim is not None
+    live_token = live_claim["claim_token"]
+    submitted = api.submit_landed_work(
+        recon,
+        task["task_id"],
+        live_token,
+        deliverable_summary="incomplete",
+        structured_output={"deliverable_summary": "incomplete"},
+    )
+    assert "claim_token" not in submitted["submission"]
+    assert "claim_token" not in submitted["task"]
+    assert live_token not in json.dumps(submitted, default=str)
+
+    read_back = api.read_submissions(web, task_id=task["task_id"])
+    assert read_back and all("claim_token" not in row for row in read_back)
+    assert live_token not in json.dumps(read_back, default=str)
+
+    reviewed = api.review_submission(
+        commander,
+        submitted["submission"]["submission_id"],
+        decision="REJECTED",
+        rejection_reason="needs evidence",
+    )
+    assert "claim_token" not in reviewed["submission"]
+    assert "claim_token" not in reviewed["task"]
+    assert live_token not in json.dumps(reviewed, default=str)
+
+    # Commander / other-agent mutations that return a task are sanitized too.
+    reprioritized = api.set_task_priority(
+        commander, task["task_id"], 9, reason="triage"
+    )
+    assert "claim_token" not in reprioritized
+    assert live_token not in json.dumps(reprioritized, default=str)
+    dependency_task, _ = api.create_subtask(commander, title="Dependency source")
+    with_dependency = api.add_task_dependency(
+        recon, task["task_id"], dependency_task["task_id"]
+    )
+    assert "claim_token" not in with_dependency
+    assert live_token not in json.dumps(with_dependency, default=str)
+    cancelled = api.cancel_task(commander, dependency_task["task_id"], reason="obsolete")
+    assert "claim_token" not in cancelled
+    recovered = api.recover_expired_leases(commander, now=harness.clock.now + 1000)
+    assert all("claim_token" not in row for row in recovered)

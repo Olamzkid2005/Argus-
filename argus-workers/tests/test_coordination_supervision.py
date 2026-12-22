@@ -381,3 +381,28 @@ def test_failure_count_increments(tmp_path):
         )["failure_count"] == 2
     finally:
         harness.close()
+
+
+def test_idle_agent_without_task_is_not_failed_by_heartbeat_timeout(tmp_path):
+    harness, team = _setup(tmp_path)
+    try:
+        supervisor = build_supervisor(
+            harness.store,
+            policy=SupervisionPolicy(
+                stagnation_grace_seconds=60.0,
+                failure_timeout_seconds=120.0,
+            ),
+        )
+        harness.advance(500)
+        _heartbeat_others(harness, supervisor, team, exclude=set(team))
+        report = supervisor.evaluate(harness.engagement_id)
+        assert report.failed_agents == []
+        for name in ("recon", "web", "api", "infra"):
+            agent = harness.store.get_agent(harness.engagement_id, team[name].agent_id)
+            assert agent["lifecycle_state"] != AgentLifecycle.FAILED.value
+        # The idle agent can still claim work later without manual intervention.
+        task = _create_task(harness, team, required_capabilities=["web"])
+        claimed = harness.api.claim_subtask(team["web"], task_id=task["task_id"])
+        assert claimed is not None
+    finally:
+        harness.close()

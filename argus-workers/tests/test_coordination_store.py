@@ -1248,3 +1248,35 @@ def test_announcement_idempotency_key_is_scoped_and_deduplicates(harness):
             content="Assess app.example.com",
             idempotency_key="ann-key-1",
         )
+
+
+def test_latest_event_timestamp_returns_true_latest_beyond_poll_batch(tmp_path):
+    limits = ResourceLimits(max_poll_batch=2)
+    h = make_harness(tmp_path, limits=limits)
+    try:
+        team = standard_team(h)
+        assign_standard_team(h, team)
+        stamps = []
+        for index in range(5):
+            h.advance(10)
+            stamps.append(h.clock.now)
+            h.api.publish_note(
+                team["recon"],
+                note_type="OBSERVATION",
+                title=f"note {index}",
+                content="observation",
+            )
+        latest = h.store.latest_event_timestamp(
+            h.engagement_id, event_types=["note.published"]
+        )
+        assert latest == stamps[-1]
+        assert h.store.last_event_id(h.engagement_id) >= 9
+        assert len(h.store.read_events(h.engagement_id, limit=100)) <= 2
+        assert (
+            h.store.latest_event_timestamp(
+                h.engagement_id, event_types=["task.failed"]
+            )
+            is None
+        )
+    finally:
+        h.close()

@@ -846,3 +846,37 @@ def test_repeated_establish_mission_deduplicates_announcements_and_assignments(h
     assert len(assignments_after) == len(assignments_before)
     assert second["assignments"][0]["assignment_id"] == first["assignments"][0]["assignment_id"]
     assert len(harness.store.list_tasks(harness.engagement_id)) == 1
+
+
+def test_observe_and_recover_never_expose_claim_tokens(harness):
+    import json
+
+    team = standard_team(harness)
+    service = CommanderService(harness.api, team["commander"])
+    service.establish_mission(
+        directive="Assess app.example.com.",
+        objectives=[_objective("obj-recon", "Recon", required_capabilities=["recon"])],
+        assignments=[
+            {
+                "agent_id": team["recon"].agent_id,
+                "role": "recon",
+                "responsibility": "Map the surface",
+                "objective_id": "obj-recon",
+            }
+        ],
+    )
+    task = harness.store.list_tasks(harness.engagement_id)[0]
+    claim = harness.api.claim_subtask(
+        team["recon"], task_id=task["task_id"], lease_seconds=120
+    )
+    assert claim is not None
+    token = claim["claim_token"]
+    observed = service.observe()
+    assert token not in json.dumps(observed, default=str)
+    recovered = service.recover()
+    assert token not in json.dumps(recovered, default=str)
+    # The owner still holds a valid claim after observation/recovery.
+    progress = harness.api.update_task_progress(
+        team["recon"], task["task_id"], token, note="still working"
+    )
+    assert progress["status"] == "RUNNING"

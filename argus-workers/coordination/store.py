@@ -186,6 +186,19 @@ def _default_task_dedupe(
     return "task:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+def _bound_limit(value: Any, default: int, cap: int | None = None) -> int:
+    """Clamp a caller-supplied SQL LIMIT to a safe positive bound."""
+    try:
+        number = int(value) if value is not None else int(default)
+    except (TypeError, ValueError):
+        number = int(default)
+    if number < 1:
+        number = int(default)
+    if cap is not None:
+        number = min(number, int(cap))
+    return max(1, number)
+
+
 def _clamp(value: Any, low: float = 0.0, high: float = 1.0, default: float = 0.5) -> float:
     try:
         number = float(value)
@@ -389,6 +402,26 @@ class CoordinationStore:
             )
         return int(row["last_id"]) if row else 0
 
+    def latest_event_timestamp(
+        self, engagement_id: str, *, event_types: Iterable[str] | None = None
+    ) -> float | None:
+        """Latest ``created_at`` among this engagement's matching events (one query)."""
+        clauses = ["engagement_id = ?"]
+        params: list[Any] = [engagement_id]
+        types = [str(t) for t in (event_types or []) if str(t)]
+        if types:
+            clauses.append("event_type IN (" + ",".join("?" for _ in types) + ")")
+            params.extend(types)
+        sql = (
+            "SELECT MAX(created_at) AS latest FROM coord_events WHERE "
+            + " AND ".join(clauses)
+        )
+        with self._tx(False) as tx:
+            row = tx.one(sql, tuple(params))
+        if not row or row.get("latest") is None:
+            return None
+        return float(row["latest"])
+
     def get_cursor(self, engagement_id: str, consumer: str) -> int:
         with self._tx(False) as tx:
             row = tx.one(
@@ -494,6 +527,13 @@ class CoordinationStore:
                     (announcement_id,),
                 )
                 if existing:
+                    if (
+                        str(existing.get("engagement_id")) != str(engagement_id)
+                        or str(existing.get("org_id")) != str(org_id)
+                    ):
+                        raise CoordinationValidationError(
+                            "announcement idempotency key is already used by another scope"
+                        )
                     return _decode("announcements", existing), False  # type: ignore[return-value]
                 raise CoordinationValidationError("announcement could not be created")
             self.emit_event(
@@ -532,7 +572,7 @@ class CoordinationStore:
             clauses.append("(superseded_by IS NULL)")
         sql = "SELECT * FROM coord_announcements WHERE " + " AND ".join(clauses)
         sql += " ORDER BY priority DESC, created_at DESC LIMIT ?"
-        params.append(int(limit or 100))
+        params.append(_bound_limit(limit, 100))
         with self._tx(False) as tx:
             rows = tx.all(sql, tuple(params))
         wanted = {str(r).strip().lower() for r in (roles or []) if str(r).strip()}
@@ -907,7 +947,7 @@ class CoordinationStore:
             + " AND ".join(clauses)
             + " ORDER BY relevance DESC, confidence DESC, created_at DESC LIMIT ?"
         )
-        params.append(int(limit or self.limits.max_context_notes))
+        params.append(_bound_limit(limit, self.limits.max_context_notes, self.limits.max_context_notes))
         with self._tx(False) as tx:
             rows = tx.all(sql, tuple(params))
         return [_decode("notes", row) for row in rows]  # type: ignore[misc]
@@ -939,7 +979,7 @@ class CoordinationStore:
             + " AND ".join(clauses)
             + " ORDER BY relevance DESC, confidence DESC, created_at DESC LIMIT ?"
         )
-        params.append(int(limit or self.limits.max_context_notes))
+        params.append(_bound_limit(limit, 20, self.limits.max_context_notes))
         with self._tx(False) as tx:
             rows = tx.all(sql, tuple(params))
         return [_decode("notes", row) for row in rows]  # type: ignore[misc]
@@ -1375,7 +1415,7 @@ class CoordinationStore:
             + " AND ".join(clauses)
             + " ORDER BY priority DESC, created_at ASC LIMIT ?"
         )
-        params.append(int(limit or 500))
+        params.append(_bound_limit(limit, 500, max(500, self.limits.max_tasks_per_engagement)))
         with self._tx(False) as tx:
             rows = tx.all(sql, tuple(params))
         return [_decode("tasks", row) for row in rows]  # type: ignore[misc]
@@ -1431,10 +1471,18 @@ class CoordinationStore:
         if task_id == depends_on_task_id:
             raise DependencyCycleError("a task cannot depend on itself")
         with self._tx(True) as tx:
-            task = tx.one(
-                "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?",
-                (task_id, engagement_id),
-            )
+            if self.is_postgres:
+                # Lock both endpoints in deterministic order so two concurrent
+                # edge additions cannot each miss the other and form a cycle.
+                tx.all(
+                    "SELECT task_id FROM coord_tasks WHERE engagement_id = ? "
+                    "AND task_id IN (?, ?) ORDER BY task_id FOR UPDATE",
+                    (engagement_id, task_id, depends_on_task_id),
+                )
+            task_sql = "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?"
+            if self.is_postgres:
+                task_sql += " FOR UPDATE"
+            task = tx.one(task_sql, (task_id, engagement_id))
             dep = tx.one(
                 "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?",
                 (depends_on_task_id, engagement_id),
@@ -1528,14 +1576,17 @@ class CoordinationStore:
         required = [d for d in deps if str(d.get("dependency_kind") or "REQUIRED") != "OPTIONAL"]
         if not required:
             if status != TaskStatus.READY.value:
-                tx.run(
-                    "UPDATE coord_tasks SET status = ?, blocked_reason = NULL WHERE task_id = ?",
+                changed = tx.run(
+                    "UPDATE coord_tasks SET status = ?, blocked_reason = NULL "
+                    "WHERE task_id = ? AND owner_agent_id IS NULL "
+                    "AND status IN ('PENDING','BLOCKED','READY')",
                     (TaskStatus.READY.value, task_id),
                 )
-                self.emit_event(
-                    tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_UNBLOCKED,
-                    now=now, task_id=task_id, payload={"reason": "no_dependencies"},
-                )
+                if changed:
+                    self.emit_event(
+                        tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_UNBLOCKED,
+                        now=now, task_id=task_id, payload={"reason": "no_dependencies"},
+                    )
             return
         failed = [
             str(d["depends_on_task_id"])
@@ -1543,11 +1594,12 @@ class CoordinationStore:
             if str(d.get("status") or "") in (TaskStatus.FAILED.value, TaskStatus.CANCELLED.value)
         ]
         if failed:
-            tx.run(
+            failed_rows = tx.run(
                 "UPDATE coord_tasks SET status = ?, failure_reason = ?, completed_at = ?, "
                 "claim_token = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, "
                 "fencing_version = fencing_version + 1, owner_agent_id = NULL, owner_role = NULL "
-                "WHERE task_id = ?",
+                "WHERE task_id = ? AND owner_agent_id IS NULL "
+                "AND status IN ('PENDING','BLOCKED','READY')",
                 (
                     TaskStatus.FAILED.value,
                     "dependency_failed:" + ",".join(failed),
@@ -1555,6 +1607,9 @@ class CoordinationStore:
                     task_id,
                 ),
             )
+            if not failed_rows:
+                return
+            self._release_participants_tx(tx, task_id)
             self.emit_event(
                 tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_FAILED,
                 now=now, task_id=task_id,
@@ -1566,18 +1621,23 @@ class CoordinationStore:
             return
         if all(str(d.get("status") or "") == TaskStatus.ACCEPTED.value for d in required):
             if status != TaskStatus.READY.value:
-                tx.run(
-                    "UPDATE coord_tasks SET status = ?, blocked_reason = NULL WHERE task_id = ?",
+                changed = tx.run(
+                    "UPDATE coord_tasks SET status = ?, blocked_reason = NULL "
+                    "WHERE task_id = ? AND owner_agent_id IS NULL "
+                    "AND status IN ('PENDING','BLOCKED','READY')",
                     (TaskStatus.READY.value, task_id),
                 )
-                self.emit_event(
-                    tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_UNBLOCKED,
-                    now=now, task_id=task_id, payload={"reason": "dependencies_accepted"},
-                )
+                if changed:
+                    self.emit_event(
+                        tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_UNBLOCKED,
+                        now=now, task_id=task_id, payload={"reason": "dependencies_accepted"},
+                    )
             return
         if status != TaskStatus.BLOCKED.value:
             tx.run(
-                "UPDATE coord_tasks SET status = ?, blocked_reason = ? WHERE task_id = ?",
+                "UPDATE coord_tasks SET status = ?, blocked_reason = ? "
+                "WHERE task_id = ? AND owner_agent_id IS NULL "
+                "AND status IN ('PENDING','BLOCKED','READY')",
                 (TaskStatus.BLOCKED.value, "waiting_dependencies", task_id),
             )
 
@@ -1896,7 +1956,7 @@ class CoordinationStore:
     def list_participants(self, task_id: str) -> list[dict[str, Any]]:
         with self._tx(False) as tx:
             rows = tx.all(
-                "SELECT task_id, engagement_id, agent_id, claim_token, lease_expires_at, "
+                "SELECT task_id, engagement_id, agent_id, lease_expires_at, "
                 "lease_heartbeat_at, status, joined_at FROM coord_task_participants "
                 "WHERE task_id = ? ORDER BY joined_at ASC",
                 (task_id,),
@@ -1935,10 +1995,12 @@ class CoordinationStore:
         now: float,
         allow_states: tuple[str, ...] = (TaskStatus.RUNNING.value, TaskStatus.ASSIGNED.value),
     ) -> dict[str, Any]:
-        task = tx.one(
-            "SELECT * FROM coord_tasks WHERE task_id = ?",
-            (task_id,),
-        )
+        task_sql = "SELECT * FROM coord_tasks WHERE task_id = ?"
+        if self.is_postgres:
+            # Lock the task row for the rest of this write transaction so a
+            # concurrent recovery/acceptance cannot reassign it under us.
+            task_sql += " FOR UPDATE"
+        task = tx.one(task_sql, (task_id,))
         if not task or (engagement_id is not None and str(task["engagement_id"]) != str(engagement_id)):
             raise TaskNotFoundError(f"task {task_id!r} does not exist")
         stored_token = task.get("claim_token")
@@ -1993,10 +2055,10 @@ class CoordinationStore:
         lease = self.limits.validate_lease_seconds(lease_seconds)
         stamp = self.now(now)
         with self._tx(True) as tx:
-            task = tx.one(
-                "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?",
-                (task_id, engagement_id),
-            )
+            renew_sql = "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?"
+            if self.is_postgres:
+                renew_sql += " FOR UPDATE"
+            task = tx.one(renew_sql, (task_id, engagement_id))
             if not task:
                 raise TaskNotFoundError(f"task {task_id!r} does not exist")
             allowed_states = (
@@ -2179,7 +2241,7 @@ class CoordinationStore:
                 # Guard against a concurrent release/acceptance: the participant
                 # row must still be live inside this same statement.
                 params.extend([task_id, agent_id, claim_token, stamp])
-                tx.run(
+                updated = tx.run(
                     "UPDATE coord_tasks SET status = ?, progress = ?, last_progress_at = ?, "
                     "wait_reason = ?, question = ?, blocked_reason = CASE WHEN ? THEN ? ELSE blocked_reason END "
                     "WHERE task_id = ? AND EXISTS ("
@@ -2188,6 +2250,10 @@ class CoordinationStore:
                     "AND p.lease_expires_at IS NOT NULL AND p.lease_expires_at > ?)",
                     tuple(params),
                 )
+                if not updated:
+                    raise ClaimLostError(
+                        "the claim was lost before progress was recorded"
+                    )
                 tx.run(
                     "UPDATE coord_task_participants SET lease_heartbeat_at = ? "
                     "WHERE task_id = ? AND agent_id = ? AND status = 'ACTIVE'",
@@ -2195,13 +2261,17 @@ class CoordinationStore:
                 )
             else:
                 params.extend([stamp, task_id, claim_token])
-                tx.run(
+                updated = tx.run(
                     "UPDATE coord_tasks SET status = ?, progress = ?, last_progress_at = ?, "
                     "wait_reason = ?, question = ?, blocked_reason = CASE WHEN ? THEN ? ELSE blocked_reason END, "
                     "lease_heartbeat_at = ? "
                     "WHERE task_id = ? AND claim_token = ?",
                     tuple(params),
                 )
+                if not updated:
+                    raise ClaimLostError(
+                        "the claim was lost before progress was recorded"
+                    )
             event_type = EV_TASK_PROGRESS
             if target == TaskStatus.WAITING.value:
                 event_type = EV_TASK_WAITING
@@ -2258,12 +2328,16 @@ class CoordinationStore:
                 now=stamp,
             )
             if task.get("_claim_kind") == "collaborator":
-                tx.run(
+                released_rows = tx.run(
                     "UPDATE coord_task_participants SET status = 'RELEASED', claim_token = NULL, "
                     "lease_expires_at = NULL, lease_heartbeat_at = NULL "
                     "WHERE task_id = ? AND agent_id = ? AND claim_token = ? AND status = 'ACTIVE'",
                     (task_id, agent_id, claim_token),
                 )
+                if not released_rows:
+                    raise ClaimLostError(
+                        "the claim was lost before it could be released"
+                    )
                 tx.run(
                     "UPDATE coord_agents SET current_task_id = NULL "
                     "WHERE engagement_id = ? AND agent_id = ? AND current_task_id = ?",
@@ -2293,7 +2367,7 @@ class CoordinationStore:
             ready = all(str(d.get("status") or "") == TaskStatus.ACCEPTED.value for d in deps)
             target = TaskStatus.READY.value if ready else TaskStatus.BLOCKED.value
             self._release_participants_tx(tx, task_id)
-            tx.run(
+            released_primary = tx.run(
                 "UPDATE coord_tasks SET status = ?, owner_agent_id = NULL, owner_role = NULL, "
                 "claim_token = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, "
                 "fencing_version = fencing_version + 1, wait_reason = NULL, question = NULL, "
@@ -2307,6 +2381,10 @@ class CoordinationStore:
                     claim_token,
                 ),
             )
+            if not released_primary:
+                raise ClaimLostError(
+                    "the claim was lost before it could be released"
+                )
             tx.run(
                 "UPDATE coord_agents SET current_task_id = NULL WHERE engagement_id = ? AND agent_id = ? AND current_task_id = ?",
                 (engagement_id, agent_id, task_id),
@@ -2337,10 +2415,10 @@ class CoordinationStore:
     ) -> dict[str, Any]:
         stamp = self.now(now)
         with self._tx(True) as tx:
-            task = tx.one(
-                "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?",
-                (task_id, engagement_id),
-            )
+            task_sql = "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?"
+            if self.is_postgres:
+                task_sql += " FOR UPDATE"
+            task = tx.one(task_sql, (task_id, engagement_id))
             if not task:
                 raise TaskNotFoundError(f"task {task_id!r} does not exist")
             tx.run(
@@ -2376,10 +2454,10 @@ class CoordinationStore:
     ) -> dict[str, Any]:
         stamp = self.now(now)
         with self._tx(True) as tx:
-            task = tx.one(
-                "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?",
-                (task_id, engagement_id),
-            )
+            task_sql = "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?"
+            if self.is_postgres:
+                task_sql += " FOR UPDATE"
+            task = tx.one(task_sql, (task_id, engagement_id))
             if not task:
                 raise TaskNotFoundError(f"task {task_id!r} does not exist")
             status = str(task["status"])
@@ -2431,7 +2509,9 @@ class CoordinationStore:
 
         The previous owner's fencing token is invalidated by bumping
         ``fencing_version``, so a stale process cannot renew, progress or submit
-        under its old ownership once recovery has run.
+        under its old ownership once recovery has run. The status update is
+        guarded on the task's ``fencing_version`` so a concurrent ownership
+        change can never be overwritten by a stale recovery pass.
         """
         task_id = str(task["task_id"])
         status = str(task["status"])
@@ -2441,6 +2521,7 @@ class CoordinationStore:
             TaskStatus.CANCELLED.value,
         ):
             return _decode("tasks", task)  # type: ignore[return-value]
+        fencing = int(task.get("fencing_version") or 0)
         attempt = int(task.get("attempt_count") or 0)
         max_retries = int(task.get("max_retries") or 0)
         previous_owner = task.get("owner_agent_id")
@@ -2453,14 +2534,17 @@ class CoordinationStore:
         if extra_payload:
             payload.update(extra_payload)
         if allow_retry and attempt <= max_retries:
-            tx.run(
+            updated = tx.run(
                 "UPDATE coord_tasks SET status = ?, owner_agent_id = NULL, owner_role = NULL, "
                 "claim_token = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, "
                 "fencing_version = fencing_version + 1, failure_reason = NULL, blocked_reason = NULL, "
                 "wait_reason = NULL, question = NULL, last_progress_at = ? "
-                "WHERE task_id = ?",
-                (TaskStatus.READY.value, now, task_id),
+                "WHERE task_id = ? AND fencing_version = ?",
+                (TaskStatus.READY.value, now, task_id, fencing),
             )
+            if not updated:
+                current = tx.one("SELECT * FROM coord_tasks WHERE task_id = ?", (task_id,))
+                return _decode("tasks", current)  # type: ignore[return-value]
             payload["new_status"] = TaskStatus.READY.value
             self.emit_event(
                 tx,
@@ -2474,13 +2558,16 @@ class CoordinationStore:
             )
         else:
             failure_reason = f"{reason}: retries_exhausted"
-            tx.run(
+            updated = tx.run(
                 "UPDATE coord_tasks SET status = ?, owner_agent_id = NULL, owner_role = NULL, "
                 "claim_token = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, "
                 "fencing_version = fencing_version + 1, failure_reason = ?, completed_at = ?, "
-                "last_progress_at = ? WHERE task_id = ?",
-                (TaskStatus.FAILED.value, failure_reason, now, now, task_id),
+                "last_progress_at = ? WHERE task_id = ? AND fencing_version = ?",
+                (TaskStatus.FAILED.value, failure_reason, now, now, task_id, fencing),
             )
+            if not updated:
+                current = tx.one("SELECT * FROM coord_tasks WHERE task_id = ?", (task_id,))
+                return _decode("tasks", current)  # type: ignore[return-value]
             payload["new_status"] = TaskStatus.FAILED.value
             payload["failure_reason"] = failure_reason
             self.emit_event(
@@ -2530,15 +2617,18 @@ class CoordinationStore:
     ) -> list[dict[str, Any]]:
         """Recover every task whose owner's lease has expired (or is missing)."""
         stamp = self.now(now)
+        bounded = _bound_limit(limit, 100, self.limits.max_tasks_per_engagement)
         with self._tx(True) as tx:
-            rows = tx.all(
+            recover_sql = (
                 "SELECT * FROM coord_tasks WHERE engagement_id = ? "
                 "AND status IN ('RUNNING','ASSIGNED','WAITING','BLOCKED','REJECTED') "
                 "AND owner_agent_id IS NOT NULL "
                 "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
-                "ORDER BY created_at ASC LIMIT ?",
-                (engagement_id, stamp, int(limit)),
+                "ORDER BY created_at ASC LIMIT ?"
             )
+            if self.is_postgres:
+                recover_sql += " FOR UPDATE SKIP LOCKED"
+            rows = tx.all(recover_sql, (engagement_id, stamp, bounded))
             recovered: list[dict[str, Any]] = []
             for row in rows:
                 task_org = org_id or str(row.get("org_id") or "")
@@ -2576,10 +2666,10 @@ class CoordinationStore:
         """
         stamp = self.now(now)
         with self._tx(True) as tx:
-            task = tx.one(
-                "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ? AND org_id = ?",
-                (task_id, engagement_id, org_id),
-            )
+            force_sql = "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ? AND org_id = ?"
+            if self.is_postgres:
+                force_sql += " FOR UPDATE"
+            task = tx.one(force_sql, (task_id, engagement_id, org_id))
             if not task:
                 raise TaskNotFoundError(f"task {task_id!r} does not exist")
             return self._recover_task_tx(
@@ -2621,6 +2711,14 @@ class CoordinationStore:
         """
         stamp = self.now(now)
         with self._tx(True) as tx:
+            if self.is_postgres:
+                # Serialise concurrent submissions/recovery on the task row; the
+                # submission key is checked after the lock so a concurrent retry
+                # waits and then returns the original row idempotently.
+                tx.one(
+                    "SELECT task_id FROM coord_tasks WHERE task_id = ? FOR UPDATE",
+                    (task_id,),
+                )
             if submission_key:
                 existing = tx.one(
                     "SELECT * FROM coord_landed WHERE engagement_id = ? AND submission_key = ?",
@@ -2655,12 +2753,13 @@ class CoordinationStore:
                     "too many evidence references in one submission",
                     limit="max_evidence_refs_per_submission",
                 )
-            tx.run(
+            inserted = tx.returning(
                 "INSERT INTO coord_landed "
                 "(submission_id, org_id, engagement_id, task_id, agent_id, claim_token, attempt_number, "
                 " deliverable_summary, structured_output, evidence_refs, graph_changes, finding_ids, "
                 " verification_refs, submitted_at, acceptance_status, submission_key) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT DO NOTHING RETURNING *",
                 (
                     submission_id,
                     org_id,
@@ -2680,6 +2779,20 @@ class CoordinationStore:
                     submission_key or None,
                 ),
             )
+            if inserted is None:
+                # A concurrent submission with the same key committed first.
+                existing = tx.one(
+                    "SELECT * FROM coord_landed WHERE engagement_id = ? AND submission_key = ?",
+                    (engagement_id, submission_key),
+                )
+                if existing and (
+                    str(existing.get("agent_id")) == str(agent_id)
+                    and str(existing.get("task_id")) == str(task_id)
+                ):
+                    return _decode("landed", existing), False  # type: ignore[return-value]
+                raise CoordinationValidationError(
+                    "submission key already belongs to another agent or task"
+                )
             tx.run(
                 "UPDATE coord_tasks SET status = ?, last_progress_at = ? WHERE task_id = ?",
                 (TaskStatus.SUBMITTED.value, stamp, task_id),
@@ -2744,7 +2857,7 @@ class CoordinationStore:
             + " AND ".join(clauses)
             + " ORDER BY submitted_at ASC LIMIT ?"
         )
-        params.append(int(limit or 200))
+        params.append(_bound_limit(limit, 200))
         with self._tx(False) as tx:
             rows = tx.all(sql, tuple(params))
         return [_decode("landed", row) for row in rows]  # type: ignore[misc]
@@ -2773,8 +2886,13 @@ class CoordinationStore:
         if decision_value not in (AcceptanceStatus.ACCEPTED.value, AcceptanceStatus.REJECTED.value):
             raise CoordinationValidationError("decision must be ACCEPTED or REJECTED")
         with self._tx(True) as tx:
+            submission_sql = (
+                "SELECT * FROM coord_landed WHERE submission_id = ? AND engagement_id = ? AND org_id = ?"
+            )
+            if self.is_postgres:
+                submission_sql += " FOR UPDATE"
             submission = tx.one(
-                "SELECT * FROM coord_landed WHERE submission_id = ? AND engagement_id = ? AND org_id = ?",
+                submission_sql,
                 (submission_id, engagement_id, org_id),
             )
             if not submission:
@@ -2782,8 +2900,11 @@ class CoordinationStore:
             if str(submission["acceptance_status"]) != AcceptanceStatus.PENDING.value:
                 task = tx.one("SELECT * FROM coord_tasks WHERE task_id = ?", (submission["task_id"],))
                 return _decode("landed", submission), _decode("tasks", task)  # type: ignore[return-value]
+            task_sql = "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?"
+            if self.is_postgres:
+                task_sql += " FOR UPDATE"
             task = tx.one(
-                "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?",
+                task_sql,
                 (submission["task_id"], engagement_id),
             )
             if not task:
@@ -3288,7 +3409,7 @@ class CoordinationStore:
                 "SELECT * FROM coord_assistance_requests WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY created_at ASC LIMIT ?",
-                tuple(params) + (int(limit),),
+                tuple(params) + (_bound_limit(limit, 100),),
             )
         return [_decode("assistance", row) for row in rows]  # type: ignore[misc]
 

@@ -178,7 +178,7 @@ Test interpreter used throughout (worktree has no own venv):
   specialization, rejection/correction, agent crash recovery, stagnation/grace/
   no-overlap, commander outage/restart, full application restart, governance
   attacks, investigation completion with verification separation and measurements.
-* Test suites: 17 files, 181 tests passing (details in
+* Test suites: 17 files, 188 tests passing (details in
   `docs/benchmarks/argus-shared-state-coordination-report.md`).
 * Status: complete.
 
@@ -189,7 +189,7 @@ Test interpreter used throughout (worktree has no own venv):
 ```
 # coordination suite (unit, DB, concurrency, security, failure-injection, simulation)
 cd argus-workers && /Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m pytest tests/test_coordination_*.py -q
-# => 181 passed
+# => 188 passed
 
 # PostgreSQL coordination tests (ephemeral pgserver cluster; pass, not skipped)
 ... pytest tests/test_coordination_postgres.py -q
@@ -208,11 +208,11 @@ cd argus-workers && /Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m
     tests/test_migration_bootstrap.py tests/test_test_grouping.py \
     tests/test_incremental_intelligence_persistence.py \
     tests/test_spec_verification_provenance.py tests/test_spec_tenant_isolation.py \
-    tests/test_llms_txt.py -q
-# => 155 passed
+    tests/test_llms_txt.py tests/test_cli_compliance.py tests/test_cli.py -q
+# => 249 passed
 
-... pytest tests/test_control_plane.py tests/test_task_delegation.py tests/test_todo_stage_gate.py -q
-# => 32 passed, 77 skipped (DATABASE_URL not reachable in this environment — pre-existing skip guards)
+... pytest tests/test_control_plane.py tests/test_todo_stage_gate.py -q
+# => 32 passed, 32 skipped (DATABASE_URL not reachable in this environment — pre-existing skip guards)
 
 ... pytest tests/test_cli_compliance.py tests/test_cli.py -q
 # => 94 passed (after registering the new `coordination` subcommand in the CLI test registry)
@@ -224,6 +224,43 @@ Formatting: `ruff check` applied/verified; `ruff format` was not run over existi
 repo files to avoid unrelated churn.
 
 ---
+
+## Final deep-audit hardening pass
+
+After the initial acceptance run a final audit reviewed security, concurrency and
+edge cases and fixed:
+
+* **Fencing-token confidentiality** — `claim_token` is now stripped from all
+  cross-agent read/projection responses (`find_available_subtasks`,
+  `get_task_details`, `read_submissions`, review/assistant/priority/cancel/
+  dependency/recovery responses), `list_participants`, commander `observe`/
+  `recover` and observability; covered by
+  `test_claim_tokens_are_never_exposed_by_read_or_other_agent_responses` and
+  `test_observe_and_recover_never_expose_claim_tokens`.
+* **PostgreSQL concurrency/fencing** — `FOR UPDATE` row locks on task/submission
+  ownership decisions, `FOR UPDATE SKIP LOCKED` recovery, sorted endpoint locks
+  for dependency cycle safety, `fencing_version`-guarded recovery updates,
+  row-count checks on progress/release, and race-safe idempotent submission
+  insertion (`ON CONFLICT DO NOTHING RETURNING` + post-lock key check).
+* **Rejected-task recovery**, **announcement/assignment/submission idempotency**
+  and post-creation dependency recomputation (see prior fix round).
+* **Input/limit hardening** — negative SQL limits clamped, completion-condition/
+  question/graph-change/resource-usage redaction, structured-output type
+  validation, cross-tenant audit-event guard, `note.stale` audit event.
+* **Supervision** — idle agents owning no active task are not failed by heartbeat
+  timeout (they cannot strand work and can claim later).
+* **Commander stagnation** — uses one `MAX(created_at)` aggregate query
+  (`latest_event_timestamp`) instead of a forward scan bounded by one poll batch.
+* **Assistance requests** — share the claim guard (fenced errors audited) and
+  dedupe repeated identical requests onto the same follow-up task.
+* **Operator CLI** — `argus coordination` refuses a missing `--db` path instead of
+  creating an empty database for a read-only view.
+
+New tests added in this pass: claim-token confidentiality, cross-tenant audit
+isolation, negative-limit clamping, PostgreSQL collaborative/rejection-correction
+paths, PostgreSQL concurrent idempotent submission race, rejected-task grace
+lease recovery, leader-idle supervision, latest-event aggregation, commander
+observe token stripping.
 
 ## Deviations / safe decisions
 

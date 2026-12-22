@@ -177,9 +177,15 @@ class AgentSupervisor:
                 )
             )
 
-            # ── failure: liveness timeout ──────────────────────────────────
+            owned_tasks = self._owned_active_tasks(engagement_id, agent_id)
+
+            # ── failure: liveness timeout (only matters when work is owned) ─
+            # An idle agent that owns no active task cannot strand coordination
+            # work by missing heartbeats; it is left visible for the commander
+            # rather than marked FAILED and locked out of claiming later.
             if (
-                heartbeat_age > self.policy.failure_timeout_seconds
+                owned_tasks
+                and heartbeat_age > self.policy.failure_timeout_seconds
                 and lifecycle not in _TERMINAL_LIFECYCLES
             ):
                 if lifecycle == AgentLifecycle.STAGNANT.value:
@@ -212,7 +218,6 @@ class AgentSupervisor:
                 continue
 
             # ── stagnation: active task + no real progress ─────────────────
-            owned_tasks = self._owned_active_tasks(engagement_id, agent_id)
             if (
                 owned_tasks
                 and progress_age > self.policy.stagnation_grace_seconds

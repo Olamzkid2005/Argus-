@@ -313,7 +313,7 @@ All commands run from `argus-workers/` in the worktree.
 
 ```
 /Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m pytest tests/test_coordination_*.py -q
-=> 181 passed in 82.28s
+=> 188 passed in 46.91s
 ```
 
 Per suite (collected/executed, all passed):
@@ -323,24 +323,24 @@ Per suite (collected/executed, all passed):
 | `tests/test_coordination_acceptance.py` | 17 |
 | `tests/test_coordination_api.py` | 25 |
 | `tests/test_coordination_claims.py` | 10 |
-| `tests/test_coordination_commander.py` | 11 |
+| `tests/test_coordination_commander.py` | 12 |
 | `tests/test_coordination_dag.py` | 13 |
-| `tests/test_coordination_governance.py` | 18 |
+| `tests/test_coordination_governance.py` | 19 |
 | `tests/test_coordination_integration.py` | 8 |
 | `tests/test_coordination_migration.py` | 6 |
 | `tests/test_coordination_notes.py` | 8 |
 | `tests/test_coordination_observability.py` | 5 |
-| `tests/test_coordination_postgres.py` | 7 |
-| `tests/test_coordination_resources.py` | 12 |
+| `tests/test_coordination_postgres.py` | 9 |
+| `tests/test_coordination_resources.py` | 13 |
 | `tests/test_coordination_simulation.py` | 2 |
-| `tests/test_coordination_store.py` | 12 |
+| `tests/test_coordination_store.py` | 13 |
 | `tests/test_coordination_supervision_recovery.py` | 7 |
-| `tests/test_coordination_supervision.py` | 9 |
+| `tests/test_coordination_supervision.py` | 10 |
 | `tests/test_coordination_worker_loop.py` | 11 |
 
 PostgreSQL: `tests/test_coordination_postgres.py` ran (not skipped) against an
 ephemeral `pgserver` cluster provided by the repository's `pg_dsn` fixture:
-`7 passed` (including the live dual-graph bridge and full progress/submit/accept/note-stale paths). To run against an external test database:
+`9 passed` (including live dual-graph bridge, collaborative participant paths, concurrent idempotent submission race and full progress/submit/accept/note-stale paths). To run against an external test database:
 
 ```
 ARGUS_TEST_DATABASE_URL=postgresql://user:<password>@host:5432/argus_test \
@@ -372,14 +372,11 @@ pytest tests/test_graph_claims.py tests/test_sqlite_backend.py tests/test_migrat
   tests/test_migration_bootstrap.py tests/test_test_grouping.py \
   tests/test_incremental_intelligence_persistence.py \
   tests/test_spec_verification_provenance.py tests/test_spec_tenant_isolation.py \
-  tests/test_llms_txt.py -q
-=> 155 passed
+  tests/test_llms_txt.py tests/test_cli_compliance.py tests/test_cli.py -q
+=> 249 passed
 
-pytest tests/test_control_plane.py tests/test_task_delegation.py tests/test_todo_stage_gate.py -q
-=> 32 passed, 77 skipped
-
-pytest tests/test_cli_compliance.py tests/test_cli.py -q
-=> 94 passed
+pytest tests/test_control_plane.py tests/test_todo_stage_gate.py -q
+=> 32 passed, 32 skipped
 ```
 
 ### Skipped tests and reasons
@@ -395,6 +392,44 @@ pytest tests/test_cli_compliance.py tests/test_cli.py -q
   repository has no mypy CI target.
 
 ---
+
+## 14.1 Final deep-audit hardening
+
+The final audit found and fixed these issues (all covered by new tests):
+
+* **Fencing-token confidentiality** — `claim_token` is stripped from every
+  cross-agent read/projection/mutation response that does not belong to the
+  caller (available tasks, task details incl. children/submissions/participants,
+  submission reads, review/submit/priority/cancel/dependency/assistance/recovery
+  responses), plus commander `observe`/`recover`, `list_participants` and
+  observability snapshots. Before the fix a collaborative primary's live token
+  (and other agents' tokens via task details/submissions) was readable by other
+  agents. Tests: `test_claim_tokens_are_never_exposed_by_read_or_other_agent_responses`,
+  `test_observe_and_recover_never_expose_claim_tokens`.
+* **PostgreSQL ownership races** — task/submission/review/cancel/priority/renew
+  paths lock rows with `FOR UPDATE`, lease recovery uses `FOR UPDATE SKIP LOCKED`,
+  dependency edges lock both endpoints sorted (blocks concurrent cycle creation),
+  recovery updates are `fencing_version`-guarded, progress/release verify their
+  guarded row count, and concurrent idempotent submissions use
+  `ON CONFLICT DO NOTHING RETURNING` after the task lock.
+* **Rejected-task recovery**, **announcement/submission/assignment idempotency**
+  and post-creation dependency recomputation (fixed in the prior review round).
+* **Limits & redaction** — negative SQL `LIMIT` values clamped; completion
+  conditions, question, graph changes and resource usage redacted; structured
+  output type validated; cross-tenant rejection audit isolated to registered
+  agents; `note.stale` event used for stale transitions.
+* **Supervision** — idle agents owning no active task are no longer marked
+  `FAILED` by heartbeat timeout (they cannot strand work and can claim later);
+  `test_idle_agent_without_task_is_not_failed_by_heartbeat_timeout`.
+* **Commander stagnation** — replaced a forward scan capped at `max_scan` events
+  (which could see only old events on long investigations) with a single
+  `MAX(created_at)` aggregate (`store.latest_event_timestamp`);
+  `test_latest_event_timestamp_returns_true_latest_beyond_poll_batch`.
+* **Assistance** — progress transitions go through the fenced claim guard
+  (stale-token denials audited) and repeated identical requests dedupe onto the
+  existing request/follow-up task.
+* **Read-only CLI** — `argus coordination --db` refuses a missing file instead of
+  creating a new empty database.
 
 ## 15. Known limitations / remaining work
 

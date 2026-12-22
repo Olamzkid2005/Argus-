@@ -317,3 +317,30 @@ def test_max_evidence_refs_per_submission_rejected(build):
         == []
     )
     assert harness.store.get_task(task["task_id"])["status"] == TaskStatus.RUNNING.value
+
+
+def test_negative_limits_are_clamped_to_bounded_reads(tmp_path):
+    limits = ResourceLimits(max_context_notes=2, max_tasks_per_engagement=50)
+    h = make_harness(tmp_path, limits=limits)
+    try:
+        team = standard_team(h)
+        assign_standard_team(h, team)
+        for index in range(5):
+            h.api.publish_note(
+                team["recon"],
+                note_type="OBSERVATION",
+                title=f"note {index}",
+                content=f"body {index}",
+            )
+        for index in range(3):
+            h.api.create_subtask(team["commander"], title=f"task {index}")
+
+        # Negative/zero limits never become SQLite's "no limit" (-1).
+        assert len(h.api.read_notes(team["recon"], limit=-1)) <= limits.max_context_notes
+        assert len(h.store.list_notes(h.engagement_id, limit=-1)) <= limits.max_context_notes
+        assert len(h.store.list_tasks(h.engagement_id, limit=-1)) <= limits.max_tasks_per_engagement
+        assert len(h.api.read_submissions(team["commander"], limit=-5)) <= 200
+        assert len(h.api.find_available_subtasks(team["recon"], limit=-1)) <= 1
+        assert h.api.recover_expired_leases(team["commander"], limit=-5) == []
+    finally:
+        h.close()
