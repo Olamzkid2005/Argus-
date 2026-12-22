@@ -13,9 +13,23 @@ import { createHash } from "node:crypto"
 export interface FingerprintInput {
   component: string
   errorType: string
+  message?: string
   stack?: string
   operation?: string
   tool?: string
+}
+
+/** Normalize a message so instance-specific values do not split a fingerprint. */
+function normalizeMessage(message: string | undefined): string {
+  if (!message) return ""
+  return message
+    .toLowerCase()
+    .replace(/0x[0-9a-f]+/g, "#")
+    .replace(/\d+/g, "#")
+    .replace(/['"`][^'"`]{0,80}['"`]/g, "'#'")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120)
 }
 
 /** Normalize a single stack frame to `function@file` (drops line/col and abs prefix). */
@@ -25,7 +39,7 @@ function normalizeFrame(line: string): string | undefined {
   // V8: "at fn (/abs/path/file.ts:12:34)" or "at /abs/path/file.ts:12:34"
   const fnMatch = trimmed.match(/^at\s+([^(]+?)\s*\((.+)\)$/)
   const bareMatch = trimmed.match(/^at\s+(.+)$/)
-  const raw = fnMatch ? fnMatch[1] : bareMatch ? bareMatch[1] : trimmed
+  const raw = fnMatch ? fnMatch[1] : bareMatch ? bareMatch[1].replace(/:\d+(?::\d+)?$/, "") : trimmed
   const location = fnMatch ? fnMatch[2] : trimmed
   const fileMatch = location.match(/([^()\s]+?)(?::\d+){1,2}\)?$/)
   const file = fileMatch ? fileMatch[1] : location
@@ -59,6 +73,7 @@ export function fingerprintFailure(input: FingerprintInput): string {
     input.errorType.trim(),
     input.operation?.trim().toLowerCase() ?? "",
     input.tool?.trim().toLowerCase() ?? "",
+    normalizeMessage(input.message),
     frames.join("|"),
   ].join("\u0000")
   return createHash("sha256").update(material).digest("hex").slice(0, 32)

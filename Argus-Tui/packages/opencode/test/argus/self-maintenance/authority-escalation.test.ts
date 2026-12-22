@@ -101,6 +101,7 @@ describe("authority escalation (SM-12, SM-13)", () => {
     // Risk identified before any modification.
     expect(record.riskClass).toBe("high")
     expect(record.escalationStatus).toBe("submitted")
+    expect(record.coordinatorDecision).toBe("pending")
     expect(record.commitSha).toBeUndefined()
 
     const finding = record.escalation!

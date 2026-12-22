@@ -145,6 +145,9 @@ export interface RepairRecord {
   finalOutcome?: string
   occurrences: number
   attempts: number
+  /** Owning process identity, used to recover only truly dead repairs. */
+  ownerPid?: number
+  ownerHost?: string
   lastError?: string
   createdAt: number
   updatedAt: number
@@ -193,6 +196,8 @@ export type FixerOutcome =
 
 export interface FixerResult {
   outcome: FixerOutcome
+  /** Per-dispatch nonce echoed by the worker so a forged result file is rejected. */
+  attemptToken?: string
   rootCause?: string
   riskClass?: RiskClass
   riskReasons?: string[]

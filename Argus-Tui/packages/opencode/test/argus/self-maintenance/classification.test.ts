@@ -134,6 +134,53 @@ describe("redaction", () => {
     expect(String(evidence.note)).not.toContain(bearer)
   })
 
+  test("cookie headers, session identifiers, signatures, provider tokens and SSH blobs are redacted", () => {
+    const cookieValue = ["cook", "ie-v", "alue-", "1001"].join("")
+    const cookieHeader = ["Coo", "kie"].join("") + ": session=" + cookieValue
+    const setCookieHeader = ["Set-", "Coo", "kie"].join("") + ": sid=" + cookieValue + "; Path=/; HttpOnly"
+
+    const cookieRedacted = redactSecrets(cookieHeader)
+    expect(cookieRedacted).not.toContain(cookieValue)
+    expect(cookieRedacted).toContain("[REDACTED]")
+    const setCookieRedacted = redactSecrets(setCookieHeader)
+    expect(setCookieRedacted).not.toContain(cookieValue)
+    expect(setCookieRedacted).toContain("[REDACTED]")
+    expect(redactSecrets([cookieHeader, setCookieHeader].join("\n"))).not.toContain(cookieValue)
+
+    const phpSession = ["php-v", "alue-", "2002"].join("")
+    const jSession = ["j-v", "alue-", "3003"].join("")
+    const sessionId = ["s-v", "alue-", "4004"].join("")
+    for (const [key, value] of [
+      [["PHP", "SESSID"].join(""), phpSession],
+      [["J", "SESSION", "ID"].join(""), jSession],
+      [["session", "id"].join(""), sessionId],
+    ] as const) {
+      const redacted = redactSecrets(`${key}=${value}`)
+      expect(redacted).not.toContain(value)
+      expect(redacted).toContain("[REDACTED]")
+    }
+
+    const signature = ["sig-v", "alue-", "5005"].join("")
+    const signed = redactSecrets(["X-Amz-", "Signature"].join("") + "=" + signature)
+    expect(signed).not.toContain(signature)
+    expect(signed).toContain("[REDACTED]")
+
+    for (const token of [
+      ["g", "sk_", "FAKE", "token", "600000000000"].join(""),
+      ["x", "ai-", "FAKE", "token", "700000000000"].join(""),
+    ]) {
+      const redacted = redactSecrets(`provider token ${token} rejected`)
+      expect(redacted).not.toContain(token)
+      expect(redacted).toContain("[REDACTED]")
+    }
+
+    const sshBlobValue = ["AAAA", "B3Nzb", "F9rZXl", "ibG9i"].join("")
+    const sshBlob = ["ssh", "-rsa"].join("") + " " + sshBlobValue
+    const sshRedacted = redactSecrets(sshBlob)
+    expect(sshRedacted).not.toContain(sshBlobValue)
+    expect(sshRedacted).toContain("[REDACTED]")
+  })
+
   test("captureError tolerates hostile thrown values without throwing", () => {
     const hostile = {
       get message(): string {
@@ -160,6 +207,31 @@ describe("fingerprinting", () => {
       stack: "TypeError: x is not a function\n    at run (Argus-Tui/packages/opencode/src/argus/planner/executor.ts:2050:7)",
     })
     expect(a).toBe(b)
+  })
+
+  test("different error messages produce different fingerprints while line numbers are ignored", () => {
+    const base = {
+      component: "argus.planner.executor",
+      errorType: "TypeError",
+      operation: "tool.execute",
+    }
+    const addAtLine10 = {
+      ...base,
+      message: "add is not a function",
+      stack: "TypeError: add is not a function\n    at run (Argus-Tui/packages/opencode/src/argus/planner/executor.ts:10:5)",
+    }
+    const addAtLine99 = {
+      ...base,
+      message: "add is not a function",
+      stack: "TypeError: add is not a function\n    at run (Argus-Tui/packages/opencode/src/argus/planner/executor.ts:99:2)",
+    }
+    const splitAtLine10 = {
+      ...base,
+      message: "split is not a function",
+      stack: "TypeError: split is not a function\n    at run (Argus-Tui/packages/opencode/src/argus/planner/executor.ts:10:5)",
+    }
+    expect(fingerprintFailure(addAtLine10)).toBe(fingerprintFailure(addAtLine99))
+    expect(fingerprintFailure(addAtLine10)).not.toBe(fingerprintFailure(splitAtLine10))
   })
 
   test("different components or error types do not collide", () => {

@@ -16,7 +16,7 @@
  */
 
 import { spawn } from "child_process"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs"
 import { basename, dirname, isAbsolute, relative, resolve } from "path"
 
 import { classifyRepairRisk } from "./risk"
@@ -65,17 +65,81 @@ export interface FixerDeps {
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
 const MAX_OUTPUT_BYTES = 256 * 1024
+const REPAIR_BRANCH_PATTERN = /^repair\/self-maintenance-[A-Za-z0-9._-]+$/
 
-/** Environment for repair commands: never the engagement's execution context. */
+/**
+ * Exact environment for repair commands: an allowlist, never a copy of the
+ * operator/engagement environment (no provider keys, tokens or engagement ids).
+ */
 export function repairCommandEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base }
-  for (const key of Object.keys(env)) {
-    if (/^ARGUS_(ENGAGEMENT_ID|TARGET|RUN_ID|LIVE|SCOPE)/i.test(key) || key === "ARGUS_MODE" || key === "OPENCODE_ROUTE") {
-      delete env[key]
+  const allow = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "BUN_INSTALL",
+  ]
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of allow) {
+    const value = base[key]
+    if (typeof value === "string" && value.length > 0) env[key] = value
+  }
+  env.NODE_ENV = "production"
+  env.ARGUS_SELF_REPAIR_WORKER = "1"
+  env.GIT_CONFIG_GLOBAL = "/dev/null"
+  env.GIT_CONFIG_SYSTEM = "/dev/null"
+  return env
+}
+
+/** Git options that prevent repository hooks/attributes from running. */
+const GIT_ISOLATION_ARGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false"]
+
+const BLOCKED_SHELLS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "csh",
+  "tcsh",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+  "eval",
+])
+const EVAL_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c", "--exec"])
+const EVAL_RUNTIMES = new Set(["node", "nodejs", "bun", "deno", "python", "python2", "python3", "ruby", "perl", "php"])
+
+/**
+ * Reject verification commands that run a shell or inline code (e.g. `node -e`).
+ * Verification must invoke a real runner over repository files, not an opaque
+ * snippet that could write anywhere with the operator's privileges.
+ */
+export function validateVerificationCommand(command: string[]): string | null {
+  if (!Array.isArray(command) || command.length === 0) return "empty verification command"
+  if (typeof command[0] !== "string" || command[0].length === 0) return "invalid verification command"
+  const first = basename(command[0]).toLowerCase()
+  if (BLOCKED_SHELLS.has(first)) return `shell command is not allowed: ${first}`
+  if (EVAL_RUNTIMES.has(first)) {
+    for (const arg of command.slice(1)) {
+      if (EVAL_FLAGS.has(arg) || arg.startsWith("--eval=") || arg.startsWith("--print=")) {
+        return `inline evaluation flag is not allowed: ${arg}`
+      }
     }
   }
-  env.ARGUS_SELF_REPAIR_WORKER = "1"
-  return env
+  return null
 }
 
 function defaultRunCommand(
@@ -97,6 +161,7 @@ function defaultRunCommand(
         cwd: options.cwd,
         env: options.env,
         stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
       })
     } catch (error) {
       resolvePromise({ exitCode: 127, stdout: "", stderr: String(error) })
@@ -105,6 +170,7 @@ function defaultRunCommand(
     let stdout = ""
     let stderr = ""
     let settled = false
+    let killedByTimeoutOrAbort = false
     const finish = (result: CommandResult) => {
       if (settled) return
       settled = true
@@ -112,12 +178,17 @@ function defaultRunCommand(
       options.signal?.removeEventListener("abort", onAbort)
       resolvePromise(result)
     }
-    const onAbort = () => {
-      try { child.kill("SIGKILL") } catch { /* already gone */ }
+    const killGroup = () => {
+      killedByTimeoutOrAbort = true
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL")
+        else child.kill("SIGKILL")
+      } catch {
+        try { child.kill("SIGKILL") } catch { /* already gone */ }
+      }
     }
-    const timer = setTimeout(() => {
-      try { child.kill("SIGKILL") } catch { /* already gone */ }
-    }, Math.max(1, options.timeoutMs))
+    const onAbort = () => killGroup()
+    const timer = setTimeout(() => killGroup(), Math.max(1, options.timeoutMs))
     options.signal?.addEventListener("abort", onAbort, { once: true })
     child.stdout?.on("data", (chunk: Buffer) => {
       if (stdout.length < MAX_OUTPUT_BYTES) stdout += chunk.toString("utf-8")
@@ -126,7 +197,7 @@ function defaultRunCommand(
       if (stderr.length < MAX_OUTPUT_BYTES) stderr += chunk.toString("utf-8")
     })
     child.on("error", (error) => finish({ exitCode: 127, stdout, stderr: `${stderr}${String(error)}` }))
-    child.on("close", (code) => finish({ exitCode: code ?? (options.signal?.aborted ? 143 : 1), stdout, stderr }))
+    child.on("close", (code) => finish({ exitCode: code ?? (killedByTimeoutOrAbort || options.signal?.aborted ? 143 : 1), stdout, stderr }))
   })
 }
 
@@ -154,6 +225,64 @@ function normalizeRelative(path: string): string | null {
   if (normalized.length === 0 || isAbsolute(normalized)) return null
   if (normalized.split("/").some((part) => part === "..")) return null
   return normalized
+}
+
+/**
+ * Write a file strictly inside the repair worktree. Lexical containment is not
+ * enough: a symlink already present in the base tree could otherwise redirect
+ * the write outside the worktree. Every path component is checked with lstat
+ * and the resolved parent directory is verified against the real worktree root.
+ */
+function writeFileGuarded(
+  worktreePath: string,
+  rel: string,
+  content: string,
+  writeFile: (path: string, content: string) => void,
+  mkdir: (path: string) => void,
+): string | null {
+  let realRoot: string
+  try {
+    realRoot = realpathSync(worktreePath)
+  } catch {
+    return `repair worktree not available: ${worktreePath}`
+  }
+  const segments = rel.split("/")
+  let current = realRoot
+  for (let i = 0; i < segments.length - 1; i++) {
+    current = resolve(current, segments[i])
+    if (!existsSync(current)) {
+      mkdir(current)
+      continue
+    }
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        return `path component is a symlink: ${segments.slice(0, i + 1).join("/")}`
+      }
+      if (!isInside(realpathSync(current), realRoot)) {
+        return `path escapes the repair worktree: ${rel}`
+      }
+    } catch {
+      return `could not validate path component: ${segments.slice(0, i + 1).join("/")}`
+    }
+  }
+  const target = resolve(realRoot, rel)
+  if (existsSync(target)) {
+    try {
+      if (lstatSync(target).isSymbolicLink()) return `target is a symlink: ${rel}`
+    } catch {
+      return `could not validate target path: ${rel}`
+    }
+  }
+  mkdir(dirname(target))
+  try {
+    if (!isInside(realpathSync(dirname(target)), realRoot)) {
+      return `path escapes the repair worktree: ${rel}`
+    }
+  } catch {
+    return `could not validate target directory: ${rel}`
+  }
+  writeFile(target, content)
+  return null
 }
 
 export function buildEscalation(params: {
@@ -212,9 +341,10 @@ export async function runFixer(request: FixerRequest, deps: FixerDeps = {}): Pro
     try { request.onProgress?.({ status, detail }) } catch { /* progress is best-effort */ }
   }
   const remaining = () => Math.max(1, deadline - now())
+  const expired = () => deadline - now() <= 0
   const cancelled = () => Boolean(request.signal?.aborted)
   const git = (args: string[], cwd: string, timeoutMsOverride?: number) =>
-    runCommand(["git", ...args], {
+    runCommand(["git", ...GIT_ISOLATION_ARGS, ...args], {
       cwd,
       timeoutMs: Math.min(remaining(), timeoutMsOverride ?? 60_000),
       env,
@@ -223,7 +353,7 @@ export async function runFixer(request: FixerRequest, deps: FixerDeps = {}): Pro
   // Cleanup must still work after the request was cancelled/aborted, so it
   // deliberately runs without the abort signal.
   const gitCleanup = (args: string[], cwd: string, timeoutMsOverride?: number) =>
-    runCommand(["git", ...args], {
+    runCommand(["git", ...GIT_ISOLATION_ARGS, ...args], {
       cwd,
       timeoutMs: timeoutMsOverride ?? 30_000,
       env,
@@ -250,10 +380,30 @@ export async function runFixer(request: FixerRequest, deps: FixerDeps = {}): Pro
     // ── Step 1: understand the failure ────────────────────────────────────
     progress("INVESTIGATING")
     const rootCause = deriveRootCause(request.failure)
-    const collisionSafeId = request.repairId.replace(/[^A-Za-z0-9._-]/g, "-")
+    const collisionSafeId = request.repairId.replace(/[^A-Za-z0-9._-]/g, "-") || "repair"
+    if (request.branchName !== undefined && !REPAIR_BRANCH_PATTERN.test(request.branchName)) {
+      return {
+        outcome: "failed",
+        error: `invalid repair branch name: ${redactSecrets(request.branchName, 200)} (must match repair/self-maintenance-<id>)`,
+        rootCause,
+      }
+    }
     branch = request.branchName ?? `repair/self-maintenance-${collisionSafeId}`
     const baseSha = request.baseSha
     const sourceRepo = request.sourceRepo
+    const expiredResult = async (): Promise<FixerResult> => {
+      await cleanupWorktree()
+      return {
+        outcome: cancelled() ? "cancelled" : "failed",
+        error: "fixer deadline exceeded",
+        rootCause,
+        sourceRepo,
+        baseSha,
+        repairBranch: branch,
+        worktreePath,
+      }
+    }
+    if (expired()) return await expiredResult()
 
     // Validate the trusted source and base revision without touching it.
     if (!fileExists(sourceRepo)) {
@@ -273,6 +423,7 @@ export async function runFixer(request: FixerRequest, deps: FixerDeps = {}): Pro
     // The worktree is created before the strategy runs so the strategy sees
     // the exact base revision in isolation. No source file in the original
     // tree is ever modified.
+    if (expired()) return await expiredResult()
     mkdir(request.workRoot)
     let path = resolve(request.workRoot, collisionSafeId)
     let suffix = 1
@@ -374,12 +525,27 @@ export async function runFixer(request: FixerRequest, deps: FixerDeps = {}): Pro
     if (regressionRel && fileExists(resolve(worktreePath, regressionRel))) {
       risk.reasons.push(`regression test path already exists in the base tree: ${regressionRel}`)
     }
-    const commandText = proposal.testCommand.join(" ")
-    if (regressionRel && !commandText.includes(regressionRel) && !commandText.includes(basename(regressionRel))) {
-      risk.reasons.push("test command does not reference the regression test")
+    const commandError = validateVerificationCommand(proposal.testCommand)
+    if (commandError) risk.reasons.push(`invalid test command: ${commandError}`)
+    if (regressionRel) {
+      const regressionBase = basename(regressionRel)
+      const referencesTest = proposal.testCommand.slice(1).some(
+        (arg) =>
+          arg === regressionRel ||
+          arg === regressionBase ||
+          arg === `./${regressionRel}` ||
+          arg.endsWith(`/${regressionRel}`) ||
+          arg.endsWith(`/${regressionBase}`),
+      )
+      if (!referencesTest) risk.reasons.push("test command does not reference the regression test")
     }
     if (!proposal.existingChecks || proposal.existingChecks.length === 0) {
       risk.reasons.push("no existing behaviour checks declared; relevant existing tests must be verified")
+    } else {
+      for (const check of proposal.existingChecks) {
+        const checkError = validateVerificationCommand(check.command)
+        if (checkError) risk.reasons.push(`invalid existing check command (${check.name}): ${checkError}`)
+      }
     }
     if (risk.reasons.length > 0) {
       // High risk or unsafe: stop before applying the modification, leave the
@@ -422,11 +588,16 @@ export async function runFixer(request: FixerRequest, deps: FixerDeps = {}): Pro
       await cleanupWorktree()
       return { outcome: "failed", error: `regression test escapes the repair worktree: ${testPath}`, rootCause, sourceRepo, baseSha, repairBranch: branch }
     }
-    mkdir(dirname(absTest))
-    writeFile(absTest, proposal.regressionTest.content)
+    const testWriteError = writeFileGuarded(worktreePath, testPath, proposal.regressionTest.content, writeFile, mkdir)
+    if (testWriteError) {
+      await cleanupWorktree()
+      return { outcome: "failed", error: testWriteError, rootCause, sourceRepo, baseSha, repairBranch: branch }
+    }
 
     // Baseline: the regression test must FAIL against the unfixed base tree.
     progress("VERIFYING")
+    const reproCommandText = redactSecrets(proposal.testCommand.join(" "), 300)
+    if (expired()) return await expiredResult()
     const repro = await runCommand(proposal.testCommand, {
       cwd: worktreePath,
       timeoutMs: Math.min(remaining(), 120_000),
@@ -459,7 +630,7 @@ export async function runFixer(request: FixerRequest, deps: FixerDeps = {}): Pro
         regressionTests: [testPath],
         verification: {
           reproduced: false,
-          reproduction: { command: redactSecrets(proposal.testCommand.join(" "), 300), failedBefore: false, passedAfter: false },
+          reproduction: { command: reproCommandText, failedBefore: false, passedAfter: false },
           checks: [],
           rejectedReason: "regression test passed before the correction — defect not reproduced",
         },
@@ -479,10 +650,11 @@ export async function runFixer(request: FixerRequest, deps: FixerDeps = {}): Pro
       riskClass,
       testPath,
       declaredFiles,
-      reproCommand: proposal.testCommand.join(" "),
+      reproCommand: reproCommandText,
       runCommand,
       env,
       remaining,
+      expired,
       git,
       cleanupWorktree,
       progress,
@@ -517,6 +689,7 @@ async function applyFixAndVerify(params: {
   runCommand: NonNullable<FixerDeps["runCommand"]>
   env: NodeJS.ProcessEnv
   remaining: () => number
+  expired: () => boolean
   git: (args: string[], cwd: string, timeoutMs?: number) => Promise<CommandResult>
   cleanupWorktree: () => Promise<void>
   progress: (status: FixerProgress["status"], detail?: string) => void
@@ -525,26 +698,40 @@ async function applyFixAndVerify(params: {
   writeFile: (path: string, content: string) => void
   mkdir: (path: string) => void
 }): Promise<FixerResult> {
-  const { request, proposal, worktreePath, branch, rootCause, riskClass, testPath, declaredFiles, runCommand, env, remaining, git, cleanupWorktree, progress, sourceRepo, baseSha, writeFile, mkdir } = params
+  const { request, proposal, worktreePath, branch, rootCause, riskClass, testPath, declaredFiles, reproCommand, runCommand, env, remaining, expired, git, cleanupWorktree, progress, sourceRepo, baseSha, writeFile, mkdir } = params
   const cancelled = () => Boolean(request.signal?.aborted)
+  const reproCommandText = redactSecrets(reproCommand, 300)
+  const expiredResult = async (): Promise<FixerResult> => {
+    await cleanupWorktree()
+    return {
+      outcome: cancelled() ? "cancelled" : "failed",
+      error: "fixer deadline exceeded",
+      rootCause,
+      riskClass,
+      sourceRepo,
+      baseSha,
+      repairBranch: branch,
+      worktreePath,
+    }
+  }
 
   if (cancelled()) {
     await cleanupWorktree()
     return { outcome: "cancelled", rootCause, sourceRepo, baseSha, repairBranch: branch, worktreePath }
   }
+  if (expired()) return await expiredResult()
 
   // Apply the correction now (baseline reproduction already ran against base).
   for (const file of Object.keys(proposal.files)) {
     const rel = normalizeRelative(file)!
-    const abs = resolve(worktreePath, rel)
-    if (!isInside(abs, worktreePath)) {
+    const error = writeFileGuarded(worktreePath, rel, proposal.files[file], writeFile, mkdir)
+    if (error) {
       await cleanupWorktree()
-      return { outcome: "failed", error: `correction path escapes the repair worktree: ${file}`, rootCause, sourceRepo, baseSha, repairBranch: branch }
+      return { outcome: "failed", error, rootCause, sourceRepo, baseSha, repairBranch: branch }
     }
-    mkdir(dirname(abs))
-    writeFile(abs, proposal.files[file])
   }
 
+  if (expired()) return await expiredResult()
   const passAfter = await runCommand(proposal.testCommand, {
     cwd: worktreePath,
     timeoutMs: Math.min(remaining(), 120_000),
@@ -552,7 +739,6 @@ async function applyFixAndVerify(params: {
     signal: request.signal,
   })
   const afterPassed = passAfter.exitCode === 0
-  const reproCommandText = redactSecrets(proposal.testCommand.join(" "), 300)
   const checks: RepairVerificationCheck[] = [
     { name: "regression-test", command: reproCommandText, exitCode: passAfter.exitCode, passed: afterPassed },
   ]
@@ -580,6 +766,7 @@ async function applyFixAndVerify(params: {
 
   // Existing behaviour checks must keep passing.
   for (const check of proposal.existingChecks ?? []) {
+    if (expired()) return await expiredResult()
     const result = await runCommand(check.command, {
       cwd: worktreePath,
       timeoutMs: Math.min(remaining(), 180_000),
@@ -613,13 +800,26 @@ async function applyFixAndVerify(params: {
   // command is arbitrary code: if it created or modified any other file in the
   // worktree, the repair is rejected rather than silently committed.
   const declaredSet = [...new Set(declaredFiles.map((file) => normalizeRelative(file)!))]
-  const statusResult = await git(["status", "--porcelain"], worktreePath)
+  if (expired()) return await expiredResult()
+  const statusResult = await git(
+    ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+    worktreePath,
+  )
+  if (statusResult.exitCode !== 0) {
+    await cleanupWorktree()
+    return {
+      outcome: "failed",
+      error: `could not inspect the repair worktree: ${redactSecrets(statusResult.stderr || statusResult.stdout, 300)}`,
+      rootCause,
+      sourceRepo,
+      baseSha,
+      repairBranch: branch,
+    }
+  }
   const changedPaths = statusResult.stdout
-    .split("\n")
-    .map((line) => line.replace(/^\s*[A-Z?]{1,2}\s+/, "").trim())
-    .filter((line) => line.length > 0)
-    .map((line) => (line.includes(" -> ") ? line.split(" -> ")[1] : line))
-    .map((line) => line.replace(/^"|"$/g, ""))
+    .split("\0")
+    .filter((entry) => entry.length > 3)
+    .map((entry) => entry.slice(3))
   const unexpected = changedPaths.filter((file) => !declaredSet.includes(file))
   if (unexpected.length > 0) {
     await cleanupWorktree()
@@ -641,7 +841,8 @@ async function applyFixAndVerify(params: {
       error: `verification modified undeclared files: ${unexpected.slice(0, 5).join(", ")}`,
     }
   }
-  const add = await git(["add", "--", ...declaredSet], worktreePath)
+  if (expired()) return await expiredResult()
+  const add = await git(["add", "--", ...declaredSet.map((file) => `:(literal)${file}`)], worktreePath)
   if (add.exitCode !== 0) {
     await cleanupWorktree()
     return {
@@ -653,9 +854,10 @@ async function applyFixAndVerify(params: {
       repairBranch: branch,
     }
   }
-  const staged = await git(["diff", "--cached", "--name-only"], worktreePath)
-  const stagedFiles = staged.stdout.split("\n").map((line) => line.trim()).filter(Boolean).sort()
-  if (JSON.stringify(stagedFiles) !== JSON.stringify([...declaredSet].sort())) {
+  if (expired()) return await expiredResult()
+  const staged = await git(["diff", "--cached", "--name-only", "-z"], worktreePath)
+  const stagedFiles = staged.stdout.split("\0").filter(Boolean).sort()
+  if (staged.exitCode !== 0 || JSON.stringify(stagedFiles) !== JSON.stringify([...declaredSet].sort())) {
     await cleanupWorktree()
     return {
       outcome: "failed",
@@ -667,6 +869,7 @@ async function applyFixAndVerify(params: {
     }
   }
   const commitMessage = `fix(self-repair): ${redactSecrets(rootCause, 100)}`.slice(0, 120)
+  if (expired()) return await expiredResult()
   const commit = await git(
     [
       "-c",
@@ -674,6 +877,7 @@ async function applyFixAndVerify(params: {
       "-c",
       "user.email=self-repair@argus.local",
       "commit",
+      "--no-verify",
       "-m",
       commitMessage,
     ],
@@ -692,7 +896,7 @@ async function applyFixAndVerify(params: {
       regressionTests: [testPath],
       verification: {
         reproduced: true,
-        reproduction: { command: proposal.testCommand.join(" "), failedBefore: true, passedAfter: true },
+        reproduction: { command: reproCommandText, failedBefore: true, passedAfter: true },
         checks,
         rejectedReason: "could not commit the verified correction",
       },
@@ -702,7 +906,34 @@ async function applyFixAndVerify(params: {
       error: `git commit failed: ${redactSecrets(commit.stderr || commit.stdout, 400)}`,
     }
   }
+  // A git hook/filter must not be able to add undeclared files after staging.
+  const committed = await git(["show", "--name-only", "--pretty=format:", "-z", "HEAD"], worktreePath, 10_000)
+  const committedFiles = committed.stdout.split("\0").filter(Boolean).sort()
+  if (committed.exitCode !== 0 || JSON.stringify(committedFiles) !== JSON.stringify([...declaredSet].sort())) {
+    await cleanupWorktree()
+    return {
+      outcome: "failed",
+      rootCause,
+      riskClass,
+      changedFiles: declaredFiles,
+      regressionTests: [testPath],
+      verification: {
+        reproduced: true,
+        reproduction: { command: reproCommandText, failedBefore: true, passedAfter: true },
+        checks,
+        rejectedReason: "committed files do not match the declared correction",
+      },
+      sourceRepo,
+      baseSha,
+      repairBranch: branch,
+      error: "committed files do not match the declared correction",
+    }
+  }
   const sha = (await git(["rev-parse", "HEAD"], worktreePath, 10_000)).stdout.trim()
+  if (!sha) {
+    await cleanupWorktree()
+    return { outcome: "failed", error: "could not resolve the repair commit", rootCause, sourceRepo, baseSha, repairBranch: branch }
+  }
 
   progress("VERIFIED")
   return {
@@ -713,7 +944,7 @@ async function applyFixAndVerify(params: {
     regressionTests: [testPath],
     verification: {
       reproduced: true,
-      reproduction: { command: proposal.testCommand.join(" "), failedBefore: true, passedAfter: true },
+      reproduction: { command: reproCommandText, failedBefore: true, passedAfter: true },
       checks,
     },
     commitSha: sha,

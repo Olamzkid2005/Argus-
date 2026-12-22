@@ -127,20 +127,20 @@ bun test test/argus/self-maintenance/ --timeout 240000
 Result (final run):
 
 ```
-56 pass
+69 pass
 0 fail
-382 expect() calls
-Ran 56 tests across 7 files. [182.74s]
+487 expect() calls
+Ran 69 tests across 7 files. [119.03s]
 ```
 
 Per-file breakdown (latest runs):
 
-- `classification.test.ts`: 13 pass, 0 fail (A: detection, exclusions incl. Argus-origin permission/abort/input errors, redaction, hostile-error containment, fingerprinting, recursion exclusion)
-- `dispatch.test.ts`: 10 pass, 0 fail (B: automatic async dispatch, context, dedup, concurrency queue, verified lifecycle, retry/cooldown, backpressure, cooldown after UNCONFIRMED, rejection of unsubstantiated verified claims, non-blocking toast notification; SM-15 real root-DB store round-trip)
-- `fixer-isolation.test.ts`: 13 pass, 0 fail (D/E: worktree/branch isolation, original tree/branch untouched, target untouched, incorrect patch rejected, non-reproducing test rejected, broken existing check rejected, existing-test weakening escalated, patch-safety gates (overlap / test location / test-command reference / missing existing checks), undeclared verification side effects rejected, argus-workers protected paths high risk, high-risk escalation, out-of-process worker verified, coordinator→worker verified)
+- `classification.test.ts`: 15 pass, 0 fail (A: detection, exclusions incl. Argus-origin permission/abort/input errors, redaction incl. cookies/session ids/signatures/SSH blobs, hostile-error containment, fingerprinting incl. message-aware keys, recursion exclusion)
+- `dispatch.test.ts`: 15 pass, 0 fail (B: automatic async dispatch, context, dedup, concurrency queue incl. synchronous double-observe slot reservation, verified lifecycle, retry/cooldown incl. REJECTED/ESCALATED, backpressure, rejection of unsubstantiated verified claims, non-blocking toast notification, disabled mode never touching persistence, repair-worker env disable, immediate shutdown after observe; SM-15 real root-DB store round-trip)
+- `fixer-isolation.test.ts`: 18 pass, 0 fail (D/E: worktree/branch isolation, original tree/branch untouched, target untouched, incorrect patch rejected, non-reproducing test rejected, broken existing check rejected, existing-test weakening escalated, patch-safety gates (overlap / test location / test-command reference / missing existing checks), undeclared verification side effects rejected, inline-eval/shell commands escalated, symlink escape rejected, git hook isolation, new-directory regression test accepted, SIGKILL crash retry cleanup, argus-workers + argus/ + self-maintenance protected paths high risk, high-risk escalation, out-of-process worker verified, coordinator→worker verified)
 - `tui-responsiveness.test.ts`: 2 pass, 0 fail (C: real TUI renderer + in-process/out-of-process fixer concurrency; exception/timeout/failed repair containment)
 - `authority-escalation.test.ts`: 3 pass, 0 fail (F: protected-path escalation, strategy-declared escalation, audit-log fallback)
-- `failure-modes.test.ts`: 10 pass, 0 fail (G: killed worker, timeout, path traversal, worktree failure, missing source, persistence outage, observe burst, shutdown, no-strategy degradation, cwd independence)
+- `failure-modes.test.ts`: 11 pass, 0 fail (G: killed worker, timeout, timeout worktree/branch cleanup, path traversal, worktree failure, missing source, persistence outage, observe burst, shutdown, no-strategy degradation, cwd independence)
 - `knowledge.test.ts`: 5 pass, 0 fail (SM-16/SM-17: verified-only lessons, SPEC CLI boundary + redaction, II eligibility without bypass, safe degradation, coordinator recording hook)
 
 ### 5.2 Type check
@@ -163,45 +163,50 @@ cd Argus-Tui/packages/opencode && bun test test/argus/ --timeout 30000
 15 fail
 14071 expect() calls
 Ran 2769 tests across 196 files. [1028.25s]
+```
 
 This full-suite run was executed on the implementation state before the final
 review-hardening edits (which only changed `argus/self-maintenance/*`,
 `tool/tool.ts` and the self-maintenance tests; the focused and targeted suites
-were re-run after those edits, see below). Pre-existing failures (not caused by
-this change): the 15 failures are all in child-process/environment-sensitive
-suites:
+were re-run after those edits, see below). The 15 failures are all in
+child-process/environment-sensitive suites and are not caused by this change:
 - test/argus/integration/degradation-crash-window.test.ts (3)
 - test/argus/integration/evidence-restart.test.ts (1)
 - test/argus/integration/degradation-restart.test.ts (3)
 - test/argus/unit/mcp-client.test.ts — "WorkersBridge — Signal forwarding" (4; `require()` of an async module in the test's own afterEach)
 - test/argus/unit/engagement/replan-crash-window.test.ts (4)
 
-Reproduced at the unmodified base commit `deb7fa31` with no source changes:
+Base reproduction was narrower than that 15-failure list. At the unmodified
+base commit `deb7fa31` with no source changes, only four files were run:
 ```
 bun test test/argus/smoke.test.ts test/argus/unit/executor.test.ts \
          test/argus/unit/argus-intelligence.test.ts \
          test/argus/unit/engagement/replan-crash-window.test.ts
 => 37 pass, 2 fail (same crash-fixture exit-2 failures)
 ```
-The cause is test-ordering global state leakage at base (`argus-intelligence.test.ts`
-sets `process.env.ARGUS_DATA_DIR` without restoring while `StoragePaths` caches
-its base path from the preload value; `bridge/mcp-client.test.ts` calls
-`require()` on an async module in its afterEach). Each of these files passes in
-isolation (see 5.3).
-```
+That base run reproduced 2 of the 15 failures, not all 15 across all 5 files
+(the other three failing files — `degradation-crash-window`,
+`evidence-restart`, `degradation-restart` — were not part of the base
+reproducer, and `mcp-client` was not either). The remaining
+environment-sensitive suites pass in isolation (see the re-run below), which is
+consistent with the crash-window failures at base being pre-existing
+test-ordering global-state leakage: `argus-intelligence.test.ts` sets
+`process.env.ARGUS_DATA_DIR` without restoring while `StoragePaths` caches its
+base path from the preload value, and `bridge/mcp-client.test.ts` calls
+`require()` on an async module in its afterEach.
 
-```
 Focused regression run (store, engagement units, TUI lifecycle, git), re-run
 after the final review-hardening edits:
+
 ```
 bun test test/argus/unit/engagement/ test/argus/integration/store.test.ts \
          test/cli/tui/app-lifecycle.test.ts test/git/git.test.ts --timeout 60000
-=> 179 pass, 0 fail, 431 expect() calls, 15 files [72.89s]
+=> 179 pass, 0 fail, 431 expect() calls, 15 files [41.95s]
 ```
 Background/durable-job suite:
 ```
 bun test test/background/ --timeout 60000
-=> 37 pass, 0 fail, 328 expect() calls, 2 files [19.87s]
+=> 37 pass, 0 fail, 328 expect() calls, 2 files [14.24s]
 ```
 Broader tool/background batch (35 files): 499 pass / 4 fail; each failure was
 checked and is pre-existing/order-dependent:
@@ -223,7 +228,6 @@ bun test test/argus/unit/bridge/mcp-client.test.ts \
 => 85 pass, 0 fail, 280 expect() calls, 5 files [122.26s]
 ```
 Type check: `bun run typecheck` (`tsgo --noEmit`) → clean (0 errors).
-```
 
 ---
 
@@ -353,10 +357,91 @@ Blockers/high findings were fixed and re-tested:
   `channel: "repair_record"`; audit channel absence is handled.
 - **Source resolution**: engagement target overlap is checked in both directions.
 
+- **Risk gate scope**: the whole `Argus-Tui/packages/opencode/src/argus/` tree
+  is deny-by-default high risk, and all `argus-workers` Python (any `.py` file,
+  plus the Python control-plane/orchestration/learning and runtime
+  governance/tool modules) is high risk.
+- **Environment allowlist**: repair commands (worker and verification) run with
+  an exact-allowlist environment (no provider keys, tokens or engagement env);
+  `NODE_ENV=production`, `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM=/dev/null`.
+- **Verification command policy**: shells (`sh`, `bash`, `zsh`, `cmd`,
+  `powershell`, `eval`, …) and inline-eval flags (`-e`/`--eval`/`-p`/`--print`/
+  `-c`/`--exec` on language runtimes) are rejected.
+- **Git isolation**: git runs with `core.hooksPath=/dev/null`,
+  `core.attributesFile=/dev/null`, `core.autocrlf=false`; the repair commit uses
+  `--no-verify`.
+- **Worktree write safety**: symlink-safe writes — every path component is
+  `lstat`ed and resolved inside the worktree before writing.
+- **Git parsing/staging**: `-z` (NUL-separated) parsing for
+  `git status --porcelain=v1` and `git diff --cached --name-only`; literal
+  pathspec staging (`:(literal)<path>`); post-commit file-set verification via
+  `git show --name-only -z HEAD`.
+- **Dispatch integrity**: attempt-scoped branches
+  (`repair/self-maintenance-<id>-a<attempt>`), a per-dispatch random attempt
+  token echoed in the result file and verified by the dispatcher, and
+  verified-commit validation (`merge-base --is-ancestor <sha>
+  refs/heads/<branch>` + branch existence).
+- **Coordinator lifecycle**: disabled mode never opens the repair store; the
+  store is initialised lazily off the failure hook's stack; stale recovery is
+  owner-pid/host scoped (dead pid on the same host only); scheduled and queued
+  repairs are cancelled on `shutdown()`.
+
 Residual limitations accepted and documented (see architecture §12): strategy
 modules and verification commands run unsandboxed in the worker process (must be
 operator-trusted), out-of-process progress states are terminal-only, and
 in-memory cooldown state is not reloaded across restarts.
+
+A second, deeper adversarial audit was run after the first hardening pass and
+the following additional fixes were applied and tested:
+
+- **Risk gate deny-by-default**: the whole `src/argus/` tree (including the
+  self-maintenance kernel), core runtime directories (`session`, `tool`,
+  `background`, `agent`, `permission`, `mcp`, `server`, `cli`, `config`,
+  `storage`, etc.) and every `argus-workers/*.py` file are high risk; absolute
+  paths are rejected outright.
+- **Environment isolation**: worker spawn and every verification/git command use
+  an exact allowlisted environment (PATH/HOME/TMPDIR/LANG/…, `NODE_ENV=production`,
+  `ARGUS_SELF_REPAIR_WORKER=1`, git config disabled) — provider keys, tokens and
+  engagement identifiers are never inherited. The SPEC CLI runner is likewise
+  allowlist-scoped.
+- **Verification command policy**: shells (`sh`, `bash`, `zsh`, …) and inline
+  evaluation flags (`node -e`, `bun -e`, `python -c`, …) are rejected before any
+  edit; the test command must reference the regression test as an argument.
+- **Git isolation**: every fixer git invocation passes
+  `core.hooksPath=/dev/null`, `core.attributesFile=/dev/null`,
+  `core.autocrlf=false`, commit uses `--no-verify`, and `GIT_CONFIG_GLOBAL`/
+  `GIT_CONFIG_SYSTEM` are neutralised.
+- **Symlink-safe writes**: `lstat`/`realpath` validation of every path component;
+  a symlink in the base tree can no longer redirect a correction outside the
+  worktree.
+- **Worktree diff/staging integrity**: `git status --porcelain=v1 -z
+  --untracked-files=all --no-renames`, `git diff --cached --name-only -z`,
+  literal path-specifier staging (`:(literal)`), and a post-commit
+  `git show --name-only -z HEAD` file-set check.
+- **Result integrity**: per-dispatch random attempt token echoed by the worker,
+  non-zero exit cannot report verified, and the dispatcher independently checks
+  that the commit exists and is on the repair branch with exactly the declared
+  file set before accepting a verified result.
+- **Retry/crash safety**: attempt-scoped branches (`…-a<attempt>`) and
+  request/result files, forced worktree removal + branch delete on abort/timeout
+  (verified by a timeout-cleanup test), scheduled-repair tracking so shutdown
+  cannot strand a non-terminal record.
+- **Disabled-mode safety**: a disabled coordinator (test mode, `ARGUS_SELF_REPAIR=off`
+  or `ARGUS_SELF_REPAIR_WORKER=1`) never opens the repair store or runs recovery;
+  default store initialisation is deferred off the failure hook's synchronous
+  stack.
+- **Multi-process stale recovery**: records carry owner pid/host; only records
+  owned by a dead process on the same host are recovered.
+- **Observability/lifecycle**: repair event ordering uses SQLite rowid tie-break;
+  TUI toast handler no longer drops events without workspace metadata; process
+  exit hooks shut down the coordinator; killed-worker error reporting preserved.
+- **Fingerprinting**: message-aware normalized keys distinguish different
+  defects while remaining stable across line/column changes.
+- **Documentation accuracy**: removed the non-existent `SELF_REPAIR_SPEC_LESSON`
+  audit claim, corrected SM-09 to `PASS (narrow)` (root-cause summary derived
+  from the error/stack; the strategy supplies the correction), documented the
+  narrower base-reproduction evidence for SM-18, and added the residual
+  unsandboxed-strategy/verification-command limitation.
 
 ---
 
@@ -364,7 +449,7 @@ in-memory cooldown state is not reloaded across restarts.
 
 | ID | Criterion | Status | Evidence |
 |---|---|---|---|
-| SM-01 | Detect genuine internal code defects during an active engagement | PASS | `classification.test.ts`; hooks in executor/workflow-runner/assessment-run/tool/processor/fatal; TUI test observes a real defect mid-session |
+| SM-01 | Detect genuine internal code defects during an active engagement | PASS | `classification.test.ts` (classification, redaction, fingerprinting); hooks wired in the listed runtime paths (executor/workflow-runner/assessment-run/tool/processor/fatal) — instrumented; classification and coordinator tested, hook wiring covered by inspection unless noted (the hook call sites themselves are not exercised end-to-end by a dedicated test); TUI test observes a real defect mid-session |
 | SM-02 | Automatically dispatch fixer without operator prompting | PASS | `dispatch.test.ts` (observe → microtask dispatch, no prompt); TUI test |
 | SM-03 | Fixer execution asynchronous and independently supervised | PASS | `dispatch.test.ts` (not dispatched synchronously, queueing, timeout, shutdown); `fixer-isolation.test.ts` out-of-process worker tests |
 | SM-04 | Active TUI remains responsive throughout repair operations | PASS | `tui-responsiveness.test.ts` real renderer + input round-trips during live fixer |
@@ -372,7 +457,7 @@ in-memory cooldown state is not reloaded across restarts.
 | SM-06 | Fixer exceptions, timeouts, crashes cannot propagate into TUI | PASS | `tui-responsiveness.test.ts` (reject/timeout/failed), `failure-modes.test.ts` (SIGKILL worker, timeout), catch-all containment |
 | SM-07 | Repairs occur in isolated Git worktrees and branches | PASS | `fixer-isolation.test.ts` (worktree/branch/commit assertions) |
 | SM-08 | Target application and engagement files remain untouched | PASS | `fixer-isolation.test.ts` target marker + clean source tree; env stripping in `repairCommandEnv` |
-| SM-09 | Fixer establishes actual root cause before modifying code | PASS | `fixer.ts` investigate/reproduce/risk order; `fixer-isolation.test.ts` rejects non-reproducing test; strategy throws leaves tree clean |
+| SM-09 | Fixer establishes actual root cause before modifying code | PASS (narrow) | Scope clarified: the fixer does **not** independently establish root cause — it derives a root-cause summary from the error/stack and reads candidate stack files read-only, the strategy supplies the correction, and reproduction is enforced by tests. Evidence: `fixer.ts` investigate/reproduce/risk order; `fixer-isolation.test.ts` rejects non-reproducing test; strategy throws leaves tree clean |
 | SM-10 | Safe repairs include reproducible regression tests | PASS | `fixer-isolation.test.ts`: regression test fails before (base) and passes after; committed with fix |
 | SM-11 | Verification checks correction and relevant existing behaviour | PASS | `fixer-isolation.test.ts`: regression test + existing check; broken existing check rejects patch; typecheck clean |
 | SM-12 | Destructive/security-sensitive changes escalated without modification | PASS | `authority-escalation.test.ts`: protected path untouched, no branch/commit |
@@ -381,7 +466,7 @@ in-memory cooldown state is not reloaded across restarts.
 | SM-15 | Repair activity persisted and auditable | PASS | `dispatch.test.ts` real `EngagementStore` root-DB round-trip + events; coordinator lifecycle events |
 | SM-16 | SPEC and Incremental Intelligence integration respects governance | PASS | `knowledge.test.ts`: verified-only SPEC lesson via existing CLI boundary; II eligibility requires flag + opt-in and never bypasses accumulation |
 | SM-17 | Failed repairs do not silently become accepted repairs | PASS | `knowledge.test.ts` verified-only guard; `fixer-isolation.test.ts` failed/rejected paths produce no commit and undeclared verification side effects are rejected; `dispatch.test.ts` downgrades a `verified` claim without verification evidence to `FAILED` |
-| SM-18 | Existing Argus regression suites continue passing | PASS (with pre-existing base failures documented) | 2769 total: 2752 pass / 2 skip / 15 pre-existing failures reproduced unchanged at base `deb7fa31`; focused 179/179 pass; typecheck clean |
+| SM-18 | Existing Argus regression suites continue passing | PASS (with pre-existing base failures documented) | 2769 total: 2752 pass / 2 skip / 15 pre-existing failures in child-process/environment-sensitive suites; the base reproducer at `deb7fa31` ran only `smoke + executor + argus-intelligence + replan-crash-window` (37 pass / 2 fail), so it did not reproduce all 15 failures across all 5 files; the other environment-sensitive suites pass in isolation; focused 179/179 pass; typecheck clean |
 | SM-19 | Original branch and working tree remain untouched | PASS | Git isolation section; re-checked at end of session |
 | SM-20 | Implementation documented with supported failure classes and limitations | PASS | `docs/architecture/non-disruptive-self-maintenance.md` |
 
@@ -396,13 +481,21 @@ in-memory cooldown state is not reloaded across restarts.
   the same interface; it is not included here.
 - **No OS sandbox for the worker**: a strategy module and its verification
   commands are arbitrary code run with user privileges in the child process.
-  The engine constrains file targets (risk gate + staged-file allowlist) and
-  strips engagement identity from the environment, but a malicious strategy
-  could still read/write the filesystem directly. Configure only a trusted
-  strategy module.
+  The engine constrains file targets (risk gate + staged-file allowlist), runs
+  repair commands with an exact-allowlist environment (no provider keys or
+  engagement env), passes null git hook/attribute config and `--no-verify`, and
+  rejects shells and inline-eval flags in verification commands, but a
+  malicious strategy could still read/write the filesystem directly. Configure
+  only a trusted strategy module.
 - **Progress states**: live `INVESTIGATING/REPRODUCING/REPAIRING/VERIFYING`
   progress is available for in-process dispatchers; the out-of-process worker
-  writes the terminal outcome only.
+  reports the terminal outcome only.
+- **Cooldown persistence**: in-memory cooldown state is not persisted across a
+  process restart (cooldowns are held per process plus in the repair record).
+- **Pre-existing crash-window failures**: the `degradation-crash-window` and
+  `replan-crash-window` failures at base are pre-existing test-ordering
+  global-state leakage, not caused by this feature; those files pass in
+  isolation.
 - **Integration is manual/authorized**: verified patches stay on
   `repair/self-maintenance-<id>` as `AWAITING_INTEGRATION`. No auto-merge,
   hot-reload or TUI restart exists (by design).

@@ -13,9 +13,22 @@ import { AppRuntime } from "@/effect/app-runtime"
 import { ensureProcessMetadata } from "@opencode-ai/core/util/opencode-process"
 import { Effect } from "effect"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
-import { reportInternalFailure } from "@/argus/self-maintenance"
+import { reportInternalFailure, shutdownSelfMaintenance } from "@/argus/self-maintenance"
 
 ensureProcessMetadata("worker")
+
+const selfMaintenanceExitHook = Symbol.for("@argus/self-maintenance/exit-hook")
+const exitHookFlags = process as unknown as Record<symbol, boolean>
+if (!exitHookFlags[selfMaintenanceExitHook]) {
+  exitHookFlags[selfMaintenanceExitHook] = true
+  process.once("exit", () => {
+    try {
+      shutdownSelfMaintenance()
+    } catch {
+      // Best-effort during process exit.
+    }
+  })
+}
 
 await Log.init({
   print: process.argv.includes("--print-logs"),

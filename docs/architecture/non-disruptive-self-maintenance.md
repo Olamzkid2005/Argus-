@@ -72,7 +72,7 @@ Implementation location: `Argus-Tui/packages/opencode/src/argus/self-maintenance
 - **Process supervision**: `src/util/process.ts::spawn` (abort + timeout + SIGKILL escalation) is used to run the fixer worker.
 - **Git**: plain git CLI invoked from the trusted source root; `worktree add` mirrors the semantics of `src/worktree/index.ts` without coupling to the Effect project runtime.
 - **TUI notification**: `GlobalBus` (`src/bus/global.ts`) + `tui.toast.show` payload (the same event path used by MCP auth warnings and `TuiEvent.ToastShow` in `cli/cmd/tui/event.ts`).
-- **Governance / audit**: `EngagementStore.appendAuditLog` per-engagement `audit_log` (`SELF_REPAIR_ESCALATED`, `SELF_REPAIR_SPEC_LESSON`).
+- **Governance / audit**: `EngagementStore.appendAuditLog` per-engagement `audit_log` (`SELF_REPAIR_ESCALATED` only; SPEC lessons are recorded through the existing SPEC CLI, see §9).
 - **Knowledge**: `argus-workers` SPEC CLI (`python -m cli.main spec remember …`) and the existing Incremental Intelligence flag/accumulation gate.
 - **Existing failure surfaces**: `argus/planner/executor.ts`, `argus/workflow-runner.ts`, `argus/tui/assessment-run.ts`, `tool/tool.ts`, `session/processor.ts`, `index.ts`, `cli/cmd/tui/worker.ts`.
 
@@ -105,6 +105,11 @@ throwing error getter/proxy) can never reach the TUI or engagement.
 | `tool/tool.ts` — `Tool.wrap` via `Effect.tapCause` | Every built-in/MCP tool failure and defect; cause passed through unchanged |
 | `session/processor.ts` — `SessionProcessor.halt` | LLM/stream/session failures |
 | `index.ts` / `cli/cmd/tui/worker.ts` — `fatal()` | Last-chance process-level uncaught/unhandled rejections |
+
+Instrumented; classification and coordinator tested, hook wiring covered by
+inspection unless noted: the hook call sites themselves are not exercised
+end-to-end by a dedicated test (the tests cover `reportInternalFailure` itself,
+classification, redaction, fingerprinting and the coordinator).
 
 ### Classification (`classification.ts`)
 
@@ -167,9 +172,13 @@ Secrets (API keys, bearer/authorization headers, URL userinfo, JWTs, PEM keys,
   an abort to the fixer engine so it can clean up its worktree/branch, and the
   coordinator prunes any leaked worktree registration/branch best-effort after a
   kill. The repair is marked `FAILED` with a `timeout` event.
-- **Shutdown**: `shutdown()` cancels in-flight repairs (`CANCELLED`,
-  `cancelled_shutdown`) and refuses new dispatch. On startup, repairs left
-  active by a previous process are marked `CANCELLED` (`recovered` event).
+- **Shutdown**: `shutdown()` cancels in-flight, scheduled and queued repairs
+  (`CANCELLED`, `cancelled_shutdown`) and refuses new dispatch. On startup,
+  stale recovery reclaims records left active by a previous owner: records
+  persist owner pid/host and are marked `CANCELLED` (`recovered` event) only
+  when the owning pid is no longer alive on the same host (a record from
+  another host is left alone). A coordinator created in disabled mode never
+  opens the repair store.
 - **Source precondition**: the trusted source is resolved asynchronously
   (`resolveTrustedSourceAsync`) off the main loop. If it cannot be located,
   validated or is the engagement target, the defect is **escalated** instead of
@@ -198,8 +207,10 @@ Non-negotiable properties and how they are satisfied:
 5. **No locks held** — the coordinator holds no lock the engagement needs. The
    observation path performs short synchronous SQLite writes (the same style as
    the existing `EngagementStore` audit/checkpoint writes) and one-time lazy
-   store construction on the first observed defect; it performs no synchronous
-   git, file editing, test execution or network I/O on the caller's thread.
+   store construction, opened off the failure hook's stack rather than
+   synchronously in `observe()`; a disabled coordinator never opens the repair
+   store. It performs no synchronous git, file editing, test execution or
+   network I/O on the caller's thread.
 6. **No starvation** — bounded concurrency (one repair by default), bounded
    pending queue, bounded output buffers, per-fixer timeout.
 7. **Engagement independence** — the engagement never awaits a repair; repair
@@ -236,10 +247,16 @@ VERIFIED/AWAITING_INTEGRATION` (or another terminal state).
 
 Fixer workflow (`fixer.ts`):
 
-1. **Understand**: derive root cause from component/error/stack; read candidate
-   Argus source files named in the stack (read-only), no live target access.
+1. **Understand**: derive a root-cause summary from the component/error/stack
+   and read candidate Argus source files named in the stack (read-only), no
+   live target access. The fixer does not independently establish the root
+   cause: the configured strategy supplies the correction and reproduction is
+   enforced by tests (step 3).
 2. **Isolate**: validate the trusted source, base revision and git work tree;
-   `git worktree add -b repair/self-maintenance-<id> <workRoot>/<id> <baseSha>`.
+   `git worktree add -b repair/self-maintenance-<id>-a<attempt> <workRoot>/<id> <baseSha>`
+   (attempt-scoped branch, so a crashed attempt never blocks a retry). Git runs
+   with hook/attribute isolation (`core.hooksPath=/dev/null`,
+   `core.attributesFile=/dev/null`).
 3. **Reproduce**: write the strategy's regression test into the worktree only and
    run it against the unfixed base tree — it must fail. A test that passes before
    the correction is `REJECTED` (defect not reproduced). Command-missing/killed
@@ -251,16 +268,24 @@ Fixer workflow (`fixer.ts`):
 4. **Root cause / risk**: derive the correction from the strategy and classify it
    (`classifyRepairRisk`); invalid/escaping paths and protected surfaces stop
    before any edit.
-5. **Implement**: write the correction files into the worktree only.
+5. **Implement**: write the correction files into the worktree only, through a
+   symlink-safe write check (every path component is `lstat`ed and resolved
+   inside the worktree, so a symlink already present in the base tree cannot
+   redirect the write outside it).
 6. **Verify**: re-run the regression test (must pass), then run the declared
-   existing checks (all must pass). Any failure rejects/cleans the repair; no
-   commit is made. After verification, the worktree must contain changes only to
-   the declared correction + regression test; verification commands that create
-   or modify any other file cause the repair to be `REJECTED`.
-7. **Record**: stage only the declared files (verified against
-   `git diff --cached --name-only`) and commit on the repair branch with an
-   explicit self-repair identity. The original tree, branch and HEAD remain
-   untouched; the worktree/branch stay for authorized integration.
+   existing checks (all must pass). Verification commands run with an exact
+   allowlist environment (no provider keys, tokens or engagement env) and must
+   not invoke a shell or inline-eval flags. Any failure rejects/cleans the
+   repair; no commit is made. After verification, the worktree must contain
+   changes only to the declared correction + regression test (checked via
+   `git status --porcelain=v1 -z`); verification commands that create or modify
+   any other file cause the repair to be `REJECTED`.
+7. **Record**: stage only the declared files with literal pathspecs
+   (`:(literal)<path>`) and verify against `git diff --cached --name-only -z`;
+   commit on the repair branch with `--no-verify` and an explicit self-repair
+   identity, then verify with `git show --name-only -z HEAD` that the committed
+   file set is exactly the declared files. The original tree, branch and HEAD
+   remain untouched; the worktree/branch stay for authorized integration.
 
 It never suppresses exceptions, weakens validation, deletes failing tests,
 merges into the original branch, restarts the TUI or edits the engagement
@@ -286,9 +311,42 @@ Classification is by impact, not size. Any match forces `high` risk:
 - runtime process management (`util/process.ts`, process ownership, sandbox/AEE)
 - dependency manifests/lockfiles, public interfaces/broad contracts
 - any path outside the authorized Argus source scope (`Argus-Tui/packages/opencode/src|test`, `argus-workers/*.py`, `docs/`)
+- the whole `Argus-Tui/packages/opencode/src/argus/` tree (deny-by-default for Argus internals)
+- all `argus-workers` Python (any `.py` file, including the Python control-plane/orchestration/learning and runtime governance/tool modules)
 
 On high risk the fixer removes the empty worktree, writes nothing, and returns
 `escalated` with a structured finding.
+
+### Implemented hardening measures
+
+- **Environment allowlist**: repair commands (worker and verification) run with
+  an exact-allowlist environment (`PATH`, `HOME`, `TMPDIR`/`TMP`/`TEMP`,
+  `USER`/`LOGNAME`, `SHELL`, locale and platform vars, `BUN_INSTALL`), with
+  `NODE_ENV=production` and `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM=/dev/null`.
+  No provider keys, tokens or engagement environment (`ARGUS_ENGAGEMENT_ID`,
+  `ARGUS_TARGET`, `ARGUS_RUN_ID`, `ARGUS_MODE`, `OPENCODE_ROUTE`) is inherited.
+- **Verification command policy**: verification commands that invoke a shell
+  (`sh`, `bash`, `zsh`, `cmd`, `powershell`, `eval`, …) or inline-eval flags
+  (`-e`/`--eval`/`-p`/`--print`/`-c`/`--exec` on `node`/`bun`/`deno`/`python`/
+  `ruby`/`perl`/`php`) are rejected.
+- **Git isolation**: git commands run with `core.hooksPath=/dev/null`,
+  `core.attributesFile=/dev/null`, `core.autocrlf=false`, and the repair commit
+  uses `--no-verify`.
+- **Worktree write safety**: per-component `lstat` + `realpathSync` containment
+  check before any write; symlinked components/targets are rejected.
+- **Git parsing/staging integrity**: `-z` (NUL-separated) parsing for
+  `git status --porcelain=v1` and `git diff --cached --name-only`; literal
+  pathspec staging (`:(literal)<path>`); post-commit verification of the
+  committed file set via `git show --name-only -z HEAD`.
+- **Dispatch integrity**: per-attempt branches
+  (`repair/self-maintenance-<id>-a<attempt>`), a per-dispatch random attempt
+  token echoed in the result file and validated by the dispatcher (a mismatched
+  token fails the result), and verified-commit validation (`merge-base
+  --is-ancestor <sha> refs/heads/<branch>` plus branch existence).
+- **Coordinator lifecycle**: disabled mode never opens the repair store; the
+  store is opened lazily off the failure hook's stack; stale recovery is
+  owner-pid/host scoped; scheduled and queued repairs are cancelled on
+  `shutdown()`.
 
 ---
 
@@ -341,8 +399,9 @@ index) gains two idempotent tables via `EngagementStore._ensureRootTables()`:
 `EngagementRepairPersistence` adapts the store; `SafeRepairPersistence` contains
 any persistence error (counted in `status().persistenceFailures`) so a locked or
 unavailable DB never affects the TUI/engagement. Healthy runs additionally mirror
-the engagement-scoped audit entries (`SELF_REPAIR_ESCALATED`,
-`SELF_REPAIR_SPEC_LESSON`).
+the engagement-scoped audit entry `SELF_REPAIR_ESCALATED` only. No
+`SELF_REPAIR_SPEC_LESSON` audit entry is written: SPEC lessons are recorded
+solely through the existing SPEC CLI (§9), and only for verified repairs.
 
 Observability: `coordinator.status()` (active/pending/tracked/observerErrors/
 persistenceFailures), `getRecord(id)`, `listRecords(filter)`, persisted
@@ -391,7 +450,7 @@ persistenceFailures), `getRecord(id)`, `listRecords(filter)`, persisted
 ## 11. Test results and acceptance evidence
 
 Focused suite: `Argus-Tui/packages/opencode/test/argus/self-maintenance/`
-(7 files, 56 tests). Exact results are recorded in
+(7 files, 69 tests). Exact results are recorded in
 `docs/benchmarks/non-disruptive-self-maintenance-report.md`.
 
 Key evidence:
@@ -430,10 +489,20 @@ Key evidence:
   provider-backed strategy plugs into the same `RepairStrategy` interface.
 - A strategy module and its verification commands are arbitrary code executed in
   the isolated worker process with the user's normal privileges. The risk gate
-  constrains which files may be modified and rejects undeclared changes, and the
-  worker environment strips engagement identifiers/target/mode, but this module
-  does not provide OS-level sandboxing (no container/mount namespace). Only
+  constrains which files may be modified and rejects undeclared changes, repair
+  commands run with an exact-allowlist environment (no provider keys, tokens or
+  engagement env), git passes null hook/attribute config and `--no-verify`, and
+  verification commands reject shells and inline-eval flags — but this module
+  does not provide OS-level sandboxing (no container/mount namespace), so only
   configure a trusted strategy and verification commands.
+- The fixer's root cause is a summary derived from the error/stack; it is not an
+  independent root-cause proof. The strategy supplies the proposed correction and
+  reproduction (regression test failing before, passing after) is enforced by
+  tests.
+- Crash-window test failures at base (`degradation-crash-window`,
+  `replan-crash-window`) are pre-existing test-ordering global-state leakage
+  (an env var set without restore vs. cached `StoragePaths`), not caused by this
+  feature; those files pass in isolation.
 - Only defects with an explicit JS defect signal are dispatched; stack frames in
   Argus source alone are not treated as defects (avoids flagging routine
   operational errors thrown from Argus code).
@@ -456,4 +525,5 @@ Key evidence:
 - Progress states from the out-of-process worker are not streamed across the
   process boundary; the durable record records the terminal outcome (see §5).
 - Repair persistence/cooldown state is held in memory per process plus in the
-  repair record; cooldowns are not reloaded after a process restart.
+  repair record; cooldown state is not persisted, so cooldowns are not reloaded
+  after a process restart.

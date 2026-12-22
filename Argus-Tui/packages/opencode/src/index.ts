@@ -42,9 +42,22 @@ import { PluginCommand } from "./cli/cmd/plug"
 import { Heap } from "./cli/heap"
 import { ensureProcessMetadata } from "@opencode-ai/core/util/opencode-process"
 import { isRecord } from "@/util/record"
-import { reportInternalFailure } from "@/argus/self-maintenance"
+import { reportInternalFailure, shutdownSelfMaintenance } from "@/argus/self-maintenance"
 
 const processMetadata = ensureProcessMetadata("main")
+
+const selfMaintenanceExitHook = Symbol.for("@argus/self-maintenance/exit-hook")
+const exitHookFlags = process as unknown as Record<symbol, boolean>
+if (!exitHookFlags[selfMaintenanceExitHook]) {
+  exitHookFlags[selfMaintenanceExitHook] = true
+  process.once("exit", () => {
+    try {
+      shutdownSelfMaintenance()
+    } catch {
+      // Best-effort during process exit.
+    }
+  })
+}
 
 // A fatal error is the last thing this process will ever write: log the stack
 // and leave a crash report with the recent log tail, then flush it to disk.

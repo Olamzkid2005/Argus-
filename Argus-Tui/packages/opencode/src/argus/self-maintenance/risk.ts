@@ -95,6 +95,19 @@ const PROTECTED_RULES: ProtectedRule[] = [
     pattern: /(packages\/core\/src\/index|packages\/sdk\/|packages\/plugin\/src\/|src\/index\.ts$|public[-_]api|contracts\/)/i,
   },
   {
+    label: "self-maintenance kernel (the repair system itself)",
+    pattern: /^Argus-Tui\/packages\/opencode\/src\/argus\/self-maintenance\//i,
+  },
+  {
+    label: "argus runtime module (deny-by-default for Argus internals)",
+    pattern: /^Argus-Tui\/packages\/opencode\/src\/argus\//i,
+  },
+  {
+    label: "core runtime module",
+    pattern:
+      /^Argus-Tui\/packages\/opencode\/src\/(account|acp|agent|audio|auth|background|bus|cli|command|config|control-plane|effect|env|format|git|ide|id|image|installation|installation|lsp|mcp|patch|permission|plugin|project|provider|pty-preparation|question|reference|server|session|share|shell|skill|snapshot|storage|sync|tool|util|worktree)\//i,
+  },
+  {
     label: "python control plane / orchestration / learning",
     pattern: /\.py$/i,
   },
@@ -141,11 +154,18 @@ function isWithinArgusScope(file: string): boolean {
  * unless the change cannot be placed inside the Argus source scope, in which
  * case safety cannot be established and it is escalated as high risk.
  */
+function isAbsoluteLike(file: string): boolean {
+  return /^(?:[a-zA-Z]:[\\/]|[\\/]|~)/.test(file)
+}
+
 export function classifyRepairRisk(input: RiskInput): RiskAssessment {
   const reasons: string[] = []
-  const normalized = input.files.map(NORMALIZE)
+  const normalized = input.files.map((file) => ({ raw: file, rel: NORMALIZE(file) }))
 
-  for (const file of normalized) {
+  for (const { raw, rel: file } of normalized) {
+    if (isAbsoluteLike(raw)) {
+      reasons.push(`absolute path is not allowed: ${raw}`)
+    }
     if (!isWithinArgusScope(file)) {
       reasons.push(`path outside authorized Argus source scope: ${file}`)
     }
@@ -166,6 +186,7 @@ export function classifyRepairRisk(input: RiskInput): RiskAssessment {
 }
 
 export function isProtectedPath(file: string): boolean {
+  if (isAbsoluteLike(file)) return true
   const normalized = NORMALIZE(file)
   return PROTECTED_RULES.some((rule) => rule.pattern.test(normalized)) || !isWithinArgusScope(normalized)
 }

@@ -18,6 +18,8 @@ import type { FailureEvent, FixerProgress, FixerResult } from "./types"
 
 export interface FixerWorkerRequest {
   repairId: string
+  attempt?: number
+  attemptToken?: string
   failure: FailureEvent
   sourceRepo: string
   baseSha: string
@@ -38,7 +40,7 @@ export async function runWorkerFromRequest(
 ): Promise<FixerResult> {
   try {
     const strategy = await loadStrategy(request.strategyModule)
-    return await runFixer(
+    const result = await runFixer(
       {
         repairId: request.repairId,
         failure: request.failure,
@@ -53,6 +55,7 @@ export async function runWorkerFromRequest(
       },
       {},
     )
+    return { ...result, attemptToken: request.attemptToken }
   } catch (error) {
     return {
       outcome: "failed",

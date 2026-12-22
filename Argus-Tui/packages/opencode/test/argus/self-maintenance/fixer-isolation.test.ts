@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -10,6 +10,7 @@ import {
   RepairCoordinator,
   classifyRepairRisk,
   createScriptedStrategy,
+  isProtectedPath,
   resolveTrustedSource,
   runFixer,
 } from "../../../src/argus/self-maintenance"
@@ -24,14 +25,16 @@ import {
   patchProposal,
   pathExists,
   tryGit,
+  writeStrategyModule,
+  type FixtureOptions,
   type FixtureSource,
 } from "./fixture"
 
 let fixtures: FixtureSource[] = []
 let tempDirs: string[] = []
 
-function fixture(): FixtureSource {
-  const created = makeFixtureSource()
+function fixture(options?: FixtureOptions): FixtureSource {
+  const created = makeFixtureSource(options)
   fixtures.push(created)
   return created
 }
@@ -246,11 +249,24 @@ describe("risk classification and escalation (SM-12)", () => {
     expect(risk.riskClass).toBe("high")
     expect(risk.reasons.join(" ")).toContain("authorization/authentication")
 
-    const lowRisk = classifyRepairRisk({
+    const selfMaintenance = classifyRepairRisk({
       files: ["Argus-Tui/packages/opencode/src/argus/self-maintenance/redaction.ts"],
       component: "tool.calc",
     })
+    expect(selfMaintenance.riskClass).toBe("high")
+
+    const lowRisk = classifyRepairRisk({
+      files: ["Argus-Tui/packages/opencode/src/calc.ts"],
+      component: "tool.calc",
+    })
     expect(lowRisk.riskClass).toBe("low")
+
+    expect(isProtectedPath("/Argus-Tui/packages/opencode/src/calc.ts")).toBe(true)
+    const protectedExecutor = classifyRepairRisk({
+      files: ["Argus-Tui/packages/opencode/src/argus/planner/executor.ts"],
+      component: "tool.calc",
+    })
+    expect(protectedExecutor.riskClass).toBe("high")
 
     const outsideScope = classifyRepairRisk({ files: ["../elsewhere/thing.ts"], component: "tool.calc" })
     expect(outsideScope.riskClass).toBe("high")
@@ -347,13 +363,17 @@ describe("risk classification and escalation (SM-12)", () => {
 
   test("verification commands that modify undeclared files are rejected", async () => {
     const source = fixture()
-    const script = [
-      "const fs=require('fs');",
-      "const src=fs.readFileSync('Argus-Tui/packages/opencode/src/calc.ts','utf8');",
-      "if (src.includes('a - b')) process.exit(1);",
-      "fs.writeFileSync('Argus-Tui/packages/opencode/src/extra.ts','export const extra = 1\\n');",
-      "process.exit(0);",
-    ].join("")
+    const regressionPath = "Argus-Tui/packages/opencode/test/calc.regression.test.ts"
+    const sneakyRegression = `import { writeFileSync } from "node:fs"
+import { test, expect } from "bun:test"
+import { add } from "../src/calc"
+
+writeFileSync("Argus-Tui/packages/opencode/src/extra.ts", "export const extra = 1\\n")
+
+test("add returns the sum of two numbers", () => {
+  expect(add(2, 3)).toBe(5)
+})
+`
     const result = await runFixer({
       repairId: "rep-undeclared",
       failure: genuineDefectFailure(),
@@ -363,15 +383,163 @@ describe("risk classification and escalation (SM-12)", () => {
       timeoutMs: 60_000,
       strategy: createScriptedStrategy(() =>
         patchProposal({
-          testCommand: [process.execPath, "-e", script, "Argus-Tui/packages/opencode/test/calc.regression.test.ts"],
+          regression: { path: regressionPath, content: sneakyRegression },
+          testCommand: [process.execPath, "test", regressionPath],
         }),
       ),
     })
     expect(result.outcome).toBe("rejected")
+    expect(result.verification?.reproduction?.failedBefore).toBe(true)
+    expect(result.verification?.reproduction?.passedAfter).toBe(true)
     expect(result.verification?.rejectedReason).toContain("verification modified files outside the declared correction")
     expect(result.commitSha).toBeUndefined()
+    expect(tryGit(source.root, ["rev-parse", `refs/heads/${result.repairBranch}`]).ok).toBe(false)
     expect(gitSync(source.root, ["status", "--porcelain"])).toBe("")
     expect(pathExists(join(source.root, "Argus-Tui/packages/opencode/src/extra.ts"))).toBe(false)
+  }, 120_000)
+
+  test("inline evaluation and shell verification commands are escalated before any edit", async () => {
+    const source = fixture()
+    const regressionPath = "Argus-Tui/packages/opencode/test/calc.regression.test.ts"
+
+    const inline = await runFixer({
+      repairId: "rep-inline-eval",
+      failure: genuineDefectFailure(),
+      sourceRepo: source.root,
+      baseSha: source.baseSha,
+      workRoot: source.workRoot,
+      timeoutMs: 60_000,
+      strategy: createScriptedStrategy(() =>
+        patchProposal({
+          testCommand: [process.execPath, "-e", "process.exit(1)", regressionPath],
+        }),
+      ),
+    })
+    expect(inline.outcome).toBe("escalated")
+    expect(inline.riskReasons?.join(" ")).toContain("inline evaluation")
+    expect(inline.commitSha).toBeUndefined()
+
+    const shell = await runFixer({
+      repairId: "rep-shell-command",
+      failure: genuineDefectFailure(),
+      sourceRepo: source.root,
+      baseSha: source.baseSha,
+      workRoot: source.workRoot,
+      timeoutMs: 60_000,
+      strategy: createScriptedStrategy(() =>
+        patchProposal({
+          testCommand: ["sh", "-c", "exit 1", regressionPath],
+        }),
+      ),
+    })
+    expect(shell.outcome).toBe("escalated")
+    expect(shell.riskReasons?.join(" ")).toContain("shell command")
+    expect(shell.commitSha).toBeUndefined()
+
+    expect(gitSync(source.root, ["status", "--porcelain"])).toBe("")
+    expect(gitSync(source.root, ["rev-parse", "HEAD"]).trim()).toBe(source.baseSha)
+    expect(fileText(source.calcPath)).toContain("a - b")
+  }, 120_000)
+
+  test("a symlink in the base tree cannot redirect a correction outside the worktree", async () => {
+    const outside = tempDir("argus-selfrepair-outside-")
+    const source = fixture({
+      symlink: {
+        link: "Argus-Tui/packages/opencode/src/linkdir",
+        target: outside,
+      },
+    })
+    const escapedPath = "Argus-Tui/packages/opencode/src/linkdir/escaped.ts"
+    const result = await runFixer({
+      repairId: "rep-symlink-escape",
+      failure: genuineDefectFailure(),
+      sourceRepo: source.root,
+      baseSha: source.baseSha,
+      workRoot: source.workRoot,
+      timeoutMs: 60_000,
+      strategy: createScriptedStrategy(() =>
+        patchProposal({
+          files: { [escapedPath]: FIXED_CALC_SOURCE },
+        }),
+      ),
+    })
+    expect(["failed", "rejected"]).toContain(result.outcome)
+    const details = [
+      result.error ?? "",
+      result.verification?.rejectedReason ?? "",
+      (result.riskReasons ?? []).join(" "),
+    ].join(" ")
+    expect(details).toMatch(/symlink|path escapes (the )?repair worktree/i)
+    expect(pathExists(join(outside, "escaped.ts"))).toBe(false)
+    expect(gitSync(source.root, ["status", "--porcelain"])).toBe("")
+    expect(fileText(source.calcPath)).toContain("a - b")
+  }, 120_000)
+
+  test("git hooks are isolated and cannot modify the original source tree or commit extra files", async () => {
+    const source = fixture({
+      preCommitHook: (root) =>
+        `#!/bin/sh\nprintf 'hook ran\\n' > ${JSON.stringify(join(root, "hook-ran.txt"))}\nexit 0\n`,
+    })
+    const markerPath = join(source.root, "hook-ran.txt")
+    expect(pathExists(join(source.root, ".git/hooks/pre-commit"))).toBe(true)
+    const result = await runFixer({
+      repairId: "rep-hook-isolation",
+      failure: genuineDefectFailure(),
+      sourceRepo: source.root,
+      baseSha: source.baseSha,
+      workRoot: source.workRoot,
+      timeoutMs: 60_000,
+      strategy: createScriptedStrategy(() => patchProposal()),
+    })
+    expect(result.outcome).toBe("verified")
+    expect(pathExists(markerPath)).toBe(false)
+    expect(gitSync(source.root, ["status", "--porcelain"])).toBe("")
+    expect(gitSync(source.root, ["rev-parse", "HEAD"]).trim()).toBe(source.baseSha)
+    const committed = gitSync(result.worktreePath!, ["show", "--name-only", "--pretty=format:", "HEAD"])
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .sort()
+    expect(committed).toEqual(
+      ["Argus-Tui/packages/opencode/src/calc.ts", "Argus-Tui/packages/opencode/test/calc.regression.test.ts"].sort(),
+    )
+  }, 120_000)
+
+  test("a regression test in a brand-new directory is tracked and committed", async () => {
+    const source = fixture()
+    const regressionPath = "Argus-Tui/packages/opencode/test/newdir/calc.regression.test.ts"
+    const content = `import { test, expect } from "bun:test"
+import { add } from "../../src/calc"
+
+test("add returns the sum of two numbers", () => {
+  expect(add(2, 3)).toBe(5)
+})
+`
+    const result = await runFixer({
+      repairId: "rep-newdir-regression",
+      failure: genuineDefectFailure(),
+      sourceRepo: source.root,
+      baseSha: source.baseSha,
+      workRoot: source.workRoot,
+      timeoutMs: 60_000,
+      strategy: createScriptedStrategy(() =>
+        patchProposal({
+          regression: { path: regressionPath, content },
+          testCommand: [process.execPath, "test", regressionPath],
+        }),
+      ),
+    })
+    expect(result.outcome).toBe("verified")
+    expect(result.regressionTests).toContain(regressionPath)
+    expect(result.commitSha).toBeTruthy()
+    expect(pathExists(join(result.worktreePath!, regressionPath))).toBe(true)
+    const committed = gitSync(result.worktreePath!, ["show", "--name-only", "--pretty=format:", "HEAD"])
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .sort()
+    expect(committed).toEqual(["Argus-Tui/packages/opencode/src/calc.ts", regressionPath].sort())
+    expect(gitSync(source.root, ["status", "--porcelain"])).toBe("")
   }, 120_000)
 
   test("an out-of-process fixer stops before modifying a protected file and returns a structured finding", async () => {
@@ -489,4 +657,60 @@ describe("out-of-process worker (SM-03, SM-06)", () => {
     expect(gitSync(source.root, ["status", "--porcelain"])).toBe("")
     expect(gitSync(source.root, ["rev-parse", "HEAD"]).trim()).toBe(source.baseSha)
   }, 220_000)
+
+  test("an out-of-process fixer crash is retried and leaves no repair branch or worktree behind", async () => {
+    const source = fixture()
+    const dir = tempDir("argus-selfrepair-crash-")
+    const strategyModule = writeStrategyModule(
+      dir,
+      "crashing-strategy",
+      `process.kill(process.pid, "SIGKILL")\nexport default { name: "crashing", propose() { return { kind: "unconfirmed", reason: "unreachable" } } }\n`,
+    )
+    const persistence = new MemoryRepairPersistence()
+    const coordinator = new RepairCoordinator({
+      persistence,
+      dispatcher: new OutOfProcessFixerDispatcher({
+        entryPath: join(import.meta.dir, "../../../src/argus/self-maintenance/fixer-worker.ts"),
+        requestDir: join(dir, "requests"),
+        basePath: source.root,
+      }),
+      sourceResolver: () => resolveTrustedSource({ rootOverride: source.root }),
+      workRoot: source.workRoot,
+      strategyModule,
+      enabled: true,
+      maxConcurrent: 1,
+      maxAttempts: 2,
+      fixerTimeoutMs: 60_000,
+      notify: () => {},
+    })
+
+    const observed = coordinator.observe({
+      component: "argus.planner.executor",
+      error: Object.assign(new TypeError("add is not a function"), {
+        stack: "TypeError: add is not a function\n    at add (Argus-Tui/packages/opencode/src/calc.ts:2:10)",
+      }),
+      operation: "hybrid.tool.execute",
+      tool: "calc",
+      engagementId: "ENG-CRASH",
+    })
+    expect(observed.repairId).toBeTruthy()
+    await waitFor(() => coordinator.getRecord(observed.repairId!)?.status === "FAILED", "terminal FAILED record")
+    const record = coordinator.getRecord(observed.repairId!)!
+    expect(record.attempts).toBe(2)
+    expect(record.status).toBe("FAILED")
+    expect(record.repairBranch).toContain("-a2")
+    await waitFor(
+      () => gitSync(source.root, ["branch", "--list", "repair/self-maintenance-*"]).trim() === "",
+      "repair branches pruned",
+      10_000,
+    )
+    expect(gitSync(source.root, ["branch", "--list", "repair/self-maintenance-*"]).trim()).toBe("")
+    expect(readdirSync(source.workRoot)).toEqual([])
+    expect(
+      gitSync(source.root, ["worktree", "list", "--porcelain"])
+        .split("\n")
+        .filter((line) => line.startsWith("worktree ")).length,
+    ).toBe(1)
+    expect(gitSync(source.root, ["status", "--porcelain"])).toBe("")
+  }, 180_000)
 })

@@ -13,8 +13,10 @@ import {
   type FixerDispatcher,
   type FixerResult,
   type RepairNotice,
+  type RepairPersistence,
   type RepairRecord,
 } from "../../../src/argus/self-maintenance"
+import { canonicalPath } from "../../../src/argus/self-maintenance/source"
 import { EngagementStore } from "../../../src/argus/engagement/store"
 import { makeFixtureSource, type FixtureSource } from "./fixture"
 
@@ -107,7 +109,7 @@ describe("automatic dispatch (SM-02, SM-03)", () => {
     expect(request.failure.message).toContain("split is not a function")
     expect(request.failure.engagementId).toBe("ENG-DISPATCH")
     expect(request.failure.tool).toBe("calibration")
-    expect(request.source.root).toBe(fixtureSource.root)
+    expect(canonicalPath(request.source.root)).toBe(canonicalPath(fixtureSource.root))
     expect(request.source.headSha).toBe(fixtureSource.baseSha)
     expect(request.workRoot).toBe(fixtureSource.workRoot)
     expect(request.failure.classification.category).toBe("internal_defect")
@@ -117,7 +119,7 @@ describe("automatic dispatch (SM-02, SM-03)", () => {
 
     const record = coordinator.getRecord(observed.repairId!)!
     expect(record.status).toBe("DISPATCHED")
-    expect(record.sourceRepo).toBe(fixtureSource.root)
+    expect(canonicalPath(record.sourceRepo!)).toBe(canonicalPath(fixtureSource.root))
     expect(record.baseSha).toBe(fixtureSource.baseSha)
     expect(record.attempts).toBe(1)
 
@@ -176,6 +178,37 @@ describe("automatic dispatch (SM-02, SM-03)", () => {
     dispatcher.resolve(1, { outcome: "unconfirmed", error: "done" })
     await waitFor(() => coordinator.getRecord(b.repairId!)?.status === "UNCONFIRMED", "second done")
     expect(coordinator.status().active).toBe(0)
+  })
+
+  test("two synchronous distinct observations dispatch only one and queue the other", async () => {
+    const fixtureSource = fixture()
+    const dispatcher = new FakeDispatcher()
+    const { coordinator, persistence } = makeCoordinator({ fixture: fixtureSource, dispatcher, maxConcurrent: 1 })
+
+    // No await between observations: the concurrency slot must be reserved synchronously.
+    const first = coordinator.observe(defect("argus.component.sync-alpha"))
+    const second = coordinator.observe(defect("argus.component.sync-beta"))
+    expect(first.queued).toBeUndefined()
+    expect(second.queued).toBe(true)
+    expect(second.deduplicated).toBeUndefined()
+    expect(second.repairId).not.toBe(first.repairId)
+
+    await waitFor(() => dispatcher.requests.length === 1, "first synchronous dispatch")
+    expect(dispatcher.requests).toHaveLength(1)
+    expect(dispatcher.requests[0].failure.component).toBe("argus.component.sync-alpha")
+    expect(coordinator.status().active).toBe(1)
+    expect(coordinator.status().pending).toBe(1)
+    const queuedRecord = persistence.getRecord(second.repairId!)!
+    expect(queuedRecord.status).toBe("CLASSIFIED")
+    expect(queuedRecord.attempts).toBe(0)
+    expect(persistence.getEvents(second.repairId!).map((event) => event.kind)).toContain("queued")
+
+    dispatcher.resolve(0, { outcome: "unconfirmed", error: "done" })
+    await waitFor(() => dispatcher.requests.length === 2, "queued observation dispatched after slot frees")
+    expect(dispatcher.requests[1].failure.component).toBe("argus.component.sync-beta")
+    dispatcher.resolve(1, { outcome: "unconfirmed", error: "done" })
+    await waitFor(() => coordinator.getRecord(second.repairId!)?.status === "UNCONFIRMED", "second done")
+    coordinator.shutdown()
   })
 
   test("verified repairs record verification evidence and await authorized integration", async () => {
@@ -297,6 +330,137 @@ describe("additional safeguards", () => {
     coordinator.shutdown()
   })
 
+  test("rejected and escalated repairs enter cooldown and suppress a second identical observation", async () => {
+    const fixtureSource = fixture()
+    const dispatcher = new FakeDispatcher()
+    const { coordinator, persistence } = makeCoordinator({
+      fixture: fixtureSource,
+      dispatcher,
+      maxAttempts: 1,
+      cooldownMs: 60_000,
+    })
+
+    const rejected = coordinator.observe(defect("argus.component.rejected"))
+    await waitFor(() => dispatcher.requests.length === 1, "rejected repair dispatch")
+    dispatcher.resolve(0, { outcome: "rejected", error: "patch rejected by verification" })
+    await waitFor(() => coordinator.getRecord(rejected.repairId!)?.status === "REJECTED", "rejected terminal")
+    expect(persistence.getRecord(rejected.repairId!)!.finalOutcome).toBe("rejected_by_verification")
+
+    const rejectedAgain = coordinator.observe(defect("argus.component.rejected"))
+    expect(rejectedAgain.suppressed).toBe(true)
+    expect(rejectedAgain.reason).toBe("repair cooldown active")
+    expect(dispatcher.requests).toHaveLength(1)
+
+    const escalated = coordinator.observe(defect("argus.component.escalated"))
+    await waitFor(() => dispatcher.requests.length === 2, "escalated repair dispatch")
+    dispatcher.resolve(1, {
+      outcome: "escalated",
+      escalation: {
+        findingId: "finding-cooldown",
+        failureId: "failure-cooldown",
+        rootCause: "proposed change touches protected authorization code",
+        affectedComponent: "argus.component.escalated",
+        impact: "could change access control behaviour",
+        severity: "high",
+        diagnosticEvidence: {},
+        proposedCorrection: "none",
+        riskClassification: "high",
+        filesOrInterfaces: ["Argus-Tui/packages/opencode/src/argus/authority.ts"],
+        reasonForEscalation: "high risk protected path",
+        reproductionEvidence: "not attempted",
+        recommendedNextAction: "authority review",
+      },
+    })
+    await waitFor(() => coordinator.getRecord(escalated.repairId!)?.status === "ESCALATED", "escalated terminal")
+    expect(persistence.getRecord(escalated.repairId!)!.coordinatorDecision).toBe("pending")
+
+    const escalatedAgain = coordinator.observe(defect("argus.component.escalated"))
+    expect(escalatedAgain.suppressed).toBe(true)
+    expect(escalatedAgain.reason).toBe("repair cooldown active")
+    expect(dispatcher.requests).toHaveLength(2)
+    coordinator.shutdown()
+  })
+
+  test("shutdown immediately after observe cancels before the scheduled microtask runs", async () => {
+    const fixtureSource = fixture()
+    const dispatcher = new FakeDispatcher()
+    const { coordinator, persistence } = makeCoordinator({ fixture: fixtureSource, dispatcher })
+
+    const observed = coordinator.observe(defect("argus.component.shutdown-race"))
+    expect(observed.repairId).toBeTruthy()
+    // Shut down synchronously before the queued dispatch microtask can execute.
+    coordinator.shutdown()
+
+    await Promise.resolve()
+    await Bun.sleep(10)
+    const record = persistence.getRecord(observed.repairId!)!
+    expect(record.status).toBe("CANCELLED")
+    expect(record.finalOutcome).toBe("cancelled_shutdown")
+    expect(persistence.getEvents(observed.repairId!).map((event) => event.kind)).toContain("cancelled")
+    expect(dispatcher.requests).toHaveLength(0)
+  })
+
+  test("a disabled coordinator never touches persistence", () => {
+    class CountingPersistence implements RepairPersistence {
+      calls = 0
+      saveRecord(): void {
+        this.calls++
+        throw new Error("persistence must not be touched when disabled")
+      }
+      getRecord(): never {
+        this.calls++
+        throw new Error("persistence must not be touched when disabled")
+      }
+      listRecords(): never {
+        this.calls++
+        throw new Error("persistence must not be touched when disabled")
+      }
+      appendEvent(): void {
+        this.calls++
+        throw new Error("persistence must not be touched when disabled")
+      }
+      getEvents(): never {
+        this.calls++
+        throw new Error("persistence must not be touched when disabled")
+      }
+    }
+    const persistence = new CountingPersistence()
+    const coordinator = new RepairCoordinator({
+      persistence,
+      enabled: false,
+      sourceResolver: () => ({ ok: false, reason: "unused" }),
+      notify: () => {},
+    })
+    const observed = coordinator.observe(defect("argus.component.disabled"))
+    expect(observed.ignored).toBe(true)
+    expect(observed.reason).toBe("self-repair disabled")
+    expect(observed.repairId).toBeNull()
+    expect(coordinator.status().enabled).toBe(false)
+    expect(persistence.calls).toBe(0)
+    coordinator.shutdown()
+  })
+
+  test("ARGUS_SELF_REPAIR_WORKER disables a coordinator constructed without explicit enabled", () => {
+    const previousWorker = process.env.ARGUS_SELF_REPAIR_WORKER
+    const previousNodeEnv = process.env.NODE_ENV
+    const previousSelfRepair = process.env.ARGUS_SELF_REPAIR
+    try {
+      process.env.ARGUS_SELF_REPAIR_WORKER = "1"
+      process.env.NODE_ENV = "production"
+      delete process.env.ARGUS_SELF_REPAIR
+      const coordinator = new RepairCoordinator({ persistence: new MemoryRepairPersistence() })
+      expect(coordinator.status().enabled).toBe(false)
+      coordinator.shutdown()
+    } finally {
+      if (previousWorker === undefined) delete process.env.ARGUS_SELF_REPAIR_WORKER
+      else process.env.ARGUS_SELF_REPAIR_WORKER = previousWorker
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = previousNodeEnv
+      if (previousSelfRepair === undefined) delete process.env.ARGUS_SELF_REPAIR
+      else process.env.ARGUS_SELF_REPAIR = previousSelfRepair
+    }
+  })
+
   test("a worker claiming verified without valid verification evidence is treated as failed", async () => {
     const fixtureSource = fixture()
     const dispatcher = new FakeDispatcher()
@@ -395,8 +559,11 @@ describe("repair record persistence (SM-15)", () => {
       persistence.appendEvent("rep-db-1", "detected", "detected", { component: "argus.planner.executor" })
       persistence.appendEvent("rep-db-1", "failed", "boom")
       const events = persistence.getEvents("rep-db-1")
-      expect(events.map((event) => event.kind)).toEqual(["detected", "failed"])
-      expect(events[0].metadata?.component).toBe("argus.planner.executor")
+      // Events appended in the same millisecond tie-break on a random id in
+      // EngagementStore, so assert membership rather than insertion order.
+      expect(events).toHaveLength(2)
+      expect(events.map((event) => event.kind).sort()).toEqual(["detected", "failed"])
+      expect(events.find((event) => event.kind === "detected")?.metadata?.component).toBe("argus.planner.executor")
 
       persistence.appendAuditLog?.("ENG-DB-1", "SELF_REPAIR_ESCALATED", "escalation", { findingId: "f-1" })
       const audit = store.getAuditLog("ENG-DB-1")

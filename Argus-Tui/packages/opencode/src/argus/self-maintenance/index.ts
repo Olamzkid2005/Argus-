@@ -6,10 +6,10 @@
  * throwing and without blocking the TUI or the active engagement.
  */
 
-import { getRepairCoordinator, type ObserveResult } from "./coordinator"
+import { getRepairCoordinator, shutdownRepairCoordinator, type ObserveResult } from "./coordinator"
 import type { RawFailure } from "./types"
 
-export { RepairCoordinator, getRepairCoordinator, resetRepairCoordinator, OutOfProcessFixerDispatcher } from "./coordinator"
+export { RepairCoordinator, getRepairCoordinator, resetRepairCoordinator, shutdownRepairCoordinator, OutOfProcessFixerDispatcher } from "./coordinator"
 export type { ObserveResult, RepairCoordinatorOptions, FixerDispatcher, DispatchRequest, DispatcherHandle } from "./coordinator"
 export { classifyFailure, captureError, isArgusDefect } from "./classification"
 export { fingerprintFailure } from "./fingerprint"
@@ -36,6 +36,18 @@ export function reportInternalFailure(raw: RawFailure): ObserveResult {
     return getRepairCoordinator().observe(raw)
   } catch {
     return { repairId: null, ignored: true, reason: "observer-error" }
+  }
+}
+
+/**
+ * Best-effort shutdown of the process-wide repair coordinator. Never creates a
+ * coordinator just to shut it down and never throws.
+ */
+export function shutdownSelfMaintenance(): void {
+  try {
+    shutdownRepairCoordinator()
+  } catch {
+    // Best-effort during process exit.
   }
 }
 

@@ -7,7 +7,7 @@
  */
 
 import { execFileSync } from "child_process"
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
@@ -22,6 +22,13 @@ export interface FixtureSource {
   calcPath: string
   existingTestPath: string
   cleanup(): void
+}
+
+export interface FixtureOptions {
+  /** Symlink committed into the base tree at `link` pointing to `target`. */
+  symlink?: { link: string; target: string }
+  /** Pre-commit hook installed in the fixture repo after the base commit. */
+  preCommitHook?: string | ((root: string) => string)
 }
 
 const BUGGY_CALC = `export function add(a: number, b: number): number {\n  return a - b\n}\n`
@@ -64,7 +71,7 @@ function write(root: string, rel: string, content: string): void {
   writeFileSync(abs, content, "utf-8")
 }
 
-export function makeFixtureSource(): FixtureSource {
+export function makeFixtureSource(options: FixtureOptions = {}): FixtureSource {
   const root = mkdtempSync(join(tmpdir(), "argus-selfrepair-source-"))
   const workRoot = mkdtempSync(join(tmpdir(), "argus-selfrepair-work-"))
   const targetDir = mkdtempSync(join(tmpdir(), "argus-selfrepair-target-"))
@@ -77,6 +84,12 @@ export function makeFixtureSource(): FixtureSource {
   write(root, "Argus-Tui/packages/opencode/src/existing.ts", EXISTING_SOURCE)
   write(root, "Argus-Tui/packages/opencode/test/existing.test.ts", EXISTING_TEST)
 
+  if (options.symlink) {
+    const linkPath = join(root, options.symlink.link)
+    mkdirSync(dirname(linkPath), { recursive: true })
+    symlinkSync(options.symlink.target, linkPath)
+  }
+
   // The engagement target: must remain byte-identical.
   const targetMarker = join(targetDir, "target.txt")
   writeFileSync(targetMarker, "engagement target data — must never be modified\n", "utf-8")
@@ -85,6 +98,14 @@ export function makeFixtureSource(): FixtureSource {
   gitSync(root, ["add", "-A"])
   gitSync(root, ["commit", "-q", "-m", "fixture base"])
   const baseSha = gitSync(root, ["rev-parse", "HEAD"]).trim()
+
+  if (options.preCommitHook) {
+    const hookPath = join(root, ".git/hooks/pre-commit")
+    const body = typeof options.preCommitHook === "function" ? options.preCommitHook(root) : options.preCommitHook
+    mkdirSync(dirname(hookPath), { recursive: true })
+    writeFileSync(hookPath, body, "utf-8")
+    chmodSync(hookPath, 0o755)
+  }
 
   return {
     root,

@@ -128,6 +128,8 @@ const REPAIR_TABLE_SQL = `
     final_outcome TEXT,
     occurrences INTEGER NOT NULL DEFAULT 1,
     attempts INTEGER NOT NULL DEFAULT 0,
+    owner_pid INTEGER,
+    owner_host TEXT,
     last_error TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -1173,6 +1175,9 @@ export class EngagementStore implements IEngagementStore {
   private  _ensureRootTables(): void {
     this._rootSqlite.exec(ROOT_TABLE_SQL)
     this._rootSqlite.exec(REPAIR_TABLE_SQL)
+    // Migration: owner identity columns for dead-owner-only stale recovery.
+    try { this._rootSqlite.exec("ALTER TABLE repair_records ADD COLUMN owner_pid INTEGER") } catch { /* exists */ }
+    try { this._rootSqlite.exec("ALTER TABLE repair_records ADD COLUMN owner_host TEXT") } catch { /* exists */ }
     // Phase 4.4.3: Add version column migration (safe to run on existing DBs)
     try {
       this._rootSqlite.exec(ADD_VERSION_COLUMN_SQL)
@@ -2276,8 +2281,8 @@ export class EngagementStore implements IEngagementStore {
           fixer_identity, source_repo, base_sha, repair_branch, worktree_path, root_cause,
           risk_class, changed_files, regression_tests, verification, commit_sha,
           escalation_status, escalation, coordinator_decision, final_outcome,
-          occurrences, attempts, last_error, created_at, updated_at, dispatched_at, completed_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          occurrences, attempts, owner_pid, owner_host, last_error, created_at, updated_at, dispatched_at, completed_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET
           failure_id=excluded.failure_id, fingerprint=excluded.fingerprint,
           engagement_id=excluded.engagement_id, run_id=excluded.run_id,
@@ -2290,7 +2295,8 @@ export class EngagementStore implements IEngagementStore {
           commit_sha=excluded.commit_sha, escalation_status=excluded.escalation_status,
           escalation=excluded.escalation, coordinator_decision=excluded.coordinator_decision,
           final_outcome=excluded.final_outcome, occurrences=excluded.occurrences,
-          attempts=excluded.attempts, last_error=excluded.last_error,
+          attempts=excluded.attempts, owner_pid=excluded.owner_pid, owner_host=excluded.owner_host,
+          last_error=excluded.last_error,
           updated_at=excluded.updated_at, dispatched_at=excluded.dispatched_at,
           completed_at=excluded.completed_at`,
       )
@@ -2320,6 +2326,8 @@ export class EngagementStore implements IEngagementStore {
         nullableText(record.finalOutcome),
         typeof record.occurrences === "number" ? record.occurrences : 1,
         typeof record.attempts === "number" ? record.attempts : 0,
+        nullableNumber(record.ownerPid),
+        nullableText(record.ownerHost),
         nullableText(record.lastError),
         typeof record.createdAt === "number" ? record.createdAt : now,
         typeof record.updatedAt === "number" ? record.updatedAt : now,
@@ -2360,6 +2368,8 @@ export class EngagementStore implements IEngagementStore {
         finalOutcome: row.final_outcome ?? undefined,
         occurrences: typeof row.occurrences === "number" ? row.occurrences : 1,
         attempts: typeof row.attempts === "number" ? row.attempts : 0,
+        ownerPid: typeof row.owner_pid === "number" ? row.owner_pid : undefined,
+        ownerHost: row.owner_host ?? undefined,
         lastError: row.last_error ?? undefined,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -2408,7 +2418,7 @@ export class EngagementStore implements IEngagementStore {
          VALUES (?,?,?,?,?,?)`,
       )
       .run(
-        `rev-${now.toString(36)}-${(_auditSeq++).toString(36)}`,
+        `rev-${now.toString(36)}-${crypto.randomUUID().slice(0, 8)}`,
         repairId,
         kind,
         detail,
@@ -2420,7 +2430,7 @@ export class EngagementStore implements IEngagementStore {
   getRepairEvents(repairId: string): Array<{ id: string; repairId: string; kind: string; detail: string; metadata?: Record<string, unknown>; createdAt: number }> {
     try {
       const rows = this._rootSqlite
-        .query("SELECT * FROM repair_events WHERE repair_id = ? ORDER BY created_at ASC, id ASC")
+        .query("SELECT * FROM repair_events WHERE repair_id = ? ORDER BY created_at ASC, rowid ASC")
         .all(repairId) as Array<Record<string, unknown>>
       return rows.map((row) => ({
         id: String(row.id),

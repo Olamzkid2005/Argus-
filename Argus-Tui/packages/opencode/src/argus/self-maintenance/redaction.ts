@@ -25,6 +25,12 @@ const PATTERNS: Array<{ name: string; pattern: RegExp; replace: (match: string, 
     pattern: /(authorization|proxy-authorization)\s*[:=]\s*(?:bearer\s+|basic\s+|token\s+)?([^\s,;"']+)/gi,
     replace: (_m, header) => `${header}: ${REPLACEMENT}`,
   },
+  // Cookie / Set-Cookie headers: redact the entire header value.
+  {
+    name: "cookie_header",
+    pattern: /\b((?:set-)?cookie)\s*:\s*([^\r\n]*)/gi,
+    replace: (_m, header) => `${header}: ${REPLACEMENT}`,
+  },
   // Embedded URL credentials.
   {
     name: "url_userinfo",
@@ -34,8 +40,27 @@ const PATTERNS: Array<{ name: string; pattern: RegExp; replace: (match: string, 
   // Common provider / platform token prefixes.
   {
     name: "provider_token",
-    pattern: /\b(sk-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{12,})\b/g,
+    pattern: /\b(sk-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|pypi-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{12,})\b/g,
     replace: () => REPLACEMENT,
+  },
+  // SSH public key blobs (private keys are handled by the PEM rule above).
+  {
+    name: "ssh_key_blob",
+    pattern: /\b(ssh-rsa|ssh-ed25519|ssh-dss|ecdsa-sha2-[a-z0-9-]+)\s+AAAA[A-Za-z0-9+/=]{8,}/gi,
+    replace: () => REPLACEMENT,
+  },
+  // AWS presigned URL signature parameter.
+  {
+    name: "aws_presigned_signature",
+    pattern: /\b(X-Amz-Signature)\s*([:=])\s*([^\s,;"'&]+)/gi,
+    replace: (_m, key) => `${key}=${REPLACEMENT}`,
+  },
+  // Session identifier keys in key=value or key: value form.
+  {
+    name: "session_identifier",
+    pattern:
+      /\b(PHPSESSID|JSESSIONID|sessionid|session_id|sessid|connect\.sid|laravel_session)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}&]+)/gi,
+    replace: (_m, key) => `${key}=${REPLACEMENT}`,
   },
   // Bare bearer tokens without an Authorization header prefix.
   {
@@ -54,7 +79,11 @@ const PATTERNS: Array<{ name: string; pattern: RegExp; replace: (match: string, 
     name: "secret_assignment",
     pattern:
       /\b([A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|pwd|session[_-]?secret|client[_-]?secret|access[_-]?key|private[_-]?key|credential|cookie)[A-Za-z0-9_.-]*)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}]+)/gi,
-    replace: (_m, key) => `${key}=${REPLACEMENT}`,
+    replace: (match, key, sep, value) => {
+      const bare = value?.replace(/^["']|["']$/g, "")
+      if (bare === REPLACEMENT) return match
+      return `${key}=${REPLACEMENT}`
+    },
   },
   // Environment variable assignments with secret-like names.
   {
@@ -86,7 +115,10 @@ export function redactValue(value: unknown, depth = 0): unknown {
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value as Record<string, unknown>).slice(0, 50)) {
       // Secret-named keys keep their name but never their value.
-      if (/(key|secret|token|password|credential|cookie)/i.test(key) && typeof item === "string") {
+      if (
+        /(key|secret|token|password|credential|cookie|phpsessid|jsessionid|session_?id|sessid|connect\.sid|laravel_session)/i.test(key) &&
+        typeof item === "string"
+      ) {
         out[key] = REPLACEMENT
         continue
       }

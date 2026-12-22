@@ -24,6 +24,7 @@ import {
   type FixerDispatcher,
   type FixerResult,
 } from "../../../src/argus/self-maintenance"
+import { canonicalPath } from "../../../src/argus/self-maintenance/source"
 import { EngagementStore } from "../../../src/argus/engagement/store"
 import {
   genuineDefectFailure,
@@ -213,7 +214,7 @@ describe("TUI protection (SM-04, SM-05, SM-06)", () => {
   test("the TUI stays responsive and keeps accepting input while a real out-of-process fixer runs", async () => {
     const source = fixture()
     const dir = tempDir("argus-selfrepair-tui-")
-    const strategyModule = slowUnconfirmedStrategyModule(dir, 1_500)
+    const strategyModule = slowUnconfirmedStrategyModule(dir, 2_500)
     const coordinator = new RepairCoordinator({
       persistence: new MemoryRepairPersistence(),
       dispatcher: new OutOfProcessFixerDispatcher({
@@ -279,7 +280,7 @@ describe("TUI protection (SM-04, SM-05, SM-06)", () => {
     // The fixer finished independently; the TUI was never blocked or restarted.
     await waitFor(() => coordinator.getRecord(observed.repairId!)?.status === "UNCONFIRMED", "fixer terminal state")
     const record = coordinator.getRecord(observed.repairId!)!
-    expect(record.sourceRepo).toBe(source.root)
+    expect(canonicalPath(record.sourceRepo!)).toBe(canonicalPath(source.root))
     expect(record.attempts).toBe(1)
 
     const finalFrame = await frameText(app.setup)
@@ -314,65 +315,70 @@ describe("TUI protection (SM-04, SM-05, SM-06)", () => {
     // Existing engagement state in the default Argus store (the same
     // ARGUS_DATA_DIR database the TUI's EngagementStore opens) that must
     // survive a failed repair.
+    const previousEncryption = EngagementStore.encryptionEnabled
     EngagementStore.encryptionEnabled = false
-    const store = new EngagementStore()
-    const engagement = store.createEngagement("https://target.example", "full_assessment")
-
-    const assertTuiStillWorks = async (marker: string) => {
-      const frame = await frameText(app.setup)
-      expect(frame).toContain("/assess")
-      expect(frame).not.toContain("fatal error")
-      await app.setup.mockInput.pasteBracketedText(marker)
-      const next = await frameText(app.setup)
-      expect(next).toContain(marker)
-    }
-
     try {
-      // 1. Fixer rejects / explodes.
-      const rejecting = new RepairCoordinator({
-        persistence: new MemoryRepairPersistence(),
-        dispatcher: new RejectingDispatcher(),
-        sourceResolver: () => resolveTrustedSource({ rootOverride: source.root }),
-        workRoot: source.workRoot,
-        enabled: true,
-        maxConcurrent: 1,
-        maxAttempts: 1,
-        fixerTimeoutMs: 5_000,
-        notify: () => {},
-      })
-      const first = rejecting.observe(defectObservation("reject"))
-      await waitFor(() => rejecting.getRecord(first.repairId!)?.status === "FAILED", "rejecting fixer failed")
-      expect(rejecting.getRecord(first.repairId!)?.lastError).toContain("fixer process exploded")
-      await assertTuiStillWorks("alive-after-reject")
-      expect(store.getEngagement(engagement.id)?.id).toBe(engagement.id)
-      rejecting.shutdown()
+      const store = new EngagementStore()
+      try {
+        const engagement = store.createEngagement("https://target.example", "full_assessment")
 
-      // 2. Fixer never finishes -> timeout is enforced off the TUI loop.
-      const hanging = new RepairCoordinator({
-        persistence: new MemoryRepairPersistence(),
-        dispatcher: new NeverResolvingDispatcher(),
-        sourceResolver: () => resolveTrustedSource({ rootOverride: source.root }),
-        workRoot: source.workRoot,
-        enabled: true,
-        maxConcurrent: 1,
-        maxAttempts: 1,
-        fixerTimeoutMs: 120,
-        notify: () => {},
-      })
-      const second = hanging.observe(defectObservation("timeout"))
-      await waitFor(() => hanging.getRecord(second.repairId!)?.status === "FAILED", "timed-out fixer failed")
-      expect(hanging.getRecord(second.repairId!)?.lastError).toContain("timed out")
-      expect(hanging.getRecord(second.repairId!)?.finalOutcome).toBe("failed")
-      await assertTuiStillWorks("alive-after-timeout")
-      expect(store.getEngagement(engagement.id)?.id).toBe(engagement.id)
-      hanging.shutdown()
+        const assertTuiStillWorks = async (marker: string) => {
+          const frame = await frameText(app.setup)
+          expect(frame).toContain("/assess")
+          expect(frame).not.toContain("fatal error")
+          await app.setup.mockInput.pasteBracketedText(marker)
+          const next = await frameText(app.setup)
+          expect(next).toContain(marker)
+        }
 
-      // 3. A failed repair does not erase engagement state or the persisted record.
-      expect(store.getEngagement(engagement.id)?.target).toBe("https://target.example")
-      const frame = await frameText(app.setup)
-      expect(frame).not.toContain("fatal error")
+        // 1. Fixer rejects / explodes.
+        const rejecting = new RepairCoordinator({
+          persistence: new MemoryRepairPersistence(),
+          dispatcher: new RejectingDispatcher(),
+          sourceResolver: () => resolveTrustedSource({ rootOverride: source.root }),
+          workRoot: source.workRoot,
+          enabled: true,
+          maxConcurrent: 1,
+          maxAttempts: 1,
+          fixerTimeoutMs: 5_000,
+          notify: () => {},
+        })
+        const first = rejecting.observe(defectObservation("reject"))
+        await waitFor(() => rejecting.getRecord(first.repairId!)?.status === "FAILED", "rejecting fixer failed")
+        expect(rejecting.getRecord(first.repairId!)?.lastError).toContain("fixer process exploded")
+        await assertTuiStillWorks("alive-after-reject")
+        expect(store.getEngagement(engagement.id)?.id).toBe(engagement.id)
+        rejecting.shutdown()
+
+        // 2. Fixer never finishes -> timeout is enforced off the TUI loop.
+        const hanging = new RepairCoordinator({
+          persistence: new MemoryRepairPersistence(),
+          dispatcher: new NeverResolvingDispatcher(),
+          sourceResolver: () => resolveTrustedSource({ rootOverride: source.root }),
+          workRoot: source.workRoot,
+          enabled: true,
+          maxConcurrent: 1,
+          maxAttempts: 1,
+          fixerTimeoutMs: 120,
+          notify: () => {},
+        })
+        const second = hanging.observe(defectObservation("timeout"))
+        await waitFor(() => hanging.getRecord(second.repairId!)?.status === "FAILED", "timed-out fixer failed")
+        expect(hanging.getRecord(second.repairId!)?.lastError).toContain("timed out")
+        expect(hanging.getRecord(second.repairId!)?.finalOutcome).toBe("failed")
+        await assertTuiStillWorks("alive-after-timeout")
+        expect(store.getEngagement(engagement.id)?.id).toBe(engagement.id)
+        hanging.shutdown()
+
+        // 3. A failed repair does not erase engagement state or the persisted record.
+        expect(store.getEngagement(engagement.id)?.target).toBe("https://target.example")
+        const frame = await frameText(app.setup)
+        expect(frame).not.toContain("fatal error")
+      } finally {
+        store.close()
+      }
     } finally {
-      store.close()
+      EngagementStore.encryptionEnabled = previousEncryption
     }
   }, 180_000)
 })

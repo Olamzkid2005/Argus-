@@ -46,12 +46,14 @@ function verifiedRecord(overrides: Partial<RepairRecord> = {}): RepairRecord {
 const savedSpec = process.env.ARGUS_REPAIR_SPEC
 const savedIi = process.env.ARGUS_FF_INCREMENTAL_INTELLIGENCE
 const savedShare = process.env.ARGUS_REPAIR_SHARE_KNOWLEDGE
+const savedFakeProviderKey = process.env.FAKE_PROVIDER_API_KEY
 
 afterEach(() => {
   for (const [key, value] of [
     ["ARGUS_REPAIR_SPEC", savedSpec],
     ["ARGUS_FF_INCREMENTAL_INTELLIGENCE", savedIi],
     ["ARGUS_REPAIR_SHARE_KNOWLEDGE", savedShare],
+    ["FAKE_PROVIDER_API_KEY", savedFakeProviderKey],
   ] as const) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
@@ -101,9 +103,11 @@ describe("knowledge reuse governance (SM-16, SM-17)", () => {
     delete process.env.ARGUS_FF_INCREMENTAL_INTELLIGENCE
     delete process.env.ARGUS_REPAIR_SHARE_KNOWLEDGE
 
-    const calls: Array<{ command: string[]; cwd: string }> = []
+    const fakeProviderKeyValue = ["provider", "secret", "value"].join("-")
+    process.env.FAKE_PROVIDER_API_KEY = fakeProviderKeyValue
+    const calls: Array<{ command: string[]; cwd: string; env: NodeJS.ProcessEnv }> = []
     const runner: SpecRunner = async (command, options) => {
-      calls.push({ command, cwd: options.cwd })
+      calls.push({ command, cwd: options.cwd, env: options.env })
       return { exitCode: 0, stdout: "{}", stderr: "" }
     }
     const fakeSecret = ["sk", "lesson", "fake", "0000000000"].join("-")
@@ -123,6 +127,12 @@ describe("knowledge reuse governance (SM-16, SM-17)", () => {
     expect(command.join(" ")).not.toContain(fakeSecret)
     expect(command[command.indexOf("--meaning") + 1]).toContain("Root cause")
     expect(calls[0].cwd.endsWith("argus-workers")).toBe(true)
+    // The runner receives an allowlisted environment: no provider secrets,
+    // while basic runtime variables are preserved.
+    expect(calls[0].env.FAKE_PROVIDER_API_KEY).toBeUndefined()
+    expect(Object.values(calls[0].env)).not.toContain(fakeProviderKeyValue)
+    if (process.env.PATH !== undefined) expect(calls[0].env.PATH).toBe(process.env.PATH)
+    if (process.env.HOME !== undefined) expect(calls[0].env.HOME).toBe(process.env.HOME)
   })
 
   test("cross-engagement eligibility follows the existing Incremental Intelligence governance and never bypasses accumulation", async () => {

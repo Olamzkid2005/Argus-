@@ -17,6 +17,7 @@ import {
   type FixerResult,
   type RepairPersistence,
 } from "../../../src/argus/self-maintenance"
+import { canonicalPath } from "../../../src/argus/self-maintenance/source"
 import {
   genuineDefectFailure,
   gitSync,
@@ -321,7 +322,9 @@ describe("failure of the repair system itself (SM-06, SM-17)", () => {
       const resolved = resolveTrustedSource({ rootOverride: source.root })
       expect(resolved.ok).toBe(true)
       if (resolved.ok) {
-        expect(resolved.root).toBe(source.root)
+        expect(canonicalPath(resolved.root)).toBe(canonicalPath(source.root))
+        expect(canonicalPath(resolved.root)).not.toBe(canonicalPath(process.cwd()))
+        // The resolved repair target is never the engagement target/cwd.
         expect(resolved.root).not.toBe(process.cwd())
       }
       // Without configuration the resolver uses the module-relative PROJECT_ROOT,
@@ -334,4 +337,41 @@ describe("failure of the repair system itself (SM-06, SM-17)", () => {
       process.chdir(previous)
     }
   })
+  test("a timed-out worker leaves no worktree directory or repair branch behind", async () => {
+    const source = fixture()
+    const dir = tempDir("argus-selfrepair-timeout-cleanup-")
+    const strategyModule = writeStrategyModule(
+      dir,
+      "slow-timeout-strategy",
+      `export default {\n  name: "slow",\n  async propose() {\n    await Bun.sleep(30000)\n    return { kind: "unconfirmed", reason: "slow" }\n  },\n}\n`,
+    )
+    const { coordinator, persistence } = makeCoordinator(source, {
+      dispatcher: new OutOfProcessFixerDispatcher({
+        entryPath: join(import.meta.dir, "../../../src/argus/self-maintenance/fixer-worker.ts"),
+        requestDir: join(dir, "requests"),
+        basePath: source.root,
+      }),
+      strategyModule,
+      maxAttempts: 1,
+      fixerTimeoutMs: 2_500,
+    })
+    const observed = coordinator.observe(defect("argus.component.timeout.cleanup"))
+    expect(observed.repairId).toBeTruthy()
+    await waitFor(() => coordinator.getRecord(observed.repairId!)?.status === "FAILED", "timeout cleanup failed", 30_000)
+    expect(persistence.getRecord(observed.repairId!)?.lastError).toContain("timed out")
+
+    const { readdirSync } = await import("node:fs")
+    const deadline = Date.now() + 20_000
+    let branches = ""
+    while (Date.now() < deadline) {
+      branches = gitSync(source.root, ["branch", "--list", "repair/self-maintenance-*"])
+      if (branches.trim() === "" && readdirSync(source.workRoot).length === 0) break
+      await Bun.sleep(200)
+    }
+    expect(branches.trim()).toBe("")
+    expect(readdirSync(source.workRoot)).toEqual([])
+    expect(gitSync(source.root, ["worktree", "list"]).includes("repair/self-maintenance")).toBe(false)
+    expect(gitSync(source.root, ["status", "--porcelain"])).toBe("")
+    coordinator.shutdown()
+  }, 120_000)
 })

@@ -12,10 +12,33 @@
  */
 
 import { execFile, execFileSync } from "child_process"
-import { existsSync } from "fs"
-import { isAbsolute, resolve, relative } from "path"
+import { existsSync, realpathSync } from "fs"
+import { basename, dirname, isAbsolute, resolve, relative } from "path"
 
 import { PROJECT_ROOT } from "../shared/path"
+
+/**
+ * Resolve symlinks and `..` segments for a path that may not exist yet.
+ * Existing paths use `realpathSync`; otherwise the nearest existing ancestor is
+ * canonicalized and the remaining (non-existent) segments are re-appended.
+ */
+export function canonicalPath(p: string): string {
+  const absolute = resolve(p)
+  const tail: string[] = []
+  let current = absolute
+  while (true) {
+    try {
+      const real = realpathSync(current)
+      return tail.length > 0 ? resolve(real, ...tail.reverse()) : real
+    } catch {
+      // Current path does not exist or cannot be resolved; walk up.
+    }
+    const parent = dirname(current)
+    if (parent === current) return absolute
+    tail.push(basename(current))
+    current = parent
+  }
+}
 
 export interface TrustedSource {
   ok: true
@@ -66,13 +89,16 @@ function looksLikeArgusInstall(root: string): boolean {
  */
 export function resolveTrustedSource(options: ResolveSourceOptions = {}): TrustedSourceResult {
   const configured = (options.rootOverride ?? process.env.ARGUS_SOURCE_ROOT ?? "").trim()
-  const candidate = configured.length > 0 ? resolve(configured) : resolve(PROJECT_ROOT)
+  const candidate = canonicalPath(configured.length > 0 ? resolve(configured) : resolve(PROJECT_ROOT))
 
   if (!existsSync(candidate)) {
     return { ok: false, reason: `source checkpoint not found at ${candidate}` }
   }
-  if (isAbsolute(options.engagementTarget ?? "") && overlapsPath(candidate, options.engagementTarget!)) {
-    return { ok: false, reason: "resolved source root overlaps the engagement target" }
+  if (isAbsolute(options.engagementTarget ?? "")) {
+    const target = canonicalPath(options.engagementTarget!)
+    if (overlapsPath(candidate, target)) {
+      return { ok: false, reason: "resolved source root overlaps the engagement target" }
+    }
   }
   if (!looksLikeArgusInstall(candidate)) {
     return {
@@ -122,13 +148,16 @@ function gitAsync(root: string, args: string[], timeoutMs = 10_000): Promise<str
  */
 export async function resolveTrustedSourceAsync(options: ResolveSourceOptions = {}): Promise<TrustedSourceResult> {
   const configured = (options.rootOverride ?? process.env.ARGUS_SOURCE_ROOT ?? "").trim()
-  const candidate = configured.length > 0 ? resolve(configured) : resolve(PROJECT_ROOT)
+  const candidate = canonicalPath(configured.length > 0 ? resolve(configured) : resolve(PROJECT_ROOT))
 
   if (!existsSync(candidate)) {
     return { ok: false, reason: `source checkpoint not found at ${candidate}` }
   }
-  if (isAbsolute(options.engagementTarget ?? "") && overlapsPath(candidate, options.engagementTarget!)) {
-    return { ok: false, reason: "resolved source root overlaps the engagement target" }
+  if (isAbsolute(options.engagementTarget ?? "")) {
+    const target = canonicalPath(options.engagementTarget!)
+    if (overlapsPath(candidate, target)) {
+      return { ok: false, reason: "resolved source root overlaps the engagement target" }
+    }
   }
   if (!looksLikeArgusInstall(candidate)) {
     return {

@@ -14,6 +14,10 @@
  *    (`accumulate_for_engagement`), which this module deliberately does not
  *    bypass: a code-repair lesson becomes eligible only when that existing
  *    gate admits it and the engagement's sharing policy allows it.
+ *  - Lesson content (already redacted) is passed to the Python SPEC CLI via
+ *    argv, never environment variables; no secret is expected in argv. The
+ *    subprocess receives an allowlisted environment only (no provider keys and
+ *    no ARGUS_* engagement variables).
  */
 
 import { execFile } from "node:child_process"
@@ -118,6 +122,30 @@ function defaultSpecRunner(): SpecRunner {
     })
 }
 
+const SPEC_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "VIRTUAL_ENV",
+  "PYTHONPATH",
+  "USER",
+  "SYSTEMROOT",
+] as const
+
+/** Allowlisted subprocess environment: no provider keys or ARGUS_* variables. */
+export function buildSpecEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of SPEC_ENV_ALLOWLIST) {
+    const value = source[key]
+    if (value !== undefined) env[key] = value
+  }
+  return env
+}
+
 export interface RecordLessonOptions {
   runner?: SpecRunner
   pythonCommand?: string
@@ -181,7 +209,7 @@ export async function recordRepairLesson(
     const result = await runner(argv, {
       cwd: workersDir,
       timeoutMs: options.timeoutMs ?? 20_000,
-      env: { ...process.env },
+      env: buildSpecEnv(process.env),
     })
     if (result.exitCode === 0) {
       return {

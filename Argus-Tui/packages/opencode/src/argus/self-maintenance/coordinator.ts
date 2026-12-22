@@ -12,8 +12,9 @@
  */
 
 import { randomUUID } from "node:crypto"
-import { execFile } from "node:child_process"
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import { execFile, spawn as spawnChild } from "node:child_process"
+import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { hostname } from "node:os"
 import { join } from "node:path"
 
 import { StoragePaths } from "../storage/paths"
@@ -21,16 +22,14 @@ import { currentRunContext } from "../engagement/run-context"
 import { captureError, classifyFailure } from "./classification"
 import { fingerprintFailure } from "./fingerprint"
 import { redactSecrets, redactStack, redactValue, firstSourceLocation } from "./redaction"
-import { getRepairPersistence, SafeRepairPersistence, type RepairPersistence } from "./persistence"
-import { repairCommandEnv, buildEscalation } from "./fixer"
+import { MemoryRepairPersistence, getRepairPersistence, SafeRepairPersistence, type RepairPersistence } from "./persistence"
+import { buildEscalation } from "./fixer"
 import { resolveTrustedSourceAsync, type TrustedSource, type TrustedSourceResult } from "./source"
 import { buildNotice, notifyRepair, type RepairNotice } from "./notify"
 import { submitEscalation } from "./authority"
 import { recordRepairLesson } from "./knowledge"
-import { spawn as spawnProcess } from "@/util/process"
 import {
   isTerminalRepairStatus,
-  type EscalationFinding,
   type FailureClassification,
   type FailureEvent,
   type FixerProgress,
@@ -80,17 +79,45 @@ export interface FixerDispatcher {
   dispatch(request: DispatchRequest): DispatcherHandle
 }
 
-function repairEnvOverrides(): NodeJS.ProcessEnv {
-  return {
-    ...repairCommandEnv(process.env),
-    // Process.spawn merges process.env; blank out engagement keys so they do
-    // not leak into the repair worker.
-    ARGUS_ENGAGEMENT_ID: "",
-    ARGUS_RUN_ID: "",
-    ARGUS_TARGET: "",
-    ARGUS_MODE: "",
-    OPENCODE_ROUTE: "",
-    ARGUS_SELF_REPAIR_WORKER: "1",
+/**
+ * Exact environment for repair child processes. This is an allowlist, not a
+ * copy of process.env: provider keys, tokens, engagement identifiers and
+ * target details never reach the worker or the commands it runs.
+ */
+export function repairProcessEnv(): NodeJS.ProcessEnv {
+  const allow = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "BUN_INSTALL",
+  ]
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of allow) {
+    const value = process.env[key]
+    if (typeof value === "string" && value.length > 0) env[key] = value
+  }
+  env.NODE_ENV = "production"
+  env.ARGUS_SELF_REPAIR_WORKER = "1"
+  env.GIT_CONFIG_GLOBAL = "/dev/null"
+  env.GIT_CONFIG_SYSTEM = "/dev/null"
+  return env
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM"
   }
 }
 
@@ -114,36 +141,121 @@ export class OutOfProcessFixerDispatcher implements FixerDispatcher {
     const bunPath = this.options.bunPath ?? process.execPath
     const entryPath = this.options.entryPath ?? join(import.meta.dir, "fixer-worker.ts")
     const requestDir = this.options.requestDir ?? join(StoragePaths.basePath, "self-maintenance", "requests")
-    const requestPath = join(requestDir, `${request.repair.id}.json`)
-    const resultPath = join(requestDir, `${request.repair.id}.result.json`)
+    const attempt = Math.max(1, Math.floor(request.repair.attempts ?? 1))
+    const fileBase = `${request.repair.id}-a${attempt}`
+    const requestPath = join(requestDir, `${fileBase}.json`)
+    const resultPath = join(requestDir, `${fileBase}.result.json`)
+    const attemptToken = "tok-" + randomUUID()
 
     const cleanupArtifacts = () => {
       try { unlinkSync(requestPath) } catch { /* already gone */ }
       try { unlinkSync(resultPath) } catch { /* already gone */ }
     }
-    const pruneAfterAbort = () => {
+    const gitExec = (args: string[]) =>
+      new Promise<{ ok: boolean; stdout: string }>((done) => {
+        try {
+          execFile(
+            "git",
+            ["-C", request.source.root, "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", ...args],
+            { timeout: 20_000, env: repairProcessEnv(), maxBuffer: 4 * 1024 * 1024 },
+            (error, stdout) => done({ ok: !error, stdout: String(stdout ?? "") }),
+          )
+        } catch {
+          done({ ok: false, stdout: "" })
+        }
+      })
+    const pruneAttempt = () => {
       const branch = request.repair.repairBranch
-      if (!branch) return
-      const git = (args: string[]) =>
-        new Promise<void>((done) => {
-          try {
-            execFile("git", ["-C", request.source.root, ...args], { timeout: 20_000, env: repairEnvOverrides() }, () => done())
-          } catch {
-            done()
+      const safeId = request.repair.id.replace(/[^A-Za-z0-9._-]/g, "-")
+      const escaped = safeId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      const candidatePattern = new RegExp(`^${escaped}(-\\d+)?$`)
+      const run = async () => {
+        // A worker killed after `git worktree add` leaves a directory that
+        // `git worktree prune` alone cannot remove: force-remove candidates
+        // first, then prune and delete the attempt branch.
+        try {
+          for (const entry of readdirSync(request.workRoot)) {
+            if (candidatePattern.test(entry)) {
+              await gitExec(["worktree", "remove", "--force", join(request.workRoot, entry)])
+            }
           }
-        })
-      void git(["worktree", "prune"]).then(() => git(["branch", "-D", branch]))
+        } catch {
+          /* workRoot may not exist */
+        }
+        await gitExec(["worktree", "prune"])
+        if (branch) await gitExec(["branch", "-D", branch])
+      }
+      void run().catch(() => {})
+    }
+    const validateVerified = async (result: FixerResult): Promise<FixerResult> => {
+      if (result.outcome !== "verified" && result.outcome !== "awaiting_integration") return result
+      const sha = result.commitSha
+      const branch = result.repairBranch ?? request.repair.repairBranch
+      if (!sha || !branch) {
+        return { outcome: "failed", error: "verified result is missing a commit SHA or repair branch" }
+      }
+      const commit = await gitExec(["cat-file", "-e", `${sha}^{commit}`])
+      if (!commit.ok) {
+        return { outcome: "failed", error: "verified result references a commit that does not exist in the source repository" }
+      }
+      const ancestor = await gitExec(["merge-base", "--is-ancestor", sha, `refs/heads/${branch}`])
+      if (!ancestor.ok) {
+        return { outcome: "failed", error: "verified commit is not on the repair branch" }
+      }
+      const files = await gitExec(["show", "--name-only", "--pretty=format:", "-z", sha])
+      if (!files.ok) return { outcome: "failed", error: "could not inspect the verified commit" }
+      const committed = files.stdout
+        .split("\0")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .sort()
+      const declared = [...new Set([...(result.changedFiles ?? []), ...(result.regressionTests ?? [])])].sort()
+      if (JSON.stringify(committed) !== JSON.stringify(declared)) {
+        return { outcome: "failed", error: "verified commit contents do not match the declared correction" }
+      }
+      return result
     }
 
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    let child: ReturnType<typeof spawnChild> | undefined
+    const signalChild = (signal: NodeJS.Signals) => {
+      try {
+        if (child?.pid) process.kill(-child.pid, signal)
+        else child?.kill(signal)
+      } catch {
+        try { child?.kill(signal) } catch { /* already gone */ }
+      }
+    }
+    const onAbortSignal = () => {
+      controller.abort()
+      signalChild("SIGTERM")
+      killTimer = setTimeout(() => signalChild("SIGKILL"), 5_000)
+      if (typeof killTimer.unref === "function") killTimer.unref()
+    }
+    request.signal.addEventListener("abort", onAbortSignal, { once: true })
+
     const promise = new Promise<FixerResult>((resolve) => {
+      let settled = false
+      const settle = (result: FixerResult) => {
+        if (settled) return
+        settled = true
+        request.signal.removeEventListener("abort", onAbortSignal)
+        cleanupArtifacts()
+        resolve(result)
+      }
+      if (controller.signal.aborted) {
+        settle({ outcome: "cancelled", error: "fixer cancelled before start" })
+        return
+      }
       try {
         mkdirSync(requestDir, { recursive: true })
-        // Remove any stale result from an earlier attempt before spawning.
         try { unlinkSync(resultPath) } catch { /* none */ }
         writeFileSync(
           requestPath,
           JSON.stringify({
             repairId: request.repair.id,
+            attempt,
+            attemptToken,
             failure: request.failure,
             sourceRepo: request.source.root,
             baseSha: request.source.headSha,
@@ -155,63 +267,82 @@ export class OutOfProcessFixerDispatcher implements FixerDispatcher {
           "utf-8",
         )
       } catch (error) {
-        resolve({ outcome: "failed", error: `could not write repair request: ${redactSecrets(error, 300)}` })
+        settle({ outcome: "failed", error: `could not write repair request: ${redactSecrets(error, 300)}` })
         return
       }
 
       let stderrTail = ""
-      let child
       try {
-        child = spawnProcess([bunPath, "run", entryPath, requestPath, resultPath], {
+        child = spawnChild(bunPath, ["run", entryPath, requestPath, resultPath], {
           cwd: this.options.basePath ?? request.source.root,
-          env: repairEnvOverrides(),
-          stdin: "ignore",
-          stdout: "pipe",
-          stderr: "pipe",
-          abort: controller.signal,
-          timeout: 5_000,
+          env: repairProcessEnv(),
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: true,
         })
       } catch (error) {
-        resolve({ outcome: "failed", error: `could not spawn fixer worker: ${redactSecrets(error, 300)}` })
+        settle({ outcome: "failed", error: `could not spawn fixer worker: ${redactSecrets(error, 300)}` })
         return
       }
       child.stderr?.on("data", (chunk: Buffer) => {
         stderrTail = (stderrTail + chunk.toString("utf-8")).slice(-2_000)
       })
       child.stdout?.on("data", () => undefined)
-      void child.exited
-        .then((exitCode) => {
-          if (controller.signal.aborted) {
-            // The worker was killed/timed out: prune any leaked worktree
-            // registration and branch, then report cancellation.
-            pruneAfterAbort()
-            cleanupArtifacts()
-            resolve({ outcome: "cancelled", error: "fixer cancelled or timed out" })
-            return
-          }
-          try {
-            const parsed = JSON.parse(readFileSync(resultPath, "utf-8")) as FixerResult
-            cleanupArtifacts()
-            resolve(parsed)
-          } catch {
-            cleanupArtifacts()
-            resolve({
-              outcome: "failed",
-              error: `fixer worker exited ${exitCode} without a result${
-                stderrTail ? `: ${redactSecrets(stderrTail, 400)}` : ""
-              }`,
-            })
-          }
-        })
-        .catch((error) => {
-          cleanupArtifacts()
-          resolve({ outcome: "failed", error: `fixer worker failed: ${redactSecrets(error, 300)}` })
-        })
+
+      const finish = async (exitCode: number | null) => {
+        if (killTimer) clearTimeout(killTimer)
+        if (controller.signal.aborted) {
+          pruneAttempt()
+          settle({ outcome: "cancelled", error: "fixer cancelled or timed out" })
+          return
+        }
+        if (exitCode === null) {
+          pruneAttempt()
+          settle({
+            outcome: "failed",
+            error: `fixer worker terminated without a result (no exit code)${stderrTail ? `: ${redactSecrets(stderrTail, 400)}` : ""}`,
+          })
+          return
+        }
+        let parsed: FixerResult
+        try {
+          parsed = JSON.parse(readFileSync(resultPath, "utf-8")) as FixerResult
+        } catch {
+          pruneAttempt()
+          settle({
+            outcome: "failed",
+            error: `fixer worker exited ${exitCode} without a valid result${stderrTail ? `: ${redactSecrets(stderrTail, 400)}` : ""}`,
+          })
+          return
+        }
+        if (parsed.attemptToken !== attemptToken) {
+          pruneAttempt()
+          settle({ outcome: "failed", error: "fixer result failed integrity validation (attempt token mismatch)" })
+          return
+        }
+        if (exitCode !== 0 && (parsed.outcome === "verified" || parsed.outcome === "awaiting_integration")) {
+          pruneAttempt()
+          settle({ outcome: "failed", error: `fixer worker exited ${exitCode} but reported a verified result` })
+          return
+        }
+        const validated = await validateVerified(parsed)
+        if (validated !== parsed) {
+          pruneAttempt()
+          settle({ outcome: "failed", error: validated.error ?? "verified result failed integrity validation" })
+          return
+        }
+        if (validated.outcome !== "verified" && validated.outcome !== "awaiting_integration") pruneAttempt()
+        settle(validated)
+      }
+      child.once("exit", (code) => { void finish(code).catch(() => settle({ outcome: "failed", error: "fixer result validation failed" })) })
+      child.once("error", (error) => settle({ outcome: "failed", error: `fixer worker failed: ${redactSecrets(error, 300)}` }))
     })
 
     return {
       promise,
-      cancel: () => controller.abort(),
+      cancel: () => {
+        onAbortSignal()
+        controller.abort()
+      },
     }
   }
 }
@@ -249,7 +380,6 @@ function envNumber(name: string, fallback: number): number {
 }
 
 export class RepairCoordinator {
-  private readonly persistence: RepairPersistence
   private readonly dispatcher: FixerDispatcher
   private readonly sourceResolver: (options?: { engagementTarget?: string }) => TrustedSourceResult | Promise<TrustedSourceResult>
   private readonly workRoot: string
@@ -265,9 +395,17 @@ export class RepairCoordinator {
   private readonly knowledgeRecorder: (record: RepairRecord) => void | Promise<void>
   private readonly enabled: boolean
 
+  private readonly explicitPersistence?: RepairPersistence
+  private readonly bootstrap = new MemoryRepairPersistence()
+  private persistence: RepairPersistence
+  private persistenceInitialised: boolean
+  private recoveryDone = false
+  private persistenceTimer?: ReturnType<typeof setTimeout>
+
   private readonly records = new Map<string, RepairRecord>()
   private readonly failures = new Map<string, FailureEvent>()
   private readonly controllers = new Map<string, AbortController>()
+  private readonly scheduled = new Set<string>()
   private readonly pending: string[] = []
   private readonly notBefore = new Map<string, number>()
   private activeCount = 0
@@ -275,7 +413,9 @@ export class RepairCoordinator {
   private disposed = false
 
   constructor(options: RepairCoordinatorOptions = {}) {
-    this.persistence = options.persistence ?? getRepairPersistence()
+    this.explicitPersistence = options.persistence
+    this.persistence = options.persistence ?? this.bootstrap
+    this.persistenceInitialised = Boolean(options.persistence)
     this.dispatcher =
       options.dispatcher ??
       new OutOfProcessFixerDispatcher({
@@ -290,9 +430,12 @@ export class RepairCoordinator {
     this.cooldownMs = options.cooldownMs ?? envNumber("ARGUS_SELF_REPAIR_COOLDOWN_MS", 5 * 60 * 1000)
     this.fixerTimeoutMs = options.fixerTimeoutMs ?? envNumber("ARGUS_SELF_REPAIR_TIMEOUT_MS", 10 * 60 * 1000)
     this.maxPending = options.maxPending ?? envNumber("ARGUS_SELF_REPAIR_MAX_PENDING", 20)
-    // Enabled by default outside automated test runs; ARGUS_SELF_REPAIR=off
-    // disables it everywhere (safe degradation).
-    this.enabled = options.enabled ?? envFlag("ARGUS_SELF_REPAIR", process.env.NODE_ENV !== "test")
+    // Enabled by default outside automated test runs and repair workers;
+    // ARGUS_SELF_REPAIR=off disables it everywhere (safe degradation).
+    // A disabled coordinator never opens the repair store or runs recovery.
+    this.enabled =
+      options.enabled ??
+      envFlag("ARGUS_SELF_REPAIR", process.env.NODE_ENV !== "test" && process.env.ARGUS_SELF_REPAIR_WORKER !== "1")
     this.now = options.now ?? (() => Date.now())
     this.idFactory = options.idFactory ?? (() => `rep-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`)
     this.notify = options.notify ?? notifyRepair
@@ -305,19 +448,75 @@ export class RepairCoordinator {
         if (!["1", "true", "on", "enabled"].includes(mode)) return
         void recordRepairLesson(record).catch(() => {})
       })
-    try {
-      this.recoverStale()
-    } catch {
-      // Recovery is best-effort; the coordinator still works.
+    // Explicit persistence (tests) initializes immediately; the default store
+    // is opened lazily off the failure hook path.
+    if (this.enabled && this.persistenceInitialised) {
+      try {
+        this.recoverStale()
+      } catch {
+        // Recovery is best-effort; the coordinator still works.
+      }
     }
   }
 
-  /** Mark repairs left active by a previous process as interrupted. */
+  /** Open the durable store lazily and replay any buffered record/events. */
+  private initPersistence(): void {
+    if (!this.persistenceInitialised) {
+      this.persistenceInitialised = true
+      try {
+        this.persistence = this.explicitPersistence ?? getRepairPersistence()
+      } catch {
+        this.persistence = this.bootstrap
+      }
+      if (this.persistence !== this.bootstrap) {
+        const buffered = this.bootstrap.listRecords({ limit: 500 })
+        for (const record of buffered) {
+          try { this.persistence.saveRecord(record) } catch { /* best-effort */ }
+          for (const event of this.bootstrap.getEvents(record.id)) {
+            try { this.persistence.appendEvent(event.repairId, event.kind, event.detail, event.metadata) } catch { /* best-effort */ }
+          }
+        }
+      }
+    }
+    if (!this.recoveryDone) {
+      this.recoveryDone = true
+      try {
+        this.recoverStale()
+      } catch {
+        // Recovery is best-effort.
+      }
+    }
+  }
+
+  private schedulePersistenceInit(): void {
+    if (this.persistenceInitialised || this.persistenceTimer) return
+    this.persistenceTimer = setTimeout(() => {
+      this.persistenceTimer = undefined
+      try { this.initPersistence() } catch { /* best-effort */ }
+    }, 0)
+    if (typeof this.persistenceTimer.unref === "function") this.persistenceTimer.unref()
+  }
+
+  /**
+   * Mark repairs left active by a dead owner process as interrupted. A record
+   * owned by a live process (this one or another Argus process on the same
+   * host) is left alone.
+   */
   private recoverStale(): void {
-    const stale = this.persistence
-      .listRecords({ limit: 500 })
-      .filter((record) => !isTerminalRepairStatus(record.status))
-    for (const record of stale) {
+    if (!this.enabled) return
+    const host = hostname()
+    const seen = new Map<string, RepairRecord>()
+    for (const status of ACTIVE_STATUSES) {
+      for (const record of this.persistence.listRecords({ status, limit: 500 })) seen.set(record.id, record)
+    }
+    for (const record of seen.values()) {
+      if (isTerminalRepairStatus(record.status)) continue
+      if (this.records.has(record.id)) continue
+      const sameHost = !record.ownerHost || record.ownerHost === host
+      if (sameHost && typeof record.ownerPid === "number" && record.ownerPid > 0) {
+        if (record.ownerPid === process.pid) continue
+        if (isPidAlive(record.ownerPid)) continue
+      }
       const recovered: RepairRecord = {
         ...record,
         status: "CANCELLED",
@@ -395,12 +594,15 @@ export class RepairCoordinator {
     if (!classification.isArgusDefect) {
       return { repairId: null, ignored: true, category: classification.category, reason: classification.reason }
     }
+    // Open the durable store lazily, off the failure hook's synchronous stack.
+    this.schedulePersistenceInit()
 
     const timestamp = raw.timestamp ?? this.now()
     const failureId = `fail-${randomUUID().slice(0, 12)}`
     const fingerprint = fingerprintFailure({
       component: raw.component,
       errorType: captured.errorType,
+      message,
       stack,
       operation: raw.operation,
       tool: raw.tool,
@@ -458,6 +660,8 @@ export class RepairCoordinator {
       regressionTests: [],
       occurrences: 1,
       attempts: 0,
+      ownerPid: process.pid,
+      ownerHost: hostname(),
       createdAt,
       updatedAt: createdAt,
     }
@@ -473,7 +677,9 @@ export class RepairCoordinator {
         record.finalOutcome = "dispatch_backpressure"
         record.completedAt = this.now()
         record.lastError = "repair dispatch backpressure limit reached"
+        this.notBefore.set(record.fingerprint, this.now() + this.cooldownMs)
         this.save(record, { kind: "cancelled", detail: record.lastError })
+        this.cleanupFailure(record)
         return { repairId: record.id, suppressed: true, category: classification.category, reason: "backpressure" }
       }
       this.pending.push(record.id)
@@ -492,8 +698,10 @@ export class RepairCoordinator {
    */
   private scheduleDispatch(repairId: string): void {
     this.activeCount++
+    this.scheduled.add(repairId)
     const run = () => {
       void this.dispatch(repairId).catch(() => {
+        this.scheduled.delete(repairId)
         this.observerErrors++
       })
     }
@@ -571,12 +779,17 @@ export class RepairCoordinator {
   }
 
   private async dispatch(repairId: string): Promise<void> {
+    const wasScheduled = this.scheduled.delete(repairId)
     const record = this.records.get(repairId)
     const failure = this.failures.get(repairId)
     if (this.disposed || !record || !failure || isTerminalRepairStatus(record.status)) {
-      this.releaseSlot()
+      // Only release a slot this dispatch actually reserved.
+      if (wasScheduled) this.releaseSlot()
       return
     }
+    // Make sure the durable store is open before persisting the dispatch (the
+    // default store is opened here rather than on the failure hook's stack).
+    try { this.initPersistence() } catch { /* best-effort */ }
 
     const controller = new AbortController()
     this.controllers.set(repairId, controller)
@@ -599,10 +812,13 @@ export class RepairCoordinator {
       record.status = "DISPATCHED"
       record.dispatchedAt = this.now()
       record.attempts += 1
+      record.ownerPid = process.pid
+      record.ownerHost = hostname()
       record.sourceRepo = source.root
       record.baseSha = source.headSha
       record.fixerIdentity = this.strategyModule ? `self-repair-worker:${this.strategyModule}` : "self-repair-worker"
-      record.repairBranch = `repair/self-maintenance-${record.id}`
+      // Attempt-scoped branch so a crashed attempt never blocks a retry.
+      record.repairBranch = `repair/self-maintenance-${record.id}-a${record.attempts}`
       this.save(record, { kind: "dispatched", detail: `attempt ${record.attempts} at ${source.root}@${source.headSha.slice(0, 12)}` })
       this.notifyRepairSafe("repair_started", record.id, `${failure.component}: ${failure.message.slice(0, 120)}`)
 
@@ -793,9 +1009,25 @@ export class RepairCoordinator {
     this.failures.delete(record.id)
   }
 
-  /** Cancel all in-flight and queued repairs and refuse further dispatch. */
+  /** Cancel all in-flight, scheduled and queued repairs and refuse further dispatch. */
   shutdown(): void {
     this.disposed = true
+    if (this.persistenceTimer) {
+      clearTimeout(this.persistenceTimer)
+      this.persistenceTimer = undefined
+    }
+    for (const scheduledId of Array.from(this.scheduled)) {
+      this.scheduled.delete(scheduledId)
+      const record = this.records.get(scheduledId)
+      if (record && !isTerminalRepairStatus(record.status)) {
+        record.status = "CANCELLED"
+        record.finalOutcome = "cancelled_shutdown"
+        record.completedAt = this.now()
+        this.save(record, { kind: "cancelled", detail: "cancelled during shutdown" })
+        this.cleanupFailure(record)
+      }
+    }
+    this.scheduled.clear()
     for (const queuedId of this.pending.splice(0, this.pending.length)) {
       const record = this.records.get(queuedId)
       if (record && !isTerminalRepairStatus(record.status)) {
@@ -822,15 +1054,45 @@ export class RepairCoordinator {
     this.controllers.clear()
   }
 
-  /** Cancel one in-flight repair by id. */
+  /** Cancel one in-flight, scheduled or queued repair by id. */
   cancel(repairId: string): boolean {
     const controller = this.controllers.get(repairId)
-    if (!controller) return false
-    controller.abort()
-    return true
+    if (controller) {
+      controller.abort()
+      return true
+    }
+    const pendingIndex = this.pending.indexOf(repairId)
+    if (pendingIndex >= 0) {
+      this.pending.splice(pendingIndex, 1)
+      const record = this.records.get(repairId)
+      if (record && !isTerminalRepairStatus(record.status)) {
+        record.status = "CANCELLED"
+        record.finalOutcome = "cancelled"
+        record.completedAt = this.now()
+        this.save(record, { kind: "cancelled", detail: "cancelled before dispatch" })
+        this.cleanupFailure(record)
+      }
+      return true
+    }
+    if (this.scheduled.delete(repairId)) {
+      const record = this.records.get(repairId)
+      if (record && !isTerminalRepairStatus(record.status)) {
+        record.status = "CANCELLED"
+        record.finalOutcome = "cancelled"
+        record.completedAt = this.now()
+        this.save(record, { kind: "cancelled", detail: "cancelled before dispatch" })
+        this.cleanupFailure(record)
+      }
+      this.releaseSlot()
+      return true
+    }
+    return false
   }
 
   status(): { enabled: boolean; active: number; pending: number; tracked: number; observerErrors: number; persistenceFailures: number } {
+    if (this.enabled && !this.persistenceInitialised) {
+      try { this.initPersistence() } catch { /* best-effort */ }
+    }
     return {
       enabled: this.enabled,
       active: this.activeCount,
@@ -842,10 +1104,20 @@ export class RepairCoordinator {
   }
 
   getRecord(repairId: string): RepairRecord | null {
-    return this.records.get(repairId) ?? this.persistence.getRecord(repairId)
+    if (this.enabled && !this.persistenceInitialised && !this.records.has(repairId)) {
+      try { this.initPersistence() } catch { /* best-effort */ }
+    }
+    try {
+      return this.records.get(repairId) ?? this.persistence.getRecord(repairId)
+    } catch {
+      return this.records.get(repairId) ?? null
+    }
   }
 
   listRecords(filter?: { status?: string; fingerprint?: string; engagementId?: string; limit?: number }): RepairRecord[] {
+    if (this.enabled && !this.persistenceInitialised) {
+      try { this.initPersistence() } catch { /* best-effort */ }
+    }
     return this.persistence.listRecords(filter)
   }
 }
@@ -856,6 +1128,18 @@ let _coordinator: RepairCoordinator | null = null
 export function getRepairCoordinator(): RepairCoordinator {
   if (!_coordinator) _coordinator = new RepairCoordinator()
   return _coordinator
+}
+
+/** Shut down and forget the process-wide coordinator if one was created. */
+export function shutdownRepairCoordinator(): void {
+  const coordinator = _coordinator
+  if (!coordinator) return
+  _coordinator = null
+  try {
+    coordinator.shutdown()
+  } catch {
+    // Best-effort during process exit.
+  }
 }
 
 /** Test seam. */
