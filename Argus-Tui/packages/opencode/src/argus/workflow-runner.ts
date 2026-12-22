@@ -33,6 +33,7 @@ import { ConfigLoader } from "./config/loader"
 import { EvidenceCollector } from "./evidence/collector"
 import { StoragePaths } from "./storage/paths"
 import { detectTargetType, detectAuthState } from "./planner/strategy"
+import { reportInternalFailure } from "./self-maintenance"
 import { synthesizeHypotheses } from "./planner/replan-rules"
 import { collectSkillIds } from "./skills/planner-bridge"
 /**
@@ -2079,6 +2080,16 @@ export class WorkflowRunner {
           } catch (execErr) {
             const message = (execErr as Error).message
             failures.push(message)
+            // A phase that threw out of the executor is a candidate internal
+            // defect; classification and repair run asynchronously.
+            reportInternalFailure({
+              component: "argus.workflow-runner",
+              error: execErr,
+              operation: "phase.execute",
+              phase: phase.phaseId,
+              engagementId,
+              evidence: { phaseName, attempt },
+            })
             if (options.shouldStop?.()) {
               Log.Default.warn("phase cancelled", {
                 engagement: engagementId,

@@ -13,6 +13,7 @@ import { AppRuntime } from "@/effect/app-runtime"
 import { ensureProcessMetadata } from "@opencode-ai/core/util/opencode-process"
 import { Effect } from "effect"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
+import { reportInternalFailure } from "@/argus/self-maintenance"
 
 ensureProcessMetadata("worker")
 
@@ -34,6 +35,11 @@ function fatal(kind: string, e: unknown) {
     e: e instanceof Error ? e.message : e,
     stack: e instanceof Error ? e.stack : undefined,
   })
+  try {
+    reportInternalFailure({ component: "argus.process.worker", error: e, operation: kind })
+  } catch {
+    /* never let reporting change fatal handling */
+  }
   void Log.dumpCrash(e, { kind: `worker-${kind}` }).finally(() => void Log.flush())
 }
 

@@ -42,6 +42,7 @@ import { PluginCommand } from "./cli/cmd/plug"
 import { Heap } from "./cli/heap"
 import { ensureProcessMetadata } from "@opencode-ai/core/util/opencode-process"
 import { isRecord } from "@/util/record"
+import { reportInternalFailure } from "@/argus/self-maintenance"
 
 const processMetadata = ensureProcessMetadata("main")
 
@@ -52,6 +53,13 @@ function fatal(kind: string, e: unknown) {
     e: errorMessage(e),
     stack: e instanceof Error ? e.stack : undefined,
   })
+  // Last-chance internal defect observation: best-effort, contained, and the
+  // process still leaves the same crash report and exits as before.
+  try {
+    reportInternalFailure({ component: "argus.process.main", error: e, operation: kind })
+  } catch {
+    /* never let reporting change fatal handling */
+  }
   void Log.dumpCrash(e, { kind }).finally(() => void Log.flush())
 }
 
