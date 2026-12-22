@@ -576,6 +576,16 @@ def apply_updates(
             else:
                 path = Path(db_path) if db_path else _default_db_path()
                 _save_sqlite(ledger, path)
+            # Keep the generic objective ledger in step with every flag update.
+            try:
+                from supervision.objectives import seed_ctf_objectives
+
+                seed_ctf_objectives(
+                    engagement_id,
+                    db_path=None if (db_path is None and _postgres_mode()) else Path(db_path) if db_path else _default_db_path(),
+                )
+            except Exception:
+                pass
         return {**ledger, "applied": applied, "errors": errors}
     except Exception as exc:  # noqa: BLE001 - keep the brief alive with an error
         return {

@@ -233,6 +233,11 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
         )
         logger.info("Migrated SQLite findings table: added 'status' column")
 
+    # Autonomous investigation supervision tables and additive hypothesis state.
+    from supervision.schema import ensure_sqlite_schema
+
+    ensure_sqlite_schema(conn)
+
 
 class SQLiteEngagementRepo:
     """SQLite-backed EngagementRepository for standalone mode.

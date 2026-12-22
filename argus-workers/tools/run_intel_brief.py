@@ -991,6 +991,7 @@ def _suggested_todos(
     ctf: dict[str, Any] | None = None,
     spec_recall: dict[str, Any] | None = None,
     stagnation: dict[str, Any] | None = None,
+    supervision: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1047,6 +1048,77 @@ def _suggested_todos(
             "high",
         )
 
+    if isinstance(supervision, dict) and supervision.get("available"):
+        replan = supervision.get("replan") or {}
+        strategy = supervision.get("strategy") or {}
+        active = strategy.get("active") or {}
+        selected = (
+            replan.get("selected_strategy")
+            or active.get("strategy")
+            or {}
+        )
+        if selected:
+            label = selected.get("name") or selected.get("strategy_key") or "active strategy"
+            methodology = str(selected.get("methodology") or "").strip()
+            add(f"Strategy: {label} — {methodology}".rstrip(" —"), "high")
+            if selected.get("hypothesis"):
+                add(f"Hypothesis: {selected.get('hypothesis')}", "high")
+            tools = [str(tool) for tool in selected.get("tools") or [] if str(tool).strip()]
+            if tools:
+                add(
+                    f"Use tool(s) {', '.join(tools[:4])} for "
+                    f"{selected.get('strategy_key') or 'the selected strategy'}",
+                    "high",
+                )
+        blocker = replan.get("blocker") or strategy.get("blocker")
+        if blocker:
+            add(
+                "Blocker: "
+                + str(blocker.get("reason") or "investigation blocked; operator decision required"),
+                "high",
+            )
+        activation = supervision.get("activation") or {}
+        if activation.get("loaded") and activation.get("skill_id"):
+            add(
+                f"Apply loaded skill {activation['skill_id']}: "
+                f"{activation.get('selection_reason') or activation.get('reason') or 'selected for this context'}",
+                "high",
+            )
+            missing = activation.get("missing_dependencies") or []
+            if missing:
+                add(
+                    "Missing skill prerequisite: " + "; ".join(str(item) for item in missing[:2]),
+                    "medium",
+                )
+        elif activation.get("skill_id"):
+            add(
+                f"Skill {activation.get('skill_id')} not executed: "
+                f"{activation.get('reason') or 'unavailable'}",
+                "medium",
+            )
+        objectives_block = supervision.get("objectives") or {}
+        for item in objectives_block.get("unresolved") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("kind") or "") in {
+                "ctf",
+                "ctf_flag",
+                "engagement",
+                "blocker",
+            }:
+                continue
+            add(
+                f"Objective {item.get('id')}: {item.get('description')} "
+                f"(status {item.get('status')})",
+                "high",
+            )
+        if objectives_block.get("tracked") and objectives_block.get("complete"):
+            add(
+                f"Objectives verified ({objectives_block.get('verified')}/"
+                f"{objectives_block.get('total')}); prepare the report from verified evidence",
+                "medium",
+            )
+
     for hypothesis in hypotheses:
         if not isinstance(hypothesis, dict):
             continue
@@ -1089,6 +1161,265 @@ def _suggested_todos(
         add(todo.get("content"), todo.get("priority") or "medium")
 
     return todos
+
+
+def _summarize_activation(skill: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(skill, dict) or not skill:
+        return {}
+    tool_selection = skill.get("tool_selection") or {}
+    mapped_tools = list(skill.get("mapped_tools") or [])
+    if not mapped_tools:
+        mapped_tools = [
+            str(item.get("tool") or "")
+            for item in tool_selection.get("selected") or []
+            if isinstance(item, dict) and item.get("tool")
+        ]
+    candidates = [
+        {
+            "id": item.get("id"),
+            "reason": item.get("reason"),
+            "score": item.get("score"),
+        }
+        for item in (skill.get("candidates_considered") or [])[:3]
+        if isinstance(item, dict)
+    ]
+    return {
+        "loaded": bool(skill.get("loaded")),
+        "skill_id": str(skill.get("skill_id") or ""),
+        "skill_name": str(skill.get("skill_name") or ""),
+        "reason": str(skill.get("reason") or "")[:500],
+        "selection_reason": str(skill.get("selection_reason") or "")[:500],
+        "receipt_id": str(skill.get("receipt_id") or skill.get("id") or ""),
+        "mapped_tools": mapped_tools[:8],
+        "missing_dependencies": list(skill.get("missing_dependencies") or [])[:8],
+        "executed": False,
+        "reused": bool(skill.get("reused")),
+        "procedures": list(skill.get("procedures") or [])[:6],
+        "instructions_excerpt": str(skill.get("instructions_excerpt") or "")[:1200],
+        "candidates_considered": candidates,
+        "phase": str(skill.get("phase") or ""),
+        "domain": str(skill.get("domain") or ""),
+    }
+
+
+def _summarize_replan(result: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        return {}
+    alternatives = [
+        {
+            "strategy_key": item.get("strategy_key"),
+            "name": item.get("name"),
+            "viable": bool(item.get("viable")),
+            "reason": item.get("reason", ""),
+            "tools": list(item.get("tools") or [])[:4],
+            "used_before": bool(item.get("used_before")),
+        }
+        for item in (result.get("alternatives") or [])[:10]
+        if isinstance(item, dict)
+    ]
+    negative = [
+        {
+            "id": item.get("id"),
+            "hypothesis_id": item.get("hypothesis_id"),
+            "reason": str(item.get("reason") or "")[:300],
+            "reconsideration_conditions": str(item.get("reconsideration_conditions") or "")[:300],
+        }
+        for item in (result.get("negative_results_considered") or [])[:5]
+        if isinstance(item, dict)
+    ]
+    spec = result.get("spec") if isinstance(result.get("spec"), dict) else {}
+    return {
+        "replanned": bool(result.get("replanned")),
+        "reason": str(result.get("reason") or ""),
+        "decision_id": str(result.get("decision_id") or ""),
+        "trigger_reason": str(result.get("trigger_reason") or "")[:500],
+        "domain": str(result.get("domain") or ""),
+        "failed_strategy": result.get("failed_strategy") or {},
+        "selected_strategy": result.get("selected_strategy") or {},
+        "hypothesis_id": str(result.get("hypothesis_id") or ""),
+        "hypothesis": str(result.get("hypothesis") or ""),
+        "tools": list(result.get("tools") or [])[:6],
+        "activation": _summarize_activation(result.get("skill")),
+        "alternatives": alternatives,
+        "negative_results_considered": negative,
+        "spec_experience_ids": list(result.get("spec_experience_ids") or [])[:5],
+        "spec_available": bool(spec.get("available")),
+        "todos": list(result.get("todos") or [])[:6],
+        "blocker": result.get("blocker"),
+    }
+
+
+def _supervision_block(
+    engagement_id: str,
+    *,
+    target: str,
+    objective: str,
+    ctf_objective: str,
+    ctf_block: dict[str, Any],
+    hypotheses: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    spec_recall: dict[str, Any],
+    db_path: Path | None,
+) -> dict[str, Any]:
+    """Run objective, stagnation, replan and capability activation on the brief."""
+    block: dict[str, Any] = {
+        "available": False,
+        "reason": "",
+        "goal": {},
+        "objectives": {},
+        "evaluation": {},
+        "replan": {},
+        "strategy": {},
+        "activation": {},
+        "capability_map": {},
+    }
+    try:
+        from supervision import capabilities as cap_service
+        from supervision import objectives as obj_service
+        from supervision import progress as prog_service
+    except Exception as exc:  # noqa: BLE001
+        block["reason"] = f"supervision services unavailable: {exc}"[:200]
+        return block
+    try:
+        # An explicit objective argument is an attempted goal claim: it is
+        # passed to the goal guard so a mismatch is refused and recorded rather
+        # than silently ignored or replacing the original objective.
+        objective_text = " ".join(
+            str(objective or ctf_objective or ctf_block.get("objective") or "").split()
+        )
+        goal_result: dict[str, Any] = {}
+        if objective_text:
+            goal_result = obj_service.set_original_goal(
+                engagement_id, objective_text, target=target, db_path=db_path
+            )
+        goal = (
+            goal_result.get("goal")
+            or obj_service.get_goal(engagement_id, db_path=db_path)
+            or {}
+        )
+        try:
+            obj_service.seed_ctf_objectives(engagement_id, db_path=db_path)
+        except Exception:
+            pass
+        audit = obj_service.objective_audit(engagement_id, db_path=db_path)
+        evaluation = prog_service.evaluate_investigation(engagement_id, db_path=db_path)
+        goal_objective = str(
+            goal.get("original_objective") or objective_text or objective or ""
+        )
+        target_value = str(goal.get("target") or target or "")
+        replan_block: dict[str, Any] = {}
+        replan_result: dict[str, Any] = {}
+        if evaluation.get("detected"):
+            replan_result = prog_service.replan_investigation(
+                engagement_id,
+                objective=goal_objective,
+                target=target_value,
+                db_path=db_path,
+            )
+            replan_block = _summarize_replan(replan_result)
+        strategy_status = prog_service.get_strategy_status(engagement_id, db_path=db_path)
+        domain = prog_service._infer_domain(
+            " ".join(
+                [
+                    goal_objective,
+                    target_value,
+                    *[
+                        str(item.get("description") or "")
+                        for item in hypotheses[:6]
+                        if isinstance(item, dict)
+                    ],
+                    *[
+                        str(item.get("title") or item.get("type") or "")
+                        for item in findings[:6]
+                        if isinstance(item, dict)
+                    ],
+                ]
+            )
+        )
+        permitted, policy_meta = cap_service.permitted_tools_for_engagement(engagement_id)
+        if replan_block.get("replanned"):
+            skill_result = replan_result.get("skill") or {}
+        else:
+            evidence_context = [
+                {
+                    "title": finding.get("title") or finding.get("type") or "",
+                    "type": finding.get("type") or "",
+                    "description": finding.get("description") or "",
+                    "endpoint": finding.get("endpoint") or finding.get("url") or "",
+                }
+                for finding in findings[:8]
+                if isinstance(finding, dict)
+            ]
+            skill_result = cap_service.select_skill_for_investigation(
+                engagement_id,
+                goal_objective or domain,
+                target_value,
+                phase="recon",
+                domain=domain,
+                evidence=evidence_context,
+                hypotheses=[item for item in hypotheses[:8] if isinstance(item, dict)],
+                permitted_tools=permitted,
+                db_path=db_path,
+            )
+        activation = _summarize_activation(skill_result)
+        capabilities_map = cap_service.discover_capabilities(
+            engagement_id,
+            goal_objective or domain,
+            target_value,
+            phase="recon",
+            domain=domain,
+            db_path=db_path,
+            permitted_tools=permitted,
+            spec_block=spec_recall,
+        )
+        policy_denied = capabilities_map.get("policy_denied_tools") or []
+        block.update(
+            {
+                "available": True,
+                "goal": {
+                    "original_objective": goal.get("original_objective", ""),
+                    "target": goal.get("target", ""),
+                    "scope": goal.get("scope", []),
+                    "updated_at": goal.get("updated_at", ""),
+                    "change_reason": goal.get("change_reason", ""),
+                    "goal_change_refused": bool(goal_result.get("refused")),
+                },
+                "objectives": audit,
+                "evaluation": evaluation,
+                "replan": replan_block,
+                "strategy": {
+                    "active": strategy_status.get("active") or {},
+                    "latest_decision": strategy_status.get("latest_decision") or {},
+                    "blocker": strategy_status.get("blocker"),
+                },
+                "activation": activation,
+                "capability_map": {
+                    "available": bool(capabilities_map.get("available")),
+                    "domain": domain,
+                    "application_model": capabilities_map.get("application_model") or {},
+                    "available_tools": (capabilities_map.get("available_tools") or [])[:40],
+                    "unavailable_tools": (capabilities_map.get("unavailable_tools") or [])[:10],
+                    "policy_denied_tools": policy_denied[:10],
+                    "capabilities": capabilities_map.get("capabilities") or {},
+                    "relevant_skills": capabilities_map.get("relevant_skills") or [],
+                    "spec_recall_summary": {
+                        "available": bool((spec_recall or {}).get("available")),
+                        "applicable_count": int((spec_recall or {}).get("applicable_count") or 0),
+                        "experience_ids": [
+                            str(item.get("experience_id") or "")
+                            for item in (spec_recall or {}).get("candidates") or []
+                            if isinstance(item, dict) and item.get("applicable")
+                        ][:5],
+                    },
+                    "policy": policy_meta,
+                    "authorization": {"grants_execution": False},
+                },
+                "authorization": {"grants_execution": False},
+            }
+        )
+    except Exception as exc:  # noqa: BLE001 - brief must survive any supervision failure
+        block["reason"] = str(exc)[:200]
+    return block
 
 
 def build_brief(
@@ -1310,6 +1641,17 @@ def build_brief(
         fingerprint,
         db_path=explicit_db_path,
     )
+    supervision_block = _supervision_block(
+        engagement_id,
+        target=target_value,
+        objective=str(objective or "").strip(),
+        ctf_objective=str(ctf_objective or "").strip(),
+        ctf_block=ctf_block,
+        hypotheses=hypotheses,
+        findings=findings,
+        spec_recall=spec_recall_block,
+        db_path=explicit_db_path,
+    )
 
     planner_todos = _planner_todos(runtime, engagement_id)
     suggested = _suggested_todos(
@@ -1319,6 +1661,7 @@ def build_brief(
         ctf=ctf_block,
         spec_recall=spec_recall_block,
         stagnation=stagnation_block,
+        supervision=supervision_block,
     )
 
     graph_block: dict[str, Any] = {
@@ -1376,6 +1719,17 @@ def build_brief(
         "spec_recall": spec_recall_block,
         "application_model": application_model,
         "stagnation": stagnation_block,
+        "objectives": supervision_block.get("objectives", {}),
+        "goal": supervision_block.get("goal", {}),
+        "evaluation": supervision_block.get("evaluation", {}),
+        "replan": supervision_block.get("replan", {}),
+        "strategy": supervision_block.get("strategy", {}),
+        "activation": supervision_block.get("activation", {}),
+        "capability_map": supervision_block.get("capability_map", {}),
+        "supervision": {
+            "available": bool(supervision_block.get("available")),
+            "reason": supervision_block.get("reason", ""),
+        },
         "planner_todos": planner_todos[:10],
         "suggested_todos": suggested,
         "local_findings_count": len(findings),

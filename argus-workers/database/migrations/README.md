@@ -17,6 +17,9 @@
 - `061_stage_plans.sql` — todo-driven stage plans (`stage_plans`,
   `planner_todo_dependencies`, `stage_gate_events`) and planner todo plan/item,
   evidence, outcome and supersession columns
+- `065_autonomous_investigation_supervision.sql` — additive live supervision,
+  objective ledger, replan/strategy, skill/tool receipts and negative-result
+  provenance tables (also created on SQLite by `supervision.schema`)
 
 ## How to Apply
 

@@ -51,6 +51,88 @@ export function formatAutoBrief(
       `- flags: ${String(ctf.captured_flags ?? 0)}/${String(ctf.total_flags ?? 0)} captured`,
     )
   }
+  const objectives = (brief.objectives ?? {}) as Record<string, unknown>
+  if (objectives.tracked) {
+    const goal = (brief.goal ?? {}) as Record<string, unknown>
+    const rows: string[] = []
+    if (goal.original_objective) rows.push(`- goal: ${String(goal.original_objective).slice(0, 300)}`)
+    rows.push(
+      `- objective ledger: ${String(objectives.verified ?? 0)}/${String(objectives.total ?? 0)} verified, ${String(objectives.in_progress ?? 0)} in progress, ${String(objectives.blocked ?? 0)} blocked, ${String(objectives.pending ?? 0)} pending`,
+    )
+    const unresolved = Array.isArray(objectives.unresolved) ? objectives.unresolved : []
+    for (const item of unresolved.slice(0, 5)) {
+      if (!item || typeof item !== "object") continue
+      const row = item as Record<string, unknown>
+      rows.push(`- [${String(row.status || "pending")}] ${String(row.id || "")}: ${String(row.description || "").slice(0, 200)}`)
+    }
+    if (rows.length) lines.push("", "### Objectives", ...rows)
+  }
+  const strategy = (brief.strategy ?? {}) as Record<string, unknown>
+  const replan = (brief.replan ?? {}) as Record<string, unknown>
+  const active = (strategy.active ?? {}) as Record<string, unknown>
+  const selected = (replan.selected_strategy ?? active.strategy ?? {}) as Record<string, unknown>
+  const strategyRows: string[] = []
+  if (replan.replanned) {
+    strategyRows.push(`- automatic replan: ${String(replan.reason || "strategy changed")}`)
+    if (replan.trigger_reason) strategyRows.push(`- trigger: ${String(replan.trigger_reason).slice(0, 300)}`)
+  }
+  if (selected && Object.keys(selected).length) {
+    strategyRows.push(`- current strategy: ${String(selected.name || selected.strategy_key || "selected strategy")}`)
+    if (selected.methodology) strategyRows.push(`- method: ${String(selected.methodology).slice(0, 300)}`)
+    if (selected.hypothesis) strategyRows.push(`- hypothesis: ${String(selected.hypothesis).slice(0, 240)}`)
+    const tools = Array.isArray(selected.tools) ? selected.tools : []
+    if (tools.length) strategyRows.push(`- tools: ${tools.slice(0, 6).map(String).join(", ")}`)
+  }
+  const blocker = replan.blocker ?? strategy.blocker
+  if (blocker) {
+    const reason =
+      typeof blocker === "string"
+        ? blocker
+        : String((blocker as Record<string, unknown>).reason || "operator decision required")
+    strategyRows.push(`- BLOCKER: ${reason.slice(0, 300)}`)
+  }
+  if (strategyRows.length) lines.push("", "### Investigation strategy", ...strategyRows)
+  const activation = (brief.activation ?? {}) as Record<string, unknown>
+  if (activation.skill_id) {
+    const skillRows = [
+      `- skill: ${String(activation.skill_id)}${activation.loaded ? " (loaded)" : " (not executed)"}`,
+    ]
+    const why = activation.selection_reason || activation.reason
+    if (why) skillRows.push(`- why: ${String(why).slice(0, 300)}`)
+    const tools = Array.isArray(activation.mapped_tools) ? activation.mapped_tools : []
+    if (tools.length) skillRows.push(`- mapped tools: ${tools.slice(0, 6).map(String).join(", ")}`)
+    const missing = Array.isArray(activation.missing_dependencies) ? activation.missing_dependencies : []
+    if (missing.length) skillRows.push(`- missing: ${missing.slice(0, 4).map(String).join("; ")}`)
+    const procedures = Array.isArray(activation.procedures) ? activation.procedures : []
+    if (procedures.length) {
+      for (const item of procedures.slice(0, 3)) {
+        if (item && typeof item === "object") {
+          const row = item as Record<string, unknown>
+          skillRows.push(`- ${String(row.order ?? "")}. ${String(row.step || row.title || "").slice(0, 220)}`)
+        } else if (typeof item === "string") {
+          skillRows.push(`- ${item.slice(0, 220)}`)
+        }
+      }
+    }
+    if (activation.instructions_excerpt) {
+      skillRows.push("", String(activation.instructions_excerpt).slice(0, 700))
+    }
+    lines.push("", "### Activated skill", ...skillRows)
+  } else if (activation.reason) {
+    lines.push("", "### Activated skill", `- no skill loaded: ${String(activation.reason).slice(0, 300)}`)
+  }
+  const capabilityMap = (brief.capability_map ?? {}) as Record<string, unknown>
+  if (capabilityMap.available) {
+    const available = Array.isArray(capabilityMap.available_tools) ? capabilityMap.available_tools : []
+    const names = available
+      .map((item) => (item && typeof item === "object" ? String((item as Record<string, unknown>).name || (item as Record<string, unknown>).tool || "") : ""))
+      .filter(Boolean)
+      .slice(0, 12)
+    const capabilityRows = [`- available tools: ${names.join(", ") || "none"}`]
+    const policy = (capabilityMap.policy ?? {}) as Record<string, unknown>
+    if (policy.source) capabilityRows.push(`- policy source: ${String(policy.source)} (selection only; execution remains governed)`)
+    lines.push("", "### Capability map", ...capabilityRows)
+  }
   const guidance = typeof skills?.guidance === "string" ? skills.guidance.trim() : ""
   if (guidance) {
     lines.push("", "### Skill guidance", guidance.slice(0, 2200))

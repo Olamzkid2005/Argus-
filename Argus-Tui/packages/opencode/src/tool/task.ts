@@ -16,6 +16,18 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
 import * as Log from "@opencode-ai/core/util/log"
 import { recordSubagentResult } from "@/argus/engagement/subagent-results"
+import {
+  buildProgressSnapshot,
+  buildSnapshotFromText,
+  callSubagentSupervision,
+  formatHandoverText,
+  limitsFromStoredLimits,
+  limitsPayload,
+  resolveSubagentLimits,
+  supervisionEnabled,
+  type SubagentLimitOverrides,
+  type SubagentLimits,
+} from "@/argus/engagement/subagent-supervision"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
@@ -40,6 +52,8 @@ export interface TaskMetadata {
   runId?: string
   agent?: string
   objective?: string
+  action?: string
+  replacementOf?: SessionID
   model?: { modelID: string; providerID: string }
 }
 
@@ -57,6 +71,31 @@ const BACKGROUND_DESCRIPTION = [
 
 const DEFAULT_WAIT_TIMEOUT_MS = 120_000
 
+function limitsFromParams(params: {
+  heartbeat_ms?: number
+  evaluation_interval_ms?: number
+  soft_runtime_ms?: number
+  stagnation_ms?: number
+  checkpoint_grace_ms?: number
+  hard_runtime_ms?: number
+}): SubagentLimits {
+  const overrides: SubagentLimitOverrides = {
+    heartbeatMs: params.heartbeat_ms,
+    evaluationIntervalMs: params.evaluation_interval_ms,
+    softRuntimeMs: params.soft_runtime_ms,
+    stagnationMs: params.stagnation_ms,
+    checkpointGraceMs: params.checkpoint_grace_ms,
+    hardRuntimeMs: params.hard_runtime_ms,
+  }
+  return resolveSubagentLimits(overrides)
+}
+
+function supervisionOutput(action: string, payload: unknown): string {
+  const json = JSON.stringify(payload, null, 2)
+  const body = json.length > 24_000 ? `${json.slice(0, 23_990)}\n...` : json
+  return [`<task_supervision action="${action}">`, body, "</task_supervision>"].join("\n")
+}
+
 function waitTimeout(params: { wait_timeout_ms?: number }): number {
   if (typeof params.wait_timeout_ms === "number" && Number.isFinite(params.wait_timeout_ms)) {
     return Math.max(0, Math.floor(params.wait_timeout_ms))
@@ -66,10 +105,60 @@ function waitTimeout(params: { wait_timeout_ms?: number }): number {
   return DEFAULT_WAIT_TIMEOUT_MS
 }
 
+const SUPERVISION_ACTIONS = new Set([
+  "list",
+  "inspect",
+  "progress",
+  "findings",
+  "history",
+  "redirect",
+  "checkpoint",
+  "terminate",
+  "replace",
+])
+
 const BaseParameterFields = {
-  description: Schema.String.annotate({ description: "A short (3-5 words) description of the task" }),
-  prompt: Schema.String.annotate({ description: "The task for the agent to perform" }),
-  subagent_type: Schema.String.annotate({ description: "The type of specialized agent to use for this task" }),
+  description: Schema.optional(Schema.String).annotate({
+    description: "A short (3-5 words) description of the task (required for a normal run or replace)",
+  }),
+  prompt: Schema.optional(Schema.String).annotate({
+    description:
+      "The task for the agent to perform (required for a normal run); for redirect this is optional extra context, and for replace it is appended after the handover",
+  }),
+  subagent_type: Schema.optional(Schema.String).annotate({
+    description: "The type of specialized agent to use for this task",
+  }),
+  action: Schema.optional(Schema.String).annotate({
+    description:
+      "Supervision action on a child task: list, inspect, progress, findings, history, redirect, checkpoint, terminate or replace. Leave unset to start or resume a task normally.",
+  }),
+  instruction: Schema.optional(Schema.String).annotate({
+    description: "New instruction to send to a running child task (redirect action)",
+  }),
+  reason: Schema.optional(Schema.String).annotate({
+    description: "Reason for checkpoint, redirect, terminate or replace",
+  }),
+  detail: Schema.optional(Schema.String).annotate({
+    description: "Optional operator detail recorded with terminate",
+  }),
+  heartbeat_ms: Schema.optional(Schema.Number).annotate({
+    description: "Per-task progress heartbeat interval in milliseconds",
+  }),
+  evaluation_interval_ms: Schema.optional(Schema.Number).annotate({
+    description: "Per-task supervision evaluation interval in milliseconds",
+  }),
+  soft_runtime_ms: Schema.optional(Schema.Number).annotate({
+    description: "Per-task soft runtime limit in milliseconds; a checkpoint is taken at the limit",
+  }),
+  stagnation_ms: Schema.optional(Schema.Number).annotate({
+    description: "Per-task stagnation threshold in milliseconds",
+  }),
+  checkpoint_grace_ms: Schema.optional(Schema.Number).annotate({
+    description: "Per-task grace period after a stagnation checkpoint in milliseconds",
+  }),
+  hard_runtime_ms: Schema.optional(Schema.Number).annotate({
+    description: "Per-task hard runtime limit in milliseconds; the child is checkpointed and terminated",
+  }),
   task_id: Schema.optional(Schema.String).annotate({
     description:
       "Set to resume a previous task session, or to retrieve the durable result of a task that outlived its parent's wait. A completed task is returned without running it again.",
@@ -182,11 +271,459 @@ export const TaskTool = Tool.define(
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
 
+    const bridge = (command: string, payload: Record<string, unknown>) =>
+      Effect.tryPromise({
+        try: () => callSubagentSupervision(command, payload),
+        catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+      })
+
+    const bridgeBestEffort = (command: string, payload: Record<string, unknown>) =>
+      bridge(command, payload).pipe(Effect.catch(() => Effect.succeed(undefined as Record<string, any> | undefined)))
+
+    const startMonitor = Effect.fn("TaskTool.startMonitor")(function* (input: {
+      taskId: SessionID
+      engagementId: string
+      limits: SubagentLimits
+      ops?: TaskPromptOps
+    }) {
+      if (!input.engagementId || !supervisionEnabled()) return
+      const heartbeat = input.limits.heartbeatMs > 0 ? input.limits.heartbeatMs : input.limits.evaluationIntervalMs
+      const evaluation = input.limits.evaluationIntervalMs > 0 ? input.limits.evaluationIntervalMs : input.limits.heartbeatMs
+      const tickMs = Math.max(10, Math.min(heartbeat || 10_000, evaluation || 10_000))
+      const loop = Effect.gen(function* () {
+        while (true) {
+          yield* Effect.sleep(`${tickMs} millis`)
+          const info = yield* background.get(input.taskId)
+          if (!info || info.status !== "running") return
+          const msgs = yield* sessions
+            .messages({ sessionID: input.taskId, limit: 40 })
+            .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
+          const snapshot = buildProgressSnapshot({ messages: msgs, status: "running" })
+          yield* bridgeBestEffort("progress", {
+            engagement_id: input.engagementId,
+            task_id: input.taskId,
+            snapshot,
+          })
+          const supervised = yield* bridgeBestEffort("supervise", {
+            engagement_id: input.engagementId,
+            task_id: input.taskId,
+            limits: limitsPayload(input.limits),
+          })
+          if (!supervised?.found) continue
+          const action = String(supervised.action || "continue")
+          if (action === "checkpoint" && supervised.checkpoint_required) {
+            yield* bridgeBestEffort("checkpoint", {
+              engagement_id: input.engagementId,
+              task_id: input.taskId,
+              reason: String(supervised.reason || "scheduled"),
+              snapshot,
+            })
+            continue
+          }
+          if (action === "terminate" || action === "replace") {
+            const finalMsgs = yield* sessions
+              .messages({ sessionID: input.taskId, limit: 40 })
+              .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
+            const finalSnapshot = buildProgressSnapshot({ messages: finalMsgs, status: "running" })
+            yield* bridgeBestEffort("checkpoint", {
+              engagement_id: input.engagementId,
+              task_id: input.taskId,
+              reason: String(supervised.reason || action),
+              snapshot: finalSnapshot,
+            })
+            yield* background.cancel(input.taskId).pipe(Effect.ignore)
+            if (input.ops) yield* input.ops.cancel(input.taskId).pipe(Effect.ignore)
+            yield* bridgeBestEffort("terminate", {
+              engagement_id: input.engagementId,
+              task_id: input.taskId,
+              reason: action === "terminate" ? String(supervised.reason || "hard_runtime_limit") : "stagnation",
+              detail: `supervisor action=${action} reason=${String(supervised.reason || "")}`,
+            })
+            return
+          }
+        }
+      })
+      yield* loop.pipe(
+        Effect.forkIn(scope, { startImmediately: true }),
+        Effect.catch(() => Effect.void),
+        Effect.asVoid,
+      )
+    })
+
+    const runSupervisionAction = Effect.fn("TaskTool.supervisionAction")(function* (
+      action: string,
+      params: Schema.Schema.Type<typeof Parameters>,
+      ctx: Tool.Context,
+    ) {
+      if (!SUPERVISION_ACTIONS.has(action)) {
+        return yield* Effect.fail(
+          new Error(`Unknown supervision action: ${action}. Valid actions: ${Array.from(SUPERVISION_ACTIONS).join(", ")}`),
+        )
+      }
+      const taskIdText = String(params.task_id ?? "").trim()
+      const existingJob = taskIdText ? yield* background.get(taskIdText) : undefined
+      const engagementId =
+        (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
+        String(existingJob?.metadata?.engagementId ?? "").trim() ||
+        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+      if (!engagementId) {
+        return yield* Effect.fail(
+          new Error("Subagent supervision requires an engagement id (ARGUS_ENGAGEMENT_ID or ctx.extra.engagementId)"),
+        )
+      }
+      if (action !== "list" && !taskIdText) {
+        return yield* Effect.fail(new Error(`Supervision action ${action} requires task_id`))
+      }
+      const limits = limitsFromParams(params)
+      const ops = ctx.extra?.promptOps as TaskPromptOps | undefined
+      const respond = (
+        title: string,
+        payload: unknown,
+        extra: Partial<TaskMetadata> = {},
+        state: "completed" | "error" = "completed",
+      ) => ({
+        title,
+        metadata: {
+          sessionId: taskIdText ? SessionID.make(taskIdText) : ctx.sessionID,
+          engagementId,
+          action,
+          state,
+          ...extra,
+        } as TaskMetadata,
+        output: supervisionOutput(action, payload),
+      })
+      if (action === "list") {
+        const result = yield* bridge("list", { engagement_id: engagementId, active_only: false })
+        return respond("Subagent supervision: list", result)
+      }
+      if (action === "inspect" || action === "progress") {
+        const result = yield* bridge("state", { engagement_id: engagementId, task_id: taskIdText })
+        return respond(`Subagent ${action}: ${taskIdText}`, result)
+      }
+      if (action === "findings") {
+        const result = yield* bridge("findings", { engagement_id: engagementId, task_id: taskIdText })
+        return respond(`Subagent findings: ${taskIdText}`, result)
+      }
+      if (action === "history") {
+        const result = yield* bridge("history", { engagement_id: engagementId, task_id: taskIdText, limit: 200 })
+        return respond(`Subagent history: ${taskIdText}`, result)
+      }
+      if (action === "redirect") {
+        const instruction = String(params.instruction ?? "").trim()
+        if (!instruction) return yield* Effect.fail(new Error("redirect requires instruction"))
+        const result = yield* bridge("redirect", {
+          engagement_id: engagementId,
+          task_id: taskIdText,
+          instruction,
+          reason: String(params.reason ?? "parent_redirect"),
+        })
+        // Only deliver a redirect prompt when the Python store recorded it
+        // for an active child. A terminal or unknown child must not be
+        // restarted by sending a new prompt.
+        if (result.recorded && ops) {
+          const childSession = yield* sessions
+            .get(SessionID.make(taskIdText))
+            .pipe(Effect.catch(() => Effect.succeed(undefined)))
+          const childAgent = String(existingJob?.metadata?.agent ?? childSession?.agent ?? ctx.agent)
+          yield* ops
+            .prompt({
+              sessionID: SessionID.make(taskIdText),
+              agent: childAgent,
+              parts: [{ type: "text", synthetic: true, text: `[PARENT REDIRECT] ${instruction}` }],
+            })
+            .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
+        }
+        return respond(`Subagent redirected: ${taskIdText}`, result)
+      }
+      if (action === "checkpoint") {
+        const msgs = yield* sessions
+          .messages({ sessionID: SessionID.make(taskIdText), limit: 40 })
+          .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
+        const snapshot = buildProgressSnapshot({ messages: msgs, status: "running" })
+        const result = yield* bridge("checkpoint", {
+          engagement_id: engagementId,
+          task_id: taskIdText,
+          reason: String(params.reason ?? "parent_checkpoint"),
+          snapshot,
+        })
+        return respond(`Subagent checkpoint: ${taskIdText}`, result)
+      }
+      if (action === "terminate") {
+        const msgs = yield* sessions
+          .messages({ sessionID: SessionID.make(taskIdText), limit: 40 })
+          .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
+        const snapshot = buildProgressSnapshot({ messages: msgs, status: "running" })
+        const checkpoint = yield* bridgeBestEffort("checkpoint", {
+          engagement_id: engagementId,
+          task_id: taskIdText,
+          reason: "pre-termination",
+          snapshot,
+        })
+        yield* background.cancel(taskIdText).pipe(Effect.ignore)
+        if (ops) yield* ops.cancel(SessionID.make(taskIdText)).pipe(Effect.ignore)
+        const result = yield* bridge("terminate", {
+          engagement_id: engagementId,
+          task_id: taskIdText,
+          reason: String(params.reason ?? "operator_terminated"),
+          detail: String(params.detail ?? ""),
+        })
+        return respond(`Subagent terminated: ${taskIdText}`, { checkpoint, termination: result })
+      }
+      // replace: checkpoint and handover before terminating the old child, then
+      // start exactly one replacement with inherited authorization and limits.
+      const prep = yield* bridge("prepare-replacement", {
+        engagement_id: engagementId,
+        task_id: taskIdText,
+        limits: limitsPayload(limits),
+      })
+      if (!prep.allowed) {
+        return respond(`Replacement blocked: ${taskIdText}`, prep, {}, "error")
+      }
+      const childSession = yield* sessions
+        .get(SessionID.make(taskIdText))
+        .pipe(Effect.catch(() => Effect.succeed(undefined)))
+      const targetAgentName = String(
+        params.subagent_type ?? existingJob?.metadata?.agent ?? childSession?.agent ?? "",
+      ).trim()
+      if (!targetAgentName) {
+        return yield* Effect.fail(new Error("replace requires subagent_type or a task session with a recorded agent"))
+      }
+      const description = String(
+        params.description ?? existingJob?.metadata?.objective ?? "Replacement task",
+      ).trim()
+      if (!ctx.extra?.bypassAgentCheck) {
+        yield* ctx.ask({
+          permission: id,
+          patterns: [targetAgentName],
+          always: ["*"],
+          metadata: { description, subagent_type: targetAgentName, action: "replace" },
+        })
+      }
+      const next = yield* agent.get(targetAgentName)
+      if (!next) {
+        return yield* Effect.fail(new Error(`Unknown agent type: ${targetAgentName} is not a valid agent type`))
+      }
+      if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
+      const cfg = yield* config.get()
+      const prepLifecycle = (prep.lifecycle ?? {}) as Record<string, any>
+      const oldAuthorization = (prepLifecycle.metadata?.authorization ?? {}) as Record<string, unknown>
+      const replacementLimits = limitsFromStoredLimits(prepLifecycle.metadata?.limits, {
+        heartbeatMs: params.heartbeat_ms,
+        evaluationIntervalMs: params.evaluation_interval_ms,
+        softRuntimeMs: params.soft_runtime_ms,
+        stagnationMs: params.stagnation_ms,
+        checkpointGraceMs: params.checkpoint_grace_ms,
+        hardRuntimeMs: params.hard_runtime_ms,
+      })
+      yield* background.cancel(taskIdText).pipe(Effect.ignore)
+      yield* ops.cancel(SessionID.make(taskIdText)).pipe(Effect.ignore)
+      const termination = yield* bridgeBestEffort("terminate", {
+        engagement_id: engagementId,
+        task_id: taskIdText,
+        reason: "replaced",
+        detail: "parent requested replacement after handover",
+      })
+      const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.orDie,
+      )
+      if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
+      const recordedModel = existingJob?.metadata?.model as NonNullable<typeof next.model> | undefined
+      const model = next.model ?? recordedModel ?? {
+        modelID: msg.info.modelID,
+        providerID: msg.info.providerID,
+      }
+      const parent = yield* sessions.get(ctx.sessionID)
+      const parentAgent = parent.agent
+        ? yield* agent.get(parent.agent).pipe(Effect.catch(() => Effect.succeed(undefined)))
+        : undefined
+      const newSession = yield* sessions.create({
+        parentID: ctx.sessionID,
+        title: `${description} (@${next.name} replacement)`,
+        permission: [
+          ...deriveSubagentSessionPermission({
+            parentSessionPermission: parent.permission ?? [],
+            parentAgent,
+            subagent: next,
+          }),
+          ...(cfg.experimental?.primary_tools?.map((item) => ({
+            pattern: "*",
+            action: "allow" as const,
+            permission: item,
+          })) ?? []),
+        ],
+      })
+      const objective = String(
+        existingJob?.metadata?.objective ?? prep.handover?.original_task?.objective ?? description,
+      )
+      const handoverText = formatHandoverText(prep.handover)
+      const extraInstruction = String(params.prompt ?? "").trim()
+      const replacementPrompt = [
+        handoverText,
+        "",
+        "### Additional parent instruction",
+        extraInstruction || "Continue from the handover. Do not repeat completed work.",
+      ].join("\n")
+      yield* bridgeBestEffort("start", {
+        engagement_id: engagementId,
+        task_id: newSession.id,
+        parent_agent_id: ctx.sessionID,
+        child_agent_id: newSession.id,
+        child_session_id: newSession.id,
+        agent: next.name,
+        objective,
+        replacement_of: taskIdText,
+        authorization: oldAuthorization,
+        limits: limitsPayload(replacementLimits),
+        task: replacementPrompt,
+      })
+      const runId = (process.env.OPENCODE_RUN_ID ?? "").trim() || ctx.sessionID
+      const replacementMeta: TaskMetadata = {
+        taskId: newSession.id,
+        sessionId: newSession.id,
+        parentSessionId: ctx.sessionID,
+        parentTaskId: ctx.sessionID,
+        engagementId,
+        runId,
+        agent: next.name,
+        objective,
+        action: "replace",
+        replacementOf: SessionID.make(taskIdText),
+        model,
+        background: params.background !== false,
+      }
+      const startedAt = Date.now()
+      let replacementLogged = false
+      const runReplacement = Effect.gen(function* () {
+        const parts = yield* ops.resolvePromptParts(replacementPrompt)
+        const result = yield* ops.prompt({
+          messageID: MessageID.ascending(),
+          sessionID: newSession.id,
+          model: { modelID: model.modelID, providerID: model.providerID } as NonNullable<typeof next.model>,
+          agent: next.name,
+          tools: {
+            ...(next.permission.some((rule) => rule.permission === "todowrite") ? {} : { todowrite: false }),
+            ...(next.permission.some((rule) => rule.permission === id) ? {} : { task: false }),
+            ...Object.fromEntries((cfg.experimental?.primary_tools ?? []).map((item) => [item, false])),
+          },
+          parts,
+        })
+        const text = result.parts.findLast((item) => item.type === "text")?.text ?? ""
+        yield* bridgeBestEffort("progress", {
+          engagement_id: engagementId,
+          task_id: newSession.id,
+          snapshot: buildSnapshotFromText(text, "completed", objective),
+        })
+        return text
+      })
+      const runLogged = Effect.onExit(runReplacement, (exit) =>
+        Effect.sync(() => {
+          if (replacementLogged) return
+          replacementLogged = true
+          const status = Exit.isSuccess(exit) ? "completed" : Exit.hasInterrupts(exit) ? "cancelled" : "failed"
+          const error = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined
+          const text = Exit.isSuccess(exit) ? exit.value : ""
+          Log.Default.info("subagent finished", {
+            parent_session: ctx.sessionID,
+            child_session: newSession.id,
+            agent: next.name,
+            status,
+            duration: Date.now() - startedAt,
+            ...(status === "completed" ? {} : { error }),
+          })
+          recordSubagentResult({
+            engagementId,
+            taskId: newSession.id,
+            parentSessionId: ctx.sessionID,
+            agent: next.name,
+            objective,
+            status,
+            output: text,
+            error: error ?? "",
+          })
+        }),
+      )
+      const info = yield* background.start({
+        id: newSession.id,
+        type: id,
+        title: description,
+        metadata: replacementMeta,
+        parentId: ctx.sessionID,
+        run: runLogged,
+      })
+      yield* startMonitor({ taskId: newSession.id, engagementId, limits: replacementLimits, ops })
+      const summary = {
+        old_task_id: taskIdText,
+        new_task_id: newSession.id,
+        replacement_of: taskIdText,
+        termination,
+        checkpoint: prep.checkpoint,
+        handover: {
+          available: Boolean(prep.handover?.available),
+          original_objective: prep.handover?.original_objective ?? "",
+          target: prep.handover?.target ?? "",
+          pending_work: prep.handover?.pending_work ?? {},
+          checkpoint_id: prep.checkpoint?.id ?? "",
+        },
+        handover_text_preview: handoverText.slice(0, 2000),
+      }
+      if (params.background === false) {
+        const waited = yield* background.wait({ id: info.id, timeout: waitTimeout(params) })
+        if (waited.timedOut) {
+          return respond(
+            `Replacement running: ${newSession.id}`,
+            summary,
+            { taskId: newSession.id, sessionId: newSession.id, replacementOf: SessionID.make(taskIdText), state: "running", timedOut: true, background: true },
+          )
+        }
+        const final = waited.info
+        if (final?.status === "completed") {
+          return respond(
+            `Replacement completed: ${newSession.id}`,
+            { ...summary, result: final.output ?? "" },
+            { taskId: newSession.id, sessionId: newSession.id, replacementOf: SessionID.make(taskIdText), state: "completed", hasResult: true },
+          )
+        }
+        if (final?.status === "cancelled") {
+          return respond(
+            `Replacement cancelled: ${newSession.id}`,
+            summary,
+            { taskId: newSession.id, sessionId: newSession.id, replacementOf: SessionID.make(taskIdText), state: "cancelled" },
+          )
+        }
+        return respond(
+          `Replacement failed: ${newSession.id}`,
+          { ...summary, error: final?.error ?? "replacement failed" },
+          { taskId: newSession.id, sessionId: newSession.id, replacementOf: SessionID.make(taskIdText), state: "error", error: final?.error ?? "replacement failed" },
+        )
+      }
+      return respond(`Subagent replaced: ${taskIdText} -> ${newSession.id}`, summary, {
+        taskId: newSession.id,
+        sessionId: newSession.id,
+        replacementOf: SessionID.make(taskIdText),
+        background: true,
+        jobId: info.id,
+        state: "running" as const,
+      })
+    })
+
     const run = Effect.fn("TaskTool.execute")(function* (
       params: Schema.Schema.Type<typeof Parameters>,
       ctx: Tool.Context,
     ) {
       const cfg = yield* config.get()
+      const actionName = String(params.action ?? "").trim().toLowerCase()
+      if (actionName) {
+        return yield* runSupervisionAction(actionName, params, ctx)
+      }
+      if (!params.description || !params.prompt || !params.subagent_type) {
+        return yield* Effect.fail(
+          new Error("description, prompt and subagent_type are required when action is not set"),
+        )
+      }
+      const description = params.description
+      const promptText = params.prompt
+      const subagentType = params.subagent_type
       const runInBackground = params.background === true
       if (runInBackground && !flags.experimentalBackgroundSubagents) {
         return yield* Effect.fail(
@@ -197,18 +734,18 @@ export const TaskTool = Tool.define(
       if (!ctx.extra?.bypassAgentCheck) {
         yield* ctx.ask({
           permission: id,
-          patterns: [params.subagent_type],
+          patterns: [subagentType],
           always: ["*"],
           metadata: {
-            description: params.description,
-            subagent_type: params.subagent_type,
+            description,
+            subagent_type: subagentType,
           },
         })
       }
 
-      const next = yield* agent.get(params.subagent_type)
+      const next = yield* agent.get(subagentType)
       if (!next) {
-        return yield* Effect.fail(new Error(`Unknown agent type: ${params.subagent_type} is not a valid agent type`))
+        return yield* Effect.fail(new Error(`Unknown agent type: ${subagentType} is not a valid agent type`))
       }
 
       // A task that outlived its parent's wait is still recorded in the durable
@@ -220,36 +757,48 @@ export const TaskTool = Tool.define(
         if (existing) {
           const sameObjective =
             typeof existing.metadata?.objective === "string" &&
-            existing.metadata.objective === params.description &&
+            existing.metadata.objective === description &&
             existing.metadata?.background !== true
           const wantsRetrieve = params.retrieve === true || sameObjective
           const canExtendRunning = existing.status === "running" && !wantsRetrieve
           if (!canExtendRunning) {
             if (existing.status === "running") {
+              const resumeEngagement =
+                (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
+                String(existing.metadata?.engagementId ?? "").trim() ||
+                (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+              if (resumeEngagement) {
+                yield* startMonitor({
+                  taskId: SessionID.make(params.task_id),
+                  engagementId: resumeEngagement,
+                  limits: limitsFromParams(params),
+                  ops: ctx.extra?.promptOps as TaskPromptOps | undefined,
+                })
+              }
               const waited = yield* background.wait({ id: params.task_id, timeout: waitTimeout(params) })
               if (waited.timedOut) {
                 return {
-                  title: params.description,
+                  title: description,
                   metadata: { ...metadataForResume(existing), state: "running" as const, timedOut: true },
                   output: timeoutOutput(SessionID.make(params.task_id), waitTimeout(params)),
                 }
               }
               if (waited.info?.status === "completed") {
                 return {
-                  title: params.description,
+                  title: description,
                   metadata: metadataForResume(waited.info),
                   output: output(SessionID.make(params.task_id), waited.info.output ?? ""),
                 }
               }
               if (waited.info?.status === "cancelled") {
                 return {
-                  title: params.description,
+                  title: description,
                   metadata: { ...metadataForResume(waited.info), state: "cancelled" as const },
                   output: cancelledOutput(SessionID.make(params.task_id)),
                 }
               }
               return {
-                title: params.description,
+                title: description,
                 metadata: { ...metadataForResume(waited.info ?? existing), state: "error" as const },
                 output: stateOutput(
                   SessionID.make(params.task_id),
@@ -260,20 +809,20 @@ export const TaskTool = Tool.define(
             }
             if (existing.status === "completed") {
               return {
-                title: params.description,
+                title: description,
                 metadata: { ...metadataForResume(existing), state: "completed" as const, recovered: true },
                 output: output(SessionID.make(params.task_id), existing.output ?? ""),
               }
             }
             if (existing.status === "cancelled") {
               return {
-                title: params.description,
+                title: description,
                 metadata: { ...metadataForResume(existing), state: "cancelled" as const },
                 output: cancelledOutput(SessionID.make(params.task_id)),
               }
             }
             return {
-              title: params.description,
+              title: description,
               metadata: { ...metadataForResume(existing), state: "error" as const },
               output: stateOutput(SessionID.make(params.task_id), "error", existing.error ?? "task failed"),
             }
@@ -292,7 +841,7 @@ export const TaskTool = Tool.define(
         session ??
         (yield* sessions.create({
           parentID: ctx.sessionID,
-          title: params.description + ` (@${next.name} subagent)`,
+          title: description + ` (@${next.name} subagent)`,
           permission: [
             ...deriveSubagentSessionPermission({
               parentSessionPermission: parent.permission ?? [],
@@ -318,9 +867,10 @@ export const TaskTool = Tool.define(
         providerID: msg.info.providerID,
       }
       const engagementId =
-        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim() ||
-        (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "")
+        (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
+        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
       const runId = (process.env.OPENCODE_RUN_ID ?? "").trim() || ctx.sessionID
+      const limits = limitsFromParams(params)
       const metadata: TaskMetadata = {
         parentSessionId: ctx.sessionID,
         parentTaskId: ctx.sessionID,
@@ -328,13 +878,13 @@ export const TaskTool = Tool.define(
         engagementId,
         runId,
         agent: next.name,
-        objective: params.description,
+        objective: description,
         model,
         ...(runInBackground ? { background: true } : {}),
       }
 
       yield* ctx.metadata({
-        title: params.description,
+        title: description,
         metadata,
       })
 
@@ -342,6 +892,19 @@ export const TaskTool = Tool.define(
       // fails validation must not leave a "started" line with no outcome.
       const ops = ctx.extra?.promptOps as TaskPromptOps | undefined
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
+      if (engagementId && supervisionEnabled()) {
+        yield* bridgeBestEffort("start", {
+          engagement_id: engagementId,
+          task_id: nextSession.id,
+          parent_agent_id: ctx.sessionID,
+          child_agent_id: nextSession.id,
+          child_session_id: nextSession.id,
+          agent: next.name,
+          objective: description,
+          task: promptText,
+          limits: limitsPayload(limits),
+        })
+      }
 
       // The parent transcript only shows a one-line chip for a subagent, so the
       // log is the only place the spawn itself is auditable.
@@ -351,12 +914,12 @@ export const TaskTool = Tool.define(
         agent: next.name,
         background: runInBackground,
         model: `${model.providerID}/${model.modelID}`,
-        description: params.description,
+        description,
       })
       const subagentStartedAt = Date.now()
 
       const runTask = Effect.fn("TaskTool.runTask")(function* () {
-        const parts = yield* ops.resolvePromptParts(params.prompt)
+        const parts = yield* ops.resolvePromptParts(promptText)
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),
           sessionID: nextSession.id,
@@ -372,7 +935,15 @@ export const TaskTool = Tool.define(
           },
           parts,
         })
-        return result.parts.findLast((item) => item.type === "text")?.text ?? ""
+        const text = result.parts.findLast((item) => item.type === "text")?.text ?? ""
+        if (engagementId && supervisionEnabled()) {
+          yield* bridgeBestEffort("progress", {
+            engagement_id: engagementId,
+            task_id: nextSession.id,
+            snapshot: buildSnapshotFromText(text, "completed", description),
+          })
+        }
+        return text
       })
 
       /**
@@ -406,7 +977,7 @@ export const TaskTool = Tool.define(
               taskId: nextSession.id,
               parentSessionId: ctx.sessionID,
               agent: next.name,
-              objective: params.description,
+              objective: description,
               status,
               output: text,
               error: error ?? "",
@@ -445,7 +1016,7 @@ export const TaskTool = Tool.define(
                 synthetic: true,
                 text: backgroundMessage({
                   sessionID: nextSession.id,
-                  description: params.description,
+                  description,
                   state,
                   text,
                 }),
@@ -462,7 +1033,7 @@ export const TaskTool = Tool.define(
       const launch = Effect.gen(function* () {
         if (yield* background.extend({ id: nextSession.id, run: logged(runTask()) })) {
           return {
-            title: params.description,
+            title: description,
             metadata: {
               ...metadata,
               background: true,
@@ -476,11 +1047,12 @@ export const TaskTool = Tool.define(
           const info = yield* background.start({
             id: nextSession.id,
             type: id,
-            title: params.description,
+            title: description,
             metadata,
             parentId: ctx.sessionID,
             run: logged(runTask()),
           })
+          yield* startMonitor({ taskId: nextSession.id, engagementId, limits, ops })
           yield* background.wait({ id: info.id }).pipe(
             Effect.flatMap((result) => {
               if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
@@ -492,7 +1064,7 @@ export const TaskTool = Tool.define(
           )
 
           return {
-            title: params.description,
+            title: description,
             metadata: {
               ...metadata,
               jobId: info.id,
@@ -508,11 +1080,12 @@ export const TaskTool = Tool.define(
         const started = yield* background.start({
           id: nextSession.id,
           type: id,
-          title: params.description,
+          title: description,
           metadata,
           parentId: ctx.sessionID,
           run: logged(runTask()),
         })
+        yield* startMonitor({ taskId: nextSession.id, engagementId, limits, ops })
         const runCancel = yield* EffectBridge.make()
         const waitMs = waitTimeout(params)
         let aborted = false
@@ -551,7 +1124,7 @@ export const TaskTool = Tool.define(
                     Effect.forkIn(scope, { startImmediately: true }),
                   )
                 return {
-                  title: params.description,
+                  title: description,
                   metadata: { ...metadata, state: "running" as const, timedOut: true },
                   output: timeoutOutput(nextSession.id, waitMs),
                 }
@@ -559,27 +1132,27 @@ export const TaskTool = Tool.define(
               const info = waited.info
               if (!info) {
                 return {
-                  title: params.description,
+                  title: description,
                   metadata: { ...metadata, state: "error" as const },
                   output: stateOutput(nextSession.id, "error", "task ended without a durable result"),
                 }
               }
               if (info.status === "completed") {
                 return {
-                  title: params.description,
+                  title: description,
                   metadata: { ...metadata, state: "completed" as const },
                   output: output(nextSession.id, info.output ?? ""),
                 }
               }
               if (info.status === "cancelled") {
                 return {
-                  title: params.description,
+                  title: description,
                   metadata: { ...metadata, state: "cancelled" as const },
                   output: cancelledOutput(nextSession.id),
                 }
               }
               return {
-                title: params.description,
+                title: description,
                 metadata: { ...metadata, state: "error" as const, error: info.error ?? "task failed" },
                 output: stateOutput(nextSession.id, "error", info.error ?? "task failed"),
               }
