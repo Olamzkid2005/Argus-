@@ -538,4 +538,4 @@ the following additional fixes were applied and tested:
 
 ## 12. Commit
 
-Implementation commit SHA: `e9abf31352dd17bd469b6a88c00355e39fafc7fd` (branch `feat/non-disruptive-self-maintenance`; a follow-up commit records this SHA in the report).
+Implementation commit SHA: `e9abf31352dd17bd469b6a88c00355e39fafc7fd`; deep-audit hardening commit: `bbe81961c55850c99cf5f3da9b862ae6b6228eeb` (branch `feat/non-disruptive-self-maintenance`; a follow-up commit records these SHAs in the report).
