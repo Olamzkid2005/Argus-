@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Docs - Ferrymoor Partners</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top"><a class="brand" href="/">Ferrymoor Partners</a></header>
+<main class="narrow">
+<h1>Account API</h1>
+<p>Traveller accounts use the JSON session API:</p>
+<ul>
+<li><code>POST /api/v1/accounts</code> with <code>name</code>, <code>email</code>, <code>password</code></li>
+<li><code>POST /api/v1/sessions</code> with <code>email</code>, <code>password</code></li>
+<li><code>GET /api/v1/me</code>, <code>POST /api/v1/me/password</code> with <code>current_password</code> and <code>new_password</code></li>
+<li><code>GET /api/v1/holidays?q=</code>, <code>GET /api/v1/partners</code>, <code>POST /api/v1/partners/apply</code></li>
+</ul>
+<p>The partner API lives under <a href="/developers">/developers</a>.</p>
+</main>
+</body>
+</html>

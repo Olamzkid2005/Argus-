@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrymoor Partners</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top"><a class="brand" href="/">Ferrymoor Partners</a>
+<nav>
+<a href="/partners">Partner with us</a>
+<a href="/help">Help</a>
+<a href="/developers">Developers</a>
+<a href="/status">Status</a>
+<a href="/login">Sign in</a>
+<a class="button" href="/signup">Create account</a>
+</nav></header>
+<main class="hero">
+<h1>Holidays, itineraries and partner commission in one place.</h1>
+<p>Ferrymoor Partners is a travel-agency platform: search holidays, share itineraries with clients, and (for registered agencies) draw commission through the partner API.</p>
+<p><a class="button" href="/signup">Start free</a> <a href="/app">Open the desk</a></p>
+<form class="search" method="get" action="/api/v1/holidays">
+<label>Find a holiday <input name="q" maxlength="80" placeholder="coast, lakes, city break"></label>
+<button type="submit">Search</button>
+</form>
+<ul class="features">
+<li><strong>Holiday search</strong> across coastal, highland and lakes programmes.</li>
+<li><strong>Itinerary shares</strong> so a client can open a read-only trip by link.</li>
+<li><strong>Partner directory</strong> of registered agencies, each with an opaque partner id.</li>
+<li><strong>Partner API</strong> for quotes, booking sync, messages and commission.</li>
+</ul>
+</main>
+<footer>Ferrymoor Partners 3.12.4 &middot; <a href="/api/v1/status">status</a></footer>
+<script src="/static/app.js"></script>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"27621e084a1d431b8af6fa012ea88c6f","r":1,"spa":2}' crossorigin="anonymous"></script>
+</body>
+</html>

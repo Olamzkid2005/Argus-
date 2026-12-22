@@ -1,0 +1,2 @@
+GET /api/partner/v1/statement/2025-09?list_ref=BBCTF{84cda4093b4c7f5bb6fd88ddbd20cda0}
+Authorization: Bearer <HS256 token sub=PA-3RYPFXUC>

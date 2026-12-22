@@ -1,0 +1,25 @@
+{
+  "engagement_id": "1464dc18-29cf-4cba-ac6c-8df727599c1a",
+  "error": "",
+  "finding_count": 1,
+  "findings": [
+    {
+      "confidence": "high",
+      "description": "ai-surface ran http probes against https://55ff1f81eab49bd68d17.ctfbox.net and it reported nothing (no ai-plugin.json, openapi.json (root, /static or /api), swagger.json, /v1/models or /api/tags). Clean negative.",
+      "endpoint": "https://55ff1f81eab49bd68d17.ctfbox.net",
+      "evidence": {
+        "evidence_file": "/Users/mac/.argus/evidence/1464dc18-29cf-4cba-ac6c-8df727599c1a/ai-surface-20261221T171125997060Z.json"
+      },
+      "severity": "info",
+      "title": "AI surface checks complete: no issues reported by http probes",
+      "tool": "ai-surface",
+      "type": "AI_SURFACE_NEGATIVE"
+    }
+  ],
+  "hypotheses": [],
+  "outcome_class": "FINDING",
+  "recorded_at": "2026-12-21T17:11:25.998185+00:00",
+  "response_provenance": [],
+  "target": "https://55ff1f81eab49bd68d17.ctfbox.net/",
+  "tool": "ai-surface"
+}

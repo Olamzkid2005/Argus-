@@ -1,0 +1,1 @@
+https://48eae58e12c44c6a025b.ctfbox.net/api/v1/holidays?q=coast (GET)  # /Users/mac/Documents/Argus-/argus-workers/venv/bin/sqlmap -u https://48eae58e12c44c6a025b.ctfbox.net/api/v1/holidays?q=coast --batch --level=1 --risk=1 --timeout=10 --retries=0 --flush-session --disable-coloring --output-dir /tmp/argus-sqlmap

@@ -1,0 +1,3 @@
+GET /api/partner/v1/session
+Authorization: Bearer <forged HS256 token sub=PA-SW7ZOM4I, signed with RSA public key PEM>
+Accept: application/json

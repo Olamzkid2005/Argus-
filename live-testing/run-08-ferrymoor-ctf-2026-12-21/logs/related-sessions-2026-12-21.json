@@ -1,0 +1,120 @@
+[
+  {
+    "id": "ses_d667a4fb1ffe6u5rI8U5Yc2Awy",
+    "parent_id": null,
+    "title": "Clipboard image input unsupported",
+    "agent": "authority-coordinator",
+    "model": {
+      "id": "deepseek-v4.1-flash-free",
+      "providerID": "opencode"
+    },
+    "cost": 0.0,
+    "tokens_input": 0,
+    "tokens_output": 0,
+    "created_utc": "2026-12-21T16:53:25Z",
+    "updated_utc": "2026-12-21T16:55:33Z"
+  },
+  {
+    "id": "ses_d6677f067ffek56rJPupKOH1ly",
+    "parent_id": null,
+    "title": "Greeting and first contact",
+    "agent": "authority-coordinator",
+    "model": {
+      "id": "qwen4-35b-abliterated",
+      "providerID": "refuseless"
+    },
+    "cost": 0.16574906,
+    "tokens_input": 2382197,
+    "tokens_output": 32525,
+    "created_utc": "2026-12-21T16:56:00Z",
+    "updated_utc": "2026-12-21T19:52:23Z"
+  },
+  {
+    "id": "ses_d666a9d1fffeGxDNG6od2CSs1D",
+    "parent_id": "ses_d6677f067ffek56rJPupKOH1ly",
+    "title": "Exhaustive discovery of Ferrymoor CTF (@recon subagent)",
+    "agent": null,
+    "model": null,
+    "cost": 0.0,
+    "tokens_input": 142119,
+    "tokens_output": 8624,
+    "created_utc": "2026-12-21T17:10:33Z",
+    "updated_utc": "2026-12-21T17:16:42Z"
+  },
+  {
+    "id": "ses_d6656229effeYeOwGSWs0xWg4M",
+    "parent_id": "ses_d6677f067ffek56rJPupKOH1ly",
+    "title": "Exploit JWT fault on Ferrymoor (@attacker subagent)",
+    "agent": null,
+    "model": null,
+    "cost": 0.0,
+    "tokens_input": 1571884,
+    "tokens_output": 29237,
+    "created_utc": "2026-12-21T17:32:56Z",
+    "updated_utc": "2026-12-21T18:05:05Z"
+  },
+  {
+    "id": "ses_d665605c8ffet5nlkOxwU8gUUr",
+    "parent_id": "ses_d6677f067ffek56rJPupKOH1ly",
+    "title": "Exploit webhook/worker on Ferrymoor (@attacker subagent)",
+    "agent": null,
+    "model": null,
+    "cost": 0.0,
+    "tokens_input": 3512944,
+    "tokens_output": 42454,
+    "created_utc": "2026-12-21T17:33:03Z",
+    "updated_utc": "2026-12-21T18:12:09Z"
+  },
+  {
+    "id": "ses_d664814d5ffeqLZKLaDzxKtE6A",
+    "parent_id": "ses_d6677f067ffek56rJPupKOH1ly",
+    "title": "Exploit JWT fault on Ferrymoor (@attacker subagent)",
+    "agent": null,
+    "model": null,
+    "cost": 0.30514694000000003,
+    "tokens_input": 1716967,
+    "tokens_output": 19486,
+    "created_utc": "2026-12-21T17:48:17Z",
+    "updated_utc": "2026-12-21T18:19:16Z"
+  },
+  {
+    "id": "ses_d6647d37affeKvpKGCVAfm7kZE",
+    "parent_id": "ses_d6677f067ffek56rJPupKOH1ly",
+    "title": "Exploit webhook/worker on Ferrymoor (@attacker subagent)",
+    "agent": null,
+    "model": null,
+    "cost": 0.4089767900000001,
+    "tokens_input": 2413972,
+    "tokens_output": 16891,
+    "created_utc": "2026-12-21T17:48:33Z",
+    "updated_utc": "2026-12-21T18:18:56Z"
+  },
+  {
+    "id": "ses_d65d50cceffeVfykptgvSh7ddV",
+    "parent_id": null,
+    "title": "CTF target spec and docs review",
+    "agent": "authority-coordinator",
+    "model": {
+      "id": "deepseek-v4.1-flash-abliterated",
+      "providerID": "refuseless",
+      "variant": "low"
+    },
+    "cost": 1.2103911900000004,
+    "tokens_input": 4993357,
+    "tokens_output": 49844,
+    "created_utc": "2026-12-21T19:53:55Z",
+    "updated_utc": "2026-12-22T03:54:55Z"
+  },
+  {
+    "id": "ses_d65cda4b1ffeCg6gD5JwBJOLNZ",
+    "parent_id": "ses_d65d50cceffeVfykptgvSh7ddV",
+    "title": "Continue Ferrymoor CTF probes (@attacker subagent)",
+    "agent": null,
+    "model": null,
+    "cost": 1.4584209899999994,
+    "tokens_input": 8083167,
+    "tokens_output": 51109,
+    "created_utc": "2026-12-21T20:02:01Z",
+    "updated_utc": "2026-12-21T21:16:20Z"
+  }
+]

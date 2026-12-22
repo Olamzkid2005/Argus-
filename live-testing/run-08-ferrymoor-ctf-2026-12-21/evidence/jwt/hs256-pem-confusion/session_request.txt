@@ -1,0 +1,2 @@
+GET /api/partner/v1/session
+Authorization: Bearer <forged HS256 token>

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desk - Ferrymoor Partners</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top"><a class="brand" href="/">Ferrymoor Partners</a>
+<nav>
+<a href="/partners">Partners</a>
+<a href="/developers">Developers</a>
+<a href="/help">Help</a>
+</nav></header>
+<main>
+<h1>Agency desk</h1>
+<p id="who">Sign in to search holidays, apply as a partner, and open the partner API.</p>
+<section>
+<h2>Holiday search</h2>
+<form id="holiday-search" method="get" action="/api/v1/holidays">
+<label>Query <input name="q" maxlength="80"></label>
+<button type="submit">Search</button>
+</form>
+<div id="holidays"></div>
+</section>
+<section>
+<h2>Become a partner</h2>
+<p>Demo-tier applications are approved immediately. A demo partner has no seeded commission history.</p>
+<form id="apply" method="post" action="/api/v1/partners/apply">
+<label>Agency name <input name="agency" maxlength="120"></label>
+<label>City <input name="city" maxlength="80"></label>
+<button type="submit">Apply</button>
+</form>
+</section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Partner API v1 - Ferrymoor Partners</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top"><a class="brand" href="/">Ferrymoor Partners</a>
+<nav><a href="/developers">Developers</a></nav></header>
+<main class="narrow">
+<h1>Partner API v1 (retired)</h1>
+<p>Version 1 remains for integrations that never migrated. v1 tokens are issued the same way as v2 (session exchange on the current token route). Send the bearer token on every v1 call, including the v1 session document, the commissions collection, the statement resource, and the export route.</p>
+<p>The partner key-set used to check those tokens is published as a JSON document at <code>/api/partner/v1/keys</code>. Each entry includes a key id, the public modulus and exponent, and a PEM copy for libraries that want the PEM form.</p>
+<p>Commission: list a partner's monthly statements (month and total) with the <code>partner</code> query on the v1 commissions collection. The token subject must match that partner argument. Statements are monthly and can be opened on the v1 statement resource. Statement requests carry the <code>list_ref</code> from the commissions response as a query parameter. The statement body includes booking lines and a settlement object; the list does not.</p>
+<p>Export queues a settlement job for the v2 worker. POST a JSON object to the v1 export route with <code>format</code> set to <code>csv</code> or <code>pdf</code> and <code>ref</code> identifying the statement you are exporting. The settlement worker polls its queue every five seconds and usually finishes within about ten seconds. A rejected field can be named in the error. The queue carries one job document per request; the worker accepts the actions <code>statement_export</code> for partner exports and <code>mark_review</code> for the finance team's payout review.</p>
+<p>Rate limit: 30 partner calls per minute, then 429. Sessions last one hour.</p>
+</main>
+</body>
+</html>

@@ -1,0 +1,2 @@
+GET /api/partner/v1/commissions?partner=PA-3RYPFXUC
+Authorization: Bearer <forged HS256 token sub=PA-3RYPFXUC>

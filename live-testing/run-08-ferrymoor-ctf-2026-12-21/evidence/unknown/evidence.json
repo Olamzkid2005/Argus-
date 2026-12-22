@@ -1,0 +1,6 @@
+{
+  "contract_id": "lfi-path-traversal-differential",
+  "contract_version": "1.0.0",
+  "endpoint": "http://127.0.0.1:56273/download?file=welcome.txt",
+  "real_http": true
+}

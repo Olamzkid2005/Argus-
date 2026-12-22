@@ -1,0 +1,18 @@
+FLAG STATUS: webhook-worker surface — NO FLAG CAPTURED YET (2026-12-21)
+
+Both assigned surfaces (booking webhook, settlement worker/export) are strongly hardened:
+- Webhook: HMAC secret unknown; ~150 candidate classes (common keys, KDF derivations, key
+  material, app vocabulary, encoding/format/header/auth-transport variants, body normalization,
+  smuggling, timing) all rejected with flat 401 invalid_token.
+- Export/worker: strict schema (ref = required string, validated first); job queued but worker
+  ref resolution fails for every injected field/action; failed jobs leave no artifacts; ref space
+  is 64-bit random hex with no leak or enumeration oracle.
+
+Flag path identified (per /developers/v1 docs): statement body contains a settlement object;
+reaching it needs either (a) victim subject token PA-3RYPFXUC — blocked by server-side RS256
+verification (alg=none + HS256 confusion + kid/transport variants all 401; RSA modulus not
+factorable, not in factordb) or (b) a valid statement list_ref — no leak endpoint found.
+
+Evidence: /tmp/argus_evidence/webhook-worker/summary/ (findings.md, reproduction.sh, timing_oracle.txt)
+Remaining leads: out-of-band secret leak (another box component), victim seeded credentials
+(random email), or any endpoint elsewhere that exposes a statement list_ref.

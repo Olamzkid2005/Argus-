@@ -1,0 +1,5 @@
+POST /api/partner/v1/export
+Authorization: Bearer <HS256 token sub=PA-3RYPFXUC>
+Content-Type: application/json
+
+{"action": "mark_review", "ref": "2025-09", "payout": "BBCTF{a42ebdd35167cc1a6b0549dda803b094}"}

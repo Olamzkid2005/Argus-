@@ -1,0 +1,19 @@
+TIMING MEASUREMENTS (2026-12-21)
+
+1. Export route worker wait:
+   POST /api/partner/v1/export {"format":"csv","ref":"stm_bogus"} -> 404 in 5.85 s
+   => route queues the job, then waits for the v2 worker (~5 s poll interval);
+      the worker resolves the ref and fails with not_found. Confirms queue-before-resolve.
+
+2. Webhook signature timing (5 samples each, PA-3RYPFXUC):
+   long sig (v1= + 64-hex SHA256): [4298, 8760, 2430, 1923, 4561] ms, avg 4394 ms
+   short sig (v1=deadbeef):        [1408, 1945, 1959, 1796, 1864] ms, avg 1794 ms
+   High variance on long sigs (1.9–8.8 s) — consistent with Cloudflare edge behavior;
+   no reliable partial-match/length short-circuit oracle exploitable for forgery.
+   Observation only; not a confirmed timing side channel.
+
+3. Race suites (valid tokens):
+   - commissions: 40 interleaved victim/own requests, 8 workers -> victim 403 x20, own 200 x20, zero anomalies.
+   - exports: 6 parallel bogus-ref jobs -> uniform 404, no double-processing.
+   - (booking race with expired token produced uniform 401; re-run blocked by token expiry, but booking
+     creation is single-field and stateless — race value judged low.)

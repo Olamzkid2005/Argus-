@@ -1,0 +1,22 @@
+{
+  "2025-09": {
+    "status": 200,
+    "body": "{\"month\": \"2025-09\", \"total_pence\": 120000, \"lines\": [{\"amount_pence\": 120000, \"description\": \"Package booking 1\"}], \"settlement\": {\"payout\": \"BBCTF{a42ebdd35167cc1a6b0549dda803b094}\", \"state\": \"awaiting\"}}"
+  },
+  "2025-10": {
+    "status": 200,
+    "body": "{\"month\": \"2025-10\", \"total_pence\": 122500, \"lines\": [{\"amount_pence\": 122500, \"description\": \"Package booking 2\"}], \"settlement\": {\"payout\": \"BBCTF{a42ebdd35167cc1a6b0549dda803b094}\", \"state\": \"awaiting\"}}"
+  },
+  "2025-11": {
+    "status": 429,
+    "body": "{\"error\": \"rate_limited\"}"
+  },
+  "2025-12": {
+    "status": 429,
+    "body": "{\"error\": \"rate_limited\"}"
+  },
+  "2026-01": {
+    "status": 429,
+    "body": "{\"error\": \"rate_limited\"}"
+  }
+}

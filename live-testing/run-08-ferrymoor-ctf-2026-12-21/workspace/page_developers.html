@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Partner API - Ferrymoor Partners</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top"><a class="brand" href="/">Ferrymoor Partners</a>
+<nav><a href="/developers">Developers</a> <a href="/help">Help</a></nav></header>
+<main class="narrow">
+<h1>Partner API</h1>
+<p>The current partner API is version 2. After you apply as a partner from the desk, exchange your session for a partner token:</p>
+<pre>POST /api/partner/v2/tokens</pre>
+<p>Send that token as <code>Authorization: Bearer</code>. Version 2 covers:</p>
+<ul>
+<li><code>GET /api/partner/v2/profile</code> (optional <code>partner</code> query, own organisation only)</li>
+<li><code>GET</code> and <code>POST /api/partner/v2/quotes</code>, and a quote by id</li>
+<li><code>GET</code> and <code>POST /api/partner/v2/bookings</code> with <code>client_name</code> and optional <code>holiday_id</code></li>
+<li><code>GET</code> and <code>POST /api/partner/v2/messages</code> with <code>subject</code> and <code>body</code></li>
+</ul>
+<p>Tokens use the issued signing algorithm against the platform partner key. Booking webhooks (per agency) are a separate signed POST to <code>/api/hooks/bookings/&lt;partner id&gt;</code> with header <code>X-Fm-Signature: v1=&lt;hex&gt;</code> over the raw body.</p>
+</main>
+</body>
+</html>
