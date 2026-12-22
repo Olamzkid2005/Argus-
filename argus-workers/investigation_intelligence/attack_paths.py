@@ -386,6 +386,7 @@ def evaluate_path(
 
     confirmed_has_permission_pairs: set[str] = set()
     observed_access_pairs: set[str] = set()
+    confirmed_access_pairs: set[str] = set()
     for rel in graph.relationships.values():
         if not (rel.evidence_refs and rel.is_fresh(now_iso)):
             continue
@@ -403,6 +404,11 @@ def evaluate_path(
             }
         ):
             observed_access_pairs.add(_pair(rel.source_node, rel.target_node))
+            if (
+                rel.state == RelationshipState.CONFIRMED.value
+                and authoritative_verification_proof(rel.verification) is not None
+            ):
+                confirmed_access_pairs.add(_pair(rel.source_node, rel.target_node))
 
     for edge_id in edge_seq:
         rel = graph.get_relationship(edge_id)
@@ -529,7 +535,9 @@ def evaluate_path(
                     f"access from {rel.source_node} to {rel.target_node} is validated",
                     f"Validate and independently verify that {rel.source_node} can "
                     f"actually access {rel.target_node}; a permission record alone is not verified access.",
-                    pair in ctx.access_grants or pair in ctx.verified_access,
+                    pair in ctx.access_grants
+                    or pair in ctx.verified_access
+                    or pair in confirmed_access_pairs,
                 )
             )
 
