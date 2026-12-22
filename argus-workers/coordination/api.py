@@ -31,6 +31,7 @@ from coordination.errors import (
     CoordinationValidationError,
     GovernanceViolation,
     IdentityError,
+    LeaseExpiredError,
     ResourceLimitError,
     TaskNotFoundError,
 )
@@ -116,7 +117,11 @@ class CoordinationAPI:
     def _context(self, ctx: AgentContext, *, mutation: bool = False, allow_cancelling: bool = False) -> dict[str, Any]:
         if not isinstance(ctx, AgentContext):
             raise IdentityError("a trusted AgentContext is required")
-        agent = verify_context(self.store, ctx)
+        try:
+            agent = verify_context(self.store, ctx)
+        except IdentityError as exc:
+            self._audit_denial(ctx, "identity.rejected", str(exc))
+            raise
         if mutation:
             if agent_is_terminated(agent):
                 raise CoordinationAuthorizationError(
@@ -135,6 +140,7 @@ class CoordinationAPI:
     def _commander(self, ctx: AgentContext) -> dict[str, Any]:
         agent = self._context(ctx, mutation=True)
         if not bool(agent.get("is_commander")):
+            self._audit_denial(ctx, "authorization.commander", "commander role required")
             raise CoordinationAuthorizationError("this operation requires the commander")
         return agent
 
@@ -177,9 +183,25 @@ class CoordinationAPI:
     def _require_policy(self, ctx: AgentContext, *, tool: str | None = None) -> None:
         decision = self.governance.check_policy(ctx.engagement_id, tool=tool)
         if not decision.allowed:
+            self._audit_denial(ctx, "policy.denied", decision.reason or decision.code)
             raise GovernanceViolation(
                 f"engagement policy refuses this operation: {decision.reason or decision.code}"
             )
+
+    def _audit_denial(self, ctx: Any, code: str, detail: str = "") -> None:
+        """Best-effort durable audit for a refused operation (security invariant 12)."""
+        try:
+            if not isinstance(ctx, AgentContext):
+                return
+            self.store.record_security_rejection(
+                org_id=ctx.org_id,
+                engagement_id=ctx.engagement_id,
+                agent_id=ctx.agent_id,
+                code=code,
+                detail=detail,
+            )
+        except Exception:  # noqa: BLE001 - auditing must never mask the refusal
+            return
 
     def _metric(self, name: str, tags: dict[str, Any] | None = None) -> None:
         try:
@@ -605,6 +627,7 @@ class CoordinationAPI:
                 self.governance, engagement_id=ctx.engagement_id, refs=refs
             )
             if not ok:
+                self._audit_denial(ctx, "evidence.rejected", "; ".join(problems))
                 raise CoordinationValidationError(
                     "evidence reference rejected: " + "; ".join(problems)[:400]
                 )
@@ -739,9 +762,17 @@ class CoordinationAPI:
             return agent
         if self._active_assignments(ctx, now=now):
             return agent
+        self._audit_denial(ctx, "authorization.dispatch", "no active assignment")
         raise CoordinationAuthorizationError(
             "an active assignment is required to claim, renew or create work"
         )
+
+    def _claim_guard(self, ctx: AgentContext, operation: str, fn: Callable[[], Any]) -> Any:
+        try:
+            return fn()
+        except (ClaimLostError, LeaseExpiredError) as exc:
+            self._audit_denial(ctx, f"claim.{operation}", str(exc))
+            raise
 
     def _require_task_in_scope(self, ctx: AgentContext, task_id: str) -> dict[str, Any]:
         task = self.store.get_task(str(task_id), engagement_id=ctx.engagement_id)
@@ -850,9 +881,12 @@ class CoordinationAPI:
             task = self._require_task_in_scope(ctx, task_id)
             targets = task.get("targets") or []
             if targets:
-                self.governance.check_targets(ctx.engagement_id, targets).require(
-                    "task targets are outside engagement scope"
-                )
+                target_decision = self.governance.check_targets(ctx.engagement_id, targets)
+                if not target_decision.allowed:
+                    self._audit_denial(ctx, "scope.task_claim", target_decision.reason)
+                    raise GovernanceViolation(
+                        "task targets are outside engagement scope: " + target_decision.reason
+                    )
         claimed = self.store.claim_task(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
@@ -881,6 +915,7 @@ class CoordinationAPI:
                 )
             except CoordinationError:
                 pass
+            self._audit_denial(ctx, "scope.task_claim", "claimed task targets are outside scope")
             raise GovernanceViolation("claimed task targets are outside engagement scope")
         if str(claimed.get("task_type")) == "assistance":
             self.store.claim_assistance_for_follow_up(
@@ -908,7 +943,7 @@ class CoordinationAPI:
         now: float | None = None,
     ) -> dict[str, Any]:
         self._authorize_dispatch(ctx, now=now)
-        return self.store.renew_lease(
+        return self._claim_guard(ctx, "renew", lambda: self.store.renew_lease(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
@@ -916,7 +951,7 @@ class CoordinationAPI:
             claim_token=str(claim_token),
             lease_seconds=lease_seconds,
             now=self._now(now),
-        )
+        ))
 
     def release_task(
         self,
@@ -928,7 +963,7 @@ class CoordinationAPI:
         now: float | None = None,
     ) -> dict[str, Any]:
         self._context(ctx, mutation=True, allow_cancelling=True)
-        return self.store.release_task(
+        return self._claim_guard(ctx, "release", lambda: self.store.release_task(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
@@ -936,7 +971,7 @@ class CoordinationAPI:
             claim_token=str(claim_token),
             reason=reason,
             now=self._now(now),
-        )
+        ))
 
     def create_subtask(
         self,
@@ -974,9 +1009,12 @@ class CoordinationAPI:
         deliverables = [str(d) for d in (required_deliverables or []) if str(d)]
         target_list = [str(t) for t in (targets or []) if str(t).strip()]
         if target_list:
-            self.governance.check_targets(ctx.engagement_id, target_list).require(
-                "a subtask cannot expand engagement scope"
-            )
+            target_decision = self.governance.check_targets(ctx.engagement_id, target_list)
+            if not target_decision.allowed:
+                self._audit_denial(ctx, "scope.task_creation", target_decision.reason)
+                raise GovernanceViolation(
+                    "a subtask cannot expand engagement scope: " + target_decision.reason
+                )
         parent = None
         if parent_task_id:
             parent = self._require_task_in_scope(ctx, parent_task_id)
@@ -1042,7 +1080,7 @@ class CoordinationAPI:
         target = None
         if status is not None:
             target = _enum(status, TaskStatus, "task status")
-        return self.store.progress_task(
+        return self._claim_guard(ctx, "progress", lambda: self.store.progress_task(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
@@ -1054,7 +1092,7 @@ class CoordinationAPI:
             wait_reason=_redact_text(wait_reason)[0] if wait_reason else wait_reason,
             question=_redact_text(question)[0] if question else question,
             now=self._now(now),
-        )
+        ))
 
     def report_task_blocker(
         self,
@@ -1075,6 +1113,7 @@ class CoordinationAPI:
                 self.governance, engagement_id=ctx.engagement_id, refs=refs
             )
             if not ok:
+                self._audit_denial(ctx, "evidence.rejected", "; ".join(problems))
                 raise CoordinationValidationError(
                     "evidence reference rejected: " + "; ".join(problems)[:400]
                 )
@@ -1092,7 +1131,7 @@ class CoordinationAPI:
                 relevance=0.8,
                 now=self._now(now),
             )
-        return self.store.progress_task(
+        return self._claim_guard(ctx, "progress", lambda: self.store.progress_task(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
@@ -1103,7 +1142,7 @@ class CoordinationAPI:
             status=TaskStatus.BLOCKED.value,
             wait_reason=clean_reason[:500],
             now=self._now(now),
-        )
+        ))
 
     def request_task_assistance(
         self,
@@ -1138,6 +1177,7 @@ class CoordinationAPI:
                 self.governance, engagement_id=ctx.engagement_id, refs=refs
             )
             if not ok:
+                self._audit_denial(ctx, "evidence.rejected", "; ".join(problems))
                 raise CoordinationValidationError(
                     "evidence reference rejected: " + "; ".join(problems)[:400]
                 )
@@ -1222,6 +1262,7 @@ class CoordinationAPI:
                 self.governance, engagement_id=ctx.engagement_id, refs=refs
             )
             if not ok:
+                self._audit_denial(ctx, "evidence.rejected", "; ".join(problems))
                 raise CoordinationValidationError(
                     "evidence reference rejected: " + "; ".join(problems)[:400]
                 )
@@ -1233,6 +1274,7 @@ class CoordinationAPI:
                 self.governance, engagement_id=ctx.engagement_id, refs=verification_list
             )
             if not ok:
+                self._audit_denial(ctx, "verification.rejected", "; ".join(problems))
                 raise CoordinationValidationError(
                     "verification reference rejected: " + "; ".join(problems)[:400]
                 )
@@ -1241,7 +1283,7 @@ class CoordinationAPI:
         if not isinstance(clean_output, dict):
             raise CoordinationValidationError("structured_output must be an object")
         stamp = self._now(now)
-        submission, created = self.store.submit_landed(
+        submission, created = self._claim_guard(ctx, "submit", lambda: self.store.submit_landed(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
             task_id=str(task_id),
@@ -1255,7 +1297,7 @@ class CoordinationAPI:
             verification_refs=verification_list,
             submission_key=submission_key,
             now=stamp,
-        )
+        ))
         if not created:
             task_now = self.store.get_task(str(task_id), engagement_id=ctx.engagement_id) or task
             return {

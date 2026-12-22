@@ -67,21 +67,25 @@ class Tx:
         return self._backend.translate(sql)
 
     def one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        self._backend.record_query()
         self._cursor.execute(self._q(sql), params)
         row = self._cursor.fetchone()
         return dict(row) if row is not None else None
 
     def all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        self._backend.record_query()
         self._cursor.execute(self._q(sql), params)
         rows = self._cursor.fetchall() or []
         return [dict(row) for row in rows]
 
     def run(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        self._backend.record_query()
         self._cursor.execute(self._q(sql), params)
         return int(self._cursor.rowcount or 0)
 
     def returning(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         """Execute ``... RETURNING ...`` and return the first row as a dict."""
+        self._backend.record_query()
         self._cursor.execute(self._q(sql), params)
         row = self._cursor.fetchone()
         return dict(row) if row is not None else None
@@ -92,6 +96,12 @@ class Tx:
 
 class _Backend:
     name = "abstract"
+
+    def __init__(self) -> None:
+        self.query_count = 0
+
+    def record_query(self, count: int = 1) -> None:
+        self.query_count += count
 
     def translate(self, sql: str) -> str:  # pragma: no cover - overridden
         return sql
@@ -104,6 +114,7 @@ class _SQLiteBackend(_Backend):
     name = "sqlite"
 
     def __init__(self, path: str) -> None:
+        super().__init__()
         self.path = path or ":memory:"
         self._lock = threading.RLock()
         try:
@@ -163,6 +174,7 @@ class _PostgresBackend(_Backend):
     name = "postgres"
 
     def __init__(self, dsn: str) -> None:
+        super().__init__()
         if psycopg2 is None:  # pragma: no cover
             raise StorageUnavailable("psycopg2 is not installed")
         try:
@@ -218,6 +230,14 @@ class Database:
     @property
     def dialect(self) -> str:
         return self.backend.name
+
+    @property
+    def query_count(self) -> int:
+        """Number of SQL statements executed on this connection (observability)."""
+        return int(getattr(self.backend, "query_count", 0))
+
+    def reset_query_count(self) -> None:
+        self.backend.query_count = 0
 
     @contextmanager
     def transaction(self, write: bool = False) -> Iterator[Tx]:

@@ -106,6 +106,7 @@ EV_AGENT_CANCELLED = "agent.cancelled"
 EV_COMMANDER_MISSION = "commander.mission_established"
 EV_COMMANDER_REPLANNED = "commander.replanned"
 EV_COMMANDER_CURSOR = "commander.observed"
+EV_SECURITY_REJECTION = "security.rejection"
 
 #: Human-readable event types forwarded to the continuity journal (best effort).
 #: The coordination event log remains the coordination cursor source of truth.
@@ -259,6 +260,14 @@ class CoordinationStore:
     @property
     def is_postgres(self) -> bool:
         return self._database.dialect == "postgres"
+
+    @property
+    def query_count(self) -> int:
+        """Number of SQL statements executed on this store's connection."""
+        return int(self._database.query_count)
+
+    def reset_query_count(self) -> None:
+        self._database.reset_query_count()
 
     def close(self) -> None:
         if not self._closed:
@@ -3066,6 +3075,34 @@ class CoordinationStore:
                 (engagement_id, agent_id),
             )
         return _decode("agents", row)
+
+    def record_security_rejection(
+        self,
+        *,
+        org_id: str,
+        engagement_id: str,
+        agent_id: str,
+        code: str,
+        detail: str = "",
+        now: float | None = None,
+    ) -> int:
+        """Append an audit event for a refused coordination operation (best effort)."""
+        from utils.logging_utils import redact_string
+
+        stamp = self.now(now)
+        with self._tx(True) as tx:
+            return self.emit_event(
+                tx,
+                org_id=str(org_id or ""),
+                engagement_id=str(engagement_id or ""),
+                event_type=EV_SECURITY_REJECTION,
+                now=stamp,
+                agent_id=str(agent_id or ""),
+                payload={
+                    "code": str(code or "denied"),
+                    "detail": redact_string(str(detail or ""))[:500],
+                },
+            )
 
     # END_MARKER
 
