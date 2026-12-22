@@ -142,6 +142,10 @@ class ObjectiveScheduler:
         refs = [str(ref) for ref in objective.get("target_refs") or []]
         return [ref for ref in refs if "://" in ref]
 
+    def authorize_dispatch(self, objective: Mapping[str, Any]) -> tuple[bool, str]:
+        """Authoritative dispatch authorization: policy gate plus target scope."""
+        return self._check_policy(objective)
+
     def _check_policy(self, objective: Mapping[str, Any]) -> tuple[bool, str]:
         policy_req = objective.get("policy_requirements") or {}
         if not isinstance(policy_req, Mapping):
