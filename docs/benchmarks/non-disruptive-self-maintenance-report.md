@@ -445,4 +445,4 @@ in-memory cooldown state is not reloaded across restarts.
 
 ## 12. Commit
 
-Commit SHA: `COMMIT_SHA_PLACEHOLDER`
+Implementation commit SHA: `e9abf31352dd17bd469b6a88c00355e39fafc7fd` (branch `feat/non-disruptive-self-maintenance`; a follow-up commit records this SHA in the report).
