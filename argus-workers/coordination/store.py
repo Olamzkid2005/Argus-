@@ -945,7 +945,7 @@ class CoordinationStore:
                 (
                     superseded_by,
                     "superseded",
-                    1 if mark_stale else 0,
+                    bool(mark_stale),
                     note_id,
                     engagement_id,
                     org_id,
@@ -981,7 +981,7 @@ class CoordinationStore:
             tx.run(
                 "UPDATE coord_notes SET stale = ?, validation_state = CASE WHEN ? THEN 'stale' ELSE validation_state END "
                 "WHERE note_id = ? AND engagement_id = ? AND org_id = ?",
-                (1 if stale else 0, 1 if stale else 0, note_id, engagement_id, org_id),
+                (1 if stale else 0, bool(stale), note_id, engagement_id, org_id),
             )
             self.emit_event(
                 tx,
@@ -1842,14 +1842,14 @@ class CoordinationStore:
                 "last_progress_note = ?, last_evidence_at = CASE WHEN ? THEN ? ELSE last_evidence_at END, "
                 "lifecycle_state = CASE WHEN lifecycle_state IN ('CREATED','INITIALIZING','WAITING','BLOCKED','STAGNANT','RECOVERING') THEN 'RUNNING' ELSE lifecycle_state END "
                 "WHERE engagement_id = ? AND agent_id = ?",
-                (now, task_id, note or None, 1 if evidence else 0, now, engagement_id, agent_id),
+                (now, task_id, note or None, bool(evidence), now, engagement_id, agent_id),
             )
         else:
             tx.run(
                 "UPDATE coord_agents SET last_progress_at = ?, last_progress_note = ?, "
                 "last_evidence_at = CASE WHEN ? THEN ? ELSE last_evidence_at END "
                 "WHERE engagement_id = ? AND agent_id = ?",
-                (now, note or None, 1 if evidence else 0, now, engagement_id, agent_id),
+                (now, note or None, bool(evidence), now, engagement_id, agent_id),
             )
 
     def progress_task(
@@ -1910,7 +1910,7 @@ class CoordinationStore:
                     stamp,
                     wait_reason if target in (TaskStatus.WAITING.value, TaskStatus.BLOCKED.value) else None,
                     question,
-                    1 if target == TaskStatus.BLOCKED.value else 0,
+                    target == TaskStatus.BLOCKED.value,
                     wait_reason,
                     stamp,
                     task_id,
@@ -1975,7 +1975,7 @@ class CoordinationStore:
                 "WHERE task_id = ? AND claim_token = ?",
                 (
                     target,
-                    1 if ready else 0,
+                    ready,
                     stamp,
                     task_id,
                     claim_token,
@@ -2352,7 +2352,7 @@ class CoordinationStore:
             tx.run(
                 "UPDATE coord_agents SET last_progress_at = ?, last_evidence_at = CASE WHEN ? THEN ? ELSE last_evidence_at END "
                 "WHERE engagement_id = ? AND agent_id = ?",
-                (stamp, 1 if refs else 0, stamp, engagement_id, agent_id),
+                (stamp, bool(refs), stamp, engagement_id, agent_id),
             )
             self.emit_event(
                 tx,

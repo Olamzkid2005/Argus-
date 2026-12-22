@@ -942,7 +942,10 @@ class CoordinationAPI:
         lease_seconds: int | float = 300,
         now: float | None = None,
     ) -> dict[str, Any]:
-        self._authorize_dispatch(ctx, now=now)
+        # Renewal continues an already-owned live claim; an expired assignment
+        # blocks new work (claim/create) but does not orphan an in-flight claim
+        # until its lease runs out.
+        self._authorize_execution(ctx, now=now)
         return self._claim_guard(ctx, "renew", lambda: self.store.renew_lease(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
@@ -1434,7 +1437,16 @@ class CoordinationAPI:
         resource_usage: dict[str, Any] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        self._context(ctx, mutation=True, allow_cancelling=True)
+        # Heartbeat is a liveness signal only: it never mutates ownership or
+        # progress and stays allowed while an agent is terminating/terminated so
+        # the supervisor can observe shutdown.
+        if not isinstance(ctx, AgentContext):
+            raise IdentityError("a trusted AgentContext is required")
+        try:
+            verify_context(self.store, ctx)
+        except IdentityError as exc:
+            self._audit_denial(ctx, "identity.rejected", str(exc))
+            raise
         agent = self.store.heartbeat_agent(
             ctx.engagement_id,
             ctx.agent_id,
