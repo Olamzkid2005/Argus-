@@ -1,0 +1,141 @@
+{
+  "environment": {
+    "cpu_count": 8,
+    "platform": "macOS-15.8.3-x86_64-i386-64bit-Mach-O",
+    "python": "3.13.13"
+  },
+  "generated_at": "2026-12-22T22:02:00.762628+00:00",
+  "git": {
+    "branch": "feat/autonomous-investigation-supervision",
+    "commit": "deb7fa31f6404aabfc1d7e345826e5f274ef3499",
+    "dirty": "yes"
+  },
+  "measurements": {
+    "build_brief_available": true,
+    "build_brief_supervision_available": true,
+    "build_brief_with_supervision": {
+      "max_ms": 7390.474,
+      "mean_ms": 6333.811,
+      "median_ms": 6333.811,
+      "min_ms": 5277.148,
+      "p95_ms": 7390.474,
+      "samples": 2
+    },
+    "capability_discovery": {
+      "max_ms": 1459.102,
+      "mean_ms": 1103.107,
+      "median_ms": 1022.2,
+      "min_ms": 934.739,
+      "p95_ms": 1459.102,
+      "samples": 5
+    },
+    "classify_response_1000_calls": {
+      "per_call_us": 60.185,
+      "samples": 1,
+      "total_ms": 60.185
+    },
+    "create_objective": {
+      "max_ms": 14.668,
+      "mean_ms": 9.686,
+      "median_ms": 8.982,
+      "min_ms": 7.598,
+      "p95_ms": 13.466,
+      "samples": 20
+    },
+    "ctf_seed_four_flags": {
+      "max_ms": 138.32,
+      "mean_ms": 91.328,
+      "median_ms": 84.057,
+      "min_ms": 63.441,
+      "p95_ms": 138.32,
+      "samples": 5
+    },
+    "inspect_subagent_state": {
+      "max_ms": 48.289,
+      "mean_ms": 23.484,
+      "median_ms": 21.235,
+      "min_ms": 15.053,
+      "p95_ms": 45.93,
+      "samples": 20
+    },
+    "list_subagents": {
+      "max_ms": 20.607,
+      "mean_ms": 10.156,
+      "median_ms": 8.581,
+      "min_ms": 6.636,
+      "p95_ms": 14.511,
+      "samples": 20
+    },
+    "objective_audit": {
+      "max_ms": 23.117,
+      "mean_ms": 12.613,
+      "median_ms": 11.223,
+      "min_ms": 7.584,
+      "p95_ms": 23.117,
+      "samples": 10
+    },
+    "publish_progress": {
+      "max_ms": 12.844,
+      "mean_ms": 10.571,
+      "median_ms": 10.753,
+      "min_ms": 8.282,
+      "p95_ms": 12.844,
+      "samples": 10
+    },
+    "python_cli_state_roundtrip": {
+      "max_ms": 908.204,
+      "mean_ms": 741.719,
+      "median_ms": 736.545,
+      "min_ms": 570.272,
+      "p95_ms": 908.204,
+      "samples": 5
+    },
+    "replan_investigation": {
+      "max_ms": 25607.906,
+      "mean_ms": 18391.478,
+      "median_ms": 18391.478,
+      "min_ms": 11175.051,
+      "p95_ms": 25607.906,
+      "samples": 2
+    },
+    "request_checkpoint": {
+      "max_ms": 133.597,
+      "mean_ms": 58.147,
+      "median_ms": 50.096,
+      "min_ms": 45.7,
+      "p95_ms": 133.597,
+      "samples": 10
+    },
+    "skill_activation_with_real_load": {
+      "max_ms": 1609.019,
+      "mean_ms": 1283.747,
+      "median_ms": 1383.658,
+      "min_ms": 668.097,
+      "p95_ms": 1609.019,
+      "samples": 5
+    },
+    "start_subagent": {
+      "max_ms": 67.398,
+      "mean_ms": 14.507,
+      "median_ms": 8.851,
+      "min_ms": 7.249,
+      "p95_ms": 59.19,
+      "samples": 20
+    },
+    "terminate_subagent": {
+      "max_ms": 9.737,
+      "mean_ms": 9.737,
+      "median_ms": 9.737,
+      "min_ms": 9.737,
+      "p95_ms": 9.737,
+      "samples": 1
+    }
+  },
+  "notes": [
+    "Local SQLite temp DB; timings include schema checks and Python overhead.",
+    "Skill activation loads the real skill document from the bundled library and computes its hash.",
+    "Python CLI roundtrip measures subprocess spawn plus one state query."
+  ],
+  "programme": "AISIP-01 Autonomous Investigation Supervision",
+  "total_duration_ms": 77647.206
+}

@@ -459,6 +459,24 @@ def record_subagent_result(
         conn.commit()
     finally:
         conn.close()
+    # Keep the live supervision lifecycle in sync with the durable final result
+    # without changing the existing subagent_results contract.
+    try:
+        from supervision.subagents import finish_from_result
+
+        finish_from_result(
+            engagement_id,
+            task_id,
+            status=status_text,
+            parent_session_id=str(parent_session_id or ""),
+            agent=str(agent or ""),
+            objective=str(objective or ""),
+            output=output_text,
+            error=error_text,
+            db_path=path,
+        )
+    except Exception:
+        pass
     return {
         "engagement_id": engagement_id,
         "task_id": task_id,
@@ -645,6 +663,79 @@ def attach_run(
             f"run_engagement: could not persist run outcome: {exc}",
             file=sys.stderr,
         )
+
+    # Supervision receipts and material progress events. All best-effort: a
+    # supervision write must never fail a governed tool run or change its
+    # outcome. Only new endpoints/findings count as material progress.
+    try:
+        from supervision.capabilities import record_tool_execution
+        from supervision.progress import record_activity, record_tool_call
+
+        record_tool_execution(
+            engagement_id,
+            tool,
+            outcome=resolved_outcome,
+            outcome_class=resolved_outcome,
+            evidence_refs=[str(evidence_file)],
+            task_id=str(os.getenv("ARGUS_TASK_ID") or ""),
+            db_path=path,
+        )
+        first_endpoint = str(rows[0]["endpoint"]) if rows else str(target or "")
+        record_tool_call(
+            engagement_id,
+            tool,
+            task_id=str(os.getenv("ARGUS_TASK_ID") or ""),
+            target=str(target or ""),
+            endpoint=first_endpoint,
+            outcome_class=resolved_outcome,
+            evidence_ref=str(evidence_file),
+            error=str(error or ""),
+            payload={
+                "finding_count": len(rows),
+                "finding_ids": finding_ids[:10],
+                "target": str(target or ""),
+            },
+            db_path=path,
+        )
+        seen_endpoints: set[str] = set()
+        for index, row in enumerate(rows):
+            endpoint = str(row.get("endpoint") or target or "")
+            if endpoint and endpoint not in seen_endpoints:
+                seen_endpoints.add(endpoint)
+                record_activity(
+                    engagement_id,
+                    "endpoint",
+                    tool=tool,
+                    endpoint=endpoint,
+                    signature=f"endpoint:{endpoint}",
+                    material=True,
+                    payload={"source": "tool_run", "target": str(target or "")},
+                    db_path=path,
+                )
+            if resolved_outcome in {"FINDING", "VERIFIED_FINDING"}:
+                finding_id = finding_ids[index] if index < len(finding_ids) else ""
+                record_activity(
+                    engagement_id,
+                    "finding",
+                    tool=tool,
+                    endpoint=endpoint,
+                    evidence_ref=str(evidence_file),
+                    signature=(
+                        f"finding:{finding_id or row.get('type', '')}:{endpoint}:"
+                        f"{row.get('status') or ''}"
+                    ),
+                    material=True,
+                    payload={
+                        "type": row.get("type", ""),
+                        "title": row.get("title", ""),
+                        "status": row.get("status") or "",
+                        "finding_id": finding_id,
+                        "source_tool": row.get("source_tool", tool),
+                    },
+                    db_path=path,
+                )
+    except Exception:
+        pass
 
     return {
         "engagement_id": engagement_id,

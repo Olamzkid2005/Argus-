@@ -1,0 +1,182 @@
+{
+  "environment": {
+    "cwd": "/Users/mac/Documents/Argus-/.worktrees/autonomous-investigation-supervision",
+    "platform": "macOS-15.8.3-x86_64-i386-64bit-Mach-O",
+    "python": "3.13.13"
+  },
+  "failed": 0,
+  "generated_at": "2026-12-22T22:00:43.343046+00:00",
+  "git": {
+    "branch": "feat/autonomous-investigation-supervision",
+    "commit": "deb7fa31f6404aabfc1d7e345826e5f274ef3499",
+    "dirty": "yes"
+  },
+  "passed": 6,
+  "programme": "AISIP-01 Autonomous Investigation Supervision",
+  "scenarios": [
+    {
+      "assertions": [
+        "progress revision 2 recorded",
+        "redirect recorded",
+        "checkpoint saved",
+        "termination status cancelled",
+        "evidence and checkpoint preserved after terminate"
+      ],
+      "duration_ms": 537.83,
+      "events": [
+        "subagent.checkpoint.requested",
+        "subagent.checkpoint.saved",
+        "subagent.evidence.discovered",
+        "subagent.progress",
+        "subagent.redirected",
+        "subagent.started",
+        "subagent.terminated",
+        "subagent.termination.requested"
+      ],
+      "final_lifecycle_status": "cancelled",
+      "preserved_evidence": 1,
+      "scenario": "A",
+      "status": "passed",
+      "title": "Live supervision: progress, inspect, redirect, checkpoint, terminate"
+    },
+    {
+      "assertions": [
+        "stagnation requested checkpoint",
+        "grace honoured then replace recommended",
+        "handover preserved goal/evidence",
+        "old lifecycle replaced_by new",
+        "duplicate replacement blocked",
+        "recovered event emitted"
+      ],
+      "duplicate_blocked_reason": "replacement already exists; duplicate launch prevented",
+      "duration_ms": 2897.442,
+      "events": [
+        "objective.updated",
+        "subagent.checkpoint.requested",
+        "subagent.checkpoint.saved",
+        "subagent.evidence.discovered",
+        "subagent.progress",
+        "subagent.recovered",
+        "subagent.started"
+      ],
+      "old_status": "replaced",
+      "scenario": "B",
+      "status": "passed",
+      "supervision_sequence": [
+        "checkpoint",
+        "replace"
+      ],
+      "title": "Stagnation to checkpoint, handover, single replacement and duplicate block"
+    },
+    {
+      "assertions": [
+        "stagnation reasons detected",
+        "strategy switched",
+        "outcome recorded resets counter",
+        "budget exhausted emits explicit blocker",
+        "blocker objective recorded"
+      ],
+      "blocker_reason": "replan budget exhausted",
+      "duration_ms": 10773.824,
+      "events": [
+        "investigation.blocker.recorded",
+        "investigation.replan.blocked",
+        "investigation.replan.started",
+        "investigation.stagnation.detected",
+        "investigation.strategy.changed",
+        "objective.updated",
+        "skill.loaded",
+        "skill.selected",
+        "tool.selected"
+      ],
+      "scenario": "C",
+      "selected_strategy": "auth_cross_endpoint_matrix",
+      "selected_tools": [
+        "api-spec",
+        "arjun",
+        "finding_verifier"
+      ],
+      "status": "passed",
+      "title": "Deterministic stagnation, strategy switch, bounds and explicit blocker",
+      "trigger_reasons": [
+        "repeated identical unsuccessful test 3 times without new evidence (curl|https://app.example.test/api/v1/profile)",
+        "no new material progress for 400s across 0 activity event(s)"
+      ]
+    },
+    {
+      "assertions": [
+        "7 distinct response classes",
+        "429 applied shared budget backpressure",
+        "reworded hypothesis deduped",
+        "rejection required provenance",
+        "same fingerprint did not reopen; new fingerprint reopened"
+      ],
+      "classification": {
+        "401": "auth_401",
+        "403": "forbidden_403",
+        "404": "not_found_404",
+        "429": "rate_limited_429",
+        "5xx": "server_5xx",
+        "timeout": "timeout",
+        "tool_failure": "tool_failure"
+      },
+      "duration_ms": 210.205,
+      "effective_rps_after_429": 5.0,
+      "events": [
+        "investigation.hypothesis.reopened",
+        "subagent.hypothesis.rejected"
+      ],
+      "negative_result_id": "neg-ab86df4b-1e9f-4f6b-b034-595d0320bf19",
+      "scenario": "D",
+      "status": "passed",
+      "title": "Distinct failure classes, shared rate backpressure, canonical hypothesis dedupe/reject/reopen"
+    },
+    {
+      "assertions": [
+        "capability map available without execution grant",
+        "skill loaded with real receipt",
+        "mapped tool selected and executed via governed receipt",
+        "skill marked executed only after mapped tool execution"
+      ],
+      "duration_ms": 3692.4,
+      "events": [
+        "skill.loaded",
+        "skill.selected",
+        "tool.execution.completed",
+        "tool.selected"
+      ],
+      "mapped_tool": "api-spec",
+      "policy_source": "deny_all",
+      "receipt_id": "skill-0d343075-12b1-4277-b9d0-8e18ddfc0ab4",
+      "scenario": "E",
+      "skill_id": "mobile/mobile-api-auth-testing--testing-mobile-api-authentication",
+      "status": "passed",
+      "title": "Capability discovery, context skill activation, governed tool receipt and skill completion"
+    },
+    {
+      "assertions": [
+        "one objective per declared flag",
+        "completion blocked while flags unresolved",
+        "verified finding did not satisfy flag",
+        "4 captured flags verified exact value+evidence",
+        "independent audit complete",
+        "engagement.completed emitted"
+      ],
+      "audit_total": 5,
+      "audit_verified": 5,
+      "ctf_consistent": true,
+      "duration_ms": 1174.298,
+      "events": [
+        "engagement.completed",
+        "engagement.completion.blocked",
+        "objective.updated",
+        "objective.verified"
+      ],
+      "flag_values_verified": 4,
+      "scenario": "F",
+      "status": "passed",
+      "title": "CTF four-flag objective ledger, evidence gates, completion block and finalization"
+    }
+  ],
+  "total_duration_ms": 21312.207
+}
