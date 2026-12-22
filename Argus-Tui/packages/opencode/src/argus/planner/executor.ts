@@ -17,6 +17,7 @@ import { selectSkillsForPhase } from "../skills/planner-bridge"
 import { renderPlanningSkillGuidance } from "../skills/sanitize"
 import type { LoadedSkill, SkillReference } from "../skills/types"
 import { runBlitzPhase, type BlitzObserver } from "./blitz-phase"
+import { reportInternalFailure } from "../self-maintenance"
 
 /** Shape of the LLM block sent to the worker in `agent_init`. */
 type AgentInitLlm = WorkerLlmConfig
@@ -1987,6 +1988,19 @@ export class InProcessExecutor implements PhaseExecutor {
             continue
           }
           errors.push(`Tool ${next.tool} failed: ${result.error}`)
+          // Self-maintenance: report the failure so a genuine Argus-side defect
+          // can be classified and (if confirmed) repaired out-of-process. The
+          // reporter is best-effort and never blocks the phase.
+          reportInternalFailure({
+            component: "argus.planner.executor",
+            error: new Error(result.error ?? "Unknown tool failure"),
+            operation: "hybrid.tool.result",
+            tool: next.tool,
+            phase: phase.phaseId,
+            engagementId: phase.config?.engagementId as string | undefined,
+            runId: this.blitzRunId ?? undefined,
+            evidence: { phaseName: phase.name },
+          })
 
           // 2.4: account the failure against the configured recovery policy.
           // `fail_fast` stops the phase on the first failure, exactly as the
@@ -2047,6 +2061,16 @@ export class InProcessExecutor implements PhaseExecutor {
         }
         this.toolHealth.recordFailure(next.tool, errorMsg)
         errors.push(`Tool ${next.tool} error: ${errorMsg}`)
+        reportInternalFailure({
+          component: "argus.planner.executor",
+          error,
+          operation: "hybrid.tool.execute",
+          tool: next.tool,
+          phase: phase.phaseId,
+          engagementId: phase.config?.engagementId as string | undefined,
+          runId: this.blitzRunId ?? undefined,
+          evidence: { phaseName: phase.name, recoveryPolicy },
+        })
 
         // 2.4: a thrown dispatch failure counts against the recovery budget
         // exactly like a non-success result, so the policy bounds both paths.
@@ -2420,6 +2444,16 @@ export class InProcessExecutor implements PhaseExecutor {
         }
         lastError = error as Error
         this.toolHealth.recordFailure(tool.name, lastError.message)
+        reportInternalFailure({
+          component: "argus.planner.executor",
+          error,
+          operation: "deterministic.tool.execute",
+          tool: tool.name,
+          phase: phase.phaseId,
+          engagementId: phase.config?.engagementId as string | undefined,
+          runId: this.blitzRunId ?? undefined,
+          evidence: { phaseName: phase.name, errorRecovery },
+        })
         {
           const skippedReason = InProcessExecutor.missingBinaryReason(lastError.message)
           if (skippedReason) {

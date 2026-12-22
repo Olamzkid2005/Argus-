@@ -23,6 +23,7 @@ import { errorMessage } from "@/util/error"
 import { Log } from "@opencode-ai/core/util/log"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { reportInternalFailure } from "@/argus/self-maintenance"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionEvent } from "@opencode-ai/core/session/event"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -752,6 +753,13 @@ export const layer = Layer.effect(
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
         slog.error("process", { error: errorMessage(e), stack: e instanceof Error ? e.stack : undefined })
+        // Best-effort internal defect observation; must not block or throw.
+        reportInternalFailure({
+          component: "session.processor",
+          error: e,
+          operation: "session.process",
+          evidence: { sessionId: ctx.sessionID },
+        })
         const error = parse(e)
         if (SessionV1.ContextOverflowError.isInstance(error)) {
           ctx.needsCompaction = true

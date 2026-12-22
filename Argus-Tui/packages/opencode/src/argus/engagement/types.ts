@@ -139,6 +139,13 @@ export interface IEngagementStore {
   getFindingAnalysis(findingId: string): FindingAnalysis | null
   deleteFindingAnalysis(findingId: string): void
   getValidAnalysis(findingId: string): FindingAnalysis | null
+
+  // ── Self-maintenance repair records (root DB) ──
+  saveRepairRecord(record: Record<string, unknown>): void
+  getRepairRecord(id: string): Record<string, unknown> | null
+  listRepairRecords(filter?: { status?: string; fingerprint?: string; engagementId?: string; limit?: number }): Array<Record<string, unknown>>
+  appendRepairEvent(repairId: string, kind: string, detail: string, metadata?: Record<string, unknown>): void
+  getRepairEvents(repairId: string): Array<{ id: string; repairId: string; kind: string; detail: string; metadata?: Record<string, unknown>; createdAt: number }>
 }
 
 export interface PhaseRecord {

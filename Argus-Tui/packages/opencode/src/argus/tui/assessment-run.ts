@@ -18,6 +18,7 @@ import { navigateTo } from "./navigator"
 import { ReportGenerator, persistedReportOptions } from "../reporting/generator"
 import { EngagementStore } from "../engagement/store"
 import { appendLog, completeScan, handleProgressEvent, initScan, setPlannerModel, setTotalFindings } from "./scan-store"
+import { reportInternalFailure } from "../self-maintenance"
 
 export type TuiAssessmentStatus = "completed" | "partial" | "stopped" | "failed"
 
@@ -203,6 +204,14 @@ async function executeTuiAssessment(
     await queue
     completeScan("failed")
     appendLog(`Assessment failed: ${message(error)}`)
+    // Best-effort internal defect reporting; never blocks or throws, and the
+    // assessment error itself is still rethrown to the caller unchanged.
+    reportInternalFailure({
+      component: "argus.tui.assessment-run",
+      error,
+      operation: "runAssessment",
+      engagementId: engagementId || undefined,
+    })
     throw error
   }
 

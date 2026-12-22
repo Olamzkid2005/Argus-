@@ -93,6 +93,63 @@ const ROOT_TABLE_SQL = `CREATE TABLE IF NOT EXISTS engagements (
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
   )`
 
+/**
+ * Self-maintenance repair records. These are host-level facts (an internal
+ * defect of the Argus source tree), so they live in the root DB next to the
+ * engagement index rather than inside one engagement's database — a defect can
+ * be detected before or without an engagement, and one defect can affect
+ * several engagements. The idempotent DDL matches the rest of this store, so
+ * existing argus.db files gain the tables on the next open.
+ */
+const REPAIR_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS repair_records (
+    id TEXT PRIMARY KEY,
+    failure_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    engagement_id TEXT,
+    run_id TEXT,
+    component TEXT,
+    error_type TEXT,
+    status TEXT NOT NULL,
+    fixer_identity TEXT,
+    source_repo TEXT,
+    base_sha TEXT,
+    repair_branch TEXT,
+    worktree_path TEXT,
+    root_cause TEXT,
+    risk_class TEXT,
+    changed_files TEXT NOT NULL DEFAULT '[]',
+    regression_tests TEXT NOT NULL DEFAULT '[]',
+    verification TEXT,
+    commit_sha TEXT,
+    escalation_status TEXT,
+    escalation TEXT,
+    coordinator_decision TEXT,
+    final_outcome TEXT,
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    owner_pid INTEGER,
+    owner_host TEXT,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    dispatched_at INTEGER,
+    completed_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_repair_records_fingerprint ON repair_records(fingerprint);
+  CREATE INDEX IF NOT EXISTS idx_repair_records_status ON repair_records(status);
+  CREATE INDEX IF NOT EXISTS idx_repair_records_engagement ON repair_records(engagement_id);
+  CREATE TABLE IF NOT EXISTS repair_events (
+    id TEXT PRIMARY KEY,
+    repair_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    metadata TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_repair_events_repair ON repair_events(repair_id);
+`
+
 /** Phase 4.4.3: Add version column to existing engagements table (migration).
  *  SQLite ignores IF NOT EXISTS for ALTER TABLE ADD COLUMN if the column
  *  already exists, so this is safe to run on existing databases. */
@@ -1117,6 +1174,10 @@ export class EngagementStore implements IEngagementStore {
 
   private  _ensureRootTables(): void {
     this._rootSqlite.exec(ROOT_TABLE_SQL)
+    this._rootSqlite.exec(REPAIR_TABLE_SQL)
+    // Migration: owner identity columns for dead-owner-only stale recovery.
+    try { this._rootSqlite.exec("ALTER TABLE repair_records ADD COLUMN owner_pid INTEGER") } catch { /* exists */ }
+    try { this._rootSqlite.exec("ALTER TABLE repair_records ADD COLUMN owner_host TEXT") } catch { /* exists */ }
     // Phase 4.4.3: Add version column migration (safe to run on existing DBs)
     try {
       this._rootSqlite.exec(ADD_VERSION_COLUMN_SQL)
@@ -2202,5 +2263,185 @@ export class EngagementStore implements IEngagementStore {
       return null
     }
     return cached
+  }
+
+  // ── Self-maintenance repair records (root DB) ──
+
+  /** Insert or update a repair record. JSON columns are encoded here. */
+  saveRepairRecord(record: Record<string, unknown>): void {
+    const now = Date.now()
+    const nullableText = (value: unknown): string | null =>
+      value === null || value === undefined ? null : typeof value === "string" ? value : String(value)
+    const nullableNumber = (value: unknown): number | null =>
+      typeof value === "number" && Number.isFinite(value) ? value : null
+    this._rootSqlite
+      .query(
+        `INSERT INTO repair_records (
+          id, failure_id, fingerprint, engagement_id, run_id, component, error_type, status,
+          fixer_identity, source_repo, base_sha, repair_branch, worktree_path, root_cause,
+          risk_class, changed_files, regression_tests, verification, commit_sha,
+          escalation_status, escalation, coordinator_decision, final_outcome,
+          occurrences, attempts, owner_pid, owner_host, last_error, created_at, updated_at, dispatched_at, completed_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          failure_id=excluded.failure_id, fingerprint=excluded.fingerprint,
+          engagement_id=excluded.engagement_id, run_id=excluded.run_id,
+          component=excluded.component, error_type=excluded.error_type, status=excluded.status,
+          fixer_identity=excluded.fixer_identity, source_repo=excluded.source_repo,
+          base_sha=excluded.base_sha, repair_branch=excluded.repair_branch,
+          worktree_path=excluded.worktree_path, root_cause=excluded.root_cause,
+          risk_class=excluded.risk_class, changed_files=excluded.changed_files,
+          regression_tests=excluded.regression_tests, verification=excluded.verification,
+          commit_sha=excluded.commit_sha, escalation_status=excluded.escalation_status,
+          escalation=excluded.escalation, coordinator_decision=excluded.coordinator_decision,
+          final_outcome=excluded.final_outcome, occurrences=excluded.occurrences,
+          attempts=excluded.attempts, owner_pid=excluded.owner_pid, owner_host=excluded.owner_host,
+          last_error=excluded.last_error,
+          updated_at=excluded.updated_at, dispatched_at=excluded.dispatched_at,
+          completed_at=excluded.completed_at`,
+      )
+      .run(
+        String(record.id),
+        String(record.failureId ?? ""),
+        String(record.fingerprint ?? ""),
+        nullableText(record.engagementId),
+        nullableText(record.runId),
+        nullableText(record.component),
+        nullableText(record.errorType),
+        String(record.status ?? "DETECTED"),
+        nullableText(record.fixerIdentity),
+        nullableText(record.sourceRepo),
+        nullableText(record.baseSha),
+        nullableText(record.repairBranch),
+        nullableText(record.worktreePath),
+        nullableText(record.rootCause),
+        nullableText(record.riskClass),
+        JSON.stringify(record.changedFiles ?? []),
+        JSON.stringify(record.regressionTests ?? []),
+        record.verification ? JSON.stringify(record.verification) : null,
+        nullableText(record.commitSha),
+        nullableText(record.escalationStatus),
+        record.escalation ? JSON.stringify(record.escalation) : null,
+        nullableText(record.coordinatorDecision),
+        nullableText(record.finalOutcome),
+        typeof record.occurrences === "number" ? record.occurrences : 1,
+        typeof record.attempts === "number" ? record.attempts : 0,
+        nullableNumber(record.ownerPid),
+        nullableText(record.ownerHost),
+        nullableText(record.lastError),
+        typeof record.createdAt === "number" ? record.createdAt : now,
+        typeof record.updatedAt === "number" ? record.updatedAt : now,
+        nullableNumber(record.dispatchedAt),
+        nullableNumber(record.completedAt),
+      )
+  }
+
+  private _repairRowToRecord(row: Record<string, unknown>): Record<string, unknown> | null {
+    try {
+      const parse = (value: unknown, fallback: unknown) => {
+        if (typeof value !== "string" || value.length === 0) return fallback
+        return JSON.parse(value)
+      }
+      return {
+        id: row.id,
+        failureId: row.failure_id,
+        fingerprint: row.fingerprint,
+        engagementId: row.engagement_id ?? undefined,
+        runId: row.run_id ?? undefined,
+        component: row.component ?? undefined,
+        errorType: row.error_type ?? undefined,
+        status: row.status,
+        fixerIdentity: row.fixer_identity ?? undefined,
+        sourceRepo: row.source_repo ?? undefined,
+        baseSha: row.base_sha ?? undefined,
+        repairBranch: row.repair_branch ?? undefined,
+        worktreePath: row.worktree_path ?? undefined,
+        rootCause: row.root_cause ?? undefined,
+        riskClass: row.risk_class ?? undefined,
+        changedFiles: parse(row.changed_files, []),
+        regressionTests: parse(row.regression_tests, []),
+        verification: parse(row.verification, undefined),
+        commitSha: row.commit_sha ?? undefined,
+        escalationStatus: row.escalation_status ?? undefined,
+        escalation: parse(row.escalation, undefined),
+        coordinatorDecision: row.coordinator_decision ?? undefined,
+        finalOutcome: row.final_outcome ?? undefined,
+        occurrences: typeof row.occurrences === "number" ? row.occurrences : 1,
+        attempts: typeof row.attempts === "number" ? row.attempts : 0,
+        ownerPid: typeof row.owner_pid === "number" ? row.owner_pid : undefined,
+        ownerHost: row.owner_host ?? undefined,
+        lastError: row.last_error ?? undefined,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        dispatchedAt: row.dispatched_at ?? undefined,
+        completedAt: row.completed_at ?? undefined,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  getRepairRecord(id: string): Record<string, unknown> | null {
+    try {
+      const row = this._rootSqlite
+        .query("SELECT * FROM repair_records WHERE id = ?")
+        .get(id) as Record<string, unknown> | null
+      return row ? this._repairRowToRecord(row) : null
+    } catch {
+      return null
+    }
+  }
+
+  listRepairRecords(filter?: { status?: string; fingerprint?: string; engagementId?: string; limit?: number }): Array<Record<string, unknown>> {
+    try {
+      const clauses: string[] = []
+      const params: Array<string | number> = []
+      if (filter?.status) { clauses.push("status = ?"); params.push(filter.status) }
+      if (filter?.fingerprint) { clauses.push("fingerprint = ?"); params.push(filter.fingerprint) }
+      if (filter?.engagementId) { clauses.push("engagement_id = ?"); params.push(filter.engagementId) }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""
+      const limit = filter?.limit && filter.limit > 0 ? Math.min(500, Math.floor(filter.limit)) : 100
+      const rows = this._rootSqlite
+        .query(`SELECT * FROM repair_records ${where} ORDER BY created_at DESC, id DESC LIMIT ?`)
+        .all(...params, limit) as Array<Record<string, unknown>>
+      return rows.map((row) => this._repairRowToRecord(row)).filter((r): r is Record<string, unknown> => r !== null)
+    } catch {
+      return []
+    }
+  }
+
+  appendRepairEvent(repairId: string, kind: string, detail: string, metadata?: Record<string, unknown>): void {
+    const now = Date.now()
+    this._rootSqlite
+      .query(
+        `INSERT INTO repair_events (id, repair_id, kind, detail, metadata, created_at)
+         VALUES (?,?,?,?,?,?)`,
+      )
+      .run(
+        `rev-${now.toString(36)}-${crypto.randomUUID().slice(0, 8)}`,
+        repairId,
+        kind,
+        detail,
+        metadata ? JSON.stringify(metadata) : null,
+        now,
+      )
+  }
+
+  getRepairEvents(repairId: string): Array<{ id: string; repairId: string; kind: string; detail: string; metadata?: Record<string, unknown>; createdAt: number }> {
+    try {
+      const rows = this._rootSqlite
+        .query("SELECT * FROM repair_events WHERE repair_id = ? ORDER BY created_at ASC, rowid ASC")
+        .all(repairId) as Array<Record<string, unknown>>
+      return rows.map((row) => ({
+        id: String(row.id),
+        repairId: String(row.repair_id),
+        kind: String(row.kind),
+        detail: String(row.detail),
+        metadata: typeof row.metadata === "string" ? JSON.parse(row.metadata) : undefined,
+        createdAt: Number(row.created_at),
+      }))
+    } catch {
+      return []
+    }
   }
 }

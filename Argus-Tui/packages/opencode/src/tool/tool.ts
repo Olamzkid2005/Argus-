@@ -1,5 +1,5 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
-import { Effect, Schema } from "effect"
+import { Cause, Effect, Schema } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import type { MessageV2 } from "../session/message-v2"
@@ -7,6 +7,7 @@ import type { Permission } from "../permission"
 import type { SessionID, MessageID } from "../session/schema"
 import * as Truncate from "./truncate"
 import { Agent } from "@/agent/agent"
+import { reportInternalFailure } from "@/argus/self-maintenance"
 
 interface Metadata {
   [key: string]: any
@@ -142,7 +143,30 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
               ...(truncated.truncated && { outputPath: truncated.outputPath }),
             },
           }
-        }).pipe(Effect.orDie, Effect.withSpan("Tool.execute", { attributes: attrs }))
+        }).pipe(
+          // Self-maintenance: observe every tool failure (typed or defect) without
+          // changing behaviour; tapCause passes the original failure through.
+          Effect.tapCause((cause) =>
+            Effect.sync(() => {
+              try {
+                // Interruptions/cancellations are control flow, never defects.
+                if (Cause.hasInterruptsOnly(cause)) return
+                reportInternalFailure({
+                  component: `tool.${id}`,
+                  error: Cause.squash(cause),
+                  operation: "tool.execute",
+                  tool: id,
+                  agent: ctx.agent,
+                  evidence: { sessionId: ctx.sessionID, messageId: ctx.messageID, callId: ctx.callID },
+                })
+              } catch {
+                // failure reporting must never affect tool execution
+              }
+            }),
+          ),
+          Effect.orDie,
+          Effect.withSpan("Tool.execute", { attributes: attrs }),
+        )
       }
       return toolInfo
     })

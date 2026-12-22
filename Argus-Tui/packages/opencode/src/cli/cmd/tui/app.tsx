@@ -1040,7 +1040,7 @@ function App(props: { onSnapshot?: () => Promise<string[]> }) {
   })
 
   event.on(TuiEvent.ToastShow.type, (evt, { workspace }) => {
-    if (workspace !== project.workspace.current()) return
+    if (workspace && workspace !== project.workspace.current()) return
     toast.show({
       title: evt.properties.title,
       message: evt.properties.message,
