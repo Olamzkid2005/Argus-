@@ -38,6 +38,8 @@ class TestBuildParser:
             "memory-gc",
             # Execution timeline
             "timeline",
+            # Shared-state coordination operator view
+            "coordination",
             # SPEC experience catalogue
             "spec",
             # Business flow operator surface

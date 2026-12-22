@@ -389,6 +389,26 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_opencode_server_client.py": ("mcp",),
     "test_engine.py": ("orchestrator",),
     "test_websocket_events.py": ("workers",),
+    # Shared-state agent coordination runtime: database coordination substrate,
+    # typed API, DAG/claims, governance, supervision, commander and the
+    # deterministic multi-agent simulation.
+    "test_coordination_store.py": ("database", "workers"),
+    "test_coordination_api.py": ("database", "agent"),
+    "test_coordination_claims.py": ("database", "workers"),
+    "test_coordination_dag.py": ("database", "orchestrator"),
+    "test_coordination_notes.py": ("intelligence", "database"),
+    "test_coordination_commander.py": ("orchestrator", "agent"),
+    "test_coordination_supervision.py": ("workers", "agent"),
+    "test_coordination_acceptance.py": ("security", "intelligence", "database"),
+    "test_coordination_governance.py": ("security", "database"),
+    "test_coordination_observability.py": ("reporting", "workers"),
+    "test_coordination_resources.py": ("workers", "database"),
+    "test_coordination_postgres.py": ("database", "integration"),
+    "test_coordination_simulation.py": ("agent", "integration", "database"),
+    "test_coordination_integration.py": ("intelligence", "agent"),
+    "test_coordination_worker_loop.py": ("agent", "workers"),
+    "test_coordination_migration.py": ("database",),
+    "test_coordination_supervision_recovery.py": ("workers", "agent", "continuity"),
 }
 
 # Ordered (group, pattern) rules applied to the path relative to tests/.
