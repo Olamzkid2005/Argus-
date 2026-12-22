@@ -213,7 +213,7 @@ def test_mutating_api_signatures_cannot_supply_caller_identity(harness):
         name for name, _ in inspect.getmembers(CoordinationAPI, inspect.isfunction)
         if not name.startswith("_")
     }
-    assert MUTATING_API_METHODS <= public_methods
+    assert public_methods >= MUTATING_API_METHODS
 
     forbidden = {"author_id", "created_by_agent_id", "owner_agent_id"}
     for method_name in MUTATING_API_METHODS:

@@ -321,8 +321,8 @@ class CoordinationIntelligence:
                 authority = self.verification_authority
             else:
                 from spec import verification_authority as authority
-            loader = getattr(authority, "load_verification_record")
-            validator = getattr(authority, "validate_record")
+            loader = authority.load_verification_record
+            validator = authority.validate_record
         except Exception as exc:  # noqa: BLE001 - unavailable authority fails closed
             return {
                 "submitted": False,

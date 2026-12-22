@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from coordination.acceptance import evaluate_submission
 from coordination.errors import (
@@ -44,21 +45,18 @@ from coordination.identity import agent_is_terminated, verify_context
 from coordination.knowledge import KnowledgeBridge
 from coordination.models import (
     AcceptanceStatus,
+    AgentContext,
     AnnouncementType,
-    capabilities_match,
     AssignmentStatus,
     AssistanceStatus,
-    AgentContext,
     KnowledgeType,
     NoteType,
-    ResourceLimits,
     TaskStatus,
-    json_list,
-    json_object,
+    capabilities_match,
     normalise_capabilities,
     validate_completion_conditions,
 )
-from coordination.store import CoordinationStore, EV_AGENT_PROGRESS
+from coordination.store import CoordinationStore
 from utils.logging_utils import redact_string, redact_value
 
 logger = logging.getLogger(__name__)

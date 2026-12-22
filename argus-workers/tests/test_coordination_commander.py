@@ -11,7 +11,6 @@ from coordination.errors import CoordinationValidationError, GovernanceViolation
 from coordination.governance import GovernanceDecision, GovernanceGate
 from tests.coordination_support import (
     Clock,
-    assign_standard_team,
     make_harness,
     standard_team,
 )
@@ -464,7 +463,7 @@ def test_stagnation_after_window_triggers_tick_replan_and_announcement(harness):
         team["commander"],
         stagnation_window_seconds=600.0,
     )
-    mission = service.establish_mission(
+    service.establish_mission(
         directive="Assess app.example.com.",
         objectives=[
             _objective(
@@ -481,7 +480,6 @@ def test_stagnation_after_window_triggers_tick_replan_and_announcement(harness):
             }
         ],
     )
-    task_id = mission["objectives"][0]["task"]["task_id"]
     service.evaluate_events(advance=True)
 
     # A heartbeat after the window must not count as progress.

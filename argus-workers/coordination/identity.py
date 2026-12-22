@@ -12,7 +12,8 @@ row, so hand-constructed ``AgentContext`` objects cannot escalate privileges.
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from coordination.errors import IdentityError
 from coordination.models import AgentContext, AgentLifecycle, normalise_capabilities

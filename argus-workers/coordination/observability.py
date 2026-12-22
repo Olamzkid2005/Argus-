@@ -9,13 +9,13 @@ returning anything to an operator surface.
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from coordination.errors import TaskNotFoundError
 from coordination.models import (
-    AcceptanceStatus,
-    AssistanceStatus,
     AssignmentStatus,
+    AssistanceStatus,
     NoteType,
     TaskStatus,
 )

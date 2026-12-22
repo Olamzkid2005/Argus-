@@ -24,8 +24,8 @@ from coordination.models import ResourceLimits, TaskStatus
 from coordination.schema_sqlite import COORDINATION_TABLES
 from coordination.store import CoordinationStore
 from database.migrations.runner import run_migrations
-from tests.coordination_support import Clock
 from tests.continuity_support import active_dsn, reset_connection_pool
+from tests.coordination_support import Clock
 
 pytestmark = pytest.mark.requires_db
 

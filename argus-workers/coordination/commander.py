@@ -27,14 +27,15 @@ from the durable cursor and shared-state tables via ``recover``.
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 from coordination.models import (
+    TERMINAL_TASK_STATES,
     AcceptanceStatus,
     AnnouncementType,
     NoteType,
     TaskStatus,
-    TERMINAL_TASK_STATES,
 )
 from coordination.store import (
     EV_COMMANDER_MISSION,

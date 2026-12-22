@@ -318,7 +318,6 @@ def test_dependency_cycle_and_self_dependency_rejected_without_persisting(stack)
 
 def test_dedupe_creation_and_explicit_empty_dedupe_key_allows_duplicates(stack):
     harness, team = stack
-    api = harness.api
 
     first, created_first = _task(
         harness,

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import sqlite3
 from dataclasses import replace
 
 import pytest

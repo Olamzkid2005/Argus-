@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
-from coordination.errors import CoordinationError
 from coordination.models import AgentLifecycle, TaskStatus
 from coordination.supervision import (
     AgentSupervisor,

@@ -363,7 +363,7 @@ def test_sqlite_ddl_is_idempotent_when_executed_twice(tmp_path):
         }
     finally:
         conn.close()
-    assert EXPECTED_TABLES <= tables
+    assert tables >= EXPECTED_TABLES
 
 
 def test_pg_migration_has_no_explicit_transaction_control_and_uses_if_not_exists():

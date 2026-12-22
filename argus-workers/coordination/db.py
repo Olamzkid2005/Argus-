@@ -25,8 +25,9 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 
 from coordination.errors import StorageUnavailable
 
@@ -59,7 +60,7 @@ def loads(value: Any, default: Any) -> Any:
 class Tx:
     """One transaction's cursor wrapper with dict rows and dialect quads."""
 
-    def __init__(self, backend: "_Backend", cursor: Any) -> None:
+    def __init__(self, backend: _Backend, cursor: Any) -> None:
         self._backend = backend
         self._cursor = cursor
 

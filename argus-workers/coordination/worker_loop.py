@@ -13,7 +13,11 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 from coordination.errors import ClaimLostError, CoordinationError, ResourceLimitError
-from coordination.models import AssistanceStatus, capabilities_match, normalise_capabilities
+from coordination.models import (
+    AssistanceStatus,
+    capabilities_match,
+    normalise_capabilities,
+)
 
 
 @dataclass

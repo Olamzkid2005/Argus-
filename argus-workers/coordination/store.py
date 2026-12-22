@@ -24,12 +24,12 @@ comparison is applied to both engines.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import re
 import uuid
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 from coordination.db import Database, Tx, dumps, loads, now_epoch
 from coordination.errors import (
@@ -44,18 +44,12 @@ from coordination.errors import (
 from coordination.models import (
     AcceptanceStatus,
     AgentLifecycle,
-    AnnouncementType,
     AssignmentStatus,
     AssistanceStatus,
-    CLAIMABLE_STATES,
     KnowledgeType,
-    NoteType,
     ResourceLimits,
-    TASK_TRANSITIONS,
     TaskStatus,
     capabilities_match,
-    json_list,
-    json_object,
     normalise_capabilities,
     validate_task_transition,
 )
@@ -229,7 +223,7 @@ class CoordinationStore:
         org_id: str | None = None,
         clock: Any = None,
         limits: ResourceLimits | None = None,
-    ) -> "CoordinationStore":
+    ) -> CoordinationStore:
         """Resolve the existing Argus storage configuration.
 
         * explicit ``sqlite_path`` / ``dsn`` win;
@@ -240,6 +234,7 @@ class CoordinationStore:
         ``org_id`` is accepted for symmetry with the rest of Argus; tenant
         scoping is enforced per operation by the API layer.
         """
+        del org_id  # accepted for symmetry with other Argus stores
         if sqlite_path or dsn:
             return cls(sqlite_path=sqlite_path, dsn=dsn, clock=clock, limits=limits)
         local = os.environ.get("ARGUS_LOCAL_MODE", "").lower() in ("1", "true")
@@ -274,7 +269,7 @@ class CoordinationStore:
             self._database.close()
             self._closed = True
 
-    def __enter__(self) -> "CoordinationStore":
+    def __enter__(self) -> CoordinationStore:
         return self
 
     def __exit__(self, *exc: Any) -> None:
@@ -526,9 +521,12 @@ class CoordinationStore:
             decoded = _decode("announcements", row)
             assert decoded is not None
             recipients = decoded.get("recipient_roles") or []
-            if wanted and recipients:
-                if not wanted.intersection(str(r).lower() for r in recipients):
-                    continue
+            if (
+                wanted
+                and recipients
+                and not wanted.intersection(str(r).lower() for r in recipients)
+            ):
+                continue
             out.append(decoded)
         return out
 
@@ -1124,8 +1122,6 @@ class CoordinationStore:
             )
         dep_statuses: list[str] = []
         for dep_id in dep_ids:
-            if dep_id == parent_task_id and False:  # explicit self-check below
-                pass
             dep = tx.one(
                 "SELECT task_id, status FROM coord_tasks WHERE task_id = ? AND engagement_id = ?",
                 (dep_id, engagement_id),
@@ -1142,7 +1138,7 @@ class CoordinationStore:
         if dep_ids:
             failed = [
                 d
-                for d, s in zip(dep_ids, dep_statuses)
+                for d, s in zip(dep_ids, dep_statuses, strict=True)
                 if s in (TaskStatus.FAILED.value, TaskStatus.CANCELLED.value)
             ]
             if failed:
@@ -1952,7 +1948,7 @@ class CoordinationStore:
     ) -> dict[str, Any]:
         stamp = self.now(now)
         with self._tx(True) as tx:
-            task = self._require_live_claim(
+            self._require_live_claim(
                 tx,
                 task_id=task_id,
                 engagement_id=engagement_id,

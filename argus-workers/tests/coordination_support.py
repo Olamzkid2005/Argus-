@@ -10,16 +10,16 @@ clock is injected so lease expiry and stagnation are deterministic.
 from __future__ import annotations
 
 import os
-import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
 
 from coordination.api import CoordinationAPI
+from coordination.governance import GovernanceGate
 from coordination.identity import register_runtime_agent
 from coordination.models import AgentContext, ResourceLimits
 from coordination.store import CoordinationStore
-from coordination.governance import GovernanceGate
 
 DEFAULT_ORG = "00000000-0000-0000-0000-000000000001"
 DEFAULT_SCOPE = {"domains": ["app.example.com"], "ipRanges": []}

@@ -37,12 +37,12 @@ from coordination.identity import (
 )
 from coordination.knowledge import KnowledgeBridge
 from coordination.models import (
+    AcceptanceStatus,
     AgentContext,
     AgentLifecycle,
     AnnouncementType,
     AssignmentStatus,
     AssistanceStatus,
-    AcceptanceStatus,
     KnowledgeType,
     NoteType,
     ResourceLimits,

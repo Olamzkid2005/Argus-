@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from coordination.governance import GovernanceGate, validate_evidence_refs, _json_items  # type: ignore[attr-defined]
+from coordination.governance import GovernanceGate, validate_evidence_refs  # type: ignore[attr-defined]
 from coordination.models import json_list, json_object
 
 
@@ -120,9 +120,11 @@ def evaluate_submission(
             if key not in {"deliverable_summary", "summary"}
             and not _present(structured.get(key))
         ]
-        if "deliverable_summary" in required_deliverables or "summary" in required_deliverables:
-            if not _present(summary):
-                missing.append("deliverable_summary")
+        if (
+            "deliverable_summary" in required_deliverables
+            or "summary" in required_deliverables
+        ) and not _present(summary):
+            missing.append("deliverable_summary")
         record(
             "required_deliverables",
             not missing,

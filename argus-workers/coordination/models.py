@@ -15,19 +15,19 @@ The five coordination domains mirror the task brief:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Iterable
+from enum import StrEnum
+from typing import Any
 
 from coordination.errors import CoordinationValidationError
-
 
 # ---------------------------------------------------------------------------
 # Authoritative enumerations
 # ---------------------------------------------------------------------------
 
 
-class AnnouncementType(str, Enum):
+class AnnouncementType(StrEnum):
     ENGAGEMENT_DIRECTIVE = "ENGAGEMENT_DIRECTIVE"
     OBJECTIVE_CREATED = "OBJECTIVE_CREATED"
     PRIORITY_CHANGED = "PRIORITY_CHANGED"
@@ -39,14 +39,14 @@ class AnnouncementType(str, Enum):
     TEAM_UPDATE = "TEAM_UPDATE"
 
 
-class AssignmentStatus(str, Enum):
+class AssignmentStatus(StrEnum):
     ASSIGNED = "ASSIGNED"
     RELEASED = "RELEASED"
     EXPIRED = "EXPIRED"
     COMPLETED = "COMPLETED"
 
 
-class NoteType(str, Enum):
+class NoteType(StrEnum):
     DISCOVERY = "DISCOVERY"
     OBSERVATION = "OBSERVATION"
     HYPOTHESIS = "HYPOTHESIS"
@@ -56,7 +56,7 @@ class NoteType(str, Enum):
     RECOMMENDATION = "RECOMMENDATION"
 
 
-class KnowledgeType(str, Enum):
+class KnowledgeType(StrEnum):
     ASSET = "ASSET"
     SERVICE = "SERVICE"
     ENDPOINT = "ENDPOINT"
@@ -71,7 +71,7 @@ class KnowledgeType(str, Enum):
     OTHER = "OTHER"
 
 
-class ValidationState(str, Enum):
+class ValidationState(StrEnum):
     """How much authority a note carries. Notes never become verified findings."""
 
     UNVERIFIED = "unverified"
@@ -80,7 +80,7 @@ class ValidationState(str, Enum):
     SUPERSEDED = "superseded"
 
 
-class TaskStatus(str, Enum):
+class TaskStatus(StrEnum):
     PENDING = "PENDING"
     BLOCKED = "BLOCKED"
     READY = "READY"
@@ -95,7 +95,7 @@ class TaskStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
-class AgentLifecycle(str, Enum):
+class AgentLifecycle(StrEnum):
     CREATED = "CREATED"
     INITIALIZING = "INITIALIZING"
     RUNNING = "RUNNING"
@@ -109,13 +109,13 @@ class AgentLifecycle(str, Enum):
     TERMINATED = "TERMINATED"
 
 
-class AcceptanceStatus(str, Enum):
+class AcceptanceStatus(StrEnum):
     PENDING = "PENDING"
     ACCEPTED = "ACCEPTED"
     REJECTED = "REJECTED"
 
 
-class AssistanceStatus(str, Enum):
+class AssistanceStatus(StrEnum):
     OPEN = "OPEN"
     CLAIMED = "CLAIMED"
     RESOLVED = "RESOLVED"
@@ -370,7 +370,7 @@ class ResourceLimits:
     max_dependency_edges: int = 50
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> "ResourceLimits":
+    def from_env(cls, env: dict[str, str] | None = None) -> ResourceLimits:
         import os
 
         source = os.environ if env is None else env
