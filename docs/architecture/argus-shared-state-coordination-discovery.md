@@ -261,7 +261,7 @@ Indexes/uniqueness: queue `(engagement_id, status, priority)`, owner/parent look
 
 File: `argus-workers/database/migrations/065_shared_state_coordination.sql`.
 
-- Creates the eleven `coord_*` tables and indexes with `CREATE TABLE/INDEX IF NOT EXISTS`.
+- Creates the twelve `coord_*` tables and indexes with `CREATE TABLE/INDEX IF NOT EXISTS`.
 - Schema comments document additive/idempotent intent, `TEXT` identifiers and that coordination references graph/findings/verification/SPEC/incremental intelligence only by id/evidence ref.
 - **Runner conventions matched:** filename-sorted application after `064`; no explicit `BEGIN`/`COMMIT` (runner owns transaction); no extension requirement; safe to re-run; no existing table altered.
 - **Rollback:** header documents manual reversal:
@@ -272,7 +272,7 @@ File: `argus-workers/database/migrations/065_shared_state_coordination.sql`.
 
 File: `argus-workers/coordination/schema_sqlite.py`.
 
-- `COORDINATION_TABLES` lists the same eleven tables; `SCHEMA_SQL` mirrors migration 065 with SQLite types (`REAL` timestamps, `INTEGER PRIMARY KEY AUTOINCREMENT` for `event_id`), `IF NOT EXISTS` everywhere, and explains local mode (`~/.argus/assessments/assessments.db` or `ARGUS_COORD_DB`/`ARGUS_LOCAL_DB`) and why coordination shares the local SQLite file with engagements/findings.
+- `COORDINATION_TABLES` lists the same twelve tables; `SCHEMA_SQL` mirrors migration 065 with SQLite types (`REAL` timestamps, `INTEGER PRIMARY KEY AUTOINCREMENT` for `event_id`), `IF NOT EXISTS` everywhere, and explains local mode (`~/.argus/assessments/assessments.db` or `ARGUS_COORD_DB`/`ARGUS_LOCAL_DB`) and why coordination shares the local SQLite file with engagements/findings.
 - `CoordinationStore.ensure_schema()`: on SQLite executes `SCHEMA_SQL` idempotently (auto-created in local mode/tests); on PostgreSQL checks `to_regclass('public.coord_tasks')` and raises `StorageUnavailable` instructing `python -m database.migrations.runner` if missing.
 - **Local rollback:** drop the same `coord_*` tables from local SQLite (or recreate a disposable local assessment DB); authoritative tables untouched.
 

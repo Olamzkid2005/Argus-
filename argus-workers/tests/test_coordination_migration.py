@@ -23,6 +23,7 @@ EXPECTED_TABLES = {
     "coord_notes",
     "coord_tasks",
     "coord_task_dependencies",
+    "coord_task_participants",
     "coord_landed",
     "coord_agents",
     "coord_events",
@@ -53,6 +54,16 @@ REQUIRED_COLUMNS: dict[str, set[str]] = {
         "announcement_id",
         "agent_id",
         "acknowledged_at",
+    },
+    "coord_task_participants": {
+        "task_id",
+        "engagement_id",
+        "agent_id",
+        "claim_token",
+        "lease_expires_at",
+        "lease_heartbeat_at",
+        "status",
+        "joined_at",
     },
     "coord_assignments": {
         "assignment_id",
@@ -280,7 +291,7 @@ def _sqlite_columns(path: Path, table: str) -> set[str]:
     return {str(row[1]).lower() for row in rows}
 
 
-def test_pg_migration_and_sqlite_schema_define_the_same_eleven_tables():
+def test_pg_migration_and_sqlite_schema_define_the_same_twelve_tables():
     pg_path = _pg_migration_path()
     assert pg_path.is_file(), f"migration file missing: {pg_path}"
     pg_sql = pg_path.read_text(encoding="utf-8")
@@ -289,7 +300,7 @@ def test_pg_migration_and_sqlite_schema_define_the_same_eleven_tables():
     sqlite_tables = _parse_sql_tables(schema_sqlite.SCHEMA_SQL)
 
     assert set(schema_sqlite.COORDINATION_TABLES) == EXPECTED_TABLES
-    assert len(EXPECTED_TABLES) == 11
+    assert len(EXPECTED_TABLES) == 12
     assert set(pg_tables) == EXPECTED_TABLES
     assert set(sqlite_tables) == EXPECTED_TABLES
     assert set(pg_tables) == set(sqlite_tables) == set(schema_sqlite.COORDINATION_TABLES)

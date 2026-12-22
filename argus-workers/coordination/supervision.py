@@ -54,6 +54,7 @@ _ACTIVE_OWNED_TASK_STATUSES = [
     TaskStatus.ASSIGNED.value,
     TaskStatus.WAITING.value,
     TaskStatus.BLOCKED.value,
+    TaskStatus.REJECTED.value,
 ]
 
 

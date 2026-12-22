@@ -7,7 +7,11 @@ from typing import Any
 import pytest
 
 from coordination.api import CoordinationAPI
-from coordination.errors import CoordinationValidationError, DependencyCycleError
+from coordination.errors import (
+    ClaimLostError,
+    CoordinationValidationError,
+    DependencyCycleError,
+)
 from coordination.models import TaskStatus
 from coordination.store import CoordinationStore
 from tests.coordination_support import (
@@ -764,3 +768,148 @@ def test_readiness_helpers_match_dependency_satisfaction_through_diamond_dag(sta
     _accept(harness, team, join["task_id"])
     assert readiness_from_state() == {independent["task_id"]}
     assert discoverable() == readiness_from_state()
+
+
+def test_post_creation_dependency_recompute_blocks_and_fails_correctly(stack):
+    harness, team = stack
+    api = harness.api
+    commander = team["commander"]
+    recon = team["recon"]
+
+    prereq, _ = _task(harness, team, title="Prerequisite")
+    later, _ = _task(harness, team, title="Added-later dependent")
+    dependent = api.add_task_dependency(recon, later["task_id"], prereq["task_id"], now=harness.clock.now)
+    assert dependent["status"] == TaskStatus.BLOCKED.value
+    assert api.claim_subtask(recon, task_id=later["task_id"]) is None
+
+    _accept(harness, team, prereq["task_id"])
+    unlocked = harness.store.get_task(later["task_id"], engagement_id=harness.engagement_id)
+    assert unlocked["status"] == TaskStatus.READY.value
+    assert api.claim_subtask(recon, task_id=later["task_id"]) is not None
+
+    failing_prereq, _ = _task(harness, team, title="Failing prerequisite")
+    dependent_two, _ = _task(harness, team, title="Dependent two")
+    blocked = api.add_task_dependency(
+        recon, dependent_two["task_id"], failing_prereq["task_id"]
+    )
+    assert blocked["status"] == TaskStatus.BLOCKED.value
+    api.cancel_task(commander, failing_prereq["task_id"], reason="obsolete")
+    failed = harness.store.get_task(
+        dependent_two["task_id"], engagement_id=harness.engagement_id
+    )
+    assert failed["status"] == TaskStatus.FAILED.value
+    assert failed["failure_reason"].startswith("dependency_failed:")
+
+    spare, _ = _task(harness, team, title="Spare")
+    with pytest.raises(CoordinationValidationError):
+        api.add_task_dependency(
+            recon, spare["task_id"], prereq["task_id"], dependency_kind="BOGUS"
+        )
+    with pytest.raises(CoordinationValidationError):
+        api.add_task_dependency(
+            recon, prereq["task_id"], spare["task_id"]
+        )
+
+
+def test_collaborative_task_allows_explicit_authorized_multiple_owners(stack):
+    harness, team = stack
+    api = harness.api
+    recon = team["recon"]
+    web = team["web"]
+
+    task, created = _task(
+        harness,
+        team,
+        title="Collaborative analysis",
+        collaborative=True,
+    )
+    assert created is True
+    assert task["collaborative"] is True
+
+    primary = api.claim_subtask(recon, task_id=task["task_id"], lease_seconds=120)
+    assert primary is not None
+    assert primary["owner_agent_id"] == recon.agent_id
+    assert primary.get("claim_kind") != "collaborator"
+
+    # A second assigned agent discovers the collaborative task as joinable work.
+    available = api.find_available_subtasks(web, limit=50)
+    assert any(row["task_id"] == task["task_id"] for row in available)
+
+    participant = api.claim_subtask(web, task_id=task["task_id"], lease_seconds=120)
+    assert participant is not None
+    assert participant["claim_kind"] == "collaborator"
+    assert participant["collaborator_agent_id"] == web.agent_id
+    assert participant["owner_agent_id"] == recon.agent_id
+    assert participant["claim_token"] != primary["claim_token"]
+
+    # Re-joining is idempotent for the same live collaborator.
+    again = api.claim_subtask(web, task_id=task["task_id"], lease_seconds=120)
+    assert again is not None and again["claim_token"] == participant["claim_token"]
+
+    # Both owners retain their own fenced token and progress/lease rights.
+    api.update_task_progress(
+        recon,
+        task["task_id"],
+        primary["claim_token"],
+        progress={"owner": True},
+        note="primary progress",
+    )
+    progressed = api.update_task_progress(
+        web,
+        task["task_id"],
+        participant["claim_token"],
+        progress={"collaborator": True},
+        note="collaborator progress",
+    )
+    assert progressed["progress"] == {"owner": True, "collaborator": True}
+    renewed_primary = api.renew_task_lease(
+        recon, task["task_id"], primary["claim_token"], lease_seconds=120
+    )
+    renewed_collab = api.renew_task_lease(
+        web, task["task_id"], participant["claim_token"], lease_seconds=120
+    )
+    assert renewed_primary["lease_expires_at"] > harness.clock.now
+    assert renewed_collab["lease_expires_at"] > harness.clock.now
+
+    details = api.get_task_details(recon, task["task_id"])
+    active_participants = [
+        row for row in details["participants"] if row["status"] == "ACTIVE"
+    ]
+    assert {row["agent_id"] for row in active_participants} == {
+        web.agent_id,
+    }
+
+    # A collaborator release removes only its participation.
+    released = api.release_task(
+        web, task["task_id"], participant["claim_token"], reason="done contributing"
+    )
+    assert released["status"] == TaskStatus.RUNNING.value
+    assert released["owner_agent_id"] == recon.agent_id
+    with pytest.raises(ClaimLostError):
+        api.update_task_progress(
+            web, task["task_id"], participant["claim_token"], note="after release"
+        )
+
+    # Re-joining is allowed, and acceptance releases every participant token.
+    participant2 = api.claim_subtask(web, task_id=task["task_id"], lease_seconds=120)
+    assert participant2 is not None
+    assert participant2["claim_token"] != participant["claim_token"]
+    result = api.submit_landed_work(
+        recon,
+        task["task_id"],
+        primary["claim_token"],
+        deliverable_summary="collaborative finished",
+        structured_output={"deliverable_summary": "collaborative finished"},
+    )
+    assert result["accepted"] is True
+    assert result["task"]["status"] == TaskStatus.ACCEPTED.value
+    with pytest.raises(ClaimLostError):
+        api.update_task_progress(
+            web, task["task_id"], participant2["claim_token"], note="after acceptance"
+        )
+
+    # Exclusive tasks still reject a second claimant while the lease is live.
+    exclusive, _ = _task(harness, team, title="Exclusive work")
+    first = api.claim_subtask(recon, task_id=exclusive["task_id"], lease_seconds=120)
+    assert first is not None
+    assert api.claim_subtask(web, task_id=exclusive["task_id"], lease_seconds=120) is None

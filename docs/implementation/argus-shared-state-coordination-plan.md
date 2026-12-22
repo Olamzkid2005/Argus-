@@ -91,7 +91,9 @@ Test interpreter used throughout (worktree has no own venv):
 ## Phase 4 — Dynamic task decomposition
 
 * Parent/child trees, `depth`, `coord_task_dependencies`, cycle rejection,
-  dedupe/idempotent creation, explicit failure propagation, origin traceability
+  dedupe/idempotent creation, explicit failure propagation, origin traceability,
+  collaborative ownership (`collaborative` flag + `coord_task_participants` with
+  per-participant fenced tokens; exclusive tasks remain single-owner),
   (`origin_note_id`, `origin_event`, `created_by_agent_id`), priority changes,
   cancellation/supersession.
 * Status: complete.
@@ -106,7 +108,8 @@ Test interpreter used throughout (worktree has no own venv):
 * `KnowledgeBridge` (`coordination/knowledge.py`) forwards discoveries to the
   existing asset/investigation graph via a duck-typed port (default
   orchestrator-owned `DualGraphActivator`); no graph write-surface import.
-* Status: complete; live PostgreSQL dual-graph write not exercised (documented).
+* Status: complete; live PostgreSQL dual-graph write proven by
+  `test_postgres_real_dual_graph_bridge_writes_asset_and_hypothesis`.
 
 ## Phase 6 — Self-organizing agents
 
@@ -158,13 +161,14 @@ Test interpreter used throughout (worktree has no own venv):
 
 * `CoordinationObservability` read-only projections (`overview`, `agents`,
   `coordination`, `task_details`, `event_timeline`, `snapshot`, `markdown`),
-  claim-token stripping, redaction.
+  claim-token stripping, redaction; `argus coordination` CLI operator dashboard
+  over the authoritative store (`cli/cmd/coordination.py`).
 * `ResourceLimits` central enforcement (concurrency, depth, children, total,
   creation rate, queue saturation, retry/exhaustion, lease bounds, poll batch,
   context notes/chars, evidence refs, dependency edges).
 * Metrics counters best-effort (`argus.coordination.*`); DB query counter
   (`store.query_count`, `Database.query_count`).
-* Status: complete except TUI dashboard wiring (PARTIAL; see report).
+* Status: complete — `argus coordination` CLI operator dashboard + observability snapshot API expose authoritative state; wiring the existing TypeScript TUI screen is documented follow-up (see report).
 
 ## Phase 12 — End-to-end validation
 
@@ -174,7 +178,7 @@ Test interpreter used throughout (worktree has no own venv):
   specialization, rejection/correction, agent crash recovery, stagnation/grace/
   no-overlap, commander outage/restart, full application restart, governance
   attacks, investigation completion with verification separation and measurements.
-* Test suites: 17 files, 169 tests passing (details in
+* Test suites: 17 files, 181 tests passing (details in
   `docs/benchmarks/argus-shared-state-coordination-report.md`).
 * Status: complete.
 
@@ -185,7 +189,7 @@ Test interpreter used throughout (worktree has no own venv):
 ```
 # coordination suite (unit, DB, concurrency, security, failure-injection, simulation)
 cd argus-workers && /Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m pytest tests/test_coordination_*.py -q
-# => 169 passed
+# => 181 passed
 
 # PostgreSQL coordination tests (ephemeral pgserver cluster; pass, not skipped)
 ... pytest tests/test_coordination_postgres.py -q
@@ -203,11 +207,15 @@ cd argus-workers && /Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m
 ... pytest tests/test_graph_claims.py tests/test_sqlite_backend.py tests/test_migration.py \
     tests/test_migration_bootstrap.py tests/test_test_grouping.py \
     tests/test_incremental_intelligence_persistence.py \
-    tests/test_spec_verification_provenance.py tests/test_spec_tenant_isolation.py -q
-# => 135 passed
+    tests/test_spec_verification_provenance.py tests/test_spec_tenant_isolation.py \
+    tests/test_llms_txt.py -q
+# => 155 passed
 
 ... pytest tests/test_control_plane.py tests/test_task_delegation.py tests/test_todo_stage_gate.py -q
 # => 32 passed, 77 skipped (DATABASE_URL not reachable in this environment — pre-existing skip guards)
+
+... pytest tests/test_cli_compliance.py tests/test_cli.py -q
+# => 94 passed (after registering the new `coordination` subcommand in the CLI test registry)
 ```
 
 Type checking: `mypy` is not installed in the available environments and the

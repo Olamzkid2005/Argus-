@@ -519,5 +519,283 @@ def test_postgres_connection_usable_after_failed_operation(pg_coord, pg_cleanup)
         store.close()
 
 
+def test_postgres_progress_submit_accept_note_and_release_paths(pg_coord, pg_cleanup):
+    engagement_id = _new_engagement()
+    pg_cleanup.append(engagement_id)
+    clock = Clock(BASE_NOW)
+    store = _store(pg_coord, clock=clock)
+    try:
+        store.register_agent(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            agent_id="pg-agent",
+            role="analyst",
+            capabilities=["analyst"],
+            now=BASE_NOW,
+        )
+        store.create_assignment(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            agent_id="pg-agent",
+            role="analyst",
+            responsibility="PG store path test",
+            assigned_by="commander",
+            now=BASE_NOW,
+        )
+        task, _ = store.create_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            title="PG submit path",
+            created_by_agent_id="commander",
+            now=BASE_NOW,
+        )
+        claimed = _claim(
+            store,
+            engagement_id,
+            agent_id="pg-agent",
+            task_id=task["task_id"],
+            lease_seconds=120,
+            now=BASE_NOW,
+        )
+        assert claimed is not None
+        token = claimed["claim_token"]
+
+        store.heartbeat_agent(
+            engagement_id, "pg-agent", resource_usage={"cpu": 1}, now=BASE_NOW + 1
+        )
+        progressed = store.progress_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-agent",
+            claim_token=token,
+            progress={"step": 1},
+            note="progress",
+            now=BASE_NOW + 2,
+        )
+        assert progressed["status"] == TaskStatus.RUNNING.value
+
+        note = store.create_note(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            author_agent_id="pg-agent",
+            author_role="analyst",
+            note_type="OBSERVATION",
+            title="PG note",
+            content="content",
+            now=BASE_NOW + 3,
+        )
+        stale_note = store.mark_note_stale(
+            note["note_id"],
+            engagement_id=engagement_id,
+            org_id=ORG_ID,
+            actor_id="pg-agent",
+            now=BASE_NOW + 4,
+        )
+        assert stale_note["stale"] is True
+        replacement = store.create_note(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            author_agent_id="pg-agent",
+            author_role="analyst",
+            note_type="OBSERVATION",
+            title="PG replacement note",
+            content="content",
+            now=BASE_NOW + 5,
+        )
+        superseded = store.supersede_note(
+            note["note_id"],
+            superseded_by=replacement["note_id"],
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            actor_id="pg-agent",
+            mark_stale=True,
+            now=BASE_NOW + 6,
+        )
+        assert superseded["superseded_by"] == replacement["note_id"]
+
+        submission, created = store.submit_landed(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-agent",
+            claim_token=token,
+            deliverable_summary="done",
+            structured_output={"deliverable_summary": "done"},
+            evidence_refs=["pg-ref"],
+            finding_ids=[],
+            submission_key="pg-sub-1",
+            now=BASE_NOW + 7,
+        )
+        assert created is True
+        reviewed, accepted_task = store.review_submission(
+            submission["submission_id"],
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            decision="ACCEPTED",
+            reviewer_id="commander",
+            now=BASE_NOW + 8,
+        )
+        assert reviewed["acceptance_status"] == "ACCEPTED"
+        assert accepted_task["status"] == TaskStatus.ACCEPTED.value
+
+        retry, created_again = store.submit_landed(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=task["task_id"],
+            agent_id="pg-agent",
+            claim_token=token,
+            deliverable_summary="done",
+            submission_key="pg-sub-1",
+            now=BASE_NOW + 9,
+        )
+        assert created_again is False
+        assert retry["submission_id"] == submission["submission_id"]
+
+        second, _ = store.create_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            title="PG release path",
+            created_by_agent_id="commander",
+            now=BASE_NOW + 10,
+        )
+        second_claim = _claim(
+            store,
+            engagement_id,
+            agent_id="pg-agent",
+            task_id=second["task_id"],
+            lease_seconds=120,
+            now=BASE_NOW + 11,
+        )
+        assert second_claim is not None
+        released = store.release_task(
+            org_id=ORG_ID,
+            engagement_id=engagement_id,
+            task_id=second["task_id"],
+            agent_id="pg-agent",
+            claim_token=second_claim["claim_token"],
+            reason="pg release",
+            now=BASE_NOW + 12,
+        )
+        assert released["status"] == TaskStatus.READY.value
+        assert released["owner_agent_id"] is None
+    finally:
+        store.close()
+
+
+def test_postgres_real_dual_graph_bridge_writes_asset_and_hypothesis(
+    pg_coord, pg_cleanup
+):
+    """Live proof of AC-KNOW-08/09: a coordination note updates the real dual graph."""
+    import uuid
+
+    from coordination.api import CoordinationAPI
+    from coordination.identity import agent_context_from_runtime, register_runtime_agent
+    from coordination.knowledge import KnowledgeBridge, default_graph_port
+
+    engagement_id = str(uuid.uuid4())
+    pg_cleanup.append(engagement_id)
+    org_id = "00000000-0000-0000-0000-0000000000aa"
+    clock = Clock(BASE_NOW)
+    store = CoordinationStore(
+        dsn=pg_coord, clock=clock, limits=ResourceLimits(), auto_schema=True
+    )
+    try:
+        register_runtime_agent(
+            store,
+            agent_id="commander",
+            role="commander",
+            org_id=org_id,
+            engagement_id=engagement_id,
+            capabilities=["command"],
+            is_commander=True,
+        )
+        register_runtime_agent(
+            store,
+            agent_id="recon-agent",
+            role="recon",
+            org_id=org_id,
+            engagement_id=engagement_id,
+            capabilities=["recon"],
+        )
+        store.create_assignment(
+            org_id=org_id,
+            engagement_id=engagement_id,
+            agent_id="recon-agent",
+            role="recon",
+            responsibility="Dual-graph bridge proof",
+            assigned_by="commander",
+            now=BASE_NOW,
+        )
+        recon = agent_context_from_runtime(
+            store,
+            agent_id="recon-agent",
+            org_id=org_id,
+            engagement_id=engagement_id,
+        )
+        port = default_graph_port(engagement_id)
+        assert port is not None, "real DualGraphActivator port unavailable"
+        api = CoordinationAPI(store, knowledge=KnowledgeBridge(port))
+
+        asset_note = api.publish_note(
+            recon,
+            note_type="DISCOVERY",
+            title="Exposed API v2 users endpoint",
+            content="Found /api/v2/users on the authorized target",
+            knowledge_type="ENDPOINT",
+            target="https://app.example.com/api/v2/users",
+            now=BASE_NOW,
+        )
+        assert asset_note["graph_ref"].startswith("graph:asset:")
+        hypothesis_note = api.publish_note(
+            recon,
+            note_type="HYPOTHESIS",
+            title="Authorization boundary hypothesis",
+            content="The users endpoint may rely on a weak header check",
+            knowledge_type="HYPOTHESIS",
+            now=BASE_NOW + 1,
+        )
+        assert hypothesis_note["graph_ref"].startswith("graph:investigation:")
+
+        persisted_asset = store.get_note(asset_note["note_id"], engagement_id=engagement_id)
+        persisted_hyp = store.get_note(hypothesis_note["note_id"], engagement_id=engagement_id)
+        assert persisted_asset is not None and persisted_asset["graph_ref"] == asset_note["graph_ref"]
+        assert persisted_hyp is not None and persisted_hyp["graph_ref"] == hypothesis_note["graph_ref"]
+
+        import psycopg2
+
+        conn = psycopg2.connect(pg_coord, connect_timeout=10)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM graph_assets WHERE scope_id = %s::uuid "
+                    "AND asset_type = 'endpoint' AND canonical_key = %s",
+                    (engagement_id, "https://app.example.com/api/v2/users"),
+                )
+                assert cursor.fetchone()[0] >= 1
+                cursor.execute(
+                    "SELECT COUNT(*) FROM graph_nodes WHERE engagement_id = %s::uuid "
+                    "AND kind = 'hint' AND payload->>'type' = 'hypothesis' "
+                    "AND payload->>'hypothesis_id' = %s",
+                    (engagement_id, hypothesis_note["note_id"]),
+                )
+                assert cursor.fetchone()[0] >= 1
+            conn.commit()
+        finally:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM graph_nodes WHERE engagement_id = %s::uuid",
+                    (engagement_id,),
+                )
+                cursor.execute(
+                    "DELETE FROM graph_assets WHERE scope_id = %s::uuid",
+                    (engagement_id,),
+                )
+            conn.commit()
+            conn.close()
+    finally:
+        store.close()
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))

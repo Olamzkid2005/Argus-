@@ -51,17 +51,18 @@ journal/metrics. The C-18 graph import boundary check passes.
 
 ## 2. Database design & migration details
 
-* Tables (11): `coord_announcements`, `coord_announcement_acks`,
+* Tables (12): `coord_announcements`, `coord_announcement_acks`,
   `coord_assignments`, `coord_notes`, `coord_tasks`,
-  `coord_task_dependencies`, `coord_landed`, `coord_agents`, `coord_events`,
-  `coord_cursors`, `coord_assistance_requests`.
+  `coord_task_dependencies`, `coord_task_participants`, `coord_landed`,
+  `coord_agents`, `coord_events`, `coord_cursors`,
+  `coord_assistance_requests`.
 * PostgreSQL: `argus-workers/database/migrations/065_shared_state_coordination.sql`
   — additive, idempotent (`IF NOT EXISTS`), no explicit `BEGIN/COMMIT` (runner
   owns the transaction), comments on tables, index/partial-unique-index coverage
   for task discovery, dedupe, claim tokens, events/idempotency, landed submission
   keys, engagement-scoped retrieval, rollback `DROP TABLE` block documented in
   the header.
-* SQLite: `coordination/schema_sqlite.py` (same 11 tables/columns), applied
+* SQLite: `coordination/schema_sqlite.py` (same 12 tables/columns), applied
   idempotently at store construction (`ensure_schema`).
 * Identifier types are `TEXT` (local engagement ids are not UUIDs); timestamps are
   epoch seconds (`REAL` / `DOUBLE PRECISION`) with one injected clock value per
@@ -98,6 +99,13 @@ metrics=..., journal=..., clock=...)` with methods:
 * landed: `submit_landed_work`, `review_submission`, `read_submissions`
 * agents/events: `publish_agent_heartbeat`, `read_agent_status`, `read_events`,
   `poll_events`, `read_assistance_requests`
+* collaborative ownership: `claim_subtask` joins a live `collaborative=1` task as a
+  fenced participant (`coord_task_participants`, distinct token/lease); participants
+  progress/renew/release/submit with their own token; acceptance/cancel/recovery
+  invalidates all participant tokens (`get_task_details` exposes participants).
+* operator dashboard: `argus coordination <engagement_id> [--json|--markdown]`
+  (`cli/cmd/coordination.py`, registered in `cli/main.py`) renders the read-only
+  `CoordinationObservability` snapshot from the authoritative store.
 
 Security behavior: identity derived from trusted runtime context (no
 `agent_id`/`author_id`/`created_by_agent_id`/`owner_agent_id` parameters on
@@ -305,7 +313,7 @@ All commands run from `argus-workers/` in the worktree.
 
 ```
 /Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m pytest tests/test_coordination_*.py -q
-=> 169 passed in 43.24s
+=> 181 passed in 82.28s
 ```
 
 Per suite (collected/executed, all passed):
@@ -313,26 +321,26 @@ Per suite (collected/executed, all passed):
 | Suite | Tests |
 | --- | --- |
 | `tests/test_coordination_acceptance.py` | 17 |
-| `tests/test_coordination_api.py` | 23 |
+| `tests/test_coordination_api.py` | 25 |
 | `tests/test_coordination_claims.py` | 10 |
-| `tests/test_coordination_commander.py` | 10 |
-| `tests/test_coordination_dag.py` | 11 |
-| `tests/test_coordination_governance.py` | 17 |
+| `tests/test_coordination_commander.py` | 11 |
+| `tests/test_coordination_dag.py` | 13 |
+| `tests/test_coordination_governance.py` | 18 |
 | `tests/test_coordination_integration.py` | 8 |
 | `tests/test_coordination_migration.py` | 6 |
 | `tests/test_coordination_notes.py` | 8 |
-| `tests/test_coordination_observability.py` | 4 |
-| `tests/test_coordination_postgres.py` | 5 |
+| `tests/test_coordination_observability.py` | 5 |
+| `tests/test_coordination_postgres.py` | 7 |
 | `tests/test_coordination_resources.py` | 12 |
 | `tests/test_coordination_simulation.py` | 2 |
-| `tests/test_coordination_store.py` | 10 |
-| `tests/test_coordination_supervision_recovery.py` | 6 |
+| `tests/test_coordination_store.py` | 12 |
+| `tests/test_coordination_supervision_recovery.py` | 7 |
 | `tests/test_coordination_supervision.py` | 9 |
 | `tests/test_coordination_worker_loop.py` | 11 |
 
 PostgreSQL: `tests/test_coordination_postgres.py` ran (not skipped) against an
 ephemeral `pgserver` cluster provided by the repository's `pg_dsn` fixture:
-`5 passed`. To run against an external test database:
+`7 passed` (including the live dual-graph bridge and full progress/submit/accept/note-stale paths). To run against an external test database:
 
 ```
 ARGUS_TEST_DATABASE_URL=postgresql://user:<password>@host:5432/argus_test \
@@ -363,11 +371,15 @@ Regression suites executed:
 pytest tests/test_graph_claims.py tests/test_sqlite_backend.py tests/test_migration.py \
   tests/test_migration_bootstrap.py tests/test_test_grouping.py \
   tests/test_incremental_intelligence_persistence.py \
-  tests/test_spec_verification_provenance.py tests/test_spec_tenant_isolation.py -q
-=> 135 passed
+  tests/test_spec_verification_provenance.py tests/test_spec_tenant_isolation.py \
+  tests/test_llms_txt.py -q
+=> 155 passed
 
 pytest tests/test_control_plane.py tests/test_task_delegation.py tests/test_todo_stage_gate.py -q
 => 32 passed, 77 skipped
+
+pytest tests/test_cli_compliance.py tests/test_cli.py -q
+=> 94 passed
 ```
 
 ### Skipped tests and reasons
@@ -386,31 +398,38 @@ pytest tests/test_control_plane.py tests/test_task_delegation.py tests/test_todo
 
 ## 15. Known limitations / remaining work
 
-1. **TUI/dashboard wiring** — `CoordinationObservability.snapshot()/markdown()`
-   is available, but the TypeScript TUI dashboard was not modified (it reads its
-   own local SQLite). Remaining work: consume the snapshot via MCP/CLI in the TUI.
-2. **Live dual-graph write** — `KnowledgeBridge` is verified with a graph-port
-   double and the default port builds the orchestrator-owned
-   `DualGraphActivator`; an end-to-end PostgreSQL graph write through the bridge
-   (`graph_assets`/`graph_nodes`) was not executed in this run.
-3. **Local-mode policy documents** — existing `_read_policy_document` returns
+1. **TUI screen wiring** — the operator coordination view is available via the
+   existing CLI (`argus coordination --json|--markdown`) and the observability
+   snapshot API, both verified to reflect authoritative backend state; the
+   existing TypeScript TUI dashboard screen was not modified (it reads its own
+   local SQLite). Wiring that screen to the new surface is follow-up work.
+2. **Live dual-graph write** — now exercised against the real orchestrator-owned
+   `DualGraphActivator` on PostgreSQL
+   (`test_postgres_real_dual_graph_bridge_writes_asset_and_hypothesis`), in
+   addition to the graph-port double and failure-isolation tests.
+3. **Collaborative ownership** — implemented via
+   `coord_task_participants` (separate fenced token/lease per participant, join/
+   progress/renew/release/submit, invalidation on accept/cancel/recovery) and
+   covered by `test_collaborative_task_allows_explicit_authorized_multiple_owners`;
+   exclusive tasks remain single-owner.
+4. **Local-mode policy documents** — existing `_read_policy_document` returns
    `None` in SQLite local mode; policy denial is covered via patched loader/deny
    gate. Deployment PostgreSQL evaluates the recorded policy document normally.
-4. **Project-level sharing** — `project_id` is carried on context/access but
+5. **Project-level sharing** — `project_id` is carried on context/access but
    notes/tasks are engagement-scoped; no project-level sharing layer was added
    (Incremental Intelligence's project isolation is preserved).
-5. **Stale notes in search** — `read_notes` includes stale by default and
+6. **Stale notes in search** — `read_notes` includes stale by default and
    `search_notes` does not filter `stale`; stale is flagged on the record and
    `retrieve_notes_for_task` excludes it. Callers needing freshness must filter.
-6. **Process-tree termination** — delegated to an injected `interrupt_agent`
+7. **Process-tree termination** — delegated to an injected `interrupt_agent`
    callback (existing Argus supervision/AEE owns process management); default
    `None` assumes confirmed termination in in-process simulation.
-7. **Budget/watchdog** — concurrency/rate/depth/retry/queue/context/poll/evidence
+8. **Budget/watchdog** — concurrency/rate/depth/retry/queue/context/poll/evidence
    limits are enforced; per-engagement monetary budgets and a wall-clock agent
    execution watchdog are left to existing Argus budget/resource management
    (`max_agent_execution_seconds` is configured but not actively enforced by a
    watchdog in this package; supervision handles runaway work via stagnation/lease).
-8. **Benchmark baseline** — no live-model before/after comparison was run; no
+9. **Benchmark baseline** — no live-model before/after comparison was run; no
    improvement figures are claimed, only measured coordination metrics.
-9. **mypy/type check** — not run (tool unavailable); target is Python 3.11/3.13
-   compatible syntax; `ruff` passes.
+10. **mypy/type check** — not run (tool unavailable); target is Python 3.11/3.13
+    compatible syntax; `ruff` passes.

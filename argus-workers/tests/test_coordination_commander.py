@@ -798,3 +798,51 @@ def test_commander_recovery_restores_cursor_observation_and_pending_events(harne
         event["event_type"] == "note.published" for event in next_eval["events"]
     )
     assert next_eval["meaningful"] is True
+
+
+def test_repeated_establish_mission_deduplicates_announcements_and_assignments(harness):
+    team = standard_team(harness)
+    service = CommanderService(harness.api, team["commander"])
+    objectives = [
+        _objective("obj-recon", "Recon", required_capabilities=["recon"], priority=9)
+    ]
+    assignments = [
+        {
+            "agent_id": team["recon"].agent_id,
+            "role": "recon",
+            "responsibility": "Map the attack surface",
+            "objective_id": "obj-recon",
+            "priority": 9,
+        }
+    ]
+    first = service.establish_mission(
+        directive="Assess app.example.com end to end.",
+        objectives=objectives,
+        assignments=assignments,
+    )
+    announcements_before = harness.store.list_announcements(
+        harness.engagement_id, active_only=False, include_superseded=True
+    )
+    assignments_before = harness.store.list_assignments(
+        harness.engagement_id, active_only=False
+    )
+    assignments_without_role = [
+        {key: value for key, value in item.items() if key != "role"}
+        for item in assignments
+    ]
+    second = service.establish_mission(
+        directive="Assess app.example.com end to end.",
+        objectives=objectives,
+        assignments=assignments_without_role,
+    )
+    announcements_after = harness.store.list_announcements(
+        harness.engagement_id, active_only=False, include_superseded=True
+    )
+    assignments_after = harness.store.list_assignments(
+        harness.engagement_id, active_only=False
+    )
+    assert second["announcement"]["announcement_id"] == first["announcement"]["announcement_id"]
+    assert len(announcements_after) == len(announcements_before)
+    assert len(assignments_after) == len(assignments_before)
+    assert second["assignments"][0]["assignment_id"] == first["assignments"][0]["assignment_id"]
+    assert len(harness.store.list_tasks(harness.engagement_id)) == 1

@@ -94,7 +94,7 @@ deterministically in tests/simulation and consistently across engines. JSON
 columns are redacted JSON text; only status/priority/dedupe columns are queried
 structurally.
 
-### 2.2 Tables (11)
+### 2.2 Tables (12)
 
 | Table | Domain | Purpose / key fields |
 | --- | --- | --- |
@@ -108,6 +108,7 @@ structurally.
 | `coord_agents` | supporting | PK `(engagement_id, agent_id)`, `org_id`, `role`, `capabilities`, `lifecycle_state`, `current_task_id`, `registered_at`, `last_heartbeat_at`, `last_progress_at`, `last_evidence_at`, `failure_count`, `retry_count`, `resource_usage`, `cancellation_state`, `is_commander`, `terminated_at`, `session_id`, `last_progress_note`, `heartbeat_sequence` |
 | `coord_events` | supporting | `event_id` cursor, `org_id`, `engagement_id`, `event_type`, `agent_id`, `task_id`, `payload`, `created_at`, `idempotency_key` (partial unique per engagement) |
 | `coord_cursors` | supporting | `(engagement_id, consumer)` PK, `last_event_id`, `updated_at` — durable reconnection cursor (commander, etc.) |
+| `coord_task_participants` | subtasks (collaborative) | `(task_id, agent_id)` PK, `engagement_id`, `claim_token`, `lease_expires_at`, `lease_heartbeat_at`, `status` (ACTIVE/RELEASED), `joined_at` — explicit collaborator ownership for `collaborative=1` tasks (distinct fenced token/lease per participant) |
 | `coord_assistance_requests` | supporting/self-organization | `request_id`, `task_id`, `requesting_agent_id`, `required_capability`, `description`, `evidence_refs`, `expected_deliverable`, `status` (OPEN/CLAIMED/RESOLVED/CANCELLED), `claimed_by`, `claimed_at`, `resolved_at`, `follow_up_task_id` |
 
 Indexes: task queue `(engagement_id, status, priority)`, owner, parent; notes
@@ -132,7 +133,7 @@ id only.
 
 * PostgreSQL: `database/migrations/065_shared_state_coordination.sql` — additive,
   idempotent (`CREATE TABLE/INDEX IF NOT EXISTS`), no `BEGIN/COMMIT` (runner owns
-  the transaction), rollback documented in the header (drop the 11 `coord_*`
+  the transaction), rollback documented in the header (drop the 12 `coord_*`
   tables). Applied by `python -m database.migrations.runner` or
   `run_migrations(dsn)`.
 * SQLite: `coordination/schema_sqlite.py` is applied at store construction
@@ -210,6 +211,17 @@ Fencing:
   total attempts (`attempt_count <= max_retries` allows another recovery).
 * Recovery of expired leases selects only tasks with `owner_agent_id IS NOT NULL`
   so ownerless dependency-blocked tasks are never promoted.
+
+**Collaborative ownership (explicitly authorized):** a task created with
+`collaborative=True` keeps exclusive ownership by default except that another
+*assigned, capable* agent may join an already-live collaborative task through the
+same transactional claim path. Joining mints a separate fenced `claim_token` and
+lease row in `coord_task_participants`; both the primary owner and each
+collaborator can progress, renew and submit under their own token, a collaborator
+`release_task` removes only that participation, and acceptance/cancellation/
+recovery invalidates every participant token. Exclusive tasks (`collaborative=0`)
+still admit exactly one live owner. The primary owner remains recorded in
+`coord_tasks.owner_agent_id`; `get_task_details` exposes all participants.
 
 **Engine differences are explicit:** PostgreSQL serialises claimers with
 `SKIP LOCKED` (concurrent claimers skip locked candidates instead of waiting);
@@ -553,7 +565,7 @@ to UI/telemetry consumers. Metrics counters are incremented best-effort via
 | --- | --- |
 | `coordination/errors.py` | typed error hierarchy |
 | `coordination/models.py` | enums, state machines, `AgentContext`, `ResourceLimits`, completion-condition validation |
-| `coordination/schema_sqlite.py` | SQLite DDL (11 tables) |
+| `coordination/schema_sqlite.py` | SQLite DDL (12 tables) |
 | `coordination/db.py` | SQLite/PostgreSQL transaction adapters, query counter |
 | `coordination/store.py` | authoritative store: all five domains, claim/lease/fencing, DAG propagation, recovery, events/cursors, agents, assistance |
 | `coordination/identity.py` | trusted runtime identity + registry verification |
@@ -568,7 +580,8 @@ to UI/telemetry consumers. Metrics counters are incremented best-effort via
 | `coordination/observability.py` | operator projections (JSON/markdown), redacted |
 | `coordination/simulation.py` | deterministic 12-stage multi-agent investigation + measurements |
 | `database/migrations/065_shared_state_coordination.sql` | PostgreSQL migration |
-| `tests/test_coordination_*.py` (17 files) | 169 tests across unit/DB/concurrency/security/failure/restart/simulation |
+| `tests/test_coordination_*.py` (17 files) | 181 tests across unit/DB/concurrency/security/failure/restart/simulation |
+| `cli/cmd/coordination.py`, `cli/main.py` | `argus coordination` read-only operator dashboard over the authoritative store |
 | `tests/coordination_support.py` | real SQLite harness with injected clock |
 | `tests/grouping.py` | explicit test-group registration for the new suites |
 
@@ -576,14 +589,17 @@ to UI/telemetry consumers. Metrics counters are incremented best-effort via
 
 ## 18. Known limitations / deliberately deferred
 
-1. **UI dashboard wiring** — operator projections exist (JSON + markdown +
-   redacted snapshot), but the TypeScript TUI dashboard was not modified; the
-   existing TUI reads its own local SQLite. AC-OBS-08 is PARTIAL for that reason.
-2. **Real dual-graph write not exercised live** — `KnowledgeBridge` is proven with
-   a graph-port double and the default port is lazily constructed from the
-   orchestrator runtime; a live PostgreSQL dual-graph write through the bridge was
-   not run in this environment (PostgreSQL tests ran against an ephemeral
-   pgserver cluster for coordination tables only).
+1. **TUI screen wiring** — the operator coordination view is available through
+   the existing CLI (`argus coordination --json|--markdown`) and the observability
+   snapshot API (both verified to reflect authoritative backend state), but the
+   existing TypeScript TUI dashboard screen was not modified (it reads its own
+   local SQLite). Wiring that screen to the new CLI/MCP surface is follow-up work.
+2. **Live dual-graph write** — `KnowledgeBridge` is verified both with a graph-port
+   double and against the real orchestrator-owned `DualGraphActivator` on
+   PostgreSQL (`test_postgres_real_dual_graph_bridge_writes_asset_and_hypothesis`:
+   a note writes `graph_assets` and `graph_nodes`), and graph failure never blocks
+   note publication. PostgreSQL tests use the repository's ephemeral `pgserver`
+   fixture in this environment.
 3. **Local-mode policy document** — existing Argus `_read_policy_document` returns
    `None` in SQLite local mode by design; Engagement Policy denial tests therefore
    use the real gate with a patched loader/denying gate. PostgreSQL deployments

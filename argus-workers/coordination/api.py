@@ -30,6 +30,7 @@ from coordination.errors import (
     CoordinationAuthorizationError,
     CoordinationError,
     CoordinationValidationError,
+    DependencyCycleError,
     GovernanceViolation,
     IdentityError,
     LeaseExpiredError,
@@ -174,6 +175,10 @@ class CoordinationAPI:
             expires = task.get("lease_expires_at")
             if expires is not None and float(expires) > stamp:
                 return agent
+        if self.store.agent_has_live_participation(
+            engagement_id=ctx.engagement_id, agent_id=ctx.agent_id, now=stamp
+        ):
+            return agent
         raise CoordinationAuthorizationError(
             "no active assignment or live task claim authorizes this operation"
         )
@@ -190,6 +195,12 @@ class CoordinationAPI:
         """Best-effort durable audit for a refused operation (security invariant 12)."""
         try:
             if not isinstance(ctx, AgentContext):
+                return
+            # Never let a forged/cross-tenant context write an audit row into a
+            # tenant it does not belong to: only a registered agent in the
+            # claimed engagement/tenant may generate a rejection audit event.
+            registered = self.store.get_agent(ctx.engagement_id, ctx.agent_id)
+            if not registered or str(registered.get("org_id")) != str(ctx.org_id):
                 return
             self.store.record_security_rejection(
                 org_id=ctx.org_id,
@@ -292,6 +303,7 @@ class CoordinationAPI:
         expires_at: float | None = None,
         requires_ack: bool = False,
         supersedes: str | None = None,
+        idempotency_key: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         agent = self._context(ctx, mutation=True)
@@ -322,6 +334,7 @@ class CoordinationAPI:
             recipient_roles=roles,
             expires_at=expires_at,
             requires_ack=bool(requires_ack),
+            idempotency_key=idempotency_key,
             now=self._now(now),
         )
         if supersedes:
@@ -335,9 +348,15 @@ class CoordinationAPI:
                 now=self._now(now),
             )
         announcement = dict(announcement)
-        announcement["active"] = True
+        stamp = self._now(now)
+        announcement["active"] = announcement.get("superseded_by") is None and (
+            announcement.get("expires_at") is None
+            or float(announcement["expires_at"]) > stamp
+        )
         announcement["acknowledged"] = False
-        announcement["redacted"] = bool(changed_title or changed_content)
+        announcement["redacted"] = bool(
+            changed_title or changed_content or announcement.get("redacted")
+        )
         return announcement
 
     def supersede_announcement(
@@ -800,9 +819,17 @@ class CoordinationAPI:
                 TaskStatus.ASSIGNED.value,
             ):
                 expires = task.get("lease_expires_at")
-                if expires is not None and float(expires) > stamp:
-                    continue
-                if expires is None and task.get("owner_agent_id"):
+                live_primary = expires is not None and float(expires) > stamp
+                if live_primary:
+                    collaborative_joinable = bool(task.get("collaborative")) and str(
+                        task.get("owner_agent_id") or ""
+                    ) != ctx.agent_id
+                    already_joined = collaborative_joinable and self.store.has_live_participation(
+                        task_id=task["task_id"], agent_id=ctx.agent_id, now=stamp
+                    )
+                    if not collaborative_joinable or already_joined:
+                        continue
+                elif expires is None and task.get("owner_agent_id"):
                     continue
             if status == TaskStatus.BLOCKED.value and not include_blocked:
                 continue
@@ -861,6 +888,7 @@ class CoordinationAPI:
             ),
             "assistance_requests": assistance,
             "owner": owner,
+            "participants": self.store.list_participants(task_id),
         }
 
     def claim_subtask(
@@ -1279,6 +1307,8 @@ class CoordinationAPI:
                 raise CoordinationValidationError(
                     "verification reference rejected: " + "; ".join(problems)[:400]
                 )
+        if structured_output is not None and not isinstance(structured_output, dict):
+            raise CoordinationValidationError("structured_output must be an object")
         clean_summary = _redact_text(deliverable_summary)[0]
         clean_output = redact_value(dict(structured_output or {}))
         if not isinstance(clean_output, dict):
@@ -1574,15 +1604,19 @@ class CoordinationAPI:
         self._authorize_dispatch(ctx, now=now)
         self._require_task_in_scope(ctx, task_id)
         self._require_task_in_scope(ctx, depends_on_task_id)
-        return self.store.add_dependency(
-            org_id=ctx.org_id,
-            engagement_id=ctx.engagement_id,
-            task_id=str(task_id),
-            depends_on_task_id=str(depends_on_task_id),
-            actor_id=ctx.agent_id,
-            dependency_kind=str(dependency_kind or "REQUIRED"),
-            now=self._now(now),
-        )
+        try:
+            return self.store.add_dependency(
+                org_id=ctx.org_id,
+                engagement_id=ctx.engagement_id,
+                task_id=str(task_id),
+                depends_on_task_id=str(depends_on_task_id),
+                actor_id=ctx.agent_id,
+                dependency_kind=str(dependency_kind or "REQUIRED"),
+                now=self._now(now),
+            )
+        except DependencyCycleError as exc:
+            self._audit_denial(ctx, "dependency.cycle", str(exc))
+            raise
 
     def recover_expired_leases(
         self,

@@ -473,3 +473,63 @@ def test_force_recovery_exhausted_retries_fails_and_dependents_propagate(tmp_pat
         )
     finally:
         harness.close()
+
+
+def test_rejected_submission_grace_lease_expiry_is_recovered(tmp_path):
+    harness, team = _setup(tmp_path)
+    try:
+        task = _create_task(
+            harness,
+            team,
+            title="Evidence task",
+            required_evidence=1,
+            completion_conditions=[{"type": "min_evidence", "count": 1}],
+            required_deliverables=["deliverable_summary"],
+        )
+        claim = harness.api.claim_subtask(
+            team["recon"], task_id=task["task_id"], lease_seconds=60
+        )
+        assert claim is not None
+        rejected = harness.api.submit_landed_work(
+            team["recon"],
+            task["task_id"],
+            claim["claim_token"],
+            deliverable_summary="incomplete",
+        )
+        assert rejected["accepted"] is False
+        assert rejected["task"]["status"] == TaskStatus.REJECTED.value
+
+        # Advance past the correction grace window granted on rejection.
+        harness.advance(400)
+        supervisor = build_supervisor(
+            harness.store,
+            policy=SupervisionPolicy(
+                failure_timeout_seconds=100000.0,
+                stagnation_grace_seconds=100000.0,
+            ),
+        )
+        report = supervisor.evaluate(harness.engagement_id, now=harness.clock.now)
+        recovered_ids = {row["task_id"] for row in report.recovered_tasks}
+        assert task["task_id"] in recovered_ids
+
+        reloaded = harness.store.get_task(
+            task["task_id"], engagement_id=harness.engagement_id
+        )
+        assert reloaded["status"] == TaskStatus.READY.value
+        assert reloaded["owner_agent_id"] is None
+
+        replacement = harness.api.claim_subtask(
+            team["web"], task_id=task["task_id"], lease_seconds=60
+        )
+        assert replacement is not None
+        assert replacement["owner_agent_id"] == team["web"].agent_id
+
+        with pytest.raises((ClaimLostError, LeaseExpiredError, CoordinationError)):
+            harness.api.submit_landed_work(
+                team["recon"],
+                task["task_id"],
+                claim["claim_token"],
+                deliverable_summary="late",
+            )
+    finally:
+        harness.close()

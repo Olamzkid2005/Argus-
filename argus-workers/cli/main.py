@@ -11,6 +11,7 @@ from pathlib import Path
 from cli.cmd import (
     assess,
     chain,
+    coordination,
     coverage,
     diff,
     flows,
@@ -684,6 +685,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--db", "-d", default=None, help="SQLite continuity journal path"
     )
 
+    # argus coordination
+    coordination_parser = subparsers.add_parser(
+        "coordination",
+        help=(
+            "Show the shared-state agent coordination view for an engagement "
+            "(read-only operator dashboard)"
+        ),
+    )
+    coordination_parser.add_argument("engagement_id", help="Engagement id")
+    coordination_parser.add_argument(
+        "--json", action="store_true", help="Emit the coordination snapshot as JSON"
+    )
+    coordination_parser.add_argument(
+        "--markdown", action="store_true", help="Emit the coordination view as Markdown"
+    )
+    coordination_parser.add_argument(
+        "--output", "-o", default=None, help="Write the rendered view to this file"
+    )
+    coordination_parser.add_argument(
+        "--db", "-d", default=None, help="SQLite coordination database path"
+    )
+    coordination_parser.add_argument(
+        "--dsn", default=None, help="PostgreSQL DSN for the coordination database"
+    )
+
     # argus spec
     spec_parser = subparsers.add_parser(
         "spec",
@@ -888,6 +914,7 @@ def main() -> int:
         "remember": remember.cmd_remember,
         "memory-gc": memory_gc.cmd_memory_gc,
         "timeline": timeline.cmd_timeline,
+        "coordination": coordination.cmd_coordination,
         "spec": spec.cmd_spec,
         "business-flows": flows.cmd_flows,
     }

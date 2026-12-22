@@ -1042,3 +1042,31 @@ def test_duplicate_subtask_flood_reuses_task_and_rate_limit_still_applies(tmp_pa
         assert len(created_events) == 2
     finally:
         h.close()
+
+
+def test_forged_cross_tenant_context_does_not_write_audit_into_victim_engagement(harness):
+    team = _team(harness)
+    other_org = "00000000-0000-0000-0000-0000000000fe"
+    other_engagement = harness.add_other_engagement(org_id=other_org)
+    forged = AgentContext(
+        agent_id=team["recon"].agent_id,
+        role="recon",
+        org_id=other_org,
+        engagement_id=other_engagement,
+        capabilities=("recon",),
+        is_commander=False,
+        identity_source="runtime",
+    )
+    with pytest.raises(IdentityError):
+        harness.api.publish_note(
+            forged,
+            note_type="DISCOVERY",
+            title="cross-tenant forgery",
+            content="must not write anywhere",
+        )
+    assert harness.store.read_events(
+        other_engagement, event_types=["security.rejection"], limit=50
+    ) == []
+    assert harness.store.read_events(
+        harness.engagement_id, event_types=["security.rejection"], limit=50
+    ) == []

@@ -23,7 +23,12 @@ from coordination.models import (
 )
 from coordination.schema_sqlite import COORDINATION_TABLES
 from coordination.store import CoordinationStore
-from tests.coordination_support import Clock, make_harness
+from tests.coordination_support import (
+    Clock,
+    assign_standard_team,
+    make_harness,
+    standard_team,
+)
 
 
 @pytest.fixture()
@@ -1153,3 +1158,93 @@ def test_query_count_tracks_and_resets(harness):
     assert store.query_count == 0
     store.list_notes(harness.engagement_id)
     assert store.query_count >= 1
+
+
+def test_submission_key_idempotency_survives_acceptance_and_rejects_foreign_reuse(
+    harness,
+):
+    team = standard_team(harness)
+    assign_standard_team(harness, team)
+    api = harness.api
+    task, _ = api.create_subtask(team["commander"], title="Idempotent submission")
+    claim = api.claim_subtask(team["recon"], task_id=task["task_id"])
+    first = api.submit_landed_work(
+        team["recon"],
+        task["task_id"],
+        claim["claim_token"],
+        deliverable_summary="done",
+        submission_key="sub-1",
+    )
+    assert first["accepted"] is True
+    again = api.submit_landed_work(
+        team["recon"],
+        task["task_id"],
+        claim["claim_token"],
+        deliverable_summary="done",
+        submission_key="sub-1",
+    )
+    assert again["submission"]["submission_id"] == first["submission"]["submission_id"]
+    assert again["accepted"] is True
+    assert (
+        len(
+            harness.store.list_submissions(
+                harness.engagement_id, task_id=task["task_id"]
+            )
+        )
+        == 1
+    )
+
+    other, _ = api.create_subtask(team["commander"], title="Other task")
+    other_claim = api.claim_subtask(team["web"], task_id=other["task_id"])
+    assert other_claim is not None
+    with pytest.raises(CoordinationValidationError):
+        api.submit_landed_work(
+            team["web"],
+            other["task_id"],
+            other_claim["claim_token"],
+            deliverable_summary="done",
+            submission_key="sub-1",
+        )
+
+
+def test_announcement_idempotency_key_is_scoped_and_deduplicates(harness):
+    first, created = harness.store.create_announcement(
+        org_id=harness.org_id,
+        engagement_id=harness.engagement_id,
+        author_id="commander",
+        author_role="commander",
+        announcement_type="ENGAGEMENT_DIRECTIVE",
+        title="Directive",
+        content="Assess app.example.com",
+        idempotency_key="ann-key-1",
+    )
+    assert created is True
+    second, created_again = harness.store.create_announcement(
+        org_id=harness.org_id,
+        engagement_id=harness.engagement_id,
+        author_id="commander",
+        author_role="commander",
+        announcement_type="ENGAGEMENT_DIRECTIVE",
+        title="Directive",
+        content="Assess app.example.com",
+        idempotency_key="ann-key-1",
+    )
+    assert created_again is False
+    assert second["announcement_id"] == first["announcement_id"]
+    published = harness.store.read_events(
+        harness.engagement_id, event_types=["announcement.published"], limit=50
+    )
+    assert len(published) == 1
+
+    other_engagement = harness.add_other_engagement()
+    with pytest.raises(CoordinationValidationError):
+        harness.store.create_announcement(
+            org_id=harness.org_id,
+            engagement_id=other_engagement,
+            author_id="commander",
+            author_role="commander",
+            announcement_type="ENGAGEMENT_DIRECTIVE",
+            title="Directive",
+            content="Assess app.example.com",
+            idempotency_key="ann-key-1",
+        )

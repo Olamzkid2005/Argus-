@@ -8,13 +8,14 @@
 
 | Alias | Command (run from `argus-workers/`) | Exact result |
 | --- | --- | --- |
-| **C1** | `/Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m pytest tests/test_coordination_*.py -q` | **169 passed in 43.24s** |
-| **C2** | `/Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m pytest tests/test_coordination_postgres.py -q` | **5 passed** (ephemeral `pgserver` cluster) |
+| **C1** | `/Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m pytest tests/test_coordination_*.py -q` | **181 passed in 82.28s** |
+| **C2** | `/Users/mac/Documents/Argus-/argus-workers/venv/bin/python -m pytest tests/test_coordination_postgres.py -q` | **7 passed** (ephemeral `pgserver` cluster) |
 | **C3** | `/Users/mac/Documents/Argus-/argus-workers/.venv/bin/ruff check coordination tests/test_coordination_*.py tests/coordination_support.py` | **All checks passed!** |
 | **C4** | `/Users/mac/Documents/Argus-/argus-workers/venv/bin/python scripts/check_graph_import_boundary.py` | **C-18 import boundary OK** |
-| **C5** | `... pytest tests/test_graph_claims.py tests/test_sqlite_backend.py tests/test_migration.py tests/test_migration_bootstrap.py tests/test_test_grouping.py tests/test_incremental_intelligence_persistence.py tests/test_spec_verification_provenance.py tests/test_spec_tenant_isolation.py -q` | **135 passed in 50.79s** |
+| **C5** | `... pytest tests/test_graph_claims.py tests/test_sqlite_backend.py tests/test_migration.py tests/test_migration_bootstrap.py tests/test_test_grouping.py tests/test_incremental_intelligence_persistence.py tests/test_spec_verification_provenance.py tests/test_spec_tenant_isolation.py tests/test_llms_txt.py -q` | **155 passed in 53.04s** |
 | **C6** | `... pytest tests/test_control_plane.py tests/test_task_delegation.py tests/test_todo_stage_gate.py -q` | **32 passed, 77 skipped** (`DATABASE_URL not reachable`) |
 | **C7** | `... pytest tests/test_coordination_simulation.py -q` | **2 passed** |
+| **C8** | `... pytest tests/test_cli_compliance.py tests/test_cli.py -q` | **94 passed** (includes `coordination` subcommand registry) |
 
 Every row below was executed as part of C1 (unless C2/C7 is named) and all tests
 passed. Source roots: `coordination/` = `argus-workers/coordination/`;
@@ -28,7 +29,7 @@ criterion; "Limitation" records anything not fully demonstrated.
 
 | ID | Expected | Actual implementation & source | Test / evidence | Result / limitation |
 | --- | --- | --- | --- | --- |
-| AC-ANN-01 | Agents retrieve relevant announcements | `api.read_announcements` filters by engagement + role; `store.list_announcements` — `coordination/api.py`, `store.py` | `tests/test_coordination_api.py::test_announcements_acknowledgement_roles_supersede_and_expiry`; `tests/test_coordination_store.py::test_announcements_active_expired_superseded_filtering_and_ack`; C7 stage1 | **PASS** (C1 169 passed; C7 2 passed) |
+| AC-ANN-01 | Agents retrieve relevant announcements | `api.read_announcements` filters by engagement + role; `store.list_announcements` — `coordination/api.py`, `store.py` | `tests/test_coordination_api.py::test_announcements_acknowledgement_roles_supersede_and_expiry`; `tests/test_coordination_store.py::test_announcements_active_expired_superseded_filtering_and_ack`; C7 stage1 | **PASS** (C1 181 passed; C7 2 passed) |
 | AC-ANN-02 | No cross-tenant/engagement announcements | context-derived engagement filter on every read/write | `tests/test_coordination_api.py::test_engagement_and_tenant_isolation`; C7 stage1 `cross_engagement_records_invisible` | **PASS** |
 | AC-ANN-03 | New directives visible without restart | reads query the DB each call; no cached context | `test_announcements_acknowledgement_roles_supersede_and_expiry`; C7 stage1 | **PASS** |
 | AC-ANN-04 | Superseded announcements remain auditable | `superseded_by` retained; `active_only=False/include_superseded=True`; event `announcement.superseded` | `test_announcements_active_expired_superseded_filtering_and_ack`; `test_announcements_acknowledgement_roles_supersede_and_expiry` | **PASS** |
@@ -71,7 +72,7 @@ criterion; "Limitation" records anything not fully demonstrated.
 | AC-SUB-04 | Dependencies enforced | `coord_task_dependencies` + claim-time dependency check | `test_dependencies_block_claim_and_find_available_until_accept_unlocks` | **PASS** |
 | AC-SUB-05 | Blocked tasks not claimable prematurely | initial BLOCKED status + dependency check in claim | same + `test_blocked_task_not_available` assertion in C7 stage4 | **PASS** |
 | AC-SUB-06 | Exclusive ownership where required | atomic claim guard + unique live `claim_token` | `tests/test_coordination_claims.py::test_sqlite_concurrent_claim_same_task_has_exactly_one_winner`, `test_lease_expiry_no_duplicate_active_execution_and_accepts_new_owner_submission`; C2 concurrency test | **PASS** |
-| AC-SUB-07 | Explicitly authorized collaborative ownership supported | `collaborative` flag + API accepts it; task ownership remains explicit; shared notes/assistance enable collaboration | `test_agent_creates_justified_follow_up_subtasks_for_other_agents`; schema/migration test | **PARTIAL** — field + creation API exist; no dedicated collaborative multi-owner execution path/test beyond explicit single-owner claims + shared state |
+| AC-SUB-07 | Explicitly authorized collaborative ownership supported | `coord_tasks.collaborative` + `coord_task_participants` table; joining a live collaborative task mints a distinct fenced participant token/lease; collaborators progress/renew/release/submit; accept/cancel/recover invalidates all participant tokens; exclusive tasks remain single-owner — `coordination/store.py`, `api.py`, `schema_sqlite.py`, `migration` | `tests/test_coordination_dag.py::test_collaborative_task_allows_explicit_authorized_multiple_owners`; `tests/test_coordination_claims.py` exclusive concurrency tests; migration column test | **PASS** (C1 181 passed; collaborative join is capability/assignment-gated and audited via `task.collaborator_joined`) |
 | AC-SUB-08 | Tasks survive application/orchestrator restarts | DB persistence; new store/api reads same state | `test_claim_and_lease_persist_across_store_restart`; `test_dag_state_survives_store_and_api_restart`; C7 stage10 | **PASS** |
 | AC-SUB-09 | Failed tasks retried under bounded policy | `max_retries`, `attempt_count`, `recover_expired_leases`/`force_recover_task` | `tests/test_coordination_resources.py::test_max_retries_and_retry_exhaustion` | **PASS** |
 | AC-SUB-10 | Cancelled tasks cannot continue | `cancel_task` clears claim, bumps fencing; claim rejects CANCELLED | `test_cancellation_blocks_claim_records_reason_and_accepted_cancel_rejected` | **PASS** |
@@ -114,7 +115,7 @@ criterion; "Limitation" records anything not fully demonstrated.
 
 | ID | Expected | Actual implementation & source | Test / evidence | Result / limitation |
 | --- | --- | --- | --- | --- |
-| AC-CLAIM-01 | Concurrent agents cannot acquire same exclusive task | guarded conditional `UPDATE` inside write transaction/SKIP LOCKED | `tests/test_coordination_claims.py::test_sqlite_concurrent_claim_same_task_has_exactly_one_winner`; `tests/test_coordination_postgres.py::test_postgres_concurrent_claim_same_task_has_exactly_one_winner` (C2) | **PASS** (C1 + C2 5 passed) |
+| AC-CLAIM-01 | Concurrent agents cannot acquire same exclusive task | guarded conditional `UPDATE` inside write transaction/SKIP LOCKED | `tests/test_coordination_claims.py::test_sqlite_concurrent_claim_same_task_has_exactly_one_winner`; `tests/test_coordination_postgres.py::test_postgres_concurrent_claim_same_task_has_exactly_one_winner` (C2) | **PASS** (C1 + C2 7 passed) |
 | AC-CLAIM-02 | Claims atomic | select+conditional update in one transaction | same | **PASS** |
 | AC-CLAIM-03 | Expired claims recoverable | `recover_expired_leases` | `test_lease_expiry_recovery_requeues_fences_and_blocks_old_owner`; `test_postgres_lease_recovery_and_stale_token_rejection` | **PASS** |
 | AC-CLAIM-04 | Stale agent cannot renew after losing ownership | token/owner/expiry guard in `renew_lease` | `test_lease_renewal_valid_wrong_token_wrong_agent_and_expiry`; C7 stage8 `stale_owner_rejected` | **PASS** |
@@ -153,8 +154,8 @@ criterion; "Limitation" records anything not fully demonstrated.
 | AC-KNOW-05 | Conflicting observations preserved | independent note rows, no overwrite | `test_conflicts_duplicates_stale_and_superseded_notes_preserved` | **PASS** |
 | AC-KNOW-06 | Stale observations identifiable | `stale` flag + `validation_state=stale`; `mark_note_stale`; `include_stale` filter | `test_conflicts_duplicates_stale_and_superseded_notes_preserved`; `test_note_supersede_and_stale_history` | **PASS** (note: `search_notes` does not auto-filter stale; documented limitation) |
 | AC-KNOW-07 | Duplicate discoveries identified without destroying evidence | `duplicate_of` set on new row; both rows + evidence retained | `test_conflicts_duplicates_stale_and_superseded_notes_preserved` | **PASS** |
-| AC-KNOW-08 | Asset discoveries integrate with asset graph | `KnowledgeBridge.publish` → `record_recon_asset` via duck-typed port; `graph_ref` stored; default port = orchestrator `DualGraphActivator` | `test_dual_graph_integration_records_assets_and_hypotheses_through_port`; `test_graph_port_failure_does_not_block_note_publication`; C4 boundary OK | **PARTIAL** — bridge contract proven with a graph-port double and boundary check; live PostgreSQL dual-graph write was not executed in this run |
-| AC-KNOW-09 | Investigation discoveries integrate with investigation graph | `KnowledgeBridge` → `record_hypothesis` (investigation node) + `graph_ref` | same tests | **PARTIAL** — same reason as AC-KNOW-08 |
+| AC-KNOW-08 | Asset discoveries integrate with asset graph | `KnowledgeBridge.publish` → `record_recon_asset`; `graph_ref` stored; live `DualGraphActivator` on PostgreSQL writes `graph_assets` (`asset_type='endpoint'`) | `tests/test_coordination_notes.py::test_dual_graph_integration_records_assets_and_hypotheses_through_port`; `tests/test_coordination_postgres.py::test_postgres_real_dual_graph_bridge_writes_asset_and_hypothesis` (C2); C4 boundary OK | **PASS** (verified against real orchestrator graph service on PostgreSQL) |
+| AC-KNOW-09 | Investigation discoveries integrate with investigation graph | `KnowledgeBridge` → `record_hypothesis` → `graph_nodes(kind='hint', payload.type='hypothesis')` + `graph_ref` | `tests/test_coordination_postgres.py::test_postgres_real_dual_graph_bridge_writes_asset_and_hypothesis` (asserts `graph_nodes` row); notes port test; C4 boundary OK | **PASS** (verified against real orchestrator graph service on PostgreSQL) |
 | AC-KNOW-10 | Graph changes can generate relevant follow-up work | discoveries published as notes; agents/commander create follow-up tasks referencing `origin_note_id`; graph port failure isolated | C7 stages 3–4; worker loop discovery/follow-up tests; `tests/test_coordination_commander.py::test_new_note_and_accepted_task_are_meaningful_progress` | **PASS** (follow-up creation is driven by shared notes/commander events, not by a listener on graph tables) |
 
 ## 10. Agent self-organization
@@ -209,7 +210,7 @@ criterion; "Limitation" records anything not fully demonstrated.
 | AC-VER-04 | Rejected submissions preserve history | all `coord_landed` rows retained; task REJECTED with reason | `test_incomplete_submission_rejected_with_actionable_reasons_and_history_preserved` (asserts 2 submission rows) | **PASS** |
 | AC-VER-05 | Accepted submissions unlock dependencies | `_propagate_dependents_tx` on accept | `test_accepted_submission_unlocks_dependent_task_and_emits_unblocked_event` | **PASS** |
 | AC-VER-06 | Verified status only from existing verification authority | acceptance never writes findings/verification; forged structured output ignored; provenance guard downgrades | `test_acceptance_does_not_mark_findings_verified_or_add_verified_flag`; governance forge test; C7 stage12 | **PASS** |
-| AC-VER-07 | Verification freshness requirements remain enforced | existing `spec/verification_authority.validate_record` unchanged and required for SPEC submissions | `tests/test_coordination_integration.py::test_submit_spec_candidate_requires_authoritative_verification`; C5 existing provenance/spec suites 135 passed | **PASS** (freshness logic lives in the existing authority and was not modified) |
+| AC-VER-07 | Verification freshness requirements remain enforced | existing `spec/verification_authority.validate_record` unchanged and required for SPEC submissions | `tests/test_coordination_integration.py::test_submit_spec_candidate_requires_authoritative_verification`; C5 existing provenance/spec suites 155 passed | **PASS** (freshness logic lives in the existing authority and was not modified) |
 | AC-VER-08 | Reports cannot treat unverified submissions as verified vulnerabilities | acceptance record has only `acceptance_status`; findings stay PENDING/UNVERIFIED | `test_report_accuracy_accepted_submission_distinct_from_verified_findings`; C7 stage12 | **PASS** |
 
 ## 14. SPEC and Incremental Intelligence
@@ -247,7 +248,7 @@ criterion; "Limitation" records anything not fully demonstrated.
 | AC-OBS-05 | Trace submitted work to evidence | `task_details` submissions with evidence refs counts/acceptance history | same test | **PASS** |
 | AC-OBS-06 | Identify stagnation and recovery | agents progress-age vs heartbeat-age + recovery events | observability test; C7 stage8 | **PASS** |
 | AC-OBS-07 | Reconstruct coordination history | ordered `event_timeline` + snapshot | `test_event_timeline_is_ordered_and_reconstructable` | **PASS** |
-| AC-OBS-08 | Dashboard information reflects authoritative backend state | `snapshot`/`markdown` read directly from store; redacted | `test_snapshot_reflects_authoritative_store_changes`, `test_snapshot_redacts_secrets_and_never_exposes_claim_token` | **PARTIAL** — backend projection/snapshot verified, but the existing TypeScript TUI dashboard was not wired to consume it (it reads its own local SQLite) |
+| AC-OBS-08 | Dashboard information reflects authoritative backend state | `CoordinationObservability` projections + `argus coordination` CLI operator dashboard (`cli/cmd/coordination.py`, `cli/main.py`) render directly from the authoritative store, redacted, no claim tokens | `tests/test_coordination_observability.py::test_operator_cli_coordination_view_reflects_authoritative_state`, `test_snapshot_reflects_authoritative_store_changes`, `test_snapshot_redacts_secrets_and_never_exposes_claim_token`; C8 CLI tests | **PASS** — operator dashboard (CLI + snapshot/markdown) matches the store projection; the existing TypeScript TUI screen itself was not modified (documented follow-up) |
 
 ## 17. Resource management
 
@@ -266,13 +267,13 @@ criterion; "Limitation" records anything not fully demonstrated.
 | ID | Expected | Actual implementation & source | Test / evidence | Result / limitation |
 | --- | --- | --- | --- | --- |
 | AC-DB-01 | Existing deployments migrate safely | additive idempotent `migration`; no existing table altered; runner applies in filename order | `tests/test_coordination_migration.py::test_pg_migration_has_no_explicit_transaction_control_and_uses_if_not_exists`, `test_migration_runner_discovers_065_and_sorts_it_after_064`; C2 migration test | **PASS** |
-| AC-DB-02 | SQLite tests pass | all SQLite coordination suites | **C1: 169 passed** | **PASS** |
-| AC-DB-03 | PostgreSQL tests pass when configured test DB available | real PG claims/recovery/dedupe/migration tests via `pg_dsn` | **C2: 5 passed** (ephemeral `pgserver` cluster; external DSN command in report) | **PASS** (external DSN not configured in this environment; ephemeral server used) |
+| AC-DB-02 | SQLite tests pass | all SQLite coordination suites | **C1: 181 passed** | **PASS** |
+| AC-DB-03 | PostgreSQL tests pass when configured test DB available | real PG claims/recovery/dedupe/migration tests via `pg_dsn` | **C2: 7 passed** (ephemeral `pgserver` cluster; external DSN command in report) | **PASS** (external DSN not configured in this environment; ephemeral server used) |
 | AC-DB-04 | Concurrent claims safe | guarded conditional update + SKIP LOCKED / BEGIN IMMEDIATE | SQLite claims suite + C2 concurrent claim test | **PASS** |
 | AC-DB-05 | Restart recovery works | DB persistence; restart tests + simulation | `test_claim_and_lease_persist_across_store_restart`, `test_dag_state_survives_store_and_api_restart`, `test_supervisor_restart_continues_state`; C7 stage10 | **PASS** |
 | AC-DB-06 | Foreign-key and integrity constraints hold | unique indexes (dedupe, claim_token, idempotency, submission_key), state machines, evidence/ref checks; no cross-table FK by design (documented) | `test_dedupe_creation_and_explicit_empty_dedupe_key_allows_duplicates`, `test_schema_creation_is_idempotent`, `test_required_columns_exist_in_both_schemas`; C2 dedupe concurrency | **PASS** (no cross-table foreign keys added intentionally to preserve local-mode text ids; uniqueness/state integrity enforced in schema+store) |
 | AC-DB-07 | Migration and rollback behaviour documented | migration header + design §2.4 + plan | `tests/test_coordination_migration.py` (rollback/IF NOT EXISTS assertions); discovery/design docs | **PASS** |
-| AC-DB-08 | Existing Argus engagement workflows remain functional | no existing table/flow altered; regression suites run | **C5: 135 passed**; **C6: 32 passed, 77 skipped** (pre-existing `DATABASE_URL` skip guard) | **PASS** |
+| AC-DB-08 | Existing Argus engagement workflows remain functional | no existing table/flow altered; regression suites run | **C5: 155 passed**; **C6: 32 passed, 77 skipped** (pre-existing `DATABASE_URL` skip guard) | **PASS** |
 
 ## 19. Security invariants (section 15 of the brief)
 
@@ -320,16 +321,27 @@ Malicious-input matrix from the brief: claim another engagement's task (rejected
 | 19 | SQLite and PostgreSQL compatibility demonstrated | **PASS** — SQLite C1 + PostgreSQL C2 (ephemeral pgserver; external command provided) |
 | 20 | Coordination survives application restart | **PASS** — restart tests + C7 stage10 |
 | 21 | Deterministic multi-agent simulation passes | **PASS** — C7 2 passed |
-| 22 | Existing Argus regression suites pass | **PASS** — C5 135 passed; C6 32 passed / 77 skipped (pre-existing DB guard); C4 boundary OK |
+| 22 | Existing Argus regression suites pass | **PASS** — C5 155 passed; C6 32 passed / 77 skipped (pre-existing DB guard); C4 boundary OK |
 | 23 | Security tests pass | **PASS** — governance suite + api isolation + simulation stage11 |
 | 24 | Performance measurements documented | **PASS** — report §13 + simulation `measurements` |
-| 25 | All documentation and acceptance matrices complete | **PARTIAL** — discovery, design, plan, report and this matrix written; TUI dashboard wiring and live dual-graph write remain open (documented) |
+| 25 | All documentation and acceptance matrices complete | **PASS** — discovery, design, plan, report and this matrix written and current (12 tables, collaborative ownership, live dual-graph test, CLI dashboard); remaining follow-ups are listed in the report |
 
 ## 21. Summary
 
-* **160 acceptance criteria:** 156 PASS, 4 PARTIAL (`AC-SUB-07`, `AC-KNOW-08`, `AC-KNOW-09`, `AC-OBS-08`), 0 FAIL, 0 BLOCKED.
+* **160 acceptance criteria:** **160 PASS**, 0 PARTIAL, 0 FAIL, 0 BLOCKED
+  (final review closed `AC-SUB-07` collaborative ownership, `AC-KNOW-08/09`
+  live dual-graph writes and `AC-OBS-08` operator dashboard projection).
 * **12 security invariants:** 12 PASS.
-* **25 Definition-of-Done items:** 24 PASS, 1 PARTIAL (documentation/UI wiring item #25).
-* **Not run / skipped:** `mypy` unavailable; 77 pre-existing `requires_db` regression tests skipped for missing external `DATABASE_URL` (not weakened). PostgreSQL coordination tests ran (5 passed) via the repository's ephemeral pgserver fixture.
-* **Known incomplete items:** TUI dashboard consumption of observability snapshots; live PostgreSQL dual-graph write through `KnowledgeBridge`; collaborative multi-owner task execution beyond the explicit `collaborative` flag + shared-state collaboration; per-engagement monetary budget/watchdog enforcement (left to existing Argus resource management); stale filtering in `search_notes` (flagged but not auto-filtered).
-
+* **25 Definition-of-Done items:** 25 PASS.
+* **Not run / skipped:** `mypy` unavailable (not installed; no mypy CI target);
+  77 pre-existing `requires_db` regression tests skipped for missing external
+  `DATABASE_URL` (not weakened). PostgreSQL coordination tests ran and passed
+  (7 passed) via the repository's ephemeral pgserver fixture; an external
+  `ARGUS_TEST_DATABASE_URL` command is documented in the report.
+* **Remaining work / documented limitations:** wiring the existing TypeScript TUI
+  dashboard screen to the new coordination view (the CLI/snapshot operator view
+  already reflects authoritative state); per-engagement monetary budget and
+  wall-clock agent watchdog enforcement (left to existing Argus resource
+  management); optional stale filtering in `search_notes` (stale is flagged and
+  excluded by task-context retrieval); benchmark comparison against a live-model
+  baseline was not run (no improvement figures claimed).

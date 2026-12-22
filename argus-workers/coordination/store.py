@@ -69,8 +69,10 @@ EV_ASSIGNMENT_CREATED = "assignment.created"
 EV_ASSIGNMENT_RELEASED = "assignment.released"
 EV_NOTE_PUBLISHED = "note.published"
 EV_NOTE_SUPERSEDED = "note.superseded"
+EV_NOTE_STALE = "note.stale"
 EV_TASK_CREATED = "task.created"
 EV_TASK_CLAIMED = "task.claimed"
+EV_TASK_COLLABORATOR_JOINED = "task.collaborator_joined"
 EV_TASK_LEASE_RENEWED = "task.lease_renewed"
 EV_TASK_LEASE_RECOVERED = "task.lease_recovered"
 EV_TASK_PROGRESS = "task.progress"
@@ -444,21 +446,32 @@ class CoordinationStore:
         idempotency_key: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         stamp = self.now(now)
-        announcement_id = str(uuid.uuid4())
+        # A caller-supplied idempotency key doubles as the announcement id, so a
+        # retried publication is a no-op returning the original row. Keys are
+        # scoped by the caller (e.g. commander mission keys include the engagement).
+        announcement_id = str(idempotency_key) if idempotency_key else str(uuid.uuid4())
         roles = [str(r).strip().lower() for r in (recipient_roles or []) if str(r).strip()]
         with self._tx(True) as tx:
             if idempotency_key:
                 existing = tx.one(
-                    "SELECT * FROM coord_announcements WHERE engagement_id = ? AND announcement_id = ?",
-                    (engagement_id, idempotency_key),
+                    "SELECT * FROM coord_announcements WHERE announcement_id = ?",
+                    (announcement_id,),
                 )
                 if existing:
+                    if (
+                        str(existing.get("engagement_id")) != str(engagement_id)
+                        or str(existing.get("org_id")) != str(org_id)
+                    ):
+                        raise CoordinationValidationError(
+                            "announcement idempotency key is already used by another scope"
+                        )
                     return _decode("announcements", existing), False  # type: ignore[return-value]
-            tx.run(
+            row = tx.returning(
                 "INSERT INTO coord_announcements "
                 "(announcement_id, org_id, engagement_id, author_id, author_role, announcement_type, "
                 " title, content, priority, recipient_roles, created_at, expires_at, requires_ack) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (announcement_id) DO NOTHING RETURNING *",
                 (
                     announcement_id,
                     org_id,
@@ -475,6 +488,14 @@ class CoordinationStore:
                     1 if requires_ack else 0,
                 ),
             )
+            if row is None:
+                existing = tx.one(
+                    "SELECT * FROM coord_announcements WHERE announcement_id = ?",
+                    (announcement_id,),
+                )
+                if existing:
+                    return _decode("announcements", existing), False  # type: ignore[return-value]
+                raise CoordinationValidationError("announcement could not be created")
             self.emit_event(
                 tx,
                 org_id=org_id,
@@ -488,7 +509,6 @@ class CoordinationStore:
                     "priority": int(priority),
                 },
             )
-            row = tx.one("SELECT * FROM coord_announcements WHERE announcement_id = ?", (announcement_id,))
         return _decode("announcements", row), True  # type: ignore[return-value]
 
     def list_announcements(
@@ -659,7 +679,7 @@ class CoordinationStore:
                 },
             )
             row = tx.one("SELECT * FROM coord_assignments WHERE assignment_id = ?", (assignment_id,))
-        return _decode("announcements", row) or dict(row)  # type: ignore[return-value]
+        return dict(row) if row else {}
 
     def list_assignments(
         self,
@@ -985,7 +1005,7 @@ class CoordinationStore:
                 tx,
                 org_id=org_id,
                 engagement_id=engagement_id,
-                event_type=EV_NOTE_PUBLISHED,
+                event_type=EV_NOTE_STALE,
                 now=stamp,
                 agent_id=actor_id,
                 payload={"note_id": note_id, "stale": bool(stale)},
@@ -1421,6 +1441,10 @@ class CoordinationStore:
             )
             if not task or not dep:
                 raise TaskNotFoundError("both tasks must exist in this engagement")
+            if dependency_kind not in ("REQUIRED", "OPTIONAL"):
+                raise CoordinationValidationError(
+                    "dependency_kind must be REQUIRED or OPTIONAL"
+                )
             # cycle check: walk forward from depends_on; if we reach task_id it is a cycle
             edges = tx.all(
                 "SELECT task_id, depends_on_task_id FROM coord_task_dependencies WHERE engagement_id = ?",
@@ -1442,6 +1466,14 @@ class CoordinationStore:
                     continue
                 seen.add(node)
                 stack.extend(graph.get(node, []))
+            if str(task.get("status")) in (
+                TaskStatus.ACCEPTED.value,
+                TaskStatus.FAILED.value,
+                TaskStatus.CANCELLED.value,
+            ):
+                raise CoordinationValidationError(
+                    "dependencies cannot be added to a terminal task"
+                )
             tx.run(
                 "INSERT INTO coord_task_dependencies (engagement_id, task_id, depends_on_task_id, dependency_kind) "
                 "VALUES (?, ?, ?, ?) ON CONFLICT (task_id, depends_on_task_id) DO NOTHING",
@@ -1466,7 +1498,12 @@ class CoordinationStore:
     def _recompute_task_status_tx(
         self, tx: Tx, *, org_id: str, engagement_id: str, task_id: str, now: float
     ) -> None:
-        """Promote a blocked/pending dependent when its prerequisites change."""
+        """Recompute a dependent task's status from its prerequisite states.
+
+        Applies to ownerless PENDING/BLOCKED/READY tasks, so adding a dependency
+        after creation (via ``add_dependency``) is enforced too. Emits
+        ``task.unblocked`` only when the status actually changes to READY.
+        """
         task = tx.one(
             "SELECT * FROM coord_tasks WHERE task_id = ? AND engagement_id = ?",
             (task_id, engagement_id),
@@ -1477,7 +1514,10 @@ class CoordinationStore:
         if status not in (
             TaskStatus.PENDING.value,
             TaskStatus.BLOCKED.value,
+            TaskStatus.READY.value,
         ):
+            return
+        if task.get("owner_agent_id"):
             return
         deps = tx.all(
             "SELECT d.depends_on_task_id, d.dependency_kind, t.status "
@@ -1487,14 +1527,15 @@ class CoordinationStore:
         )
         required = [d for d in deps if str(d.get("dependency_kind") or "REQUIRED") != "OPTIONAL"]
         if not required:
-            tx.run(
-                "UPDATE coord_tasks SET status = ?, blocked_reason = NULL WHERE task_id = ?",
-                (TaskStatus.READY.value, task_id),
-            )
-            self.emit_event(
-                tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_UNBLOCKED,
-                now=now, task_id=task_id, payload={"reason": "no_dependencies"},
-            )
+            if status != TaskStatus.READY.value:
+                tx.run(
+                    "UPDATE coord_tasks SET status = ?, blocked_reason = NULL WHERE task_id = ?",
+                    (TaskStatus.READY.value, task_id),
+                )
+                self.emit_event(
+                    tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_UNBLOCKED,
+                    now=now, task_id=task_id, payload={"reason": "no_dependencies"},
+                )
             return
         failed = [
             str(d["depends_on_task_id"])
@@ -1524,13 +1565,20 @@ class CoordinationStore:
             )
             return
         if all(str(d.get("status") or "") == TaskStatus.ACCEPTED.value for d in required):
+            if status != TaskStatus.READY.value:
+                tx.run(
+                    "UPDATE coord_tasks SET status = ?, blocked_reason = NULL WHERE task_id = ?",
+                    (TaskStatus.READY.value, task_id),
+                )
+                self.emit_event(
+                    tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_UNBLOCKED,
+                    now=now, task_id=task_id, payload={"reason": "dependencies_accepted"},
+                )
+            return
+        if status != TaskStatus.BLOCKED.value:
             tx.run(
-                "UPDATE coord_tasks SET status = ?, blocked_reason = NULL WHERE task_id = ?",
-                (TaskStatus.READY.value, task_id),
-            )
-            self.emit_event(
-                tx, org_id=org_id, engagement_id=engagement_id, event_type=EV_TASK_UNBLOCKED,
-                now=now, task_id=task_id, payload={"reason": "dependencies_accepted"},
+                "UPDATE coord_tasks SET status = ?, blocked_reason = ? WHERE task_id = ?",
+                (TaskStatus.BLOCKED.value, "waiting_dependencies", task_id),
             )
 
     def _propagate_dependents_tx(
@@ -1610,17 +1658,33 @@ class CoordinationStore:
                     TaskStatus.SUBMITTED.value,
                 ):
                     return None
+                if existing.get("collaborative") and status in (
+                    TaskStatus.RUNNING.value,
+                    TaskStatus.ASSIGNED.value,
+                ):
+                    live_participant = self._live_participant_tx(
+                        tx, task_id, agent_id, stamp
+                    )
+                    if live_participant is not None:
+                        out = _decode("tasks", existing) or {}
+                        out["claim_token"] = live_participant.get("claim_token")
+                        out["lease_expires_at"] = live_participant.get("lease_expires_at")
+                        out["lease_heartbeat_at"] = live_participant.get("lease_heartbeat_at")
+                        out["collaborator_agent_id"] = agent_id
+                        out["claim_kind"] = "collaborator"
+                        return out
                 if (
                     existing.get("owner_agent_id")
                     and str(existing["owner_agent_id"]) != agent_id
                     and existing.get("lease_expires_at") is not None
                     and float(existing["lease_expires_at"]) > stamp
+                    and not existing.get("collaborative")
                 ):
                     return None
 
             # Concurrency bounds (central, not overridable by callers).
             active = tx.one(
-                "SELECT COUNT(*) AS n, COUNT(DISTINCT owner_agent_id) AS agents FROM coord_tasks "
+                "SELECT COUNT(*) AS n FROM coord_tasks "
                 "WHERE engagement_id = ? AND status IN ('ASSIGNED','RUNNING','WAITING','SUBMITTED')",
                 (engagement_id,),
             )
@@ -1629,11 +1693,28 @@ class CoordinationStore:
                     f"max_concurrent_tasks={self.limits.max_concurrent_tasks} reached",
                     limit="max_concurrent_tasks",
                 )
-            if active and int(active["agents"]) >= self.limits.max_concurrent_agents:
+            agent_count_row = tx.one(
+                "SELECT COUNT(DISTINCT agent_id) AS n FROM ("
+                "SELECT owner_agent_id AS agent_id FROM coord_tasks "
+                "WHERE engagement_id = ? AND status IN ('ASSIGNED','RUNNING','WAITING','SUBMITTED') "
+                "AND owner_agent_id IS NOT NULL "
+                "UNION "
+                "SELECT agent_id FROM coord_task_participants "
+                "WHERE engagement_id = ? AND status = 'ACTIVE' "
+                "AND lease_expires_at IS NOT NULL AND lease_expires_at > ?"
+                ") AS active_agents",
+                (engagement_id, engagement_id, stamp),
+            )
+            if agent_count_row and int(agent_count_row["n"]) >= self.limits.max_concurrent_agents:
                 owned = tx.one(
                     "SELECT 1 AS present FROM coord_tasks WHERE engagement_id = ? AND owner_agent_id = ? "
                     "AND status IN ('ASSIGNED','RUNNING','WAITING','SUBMITTED') LIMIT 1",
                     (engagement_id, agent_id),
+                ) or tx.one(
+                    "SELECT 1 AS present FROM coord_task_participants WHERE engagement_id = ? "
+                    "AND agent_id = ? AND status = 'ACTIVE' AND lease_expires_at IS NOT NULL "
+                    "AND lease_expires_at > ? LIMIT 1",
+                    (engagement_id, agent_id, stamp),
                 )
                 if not owned:
                     raise ResourceLimitError(
@@ -1645,10 +1726,12 @@ class CoordinationStore:
                 "engagement_id = ?",
                 "("
                 "status IN ('READY','PENDING','RETRYING') OR "
-                "(status IN ('RUNNING','ASSIGNED') AND (lease_expires_at IS NULL OR lease_expires_at <= ?))"
+                "(status IN ('RUNNING','ASSIGNED') AND (lease_expires_at IS NULL OR lease_expires_at <= ?)) OR "
+                "(collaborative = 1 AND status IN ('RUNNING','ASSIGNED') "
+                "AND lease_expires_at IS NOT NULL AND lease_expires_at > ?)"
                 ")",
             ]
-            params: list[Any] = [engagement_id, stamp]
+            params: list[Any] = [engagement_id, stamp, stamp]
             if task_id:
                 clauses.append("task_id = ?")
                 params.append(task_id)
@@ -1656,6 +1739,13 @@ class CoordinationStore:
                 clauses.append(
                     "NOT (owner_agent_id = ? AND status IN ('RUNNING','ASSIGNED') "
                     "AND lease_expires_at IS NOT NULL AND lease_expires_at > ?)"
+                )
+                params.extend([agent_id, stamp])
+                clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM coord_task_participants p "
+                    "WHERE p.task_id = coord_tasks.task_id AND p.agent_id = ? "
+                    "AND p.status = 'ACTIVE' AND p.lease_expires_at IS NOT NULL "
+                    "AND p.lease_expires_at > ?)"
                 )
                 params.extend([agent_id, stamp])
             sql = (
@@ -1683,6 +1773,61 @@ class CoordinationStore:
                     continue
                 new_token = str(uuid.uuid4())
                 expires = stamp + lease
+                candidate_status = str(candidate.get("status") or "")
+                primary_live = (
+                    str(candidate.get("owner_agent_id") or "") != agent_id
+                    and candidate.get("lease_expires_at") is not None
+                    and float(candidate["lease_expires_at"]) > stamp
+                )
+                if (
+                    candidate.get("collaborative")
+                    and candidate_status in (TaskStatus.RUNNING.value, TaskStatus.ASSIGNED.value)
+                    and primary_live
+                ):
+                    tx.run(
+                        "INSERT INTO coord_task_participants "
+                        "(task_id, engagement_id, agent_id, claim_token, lease_expires_at, "
+                        " lease_heartbeat_at, status, joined_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?) "
+                        "ON CONFLICT (task_id, agent_id) DO UPDATE SET "
+                        " claim_token = excluded.claim_token, "
+                        " lease_expires_at = excluded.lease_expires_at, "
+                        " lease_heartbeat_at = excluded.lease_heartbeat_at, "
+                        " status = 'ACTIVE', joined_at = excluded.joined_at",
+                        (
+                            candidate["task_id"],
+                            engagement_id,
+                            agent_id,
+                            new_token,
+                            expires,
+                            stamp,
+                            stamp,
+                        ),
+                    )
+                    self.emit_event(
+                        tx,
+                        org_id=org_id,
+                        engagement_id=engagement_id,
+                        event_type=EV_TASK_COLLABORATOR_JOINED,
+                        now=stamp,
+                        agent_id=agent_id,
+                        task_id=str(candidate["task_id"]),
+                        payload={
+                            "lease_expires_at": expires,
+                            "owner_agent_id": candidate.get("owner_agent_id"),
+                        },
+                    )
+                    self._touch_agent_progress_tx(
+                        tx, engagement_id=engagement_id, agent_id=agent_id, now=stamp,
+                        task_id=str(candidate["task_id"]), evidence=False,
+                    )
+                    out = _decode("tasks", candidate) or {}
+                    out["claim_token"] = new_token
+                    out["lease_expires_at"] = expires
+                    out["lease_heartbeat_at"] = stamp
+                    out["collaborator_agent_id"] = agent_id
+                    out["claim_kind"] = "collaborator"
+                    return out
                 row = tx.returning(
                     "UPDATE coord_tasks SET status = ?, owner_agent_id = ?, owner_role = ?, "
                     "claim_token = ?, lease_expires_at = ?, lease_heartbeat_at = ?, "
@@ -1709,6 +1854,7 @@ class CoordinationStore:
                 )
                 if row is None:
                     continue
+                self._release_participants_tx(tx, str(row["task_id"]))
                 self.emit_event(
                     tx,
                     org_id=org_id,
@@ -1730,6 +1876,54 @@ class CoordinationStore:
                 return _decode("tasks", row)
         return None
 
+    def _live_participant_tx(
+        self, tx: Tx, task_id: str, agent_id: str, now: float
+    ) -> dict[str, Any] | None:
+        return tx.one(
+            "SELECT * FROM coord_task_participants WHERE task_id = ? AND agent_id = ? "
+            "AND status = 'ACTIVE' AND lease_expires_at IS NOT NULL AND lease_expires_at > ?",
+            (task_id, agent_id, now),
+        )
+
+    def _release_participants_tx(self, tx: Tx, task_id: str) -> None:
+        tx.run(
+            "UPDATE coord_task_participants SET status = 'RELEASED', claim_token = NULL, "
+            "lease_expires_at = NULL, lease_heartbeat_at = NULL "
+            "WHERE task_id = ? AND status = 'ACTIVE'",
+            (task_id,),
+        )
+
+    def list_participants(self, task_id: str) -> list[dict[str, Any]]:
+        with self._tx(False) as tx:
+            rows = tx.all(
+                "SELECT task_id, engagement_id, agent_id, claim_token, lease_expires_at, "
+                "lease_heartbeat_at, status, joined_at FROM coord_task_participants "
+                "WHERE task_id = ? ORDER BY joined_at ASC",
+                (task_id,),
+            )
+        return [dict(row) for row in rows]
+
+    def has_live_participation(
+        self, *, task_id: str, agent_id: str, now: float | None = None
+    ) -> bool:
+        stamp = self.now(now)
+        with self._tx(False) as tx:
+            row = self._live_participant_tx(tx, str(task_id), str(agent_id), stamp)
+        return row is not None
+
+    def agent_has_live_participation(
+        self, *, engagement_id: str, agent_id: str, now: float | None = None
+    ) -> bool:
+        stamp = self.now(now)
+        with self._tx(False) as tx:
+            row = tx.one(
+                "SELECT 1 AS present FROM coord_task_participants WHERE engagement_id = ? "
+                "AND agent_id = ? AND status = 'ACTIVE' AND lease_expires_at IS NOT NULL "
+                "AND lease_expires_at > ? LIMIT 1",
+                (str(engagement_id), str(agent_id), stamp),
+            )
+        return row is not None
+
     def _require_live_claim(
         self,
         tx: Tx,
@@ -1747,17 +1941,43 @@ class CoordinationStore:
         )
         if not task or (engagement_id is not None and str(task["engagement_id"]) != str(engagement_id)):
             raise TaskNotFoundError(f"task {task_id!r} does not exist")
-        if str(task.get("owner_agent_id") or "") != agent_id:
-            raise ClaimLostError("the task is not owned by this agent")
         stored_token = task.get("claim_token")
-        if not claim_token or not stored_token or str(stored_token) != str(claim_token):
+        status_ok = str(task.get("status")) in allow_states
+        # 1) Primary owner path.
+        if str(task.get("owner_agent_id") or "") == agent_id:
+            if not claim_token or not stored_token or str(stored_token) != str(claim_token):
+                raise ClaimLostError("the presented claim token does not own this task")
+            if not status_ok:
+                raise ClaimLostError(
+                    f"task status {task.get('status')} does not accept this operation"
+                )
+            expires = task.get("lease_expires_at")
+            if expires is None or float(expires) <= now:
+                raise LeaseExpiredError("the claim lease has expired")
+            out = dict(task)
+            out["_claim_kind"] = "owner"
+            return out
+        # 2) Explicit collaborator path (only for collaborative tasks).
+        if task.get("collaborative") and claim_token:
+            participant = tx.one(
+                "SELECT * FROM coord_task_participants WHERE task_id = ? AND agent_id = ? "
+                "AND status = 'ACTIVE'",
+                (task_id, agent_id),
+            )
+            if participant and str(participant.get("claim_token") or "") == str(claim_token):
+                if not status_ok:
+                    raise ClaimLostError(
+                        f"task status {task.get('status')} does not accept this operation"
+                    )
+                expires = participant.get("lease_expires_at")
+                if expires is None or float(expires) <= now:
+                    raise LeaseExpiredError("the claim lease has expired")
+                out = dict(task)
+                out["_claim_kind"] = "collaborator"
+                out["_participant"] = dict(participant)
+                return out
             raise ClaimLostError("the presented claim token does not own this task")
-        if str(task.get("status")) not in allow_states:
-            raise ClaimLostError(f"task status {task.get('status')} does not accept this operation")
-        expires = task.get("lease_expires_at")
-        if expires is None or float(expires) <= now:
-            raise LeaseExpiredError("the claim lease has expired")
-        return task
+        raise ClaimLostError("the task is not owned by this agent")
 
     def renew_lease(
         self,
@@ -1779,41 +1999,91 @@ class CoordinationStore:
             )
             if not task:
                 raise TaskNotFoundError(f"task {task_id!r} does not exist")
-            if str(task.get("owner_agent_id") or "") != agent_id:
-                raise ClaimLostError("the task is not owned by this agent")
-            if str(task.get("claim_token") or "") != str(claim_token or ""):
-                raise ClaimLostError("the presented claim token does not own this task")
-            if str(task.get("status")) not in (
+            allowed_states = (
                 TaskStatus.RUNNING.value,
                 TaskStatus.ASSIGNED.value,
                 TaskStatus.WAITING.value,
                 TaskStatus.BLOCKED.value,
                 TaskStatus.REJECTED.value,
-            ):
-                raise ClaimLostError(f"task status {task.get('status')} cannot renew a lease")
-            expires = task.get("lease_expires_at")
-            if expires is None or float(expires) <= stamp:
-                raise LeaseExpiredError("the claim lease has expired")
+            )
             new_expires = stamp + lease
-            row = tx.returning(
-                "UPDATE coord_tasks SET lease_expires_at = ?, lease_heartbeat_at = ? "
-                "WHERE task_id = ? AND claim_token = ? AND owner_agent_id = ? "
-                "AND lease_expires_at IS NOT NULL AND lease_expires_at > ? RETURNING *",
-                (new_expires, stamp, task_id, claim_token, agent_id, stamp),
-            )
-            if row is None:
-                raise ClaimLostError("the claim was lost before the lease could be renewed")
-            self.emit_event(
-                tx,
-                org_id=org_id,
-                engagement_id=engagement_id,
-                event_type=EV_TASK_LEASE_RENEWED,
-                now=stamp,
-                agent_id=agent_id,
-                task_id=task_id,
-                payload={"lease_expires_at": new_expires},
-            )
-        return _decode("tasks", row)  # type: ignore[return-value]
+            if str(task.get("owner_agent_id") or "") == agent_id:
+                if str(task.get("claim_token") or "") != str(claim_token or ""):
+                    raise ClaimLostError("the presented claim token does not own this task")
+                if str(task.get("status")) not in allowed_states:
+                    raise ClaimLostError(
+                        f"task status {task.get('status')} cannot renew a lease"
+                    )
+                expires = task.get("lease_expires_at")
+                if expires is None or float(expires) <= stamp:
+                    raise LeaseExpiredError("the claim lease has expired")
+                row = tx.returning(
+                    "UPDATE coord_tasks SET lease_expires_at = ?, lease_heartbeat_at = ? "
+                    "WHERE task_id = ? AND claim_token = ? AND owner_agent_id = ? "
+                    "AND lease_expires_at IS NOT NULL AND lease_expires_at > ? RETURNING *",
+                    (new_expires, stamp, task_id, claim_token, agent_id, stamp),
+                )
+                if row is None:
+                    raise ClaimLostError(
+                        "the claim was lost before the lease could be renewed"
+                    )
+                self.emit_event(
+                    tx,
+                    org_id=org_id,
+                    engagement_id=engagement_id,
+                    event_type=EV_TASK_LEASE_RENEWED,
+                    now=stamp,
+                    agent_id=agent_id,
+                    task_id=task_id,
+                    payload={"lease_expires_at": new_expires},
+                )
+                return _decode("tasks", row)  # type: ignore[return-value]
+            # Collaborator renewal: requires a live participant row for this agent.
+            if task.get("collaborative"):
+                participant = tx.one(
+                    "SELECT * FROM coord_task_participants WHERE task_id = ? AND agent_id = ? "
+                    "AND status = 'ACTIVE'",
+                    (task_id, agent_id),
+                )
+                if not participant:
+                    raise ClaimLostError("the task is not owned by this agent")
+                if str(participant.get("claim_token") or "") != str(claim_token or ""):
+                    raise ClaimLostError("the presented claim token does not own this task")
+                if str(task.get("status")) not in allowed_states:
+                    raise ClaimLostError(
+                        f"task status {task.get('status')} cannot renew a lease"
+                    )
+                expires = participant.get("lease_expires_at")
+                if expires is None or float(expires) <= stamp:
+                    raise LeaseExpiredError("the claim lease has expired")
+                updated = tx.returning(
+                    "UPDATE coord_task_participants SET lease_expires_at = ?, lease_heartbeat_at = ? "
+                    "WHERE task_id = ? AND agent_id = ? AND claim_token = ? AND status = 'ACTIVE' "
+                    "AND lease_expires_at IS NOT NULL AND lease_expires_at > ? RETURNING *",
+                    (new_expires, stamp, task_id, agent_id, claim_token, stamp),
+                )
+                if updated is None:
+                    raise ClaimLostError(
+                        "the claim was lost before the lease could be renewed"
+                    )
+                self.emit_event(
+                    tx,
+                    org_id=org_id,
+                    engagement_id=engagement_id,
+                    event_type=EV_TASK_LEASE_RENEWED,
+                    now=stamp,
+                    agent_id=agent_id,
+                    task_id=task_id,
+                    payload={"lease_expires_at": new_expires, "collaborator": True},
+                )
+                out = _decode("tasks", task) or {}
+                out["claim_token"] = claim_token
+                out["lease_expires_at"] = new_expires
+                out["lease_heartbeat_at"] = stamp
+                out["collaborator_agent_id"] = agent_id
+                out["claim_kind"] = "collaborator"
+                return out
+            raise ClaimLostError("the task is not owned by this agent")
 
     def _touch_agent_progress_tx(
         self,
@@ -1880,6 +2150,7 @@ class CoordinationStore:
                     TaskStatus.REJECTED.value,
                 ),
             )
+            claim_kind = task.get("_claim_kind", "owner")
             current = str(task["status"])
             target = str(status) if status else TaskStatus.RUNNING.value
             if target not in (
@@ -1895,24 +2166,42 @@ class CoordinationStore:
             merged = loads(task.get("progress"), {})
             if progress:
                 merged.update(progress)
-            tx.run(
-                "UPDATE coord_tasks SET status = ?, progress = ?, last_progress_at = ?, "
-                "wait_reason = ?, question = ?, blocked_reason = CASE WHEN ? THEN ? ELSE blocked_reason END, "
-                "lease_heartbeat_at = ? "
-                "WHERE task_id = ? AND claim_token = ?",
-                (
-                    target,
-                    dumps(merged),
-                    stamp,
-                    wait_reason if target in (TaskStatus.WAITING.value, TaskStatus.BLOCKED.value) else None,
-                    question,
-                    target == TaskStatus.BLOCKED.value,
-                    wait_reason,
-                    stamp,
-                    task_id,
-                    claim_token,
-                ),
-            )
+            params: list[Any] = [
+                target,
+                dumps(merged),
+                stamp,
+                wait_reason if target in (TaskStatus.WAITING.value, TaskStatus.BLOCKED.value) else None,
+                question,
+                target == TaskStatus.BLOCKED.value,
+                wait_reason,
+            ]
+            if claim_kind == "collaborator":
+                # Guard against a concurrent release/acceptance: the participant
+                # row must still be live inside this same statement.
+                params.extend([task_id, agent_id, claim_token, stamp])
+                tx.run(
+                    "UPDATE coord_tasks SET status = ?, progress = ?, last_progress_at = ?, "
+                    "wait_reason = ?, question = ?, blocked_reason = CASE WHEN ? THEN ? ELSE blocked_reason END "
+                    "WHERE task_id = ? AND EXISTS ("
+                    "SELECT 1 FROM coord_task_participants p WHERE p.task_id = coord_tasks.task_id "
+                    "AND p.agent_id = ? AND p.claim_token = ? AND p.status = 'ACTIVE' "
+                    "AND p.lease_expires_at IS NOT NULL AND p.lease_expires_at > ?)",
+                    tuple(params),
+                )
+                tx.run(
+                    "UPDATE coord_task_participants SET lease_heartbeat_at = ? "
+                    "WHERE task_id = ? AND agent_id = ? AND status = 'ACTIVE'",
+                    (stamp, task_id, agent_id),
+                )
+            else:
+                params.extend([stamp, task_id, claim_token])
+                tx.run(
+                    "UPDATE coord_tasks SET status = ?, progress = ?, last_progress_at = ?, "
+                    "wait_reason = ?, question = ?, blocked_reason = CASE WHEN ? THEN ? ELSE blocked_reason END, "
+                    "lease_heartbeat_at = ? "
+                    "WHERE task_id = ? AND claim_token = ?",
+                    tuple(params),
+                )
             event_type = EV_TASK_PROGRESS
             if target == TaskStatus.WAITING.value:
                 event_type = EV_TASK_WAITING
@@ -1926,7 +2215,12 @@ class CoordinationStore:
                 now=stamp,
                 agent_id=agent_id,
                 task_id=task_id,
-                payload={"status": target, "note": note[:500], "wait_reason": wait_reason},
+                payload={
+                    "status": target,
+                    "note": note[:500],
+                    "wait_reason": wait_reason,
+                    "claim_kind": claim_kind,
+                },
             )
             self._touch_agent_progress_tx(
                 tx, engagement_id=engagement_id, agent_id=agent_id, now=stamp,
@@ -1948,14 +2242,49 @@ class CoordinationStore:
     ) -> dict[str, Any]:
         stamp = self.now(now)
         with self._tx(True) as tx:
-            self._require_live_claim(
+            task = self._require_live_claim(
                 tx,
                 task_id=task_id,
                 engagement_id=engagement_id,
                 agent_id=agent_id,
+                allow_states=(
+                    TaskStatus.RUNNING.value,
+                    TaskStatus.ASSIGNED.value,
+                    TaskStatus.WAITING.value,
+                    TaskStatus.BLOCKED.value,
+                    TaskStatus.REJECTED.value,
+                ),
                 claim_token=claim_token,
                 now=stamp,
             )
+            if task.get("_claim_kind") == "collaborator":
+                tx.run(
+                    "UPDATE coord_task_participants SET status = 'RELEASED', claim_token = NULL, "
+                    "lease_expires_at = NULL, lease_heartbeat_at = NULL "
+                    "WHERE task_id = ? AND agent_id = ? AND claim_token = ? AND status = 'ACTIVE'",
+                    (task_id, agent_id, claim_token),
+                )
+                tx.run(
+                    "UPDATE coord_agents SET current_task_id = NULL "
+                    "WHERE engagement_id = ? AND agent_id = ? AND current_task_id = ?",
+                    (engagement_id, agent_id, task_id),
+                )
+                self.emit_event(
+                    tx,
+                    org_id=org_id,
+                    engagement_id=engagement_id,
+                    event_type=EV_TASK_RELEASED,
+                    now=stamp,
+                    agent_id=agent_id,
+                    task_id=task_id,
+                    payload={
+                        "reason": reason,
+                        "status": str(task.get("status")),
+                        "collaborator": True,
+                    },
+                )
+                row = tx.one("SELECT * FROM coord_tasks WHERE task_id = ?", (task_id,))
+                return _decode("tasks", row)  # type: ignore[return-value]
             deps = tx.all(
                 "SELECT t.status FROM coord_task_dependencies d LEFT JOIN coord_tasks t "
                 "ON t.task_id = d.depends_on_task_id WHERE d.task_id = ?",
@@ -1963,6 +2292,7 @@ class CoordinationStore:
             )
             ready = all(str(d.get("status") or "") == TaskStatus.ACCEPTED.value for d in deps)
             target = TaskStatus.READY.value if ready else TaskStatus.BLOCKED.value
+            self._release_participants_tx(tx, task_id)
             tx.run(
                 "UPDATE coord_tasks SET status = ?, owner_agent_id = NULL, owner_role = NULL, "
                 "claim_token = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, "
@@ -2065,6 +2395,7 @@ class CoordinationStore:
                 "WHERE task_id = ? AND engagement_id = ?",
                 (TaskStatus.CANCELLED.value, reason, stamp, task_id, engagement_id),
             )
+            self._release_participants_tx(tx, task_id)
             self.emit_event(
                 tx,
                 org_id=org_id,
@@ -2179,6 +2510,7 @@ class CoordinationStore:
                 changed_task_id=task_id,
                 now=now,
             )
+        self._release_participants_tx(tx, task_id)
         tx.run(
             "UPDATE coord_agents SET current_task_id = NULL "
             "WHERE engagement_id = ? AND current_task_id = ?",
@@ -2201,7 +2533,7 @@ class CoordinationStore:
         with self._tx(True) as tx:
             rows = tx.all(
                 "SELECT * FROM coord_tasks WHERE engagement_id = ? "
-                "AND status IN ('RUNNING','ASSIGNED','WAITING','BLOCKED') "
+                "AND status IN ('RUNNING','ASSIGNED','WAITING','BLOCKED','REJECTED') "
                 "AND owner_agent_id IS NOT NULL "
                 "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
                 "ORDER BY created_at ASC LIMIT ?",
@@ -2289,6 +2621,20 @@ class CoordinationStore:
         """
         stamp = self.now(now)
         with self._tx(True) as tx:
+            if submission_key:
+                existing = tx.one(
+                    "SELECT * FROM coord_landed WHERE engagement_id = ? AND submission_key = ?",
+                    (engagement_id, submission_key),
+                )
+                if existing:
+                    if (
+                        str(existing.get("agent_id")) != str(agent_id)
+                        or str(existing.get("task_id")) != str(task_id)
+                    ):
+                        raise CoordinationValidationError(
+                            "submission key already belongs to another agent or task"
+                        )
+                    return _decode("landed", existing), False  # type: ignore[return-value]
             task = self._require_live_claim(
                 tx,
                 task_id=task_id,
@@ -2298,13 +2644,6 @@ class CoordinationStore:
                 now=stamp,
                 allow_states=(TaskStatus.RUNNING.value, TaskStatus.REJECTED.value),
             )
-            if submission_key:
-                existing = tx.one(
-                    "SELECT * FROM coord_landed WHERE engagement_id = ? AND submission_key = ?",
-                    (engagement_id, submission_key),
-                )
-                if existing:
-                    return _decode("landed", existing), False  # type: ignore[return-value]
             if str(task["status"]) == TaskStatus.REJECTED.value:
                 validate_task_transition(TaskStatus.REJECTED.value, TaskStatus.SUBMITTED.value)
             else:
@@ -2470,6 +2809,7 @@ class CoordinationStore:
                     "fencing_version = fencing_version + 1 WHERE task_id = ?",
                     (TaskStatus.ACCEPTED.value, stamp, task_id),
                 )
+                self._release_participants_tx(tx, task_id)
                 tx.run(
                     "UPDATE coord_agents SET current_task_id = NULL WHERE engagement_id = ? AND current_task_id = ?",
                     (engagement_id, task_id),
@@ -2510,6 +2850,13 @@ class CoordinationStore:
                     "UPDATE coord_tasks SET status = ?, lease_expires_at = ?, lease_heartbeat_at = ?, "
                     "last_progress_at = ? WHERE task_id = ?",
                     (TaskStatus.REJECTED.value, new_expiry, stamp, stamp, task_id),
+                )
+                tx.run(
+                    "UPDATE coord_task_participants SET lease_expires_at = "
+                    "CASE WHEN lease_expires_at IS NULL OR lease_expires_at < ? "
+                    "THEN ? ELSE lease_expires_at END, lease_heartbeat_at = ? "
+                    "WHERE task_id = ? AND status = 'ACTIVE'",
+                    (new_expiry, new_expiry, stamp, task_id),
                 )
                 self.emit_event(
                     tx,
@@ -2859,6 +3206,20 @@ class CoordinationStore:
                 now=stamp,
                 enforce_limits=True,
             )
+            if not created:
+                existing_request = tx.one(
+                    "SELECT * FROM coord_assistance_requests WHERE engagement_id = ? "
+                    "AND follow_up_task_id = ? AND requesting_agent_id = ? AND status <> ? "
+                    "ORDER BY created_at ASC LIMIT 1",
+                    (
+                        engagement_id,
+                        follow_up["task_id"],
+                        requesting_agent_id,
+                        AssistanceStatus.CANCELLED.value,
+                    ),
+                )
+                if existing_request:
+                    return _decode("assistance", existing_request), _decode("tasks", follow_up)  # type: ignore[return-value]
             tx.run(
                 "INSERT INTO coord_assistance_requests "
                 "(request_id, org_id, engagement_id, task_id, requesting_agent_id, required_capability, "

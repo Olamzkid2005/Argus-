@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 
 import pytest
@@ -683,3 +684,47 @@ def test_snapshot_reflects_authoritative_store_changes(harness):
     assert details["submissions"][0]["evidence_ref_count"] == 0
     assert claimed["claim_token"] not in json.dumps(after)
     assert claimed["claim_token"] not in json.dumps(details)
+
+
+def test_operator_cli_coordination_view_reflects_authoritative_state(harness, capsys):
+    from cli.cmd.coordination import cmd_coordination
+
+    _seed_state(harness)
+    args = argparse.Namespace(
+        engagement_id=harness.engagement_id,
+        json=True,
+        markdown=False,
+        output=None,
+        db=harness.db_path,
+        dsn=None,
+    )
+    assert cmd_coordination(args) == 0
+    rendered = capsys.readouterr().out
+    payload = json.loads(rendered)
+    assert payload["engagement_id"] == harness.engagement_id
+    assert sum(payload["overview"]["task_counts"].values()) >= 1
+    assert payload["agents"]
+    assert "coordination" in payload
+    assert "timeline" in payload
+    assert payload["overview"]["task_dag"]["nodes"] >= 1
+
+    # The rendered view is the same authoritative projection the backend exposes.
+    store_snapshot = CoordinationObservability(harness.store).snapshot(
+        harness.engagement_id
+    )
+    assert payload["overview"]["task_counts"] == store_snapshot["overview"]["task_counts"]
+    assert payload["coordination"]["notes"] == store_snapshot["coordination"]["notes"]
+    assert payload["events"] == store_snapshot["events"]
+
+    markdown_args = argparse.Namespace(
+        engagement_id=harness.engagement_id,
+        json=False,
+        markdown=True,
+        output=None,
+        db=harness.db_path,
+        dsn=None,
+    )
+    assert cmd_coordination(markdown_args) == 0
+    rendered_markdown = capsys.readouterr().out
+    assert harness.engagement_id in rendered_markdown
+    assert "Coordination" in rendered_markdown or "coordination" in rendered_markdown

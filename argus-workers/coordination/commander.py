@@ -26,6 +26,7 @@ from the durable cursor and shared-state tables via ``recover``.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -124,6 +125,14 @@ def _truthy_marker(value: Any) -> bool:
     if isinstance(value, (list, tuple, set, dict, str)):
         return bool(value)
     return value is not None
+
+
+
+
+def _mission_key(engagement_id: str, *parts: Any) -> str:
+    """Deterministic idempotency key scoped to one engagement."""
+    raw = "|".join([str(engagement_id)] + [str(part) for part in parts])
+    return "mission:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
 
 
 class CommanderService:
@@ -236,6 +245,7 @@ class CommanderService:
             content=str(directive or ""),
             priority=10,
             requires_ack=True,
+            idempotency_key=_mission_key(ctx.engagement_id, "directive", title, directive),
         )
 
         objective_entries: list[dict[str, Any]] = []
@@ -259,6 +269,9 @@ class CommanderService:
                     f"{objective_description}"
                 ),
                 priority=priority,
+                idempotency_key=_mission_key(
+                    ctx.engagement_id, "objective", objective_id, objective_title, objective_description
+                ),
             )
 
             task, _created = api.create_subtask(
@@ -288,6 +301,9 @@ class CommanderService:
             )
 
         created_assignments: list[dict[str, Any]] = []
+        existing_assignments = self.store.list_assignments(
+            ctx.engagement_id, active_only=True
+        )
         for raw_assignment in list(assignments or []):
             assignment = dict(raw_assignment or {})
             agent_id = str(
@@ -302,17 +318,36 @@ class CommanderService:
                     else "Contribute to the engagement"
                 )
             )
-            created_assignments.append(
-                api.create_assignment(
-                    ctx,
-                    agent_id=agent_id,
-                    responsibility=responsibility,
-                    role=assignment.get("role"),
-                    objective_id=str(objective_id) if objective_id is not None else None,
-                    priority=int(assignment.get("priority", 0) or 0),
-                    expires_at=assignment.get("expires_at"),
-                )
+            role_value = assignment.get("role")
+            objective_value = str(objective_id) if objective_id is not None else None
+            reused = next(
+                (
+                    existing
+                    for existing in existing_assignments
+                    if str(existing.get("agent_id")) == agent_id
+                    and str(existing.get("objective_id") or "") == str(objective_value or "")
+                    and (
+                        role_value is None
+                        or str(existing.get("role") or "") == str(role_value)
+                    )
+                    and str(existing.get("responsibility") or "") == responsibility
+                ),
+                None,
             )
+            if reused is not None:
+                created_assignments.append(reused)
+                continue
+            created = api.create_assignment(
+                ctx,
+                agent_id=agent_id,
+                responsibility=responsibility,
+                role=role_value,
+                objective_id=objective_value,
+                priority=int(assignment.get("priority", 0) or 0),
+                expires_at=assignment.get("expires_at"),
+            )
+            created_assignments.append(created)
+            existing_assignments.append(created)
 
         task_ids = [str(entry["task"]["task_id"]) for entry in objective_entries]
         self._emit_event(

@@ -1650,3 +1650,60 @@ def test_metric_is_best_effort(harness, monkeypatch):
 
     monkeypatch.setattr(counters, "increment_counter", _boom)
     api._metric("argus.coordination.test_metric", {"k": "v"})
+
+
+def test_publish_announcement_idempotency_key_deduplicates_within_scope(harness):
+    team = _team(harness)
+    first = harness.api.publish_announcement(
+        team["commander"],
+        announcement_type="ENGAGEMENT_DIRECTIVE",
+        title="Directive",
+        content="Assess app.example.com",
+        idempotency_key="ann-key",
+    )
+    second = harness.api.publish_announcement(
+        team["commander"],
+        announcement_type="ENGAGEMENT_DIRECTIVE",
+        title="Directive",
+        content="Assess app.example.com",
+        idempotency_key="ann-key",
+    )
+    assert second["announcement_id"] == first["announcement_id"]
+    rows = harness.store.list_announcements(
+        harness.engagement_id, active_only=False, include_superseded=True
+    )
+    assert len([r for r in rows if r["announcement_id"] == first["announcement_id"]]) == 1
+
+    other_org = "00000000-0000-0000-0000-0000000000fe"
+    other_engagement = harness.add_other_engagement(org_id=other_org)
+    other_commander = harness.add_agent(
+        "other-commander",
+        "commander",
+        ["command"],
+        is_commander=True,
+        org_id=other_org,
+        engagement_id=other_engagement,
+    )
+    with pytest.raises(CoordinationValidationError):
+        harness.api.publish_announcement(
+            other_commander,
+            announcement_type="ENGAGEMENT_DIRECTIVE",
+            title="Directive",
+            content="Assess app.example.com",
+            idempotency_key="ann-key",
+        )
+
+
+def test_submit_structured_output_must_be_an_object(harness):
+    team = _team(harness)
+    task, _ = harness.api.create_subtask(team["commander"], title="SO type task")
+    claim = harness.api.claim_subtask(team["recon"], task_id=task["task_id"])
+    assert claim is not None
+    with pytest.raises(CoordinationValidationError):
+        harness.api.submit_landed_work(
+            team["recon"],
+            task["task_id"],
+            claim["claim_token"],
+            deliverable_summary="x",
+            structured_output=["not", "a", "dict"],
+        )

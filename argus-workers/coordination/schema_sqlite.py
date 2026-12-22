@@ -19,6 +19,7 @@ COORDINATION_TABLES: tuple[str, ...] = (
     "coord_notes",
     "coord_tasks",
     "coord_task_dependencies",
+    "coord_task_participants",
     "coord_landed",
     "coord_agents",
     "coord_events",
@@ -170,6 +171,24 @@ CREATE TABLE IF NOT EXISTS coord_task_dependencies (
 );
 CREATE INDEX IF NOT EXISTS idx_coord_deps_dependency
     ON coord_task_dependencies (engagement_id, depends_on_task_id);
+
+CREATE TABLE IF NOT EXISTS coord_task_participants (
+    task_id TEXT NOT NULL,
+    engagement_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    claim_token TEXT,
+    lease_expires_at REAL,
+    lease_heartbeat_at REAL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    joined_at REAL NOT NULL,
+    PRIMARY KEY (task_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_coord_participants_task
+    ON coord_task_participants (task_id, status);
+CREATE INDEX IF NOT EXISTS idx_coord_participants_engagement
+    ON coord_task_participants (engagement_id, agent_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_coord_participants_claim_token
+    ON coord_task_participants (claim_token) WHERE claim_token IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS coord_landed (
     submission_id TEXT PRIMARY KEY,
