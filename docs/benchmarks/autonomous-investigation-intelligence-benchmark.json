@@ -1,0 +1,142 @@
+{
+  "baseline": {
+    "blocked_route_probes": 4,
+    "budget_max_probes": 16,
+    "candidate_paths": 5,
+    "configuration": "simulated legacy flat planner (sequential, no DAG, no feasibility, no verification authority)",
+    "duplicate_investigation_rate": 0.375,
+    "duplicate_probes": 6,
+    "effective_concurrency": 1,
+    "elapsed_seconds": 16.0,
+    "failed_probes": 4,
+    "false_path_rate": 1.0,
+    "independently_verified_findings": 0,
+    "legacy_paths_without_contradiction_invalidation": 1,
+    "legacy_tool_successes": 12,
+    "legacy_tool_successes_per_hour": 2700.0,
+    "new_facts_established": 1,
+    "probes_used": 16,
+    "time_to_first_meaningful_discovery_seconds": 11.0,
+    "time_to_first_verified_finding_seconds": null,
+    "transient_failure_recovery_rate": 0.0,
+    "unique_edges_probed": 10,
+    "unresolved_or_false_candidate_paths": 5,
+    "verified_objectives_completed": 0,
+    "verified_paths": 0
+  },
+  "benchmark": "autonomous-investigation-intelligence-controlled-lab",
+  "benchmark_version": 1,
+  "comparisons": {
+    "blocked_route_probes": {
+      "baseline": 4,
+      "new": 0
+    },
+    "duplicate_investigation_rate": {
+      "baseline": 0.375,
+      "new": 0.0
+    },
+    "elapsed_seconds": {
+      "baseline": 16.0,
+      "new": 3.0
+    },
+    "false_path_rate": {
+      "baseline": 1.0,
+      "new": 0.0
+    },
+    "time_to_first_meaningful_discovery_seconds": {
+      "baseline": 11.0,
+      "new": 1.0
+    },
+    "time_to_first_verified_finding_seconds": {
+      "baseline": null,
+      "new": 2.0
+    },
+    "transient_failure_recovery_rate": {
+      "baseline": 0.0,
+      "new": 1.0
+    },
+    "verified_findings": {
+      "baseline": 0,
+      "new": 3
+    }
+  },
+  "environment": {
+    "agents": [
+      "agent-a",
+      "agent-b"
+    ],
+    "baseline_max_probes": 16,
+    "lab": "deterministic multi-path lab",
+    "logical_tool_seconds_per_call": 1.0,
+    "new_actual_wall_seconds": 1.0925,
+    "note": "Baseline is a deterministic simulated legacy flat planner on the same synthetic topology and world rules. It is not the production Argus agent runtime. Logical timing gives one second per tool call; the new configuration runs independent claims in parallel waves of up to two agents.",
+    "tool_delay_seconds_per_call": 0.01
+  },
+  "lab_summary": {
+    "a_identity_completed_before_a_access_claim": true,
+    "attempts_b_access": [
+      "failed",
+      "completed"
+    ],
+    "candidate_paths": 5,
+    "concurrency_rounds": [
+      2,
+      3,
+      4
+    ],
+    "contradicted_superseded": true,
+    "decisions": 18,
+    "engagement_id": "benchmark-engagement",
+    "final_path_states": {
+      "a": "VERIFIED",
+      "b": "VERIFIED",
+      "contradicted": "CONTRADICTED",
+      "inaccessible": "BLOCKED",
+      "misleading": "CONTRADICTED"
+    },
+    "misleading_superseded": true,
+    "objective_statuses": {
+      "access_authorization:node:6189f8a6779b1adc0984fa88->node:aa5aa536f29e8a42b817fb66": "SUPERSEDED",
+      "relationship:rel:6aa4d693bd5624ef2f021f72": "COMPLETED",
+      "relationship:rel:e17335b7362c11736050f3f7": "SUPERSEDED",
+      "resource_access_validation:node:7dbb2da9cea97930af73553e->node:aa5aa536f29e8a42b817fb66": "COMPLETED",
+      "resource_access_validation:node:8c31eec6cdc67b0abcb38f47->node:a46c56c9d1741e0d8756de95": "COMPLETED"
+    },
+    "objectives_completed": 3,
+    "objectives_superseded": 2,
+    "policy_gate_calls": 35,
+    "rounds": 5,
+    "tool_calls": 6,
+    "verified_paths": 2
+  },
+  "new": {
+    "active_waves": 3,
+    "attempts_total": 6,
+    "blocked_route_probes": 0,
+    "candidate_paths": 5,
+    "configuration": "autonomous investigation planner (DAG objectives, feasibility, prioritization, commander, runtime gates)",
+    "decisions_recorded": 18,
+    "duplicate_investigation_rate": 0.0,
+    "duplicate_investigations": 0,
+    "effective_concurrency": 2,
+    "elapsed_seconds": 3.0,
+    "failed_executions": 3,
+    "false_path_rate": 0.0,
+    "independently_verified_findings": 3,
+    "policy_gate_calls": 35,
+    "recovery_retries": 1,
+    "time_to_first_meaningful_discovery_seconds": 1.0,
+    "time_to_first_verified_finding_seconds": 2.0,
+    "tool_calls": 6,
+    "transient_failure_recovery_rate": 1.0,
+    "unresolved_or_false_candidate_paths": 0,
+    "verified_objective_keys": [
+      "relationship:rel:6aa4d693bd5624ef2f021f72",
+      "resource_access_validation:node:7dbb2da9cea97930af73553e->node:aa5aa536f29e8a42b817fb66",
+      "resource_access_validation:node:8c31eec6cdc67b0abcb38f47->node:a46c56c9d1741e0d8756de95"
+    ],
+    "verified_objectives_completed": 3,
+    "verified_objectives_per_hour": 3600.0,
+    "verified_paths": 2
+  }
+}
