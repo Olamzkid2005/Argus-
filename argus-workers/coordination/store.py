@@ -1872,7 +1872,7 @@ class CoordinationStore:
                     TaskStatus.ASSIGNED.value,
                     TaskStatus.WAITING.value,
                     TaskStatus.BLOCKED.value,
-                    TaskStatus.RUNNING.value,
+                    TaskStatus.REJECTED.value,
                 ),
             )
             current = str(task["status"])
@@ -2197,6 +2197,7 @@ class CoordinationStore:
             rows = tx.all(
                 "SELECT * FROM coord_tasks WHERE engagement_id = ? "
                 "AND status IN ('RUNNING','ASSIGNED','WAITING','BLOCKED') "
+                "AND owner_agent_id IS NOT NULL "
                 "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
                 "ORDER BY created_at ASC LIMIT ?",
                 (engagement_id, stamp, int(limit)),
@@ -2305,6 +2306,11 @@ class CoordinationStore:
                 validate_task_transition(TaskStatus.RUNNING.value, TaskStatus.SUBMITTED.value)
             submission_id = str(uuid.uuid4())
             refs = [str(r) for r in (evidence_refs or []) if str(r)]
+            if len(refs) > self.limits.max_evidence_refs_per_submission:
+                raise ResourceLimitError(
+                    "too many evidence references in one submission",
+                    limit="max_evidence_refs_per_submission",
+                )
             tx.run(
                 "INSERT INTO coord_landed "
                 "(submission_id, org_id, engagement_id, task_id, agent_id, claim_token, attempt_number, "
@@ -3027,6 +3033,41 @@ class CoordinationStore:
                 )
         return _decode("assistance", request)
 
+    def record_agent_failure(
+        self, engagement_id: str, agent_id: str, *, now: float | None = None
+    ) -> dict[str, Any] | None:
+        """Increment an agent's failure counter (supervision bookkeeping)."""
+        del now  # failure counters are not time-scoped
+        with self._tx(True) as tx:
+            tx.run(
+                "UPDATE coord_agents SET failure_count = failure_count + 1 "
+                "WHERE engagement_id = ? AND agent_id = ?",
+                (engagement_id, agent_id),
+            )
+            row = tx.one(
+                "SELECT * FROM coord_agents WHERE engagement_id = ? AND agent_id = ?",
+                (engagement_id, agent_id),
+            )
+        return _decode("agents", row)
+
+    def record_agent_retry(
+        self, engagement_id: str, agent_id: str, *, now: float | None = None
+    ) -> dict[str, Any] | None:
+        """Increment an agent's retry counter (supervision bookkeeping)."""
+        del now
+        with self._tx(True) as tx:
+            tx.run(
+                "UPDATE coord_agents SET retry_count = retry_count + 1 "
+                "WHERE engagement_id = ? AND agent_id = ?",
+                (engagement_id, agent_id),
+            )
+            row = tx.one(
+                "SELECT * FROM coord_agents WHERE engagement_id = ? AND agent_id = ?",
+                (engagement_id, agent_id),
+            )
+        return _decode("agents", row)
+
     # END_MARKER
+
 
 
