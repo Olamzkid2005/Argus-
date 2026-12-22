@@ -313,34 +313,65 @@ export function loadBriefSkillGuidance(
   }
 }
 
-/** Merge suggested todos into the session list without overwriting user work. */
+const TODO_STATUSES = new Set(["pending", "in_progress", "completed", "cancelled"])
+
+function normalizeTodoContent(value: unknown): string {
+  return String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180)
+}
+
+/**
+ * Merge suggested todos into the session list without overwriting user work.
+ *
+ * Dedupe keys are normalized the same way on both sides (whitespace-collapsed,
+ * lowercased, truncated) so a stored suggestion matches its regenerated form
+ * instead of being appended again. Only active (non-completed/non-cancelled)
+ * todos count toward the cap, so finished items cannot freeze the list, and a
+ * pending suggestion advances to `in_progress` when the brief says it started.
+ */
 export function mergeTodos(
   existing: Todo.Info[],
   suggested: SuggestedTodo[],
   maxTodos = 25,
-): { todos: Todo.Info[]; added: number } {
-  const seen = new Set(existing.map((todo) => todo.content.trim().toLowerCase()))
-  const todos: Todo.Info[] = [...existing]
+): { todos: Todo.Info[]; added: number; updated: number } {
+  const todos: Todo.Info[] = existing.map((todo) => ({ ...todo }))
+  const indexByKey = new Map<string, number>()
+  todos.forEach((todo, index) => {
+    const key = normalizeTodoContent(todo.content).toLowerCase()
+    if (key && !indexByKey.has(key)) indexByKey.set(key, index)
+  })
+  const activeCount = () =>
+    todos.filter((todo) => todo.status !== "completed" && todo.status !== "cancelled").length
   let added = 0
+  let updated = 0
   for (const item of suggested) {
-    if (todos.length >= maxTodos) break
-    const content = String(item?.content ?? "")
-      .replace(/\s+/g, " ")
-      .trim()
+    const content = normalizeTodoContent(item?.content)
     if (!content) continue
     const key = content.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
+    const suggestedStatus = TODO_STATUSES.has(String(item?.status)) ? String(item.status) : "pending"
+    const existingIndex = indexByKey.get(key)
+    if (existingIndex !== undefined) {
+      // Never regress user work; advance a pending suggestion to in_progress.
+      if (todos[existingIndex]!.status === "pending" && suggestedStatus === "in_progress") {
+        todos[existingIndex] = { ...todos[existingIndex]!, status: "in_progress" }
+        updated += 1
+      }
+      continue
+    }
+    if (activeCount() >= maxTodos) continue
+    indexByKey.set(key, todos.length)
     todos.push({
-      content: content.slice(0, 180),
-      status: "pending",
+      content,
+      status: suggestedStatus,
       priority: ["high", "medium", "low"].includes(String(item?.priority))
         ? String(item.priority)
         : "medium",
     })
     added += 1
   }
-  return { todos, added }
+  return { todos, added, updated }
 }
 
 /** Sync suggested_todos into the session list; existing work is never overwritten. */
@@ -349,17 +380,19 @@ export function syncSuggestedTodos(
   sessionID: Parameters<Todo.Interface["get"]>[0],
   brief: IntelBrief,
   enabled: boolean,
-): Effect.Effect<{ added: number; total: number }> {
+): Effect.Effect<{ added: number; updated: number; total: number }> {
   return Effect.gen(function* () {
-    if (!enabled || brief.available === false) return { added: 0, total: 0 }
-    const suggested = Array.isArray(brief.suggested_todos) ? brief.suggested_todos : []
     const existing = yield* todo.get(sessionID)
-    if (suggested.length === 0) return { added: 0, total: existing.length }
+    if (!enabled || brief.available === false) {
+      return { added: 0, updated: 0, total: existing.length }
+    }
+    const suggested = Array.isArray(brief.suggested_todos) ? brief.suggested_todos : []
+    if (suggested.length === 0) return { added: 0, updated: 0, total: existing.length }
     const merged = mergeTodos(existing, suggested)
-    if (merged.added > 0) {
+    if (merged.added > 0 || merged.updated > 0) {
       yield* todo.update({ sessionID, todos: merged.todos })
     }
-    return { added: merged.added, total: merged.todos.length }
+    return { added: merged.added, updated: merged.updated, total: merged.todos.length }
   })
 }
 
@@ -530,7 +563,7 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
 
           const payload = {
             ...briefWithKnowledge,
-            todos_synced: { added, total: synced.total, enabled: shouldSync },
+            todos_synced: { added, updated: synced.updated, total: synced.total, enabled: shouldSync },
           }
           return {
             title:
