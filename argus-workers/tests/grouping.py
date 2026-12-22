@@ -133,6 +133,56 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
         "orchestrator",
         "agent",
     ),
+    # Autonomous investigation planning and attack-path intelligence: the
+    # objective/plan/DAG services span orchestrator coordination, the database
+    # repository and intelligence; graph/path security checks are security.
+    "test_investigation_objectives.py": (
+        "orchestrator",
+        "intelligence",
+        "database",
+    ),
+    "test_investigation_dag.py": (
+        "orchestrator",
+        "intelligence",
+        "database",
+    ),
+    "test_investigation_graph_paths.py": (
+        "intelligence",
+        "security",
+        "database",
+    ),
+    "test_investigation_prioritization.py": (
+        "intelligence",
+        "database",
+    ),
+    "test_investigation_bridge.py": (
+        "intelligence",
+        "orchestrator",
+        "database",
+    ),
+    "test_investigation_commander.py": (
+        "intelligence",
+        "orchestrator",
+        "database",
+    ),
+    "test_investigation_runtime.py": (
+        "intelligence",
+        "orchestrator",
+        "security",
+        "database",
+    ),
+    "test_investigation_lab.py": (
+        "intelligence",
+        "orchestrator",
+        "security",
+        "integration",
+        "database",
+    ),
+    "test_investigation_benchmark.py": (
+        "intelligence",
+        "orchestrator",
+        "integration",
+    ),
     # Browser egress confinement is one claim spread over several files. The
     # pre-V2 boundary suite is security (proxy/authority enforcement and the
     # attestation lifecycle), workers (the proxy is worker runtime) and

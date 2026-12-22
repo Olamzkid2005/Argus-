@@ -385,14 +385,24 @@ def evaluate_path(
     missing_nodes: list[str] = [node for node in node_seq if graph.get_node(node) is None]
 
     confirmed_has_permission_pairs: set[str] = set()
+    observed_access_pairs: set[str] = set()
     for rel in graph.relationships.values():
+        if not (rel.evidence_refs and rel.is_fresh(now_iso)):
+            continue
         if (
             rel.relationship_type == RelationshipType.HAS_PERMISSION.value
             and rel.state == RelationshipState.CONFIRMED.value
-            and rel.evidence_refs
-            and rel.is_fresh(now_iso)
         ):
             confirmed_has_permission_pairs.add(_pair(rel.source_node, rel.target_node))
+        elif (
+            rel.relationship_type == RelationshipType.CAN_ACCESS.value
+            and rel.state
+            in {
+                RelationshipState.OBSERVED.value,
+                RelationshipState.CONFIRMED.value,
+            }
+        ):
+            observed_access_pairs.add(_pair(rel.source_node, rel.target_node))
 
     for edge_id in edge_seq:
         rel = graph.get_relationship(edge_id)
@@ -497,7 +507,7 @@ def evaluate_path(
                     f"access authorization from {rel.source_node} to {rel.target_node} is established",
                     f"Establish whether {rel.source_node} is authorized to access "
                     f"{rel.target_node}; network connectivity alone does not grant access.",
-                    pair in ctx.access_grants,
+                    pair in ctx.access_grants or pair in observed_access_pairs,
                 )
             )
         elif rel.relationship_type == RelationshipType.AUTHENTICATES_TO.value:

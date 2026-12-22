@@ -415,6 +415,36 @@ class ObjectiveScheduler:
             )
             for entry in frontier:
                 if not entry["eligible"]:
+                    if entry.get("policy_eligible") is False:
+                        reason = str(
+                            entry.get("policy_reason") or "engagement policy denied execution"
+                        )
+                        self.repo.record_decision(
+                            self.engagement_id,
+                            {
+                                "trigger_event": "dispatch_policy_denied",
+                                "state_digest": entry.get("objective_id", ""),
+                                "candidates": [entry.get("objective_id", "")],
+                                "selected": {
+                                    "objective_id": entry.get("objective_id", ""),
+                                    "action": "deny",
+                                },
+                                "rejected": [
+                                    {
+                                        "objective_id": entry.get("objective_id", ""),
+                                        "reason": reason,
+                                    }
+                                ],
+                                "policy_decisions": [
+                                    {
+                                        "objective_id": entry.get("objective_id", ""),
+                                        "allowed": False,
+                                        "reason": reason,
+                                    }
+                                ],
+                            },
+                            now=now,
+                        )
                     continue
                 objective_id = entry["objective_id"]
                 with self.repo.transaction():
