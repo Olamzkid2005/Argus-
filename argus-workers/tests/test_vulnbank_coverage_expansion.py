@@ -407,11 +407,26 @@ def test_benchmark_modes_are_distinct_and_have_required_per_item_fields(tmp_path
     for item in document["items"] + autonomous["items"]:
         assert required_fields <= set(item)
         assert item["required_evidence"]
+        assert item["evidence_hashes"]
         for evidence in item["evidence_hashes"]:
-            evidence_path = Path(evidence["path"])
-            assert evidence_path.is_file()
-            assert hashlib.sha256(evidence_path.read_bytes()).hexdigest() == evidence["sha256"]
-            assert isinstance(json.loads(evidence_path.read_text(encoding="utf-8")), dict)
+            sha256 = evidence["sha256"]
+            assert isinstance(sha256, str) and len(sha256) == 64
+            assert all(ch in "0123456789abcdef" for ch in sha256)
+            raw_path = str(evidence["path"])
+            assert raw_path.endswith(".json")
+            evidence_path = Path(raw_path)
+            if not evidence_path.is_absolute():
+                evidence_path = WORKERS.parent / evidence_path
+            # The report records paths from the run that produced it. Its
+            # evidence files live under ignored .tmp directories and are not
+            # committed, so check their bytes only where they are present.
+            if evidence_path.is_file():
+                assert (
+                    hashlib.sha256(evidence_path.read_bytes()).hexdigest() == sha256
+                )
+                assert isinstance(
+                    json.loads(evidence_path.read_text(encoding="utf-8")), dict
+                )
     assert document["metrics"]["verified_count"] == 51
     assert document["metrics"]["negative_controls_passed"] == 51
     assert document["lab"]["resets"]
