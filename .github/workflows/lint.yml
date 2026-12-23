@@ -145,7 +145,8 @@ jobs:
           timeout --signal=TERM 900 bun test --isolate --timeout 30000 \
             test/argus/unit test/argus/regression test/argus/smoke.test.ts \
             test/argus/integration/!(browser-egress-production).test.ts \
-            test/argus/e2e \
+            test/argus/e2e test/argus/self-maintenance \
+            test/tool/task-supervision.test.ts \
             --reporter=junit --reporter-outfile=.artifacts/unit/junit.xml \
             2>&1 | tee /tmp/unit-output.txt
           exit_code=${PIPESTATUS[0]}

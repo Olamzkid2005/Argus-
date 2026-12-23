@@ -7,10 +7,11 @@ import os
 import re
 import sqlite3
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 _SECRET_KEY_RE = re.compile(
     r"(password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key)",

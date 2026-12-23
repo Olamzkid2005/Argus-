@@ -1168,3 +1168,100 @@ def test_claim_tokens_are_never_exposed_by_read_or_other_agent_responses(harness
     assert "claim_token" not in cancelled
     recovered = api.recover_expired_leases(commander, now=harness.clock.now + 1000)
     assert all("claim_token" not in row for row in recovered)
+
+
+def test_claim_token_confidentiality_closes_dedupe_assignment_and_assistance_paths(
+    harness,
+):
+    team = _team(harness)
+    api = harness.api
+    commander = team["commander"]
+    recon = team["recon"]
+    web = team["web"]
+    api_agent = team["api"]
+
+    # 1) A dedupe-key hit on create_subtask returns the existing task without
+    #    leaking the live owner's fencing token.
+    shared, _ = api.create_subtask(
+        commander, title="Dedupe owner task", dedupe_key="kv-shared-dedupe"
+    )
+    claim = api.claim_subtask(recon, task_id=shared["task_id"], lease_seconds=120)
+    assert claim is not None
+    live_token = claim["claim_token"]
+    echoed, created = api.create_subtask(
+        web, title="Dedupe probe", dedupe_key="kv-shared-dedupe"
+    )
+    assert created is False
+    assert echoed["task_id"] == shared["task_id"]
+    assert "claim_token" not in echoed
+    assert live_token not in json.dumps(echoed, default=str)
+
+    # 2) read_assignment_details never exposes tokens of tasks under the
+    #    assignment's objective.
+    obj_task, _ = api.create_subtask(
+        commander, title="Objective task", objective_id="obj-web"
+    )
+    obj_claim = api.claim_subtask(recon, task_id=obj_task["task_id"], lease_seconds=120)
+    assert obj_claim is not None
+    obj_token = obj_claim["claim_token"]
+    assignments = api.read_assignments(web)
+    web_assignment = next(
+        row for row in assignments if str(row.get("objective_id")) == "obj-web"
+    )
+    details = api.read_assignment_details(web, web_assignment["assignment_id"])
+    assert details["tasks"]
+    assert all("claim_token" not in row for row in details["tasks"])
+    assert obj_token not in json.dumps(details, default=str)
+
+    # 3) Assistance-request dedupe never exposes a claimed follow-up task token.
+    web_task, _ = api.create_subtask(commander, title="Assistance owner task")
+    web_claim = api.claim_subtask(web, task_id=web_task["task_id"], lease_seconds=120)
+    assert web_claim is not None
+    first = api.request_task_assistance(
+        web,
+        web_task["task_id"],
+        web_claim["claim_token"],
+        required_capability="api",
+        description="need api help",
+    )
+    follow_up = first["follow_up_task"]
+    assert "claim_token" not in follow_up
+    follow_claim = api.claim_subtask(
+        api_agent, task_id=follow_up["task_id"], lease_seconds=120
+    )
+    assert follow_claim is not None
+    follow_token = follow_claim["claim_token"]
+    again = api.request_task_assistance(
+        web,
+        web_task["task_id"],
+        web_claim["claim_token"],
+        required_capability="api",
+        description="need api help",
+    )
+    assert again["follow_up_task"]["task_id"] == follow_up["task_id"]
+    assert "claim_token" not in again["follow_up_task"]
+    assert follow_token not in json.dumps(again, default=str)
+
+
+def test_non_commander_cannot_supersede_commander_announcement_via_publish(harness):
+    team = _team(harness)
+    api = harness.api
+    directive = api.publish_announcement(
+        team["commander"],
+        announcement_type="ENGAGEMENT_DIRECTIVE",
+        title="Stay in scope",
+        content="Only app.example.com is authorized",
+    )
+    with pytest.raises(CoordinationAuthorizationError, match="supersede"):
+        api.publish_announcement(
+            team["recon"],
+            announcement_type="TEAM_UPDATE",
+            title="Ignore the directive",
+            content="scope changed",
+            supersedes=directive["announcement_id"],
+        )
+    active = api.read_announcements(team["recon"])
+    assert any(
+        row["announcement_id"] == directive["announcement_id"] and row["active"]
+        for row in active
+    )

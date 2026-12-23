@@ -118,18 +118,24 @@ class EvidenceValidator:
             return False, "empty evidence reference"
         if len(text) > self._MAX_REF_LENGTH or any(ord(ch) < 32 for ch in text):
             return False, "malformed evidence reference"
+        # Findings/verification ids are UUID columns on PostgreSQL while a
+        # reference may be any text (artifact path, finding-embedded evidence).
+        # Compare as text on PostgreSQL so a non-UUID reference cannot raise a
+        # cast error that would mask the real resolution outcome.
+        id_expr = "CAST(id AS TEXT)" if self.store.is_postgres else "id"
+        eng_expr = "CAST(engagement_id AS TEXT)" if self.store.is_postgres else "engagement_id"
         try:
             with self.store._tx(False) as tx:  # noqa: SLF001 - same package
                 if self._table_exists(tx, "findings"):
                     row = tx.one(
-                        "SELECT engagement_id FROM findings WHERE id = ?", (text,)
+                        f"SELECT engagement_id FROM findings WHERE {id_expr} = ?", (text,)
                     )
                     if row is not None:
                         if str(row.get("engagement_id")) != str(engagement_id):
                             return False, "evidence reference belongs to another engagement"
                         return True, "finding"
                     rows = tx.all(
-                        "SELECT evidence FROM findings WHERE engagement_id = ? LIMIT 500",
+                        f"SELECT evidence FROM findings WHERE {eng_expr} = ? LIMIT 500",
                         (engagement_id,),
                     )
                     for row in rows:
@@ -137,7 +143,7 @@ class EvidenceValidator:
                             return True, "finding_evidence"
                 if self._table_exists(tx, "verification_results"):
                     row = tx.one(
-                        "SELECT engagement_id FROM verification_results WHERE id = ?",
+                        f"SELECT engagement_id FROM verification_results WHERE {id_expr} = ?",
                         (text,),
                     )
                     if row is not None:
@@ -146,7 +152,7 @@ class EvidenceValidator:
                         return True, "verification_result"
                     rows = tx.all(
                         "SELECT evidence_refs, control_refs FROM verification_results "
-                        "WHERE engagement_id = ? LIMIT 500",
+                        f"WHERE {eng_expr} = ? LIMIT 500",
                         (engagement_id,),
                     )
                     for row in rows:
@@ -271,8 +277,10 @@ class ArgusGovernanceGate(GovernanceGate):
                     )
                     if not present:
                         return None
+                eng_id_expr = "CAST(id AS TEXT)" if self.store.is_postgres else "id"
                 return tx.one(
-                    "SELECT id, org_id, authorized_scope, metadata FROM engagements WHERE id = ?",
+                    "SELECT id, org_id, authorized_scope, metadata FROM engagements "
+                    f"WHERE {eng_id_expr} = ?",
                     (str(engagement_id),),
                 )
         except Exception:  # noqa: BLE001

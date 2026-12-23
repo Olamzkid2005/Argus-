@@ -22,7 +22,7 @@
 - `argus-workers/supervision/progress.py`
 - `argus-workers/supervision/objectives.py`
 - `argus-workers/supervision/capabilities.py`
-- `argus-workers/database/migrations/065_autonomous_investigation_supervision.sql`
+- `argus-workers/database/migrations/066_autonomous_investigation_supervision.sql`
 - `argus-workers/database/sqlite_backend.py`
 - `argus-workers/database/migrations/README.md`
 

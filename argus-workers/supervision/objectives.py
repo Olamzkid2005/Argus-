@@ -13,7 +13,6 @@ import re
 from typing import Any
 
 from supervision.store import (
-    Store,
     _Session,
     dump_json,
     emit_event,
@@ -21,9 +20,7 @@ from supervision.store import (
     load_json,
     new_id,
     now_iso,
-    parse_ts,
     store_for,
-    utc_now,
 )
 
 OBJECTIVE_STATUSES = ("pending", "in_progress", "blocked", "satisfied", "verified")
@@ -650,9 +647,10 @@ def _missing_for_satisfied(objective: dict[str, Any]) -> list[str]:
     evidence = list_of_strings(objective.get("evidence_refs"))
     if not evidence:
         missing.append("evidence reference")
-    if objective.get("kind") == "ctf_flag":
-        if not str(objective.get("flag_value") or "").strip():
-            missing.append("exact flag value")
+    if objective.get("kind") == "ctf_flag" and not str(
+        objective.get("flag_value") or ""
+    ).strip():
+        missing.append("exact flag value")
     return missing
 
 

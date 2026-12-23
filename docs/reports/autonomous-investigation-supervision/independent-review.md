@@ -28,7 +28,7 @@ described as an independent acceptance review.
 
 1. **Independent review missing (blocking for full acceptance).** A separate
    reviewer must inspect the diff and rerun the evidence generator.
-2. **PostgreSQL path unproven.** Migration `065_autonomous_investigation_supervision.sql`
+2. **PostgreSQL path unproven.** Migration `066_autonomous_investigation_supervision.sql`
    exists, but PostgreSQL tests were skipped (`pgserver` unavailable). SQLite
    schema creation is what the tests exercised.
 3. **Tenant isolation not tested.** New tables are keyed by `engagement_id`, and

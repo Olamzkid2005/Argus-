@@ -533,3 +533,44 @@ def test_rejected_submission_grace_lease_expiry_is_recovered(tmp_path):
             )
     finally:
         harness.close()
+
+
+def test_failure_timeout_recovery_waits_for_interrupt_confirmation(tmp_path):
+    harness, team = _setup(tmp_path)
+    try:
+        task = _create_task(harness, team, title="Web failure timeout")
+        claimed = harness.api.claim_subtask(
+            team["web"], task_id=task["task_id"], lease_seconds=600
+        )
+        assert claimed is not None
+        policy = SupervisionPolicy(
+            stagnation_grace_seconds=60.0, failure_timeout_seconds=120.0
+        )
+        unconfirmed = build_supervisor(
+            harness.store, policy=policy, interrupt_agent=lambda agent_id, reason: False
+        )
+        harness.advance(121)
+        _heartbeat_others(harness, unconfirmed, team, exclude={"web-agent"})
+        first = unconfirmed.evaluate(harness.engagement_id)
+        assert first.pending_interruptions == ["web-agent"]
+        assert first.failed_agents == []
+        leased = harness.store.get_task(task["task_id"], engagement_id=harness.engagement_id)
+        assert leased["status"] == TaskStatus.RUNNING.value
+        assert leased["owner_agent_id"] == "web-agent"
+        assert harness.api.claim_subtask(team["api"], task_id=task["task_id"]) is None
+
+        calls: list[tuple[str, str]] = []
+
+        def confirm(agent_id: str, reason: str) -> bool:
+            calls.append((agent_id, reason))
+            return True
+
+        confirming = build_supervisor(harness.store, policy=policy, interrupt_agent=confirm)
+        second = confirming.evaluate(harness.engagement_id)
+        assert calls == [("web-agent", "failure")]
+        assert second.failed_agents == ["web-agent"]
+        recovered = harness.store.get_task(task["task_id"], engagement_id=harness.engagement_id)
+        assert recovered["status"] == TaskStatus.READY.value
+        assert recovered["owner_agent_id"] is None
+    finally:
+        harness.close()

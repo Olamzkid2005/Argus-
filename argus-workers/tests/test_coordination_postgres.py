@@ -614,6 +614,12 @@ def test_postgres_progress_submit_accept_note_and_release_paths(pg_coord, pg_cle
         )
         assert superseded["superseded_by"] == replacement["note_id"]
 
+        # Substring search must use the dialect's position function (strpos on
+        # PostgreSQL, instr on SQLite) instead of a SQLite-only builtin.
+        found_notes = store.search_notes(engagement_id, "REPLACEMENT")
+        assert [row["note_id"] for row in found_notes] == [replacement["note_id"]]
+        assert store.search_notes(engagement_id, "no-such-note-substring") == []
+
         submission, created = store.submit_landed(
             org_id=ORG_ID,
             engagement_id=engagement_id,
@@ -1034,3 +1040,25 @@ def test_postgres_concurrent_idempotent_submission_returns_same_row(
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_postgres_evidence_validator_handles_non_uuid_reference_without_store_error(
+    pg_coord, pg_cleanup
+):
+    """A non-UUID reference must resolve as unknown, not as a masked PG cast error."""
+    engagement_id = _new_engagement()
+    pg_cleanup.append(engagement_id)
+    store = _store(pg_coord)
+    try:
+        from coordination.governance import ArgusGovernanceGate
+
+        resolver = ArgusGovernanceGate(store).evidence_resolver()
+        assert resolver is not None
+        ok, reason = resolver.resolve(
+            engagement_id=engagement_id,
+            ref="definitely-not-a-uuid/artifact.png",
+        )
+        assert ok is False
+        assert reason == "unknown evidence reference"
+    finally:
+        store.close()
