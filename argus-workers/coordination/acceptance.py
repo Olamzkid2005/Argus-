@@ -20,7 +20,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from coordination.governance import GovernanceGate, validate_evidence_refs  # type: ignore[attr-defined]
+from coordination.governance import (  # type: ignore[attr-defined]
+    GovernanceGate,
+    validate_evidence_refs,
+)
 from coordination.models import json_list, json_object
 
 

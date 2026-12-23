@@ -10,11 +10,10 @@ waits and recently started long operations are not treated as stagnation.
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlparse
 
 from supervision.store import (
@@ -1357,7 +1356,7 @@ def evaluate_investigation(
         else ""
     )
     fingerprint = hashlib.sha256(
-        f"{latest_material_sig}:{len(material_rows)}".encode("utf-8")
+        f"{latest_material_sig}:{len(material_rows)}".encode()
     ).hexdigest()[:24]
     return {
         "detected": detected,
@@ -2074,7 +2073,6 @@ def replan_investigation(
             "blocker": blocker,
         }
     from supervision.capabilities import (
-        search_skills,
         select_skill_for_investigation,
         select_tools_for_task,
     )
@@ -2091,16 +2089,12 @@ def replan_investigation(
         spec_ids = []
 
     focus = ""
-    focus_source = ""
     if objective_text:
         focus = objective_text
-        focus_source = "objective"
     elif active_hypotheses:
         focus = str(active_hypotheses[0].get("description") or "")
-        focus_source = "hypothesis"
     elif target_value:
         focus = target_value
-        focus_source = "target"
 
     candidates: list[dict[str, Any]] = []
     viable: list[dict[str, Any]] = []
@@ -2314,9 +2308,7 @@ def replan_investigation(
         "target": target_value,
         "selected_at": now.isoformat(),
         "strategy_fingerprint": hashlib.sha256(
-            f"{chosen['strategy_key']}:{hypothesis_id}:{','.join(chosen['tools'])}".encode(
-                "utf-8"
-            )
+            f"{chosen['strategy_key']}:{hypothesis_id}:{','.join(chosen['tools'])}".encode()
         ).hexdigest()[:24],
     }
     decision_id = new_id("replan")

@@ -355,6 +355,13 @@ class CoordinationAPI:
             now=self._now(now),
         )
         if supersedes:
+            if not is_commander:
+                self._audit_denial(
+                    ctx, "authorization.commander", "only the commander may supersede an announcement"
+                )
+                raise CoordinationAuthorizationError(
+                    "only the commander may supersede an announcement"
+                )
             existing = self._require_announcement_in_scope(ctx, supersedes)
             self.store.supersede_announcement(
                 existing["announcement_id"],
@@ -457,7 +464,7 @@ class CoordinationAPI:
                 assignment.get("expires_at") is None
                 or float(assignment["expires_at"]) > self._now(now)
             ),
-            "tasks": tasks,
+            "tasks": [_public_task(task) for task in tasks],
             "recent_notes": notes,
         }
 
@@ -1122,7 +1129,7 @@ class CoordinationAPI:
                 now=stamp,
             )
             self._metric("argus.coordination.task_created", {"task_type": kind})
-        return task, created
+        return _public_task(task), created
 
     def update_task_progress(
         self,
@@ -1181,6 +1188,18 @@ class CoordinationAPI:
                 )
             refs = valid
         clean_reason = _redact_text(reason)[0]
+        updated = _public_task(self._claim_guard(ctx, "progress", lambda: self.store.progress_task(
+            org_id=ctx.org_id,
+            engagement_id=ctx.engagement_id,
+            task_id=str(task_id),
+            agent_id=ctx.agent_id,
+            claim_token=str(claim_token),
+            progress={"blocker": clean_reason[:500]},
+            note=clean_reason[:500],
+            status=TaskStatus.BLOCKED.value,
+            wait_reason=clean_reason[:500],
+            now=self._now(now),
+        )))
         if publish_note:
             self.publish_note(
                 ctx,
@@ -1193,18 +1212,7 @@ class CoordinationAPI:
                 relevance=0.8,
                 now=self._now(now),
             )
-        return _public_task(self._claim_guard(ctx, "progress", lambda: self.store.progress_task(
-            org_id=ctx.org_id,
-            engagement_id=ctx.engagement_id,
-            task_id=str(task_id),
-            agent_id=ctx.agent_id,
-            claim_token=str(claim_token),
-            progress={"blocker": clean_reason[:500]},
-            note=clean_reason[:500],
-            status=TaskStatus.BLOCKED.value,
-            wait_reason=clean_reason[:500],
-            now=self._now(now),
-        )))
+        return updated
 
     def request_task_assistance(
         self,
@@ -1293,7 +1301,11 @@ class CoordinationAPI:
         )
         self._metric("argus.coordination.assistance_requested", {"capability": capability})
         latest = self.store.get_task(str(task_id), engagement_id=ctx.engagement_id) or task
-        return {"request": request, "follow_up_task": follow_up, "task": _public_task(latest)}
+        return {
+            "request": request,
+            "follow_up_task": _public_task(follow_up),
+            "task": _public_task(latest),
+        }
 
     # ── landed (landed domain) + acceptance ────────────────────────────────
 

@@ -28,6 +28,8 @@ PYTHON_STAGE_ORACLES: dict[str, str] = {
     "static_secret": "security_verification.static_proofs.verify_hardcoded_secret",
     "static_client_currency": "security_verification.static_proofs.verify_client_controlled_currency",
     "static_ai_config": "security_verification.static_proofs.verify_ai_prompt_config_exposure",
+    "password_reset": "security_verification.coverage_checks.verify_password_reset",
+    "ai_config_exposure": "security_verification.coverage_checks.verify_ai_config_exposure",
 }
 
 #: TypeScript browser verifier modules (category -> verifier file stem).

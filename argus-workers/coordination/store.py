@@ -965,9 +965,11 @@ class CoordinationStore:
         clauses = ["engagement_id = ?", "superseded_by IS NULL"]
         params: list[Any] = [engagement_id]
         if needle:
+            # SQLite has instr(), PostgreSQL has strpos(); both count characters.
+            position_fn = "strpos" if self.is_postgres else "instr"
             clauses.append(
-                "(instr(lower(title), ?) > 0 OR instr(lower(content), ?) > 0 "
-                "OR instr(lower(COALESCE(target, '')), ?) > 0)"
+                f"({position_fn}(lower(title), ?) > 0 OR {position_fn}(lower(content), ?) > 0 "
+                f"OR {position_fn}(lower(COALESCE(target, '')), ?) > 0)"
             )
             params.extend([needle, needle, needle])
         types = [str(t) for t in (note_types or []) if str(t)]
@@ -1522,6 +1524,22 @@ class CoordinationStore:
                 raise CoordinationValidationError(
                     "dependencies cannot be added to a terminal task"
                 )
+            existing_edge = tx.one(
+                "SELECT 1 AS present FROM coord_task_dependencies "
+                "WHERE engagement_id = ? AND task_id = ? AND depends_on_task_id = ?",
+                (engagement_id, task_id, depends_on_task_id),
+            )
+            if not existing_edge:
+                edge_row = tx.one(
+                    "SELECT COUNT(*) AS n FROM coord_task_dependencies "
+                    "WHERE engagement_id = ? AND task_id = ?",
+                    (engagement_id, task_id),
+                )
+                if edge_row and int(edge_row["n"]) >= self.limits.max_dependency_edges:
+                    raise ResourceLimitError(
+                        "too many dependency edges on one task",
+                        limit="max_dependency_edges",
+                    )
             tx.run(
                 "INSERT INTO coord_task_dependencies (engagement_id, task_id, depends_on_task_id, dependency_kind) "
                 "VALUES (?, ?, ?, ?) ON CONFLICT (task_id, depends_on_task_id) DO NOTHING",
@@ -2360,11 +2378,16 @@ class CoordinationStore:
                 row = tx.one("SELECT * FROM coord_tasks WHERE task_id = ?", (task_id,))
                 return _decode("tasks", row)  # type: ignore[return-value]
             deps = tx.all(
-                "SELECT t.status FROM coord_task_dependencies d LEFT JOIN coord_tasks t "
+                "SELECT d.dependency_kind, t.status FROM coord_task_dependencies d "
+                "LEFT JOIN coord_tasks t "
                 "ON t.task_id = d.depends_on_task_id WHERE d.task_id = ?",
                 (task_id,),
             )
-            ready = all(str(d.get("status") or "") == TaskStatus.ACCEPTED.value for d in deps)
+            ready = all(
+                str(d.get("dependency_kind") or "REQUIRED") == "OPTIONAL"
+                or str(d.get("status") or "") == TaskStatus.ACCEPTED.value
+                for d in deps
+            )
             target = TaskStatus.READY.value if ready else TaskStatus.BLOCKED.value
             self._release_participants_tx(tx, task_id)
             released_primary = tx.run(

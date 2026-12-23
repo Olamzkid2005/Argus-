@@ -25,7 +25,9 @@ import uuid
 from collections.abc import Iterator
 from typing import Any
 
-from coordination.acceptance import evaluate_submission  # noqa: F401 - re-exported for docs/tests
+from coordination.acceptance import (
+    evaluate_submission,  # noqa: F401 - re-exported for docs/tests
+)
 from coordination.api import CoordinationAPI
 from coordination.commander import CommanderService
 from coordination.errors import (
@@ -128,7 +130,7 @@ def _add_finding(
     engagement_id: str,
     endpoint: str,
     *,
-    finding_type: str = "observation",
+    finding_type: str = "GENERIC_FINDING",
     severity: str = "MEDIUM",
     status: str | None = None,
 ) -> str:
@@ -433,7 +435,7 @@ def run_investigation_simulation(
                 db_path,
                 other_engagement,
                 "https://other.example.net/secret",
-                finding_type="observation",
+                finding_type="GENERIC_FINDING",
             )
             cross_visible = False
             for name, ctx in team.items():
@@ -508,7 +510,7 @@ def run_investigation_simulation(
 
             # ── Stage 3: discovery and autonomous task creation ─────────
             recon_finding = _add_finding(
-                db_path, engagement_id, f"{TARGET}/api/v2/users", finding_type="exposure"
+                db_path, engagement_id, f"{TARGET}/api/v2/users", finding_type="INFO_LEAKAGE"
             )
             pub_started = time.perf_counter()
             discovery = api.publish_note(
@@ -666,7 +668,7 @@ def run_investigation_simulation(
 
             # ── Stage 5: dynamic specialization / assistance ────────────
             web_finding = _add_finding(
-                db_path, engagement_id, f"{TARGET}/api/v2/users/1", finding_type="auth"
+                db_path, engagement_id, f"{TARGET}/api/v2/users/1", finding_type="AUTH_BYPASS"
             )
             assistance = api.request_task_assistance(
                 web,
@@ -1330,7 +1332,7 @@ def run_investigation_simulation(
                 db_path,
                 engagement_id,
                 downgrade_endpoint,
-                finding_type="forgery",
+                finding_type="GENERIC_FINDING",
                 status="VERIFIED",
             )
             downgraded = _finding_status(db_path, downgrade_finding)

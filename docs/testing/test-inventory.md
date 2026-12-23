@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **675**
+- Test modules on disk: **693**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,20 +23,20 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 107 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 83 | `make test-agent` | `group_agent` |
+| `orchestrator` | 109 | `make test-orchestrator` | `group_orchestrator` |
+| `agent` | 90 | `make test-agent` | `group_agent` |
 | `swarm` | 12 | `make test-swarm` | `group_swarm` |
-| `workers` | 89 | `make test-workers` | `group_workers` |
-| `tools` | 151 | `make test-tools` | `group_tools` |
+| `workers` | 96 | `make test-workers` | `group_workers` |
+| `tools` | 152 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
-| `database` | 63 | `make test-database` | `group_database` |
-| `intelligence` | 93 | `make test-intelligence` | `group_intelligence` |
+| `database` | 75 | `make test-database` | `group_database` |
+| `intelligence` | 96 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 89 | `make test-scanning` | `group_scanning` |
-| `security` | 106 | `make test-security` | `group_security` |
-| `reporting` | 36 | `make test-reporting` | `group_reporting` |
-| `continuity` | 65 | `make test-continuity` | `group_continuity` |
-| `integration` | 38 | `make test-integration` | `group_integration` |
+| `security` | 108 | `make test-security` | `group_security` |
+| `reporting` | 37 | `make test-reporting` | `group_reporting` |
+| `continuity` | 66 | `make test-continuity` | `group_continuity` |
+| `integration` | 40 | `make test-integration` | `group_integration` |
 | `e2e` | 14 | `make test-e2e` | `group_e2e` |
 
 ## Inventory
@@ -82,6 +82,8 @@ to the module total.
 - `tests/test_business_flow_planning.py`
 - `tests/test_cli.py`
 - `tests/test_config_manager.py`
+- `tests/test_coordination_commander.py`
+- `tests/test_coordination_dag.py`
 - `tests/test_custom_rules.py`
 - `tests/test_custom_rules_self_validation.py`
 - `tests/test_custom_rules_service.py`
@@ -181,6 +183,13 @@ to the module total.
 - `tests/test_business_flow_planning.py`
 - `tests/test_context_budget.py`
 - `tests/test_context_stages.py`
+- `tests/test_coordination_api.py`
+- `tests/test_coordination_commander.py`
+- `tests/test_coordination_integration.py`
+- `tests/test_coordination_simulation.py`
+- `tests/test_coordination_supervision.py`
+- `tests/test_coordination_supervision_recovery.py`
+- `tests/test_coordination_worker_loop.py`
 - `tests/test_coordinator.py`
 - `tests/test_custom_models.py`
 - `tests/test_decision_checkpoint.py`
@@ -277,6 +286,13 @@ to the module total.
 - `tests/test_config_manager.py`
 - `tests/test_context_budget.py`
 - `tests/test_control_plane.py`
+- `tests/test_coordination_claims.py`
+- `tests/test_coordination_observability.py`
+- `tests/test_coordination_resources.py`
+- `tests/test_coordination_store.py`
+- `tests/test_coordination_supervision.py`
+- `tests/test_coordination_supervision_recovery.py`
+- `tests/test_coordination_worker_loop.py`
 - `tests/test_di_container.py`
 - `tests/test_diff.py`
 - `tests/test_dispatch_task.py`
@@ -355,6 +371,7 @@ to the module total.
 - `tests/test_api_check.py`
 - `tests/test_application_model.py`
 - `tests/test_args.py`
+- `tests/test_autonomous_supervision.py` — needs PostgreSQL
 - `tests/test_blitz_governor.py`
 - `tests/test_browser_proof_submission.py`
 - `tests/test_browser_security_operator.py`
@@ -534,8 +551,20 @@ to the module total.
 - `tests/test_aee_persistence.py`
 - `tests/test_agent_decision_repository.py`
 - `tests/test_ai_explainability_repository.py`
+- `tests/test_autonomous_supervision.py` — needs PostgreSQL
 - `tests/test_connection.py`
 - `tests/test_control_plane.py`
+- `tests/test_coordination_acceptance.py`
+- `tests/test_coordination_api.py`
+- `tests/test_coordination_claims.py`
+- `tests/test_coordination_dag.py`
+- `tests/test_coordination_governance.py`
+- `tests/test_coordination_migration.py`
+- `tests/test_coordination_notes.py`
+- `tests/test_coordination_postgres.py` — needs PostgreSQL
+- `tests/test_coordination_resources.py`
+- `tests/test_coordination_simulation.py`
+- `tests/test_coordination_store.py`
 - `tests/test_db_connection.py`
 - `tests/test_embedding_service.py`
 - `tests/test_engagement_events_repository.py`
@@ -608,6 +637,9 @@ to the module total.
 - `tests/test_candidate_list.py`
 - `tests/test_chain_exploit_generator.py`
 - `tests/test_chain_exploit_redaction.py`
+- `tests/test_coordination_acceptance.py`
+- `tests/test_coordination_integration.py`
+- `tests/test_coordination_notes.py`
 - `tests/test_cve_cache.py`
 - `tests/test_cve_enrichment.py`
 - `tests/test_cve_finder_live.py`
@@ -854,6 +886,8 @@ to the module total.
 - `tests/test_browser_slots.py`
 - `tests/test_business_flow_generation.py`
 - `tests/test_chain_exploit_redaction.py`
+- `tests/test_coordination_acceptance.py`
+- `tests/test_coordination_governance.py`
 - `tests/test_dual_auth_scanner.py`
 - `tests/test_effective_scope.py`
 - `tests/test_egress_authority_audit.py`
@@ -940,6 +974,7 @@ to the module total.
 - `tests/test_cli_compliance.py`
 - `tests/test_compliance_posture_scorer.py`
 - `tests/test_compliance_reporting.py`
+- `tests/test_coordination_observability.py`
 - `tests/test_coverage_cli.py`
 - `tests/test_execution_timeline.py`
 - `tests/test_executive_report_generator.py`
@@ -984,6 +1019,7 @@ to the module total.
 - `tests/test_context_stages.py`
 - `tests/test_continuity_contracts.py`
 - `tests/test_continuity_lifecycle.py`
+- `tests/test_coordination_supervision_recovery.py`
 - `tests/test_decision_checkpoint.py`
 - `tests/test_decision_checkpoint_replay.py`
 - `tests/test_egress_crash_recovery.py`
@@ -1053,6 +1089,8 @@ to the module total.
 - `tests/test_browser_orphan.py`
 - `tests/test_browser_slots.py`
 - `tests/test_cli_integration.py`
+- `tests/test_coordination_postgres.py` — needs PostgreSQL
+- `tests/test_coordination_simulation.py`
 - `tests/test_docker_airgap.py`
 - `tests/test_egress_crash_recovery.py`
 - `tests/test_execution_boundary_integration.py`
@@ -1112,6 +1150,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_api_check.py` — tools
 - `tests/test_args.py` — tools
 - `tests/test_automatic_context_compaction.py` — agent
+- `tests/test_autonomous_supervision.py` — database, tools
 - `tests/test_blitz_governor.py` — agent, tools
 - `tests/test_blitz_observability.py` — agent
 - `tests/test_blitz_service.py` — agent, mcp

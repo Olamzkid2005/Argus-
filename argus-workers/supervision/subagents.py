@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from supervision.progress import (
@@ -10,7 +10,6 @@ from supervision.progress import (
     _record_activity_in_session,
     _resolve_ts,
     evaluate_investigation,
-    list_activity,
 )
 from supervision.store import (
     StoreUnavailable,
@@ -20,7 +19,6 @@ from supervision.store import (
     list_of_strings,
     load_json,
     new_id,
-    now_iso,
     parse_ts,
     redact_text,
     redact_value,
@@ -1035,11 +1033,15 @@ def supervise_subagent(
     )
     stagnation_reasons: list[str] = []
     if not waiting:
-        if since_meaningful >= resolved_limits["stagnation_seconds"] and resolved_limits["stagnation_seconds"] >= 0:
-            if since_meaningful > 0 or resolved_limits["stagnation_seconds"] == 0:
-                stagnation_reasons.append(
-                    f"no meaningful subagent progress for {int(since_meaningful)}s"
-                )
+        stagnation_limit = resolved_limits["stagnation_seconds"]
+        if (
+            stagnation_limit >= 0
+            and since_meaningful >= stagnation_limit
+            and (since_meaningful > 0 or stagnation_limit == 0)
+        ):
+            stagnation_reasons.append(
+                f"no meaningful subagent progress for {int(since_meaningful)}s"
+            )
         for reason in evaluation.get("reasons") or []:
             if reason not in stagnation_reasons:
                 stagnation_reasons.append(str(reason))
@@ -1929,9 +1931,9 @@ def build_handover(
     task_id = str(task_id or "").strip()
     now = _resolve_ts(now_ts)
     try:
+        from supervision import capabilities as cap_service
         from supervision import objectives as obj_service
         from supervision import progress as progress_service
-        from supervision import capabilities as cap_service
 
         canonical = obj_service.canonical_engagement_state(
             engagement_id, db_path=db_path

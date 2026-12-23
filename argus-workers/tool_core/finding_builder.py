@@ -211,6 +211,9 @@ class FindingBuilder:
             "DIRECTORY_FOUND",
             "SUBDOMAIN_DISCOVERY",
             "GENERIC_FINDING",
+            "PLAINTEXT_CREDENTIAL_STORAGE",
+            "CLIENT_CONTROLLED_CURRENCY",
+            "AI_PROMPT_CONFIG_EXPOSURE",
             "CVE_REFERENCE",
             "RAW_OUTPUT",
             # Spec-driven API and GraphQL testing (tools/api_spec_scan.py)

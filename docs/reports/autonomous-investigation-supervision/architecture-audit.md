@@ -11,7 +11,7 @@ create a second tool registry, skill library, scheduler, or engagement store.
 
 | Existing system | Location | How supervision uses it |
 | --- | --- | --- |
-| SQLite/PostgreSQL engagement store | `argus-workers/database/sqlite_backend.py`, `database/migrations/` | Additive tables created by `supervision/schema.py` and migration `065_autonomous_investigation_supervision.sql`; no existing table is replaced. |
+| SQLite/PostgreSQL engagement store | `argus-workers/database/sqlite_backend.py`, `database/migrations/` | Additive tables created by `supervision/schema.py` and migration `066_autonomous_investigation_supervision.sql`; no existing table is replaced. |
 | Durable background subagent jobs | `Argus-Tui/packages/opencode/src/tool/task.ts` (`BackgroundJob`) | Task tool actions inspect, redirect, checkpoint, terminate and replace the child session; normal runs record start and final snapshots. |
 | Subagent result recorder | `argus-workers/tools/run_engagement.py::record_subagent_result` | Existing entry point now also calls `finish_from_result`, records tool receipts/activity and updates progress. |
 | CTF ledger | `argus-workers/tools/ctf_ledger.py` | `apply_updates` seeds one tracked objective per declared flag; exact flag value plus evidence is required to verify. |
@@ -24,7 +24,7 @@ create a second tool registry, skill library, scheduler, or engagement store.
 
 ## Additive data model
 
-`supervision/schema.py` and migration `065_autonomous_investigation_supervision.sql` add:
+`supervision/schema.py` and migration `066_autonomous_investigation_supervision.sql` add:
 
 - `engagement_goals`, `objectives`, `negative_results`, `objective_audit_events`
 - `subagent_lifecycle`, `subagent_progress`, `subagent_progress_history`, `subagent_checkpoints`

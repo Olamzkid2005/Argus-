@@ -9,10 +9,8 @@ in the implementation report.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import sys
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,12 +24,10 @@ TOOLS = WORKERS / "tools"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-os.environ.setdefault("ARGUS_LOCAL_MODE", "1")
-
 from supervision import capabilities, objectives, progress, subagents  # noqa: E402
-from supervision.store import StoreUnavailable, redact_text  # noqa: E402
+from supervision.store import redact_text  # noqa: E402
 from tools import run_engagement, run_intel_brief  # noqa: E402
-from tools.ctf_ledger import apply_updates, load_ledger  # noqa: E402
+from tools.ctf_ledger import apply_updates  # noqa: E402
 
 BASE = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
 
@@ -1209,3 +1205,50 @@ def test_scanario_f_four_flag_objective_ledger_end_to_end(env):
     done = objectives.finalize_engagement(env.eng, db_path=env.db)
     assert done["completed"] is True
     assert "engagement.completed" in event_names(env.db, env.eng)
+
+
+@pytest.mark.requires_db
+def test_postgres_migration_creates_supervision_tables_and_is_idempotent(pg_dsn):
+    """Migration 066 applies on PostgreSQL (real chain) and re-running is a no-op."""
+    import psycopg2
+
+    from database.migrations.runner import run_migrations
+
+    applied = run_migrations(pg_dsn)
+    assert isinstance(applied, list)
+
+    supervision_tables = (
+        "engagement_goals",
+        "hypothesis_attempts",
+        "investigation_activity",
+        "investigation_objectives",
+        "negative_results",
+        "replan_decisions",
+        "skill_invocations",
+        "strategy_state",
+        "subagent_checkpoints",
+        "subagent_lifecycle",
+        "subagent_progress",
+        "subagent_progress_history",
+        "supervision_events",
+        "tool_invocations",
+    )
+    conn = psycopg2.connect(pg_dsn, connect_timeout=10)
+    try:
+        with conn.cursor() as cursor:
+            for table in supervision_tables:
+                cursor.execute("SELECT to_regclass(%s)", (f"public.{table}",))
+                assert cursor.fetchone()[0] is not None, f"missing table {table}"
+            cursor.execute(
+                "SELECT status FROM _migrations WHERE filename = %s",
+                ("066_autonomous_investigation_supervision.sql",),
+            )
+            row = cursor.fetchone()
+            assert row is not None, "066_autonomous_investigation_supervision.sql not recorded"
+            assert row[0] == "applied"
+    finally:
+        conn.close()
+
+    second_run = run_migrations(pg_dsn)
+    assert "066_autonomous_investigation_supervision.sql" not in second_run
+    assert "065_shared_state_coordination.sql" not in second_run

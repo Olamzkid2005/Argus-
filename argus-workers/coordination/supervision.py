@@ -200,6 +200,18 @@ class AgentSupervisor:
                     )
                     continue
 
+                # Confirm the process stopped before releasing its lease: an
+                # unreachable heartbeat does not prove the worker exited, and a
+                # replacement must not overlap a still-running exclusive owner.
+                confirmed = True
+                if self._interrupt_agent is not None:
+                    try:
+                        confirmed = bool(self._interrupt_agent(agent_id, "failure"))
+                    except Exception:  # noqa: BLE001 - unconfirmed fails closed
+                        confirmed = False
+                if not confirmed:
+                    report.pending_interruptions.append(agent_id)
+                    continue
                 self._set_lifecycle_failed(
                     engagement_id, agent_id=agent_id, now=stamp
                 )

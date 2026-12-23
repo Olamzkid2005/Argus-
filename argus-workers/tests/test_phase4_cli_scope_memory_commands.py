@@ -600,6 +600,7 @@ class TestRegistration:
 
         cli_main = importlib.import_module("cli.main")
         commands = set(cli_main.build_parser()._subparsers._group_actions[0].choices)
-        assert len(commands) == 23
+        assert len(commands) == 24
         assert {"scope", "surface", "recon", "chain", "diff", "triage",
-                "remember", "memory-gc", "timeline", "spec", "business-flows"} <= commands
+                "remember", "memory-gc", "timeline", "spec", "business-flows",
+                "coordination"} <= commands

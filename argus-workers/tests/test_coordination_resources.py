@@ -344,3 +344,35 @@ def test_negative_limits_are_clamped_to_bounded_reads(tmp_path):
         assert h.api.recover_expired_leases(team["commander"], limit=-5) == []
     finally:
         h.close()
+
+
+def test_add_task_dependency_enforces_max_dependency_edges(build):
+    harness, team = build(max_dependency_edges=1)
+    api = harness.api
+    owner, _ = api.create_subtask(team["commander"], title="Owner")
+    dep_one, _ = api.create_subtask(team["commander"], title="Dep one")
+    dep_two, _ = api.create_subtask(team["commander"], title="Dep two")
+    api.add_task_dependency(team["commander"], owner["task_id"], dep_one["task_id"])
+    with pytest.raises(ResourceLimitError) as excinfo:
+        api.add_task_dependency(
+            team["commander"], owner["task_id"], dep_two["task_id"]
+        )
+    assert excinfo.value.limit == "max_dependency_edges"
+
+
+def test_optional_dependency_does_not_block_release(build):
+    harness, team = build()
+    api = harness.api
+    prereq, _ = api.create_subtask(team["commander"], title="Optional prerequisite")
+    work, _ = api.create_subtask(team["commander"], title="Optional dependent")
+    api.add_task_dependency(
+        team["commander"],
+        work["task_id"],
+        prereq["task_id"],
+        dependency_kind="OPTIONAL",
+    )
+    claim = api.claim_subtask(team["web"], task_id=work["task_id"])
+    assert claim is not None
+    released = api.release_task(team["web"], work["task_id"], claim["claim_token"])
+    assert released["status"] == TaskStatus.READY.value
+    assert released.get("blocked_reason") in (None, "")

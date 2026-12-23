@@ -46,7 +46,10 @@ from orchestrator_pkg.planning.business_flow_planning import (  # noqa: E402
     investigate_business_flows,
 )
 from security_verification import flows  # noqa: E402
-from security_verification.application_model import ApplicationModel, Provenance  # noqa: E402
+from security_verification.application_model import (  # noqa: E402
+    ApplicationModel,
+    Provenance,
+)
 from security_verification.common import build_guard  # noqa: E402
 from security_verification.flow_generation import generate_candidate_flows  # noqa: E402
 from tools import run_engagement  # noqa: E402

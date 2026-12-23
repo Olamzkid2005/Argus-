@@ -49,7 +49,10 @@ from runtime.rate_limiter import (  # noqa: E402
     classify_tool_output,
     extract_host,
 )
-from security_verification.application_model import ApplicationModel, Provenance  # noqa: E402
+from security_verification.application_model import (  # noqa: E402
+    ApplicationModel,
+    Provenance,
+)
 from tools import run_engagement  # noqa: E402
 
 
