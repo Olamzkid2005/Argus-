@@ -653,7 +653,9 @@ describe("formatFindingsSummary", () => {
     const result = await runner.run({ target: "https://example.com" })
 
     expect(deps.planner.replan).toHaveBeenCalled()
-    expect(deps.store.savePhases).toHaveBeenCalledTimes(2)
+    // Initial phases, the replan insert, and the finalization save that
+    // reconciles the phase rows with the persisted checkpoint/findings.
+    expect(deps.store.savePhases).toHaveBeenCalledTimes(3)
     expect(deps.store.appendAuditLog).toHaveBeenCalledWith(
       "ENG-test-001", "REPLAN_INSERT", expect.stringContaining("1 replan phase(s)")
     )

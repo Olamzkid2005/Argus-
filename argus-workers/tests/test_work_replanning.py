@@ -802,7 +802,7 @@ def test_delegation_failed_subtask_gets_fallback_even_when_refiner_fails(tmp_pat
 # ── free-form swarm and ReAct ────────────────────────────────────────────
 
 
-def test_swarm_failed_specialist_records_request_and_distinct_alternative(tmp_path):
+def test_swarm_failed_specialist_records_request_and_distinct_alternative(tmp_path, monkeypatch):
     import agent.swarm as swarm_module
     from agent.swarm import SwarmOrchestrator
 
@@ -827,7 +827,7 @@ def test_swarm_failed_specialist_records_request_and_distinct_alternative(tmp_pa
         "_emit_swarm_event",
     ):
         if hasattr(swarm_module, name):
-            setattr(swarm_module, name, lambda *a, **k: None)
+            monkeypatch.setattr(swarm_module, name, lambda *a, **k: None)
 
     class FakeSpecialist:
         DOMAIN = "api"

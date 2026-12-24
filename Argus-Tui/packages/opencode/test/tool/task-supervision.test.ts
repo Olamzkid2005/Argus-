@@ -1,4 +1,4 @@
-import { afterEach, describe, expect } from "bun:test"
+import { describe, expect } from "bun:test"
 import { execFileSync } from "child_process"
 import { mkdtempSync, rmSync } from "fs"
 import { tmpdir } from "os"
@@ -20,15 +20,10 @@ import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
 import { Truncate } from "@/tool/truncate"
 import { ToolRegistry } from "@/tool/registry"
 import { RuntimeFlags } from "@/effect/runtime-flags"
-import { disposeAllInstances } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { PROJECT_ROOT } from "@/argus/shared/path"
 import { resolveIntelligencePython } from "@/tool/argus-intelligence"
-
-afterEach(async () => {
-  await disposeAllInstances()
-})
 
 const ref = {
   providerID: ProviderV2.ID.make("test"),
