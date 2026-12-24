@@ -2,8 +2,9 @@
 V2 orchestration feature flags and shadow mode (A5).
 
 ``ARGUS_ORCHESTRATION_V2``, ``ARGUS_GRAPH_EXPLORATION``,
-``ARGUS_HIERARCHICAL_DELEGATION``, ``ARGUS_FACT_INTENT_PROTOCOL`` and
-``ARGUS_TODO_ORCHESTRATION`` each accept ``off``, ``shadow`` or ``on``.
+``ARGUS_LLM_GRAPH_PLANNER``, ``ARGUS_HIERARCHICAL_DELEGATION``,
+``ARGUS_FACT_INTENT_PROTOCOL`` and ``ARGUS_TODO_ORCHESTRATION`` each accept
+``off``, ``shadow`` or ``on``.
 
 **Defaults.** The graph planner loop is on by default in code: with the
 environment unset, ``ARGUS_ORCHESTRATION_V2`` and ``ARGUS_GRAPH_EXPLORATION``
@@ -40,6 +41,7 @@ MODES = ("off", "shadow", "on")
 FLAG_ENV_NAMES = {
     "orchestration": "ARGUS_ORCHESTRATION_V2",
     "graph_exploration": "ARGUS_GRAPH_EXPLORATION",
+    "llm_graph_planner": "ARGUS_LLM_GRAPH_PLANNER",
     "hierarchical_delegation": "ARGUS_HIERARCHICAL_DELEGATION",
     "fact_intent_protocol": "ARGUS_FACT_INTENT_PROTOCOL",
     "todo_orchestration": "ARGUS_TODO_ORCHESTRATION",
@@ -53,6 +55,9 @@ FLAG_ENV_NAMES = {
 DEFAULT_MODES = {
     "orchestration": "on",
     "graph_exploration": "on",
+    # The evidence-driven LLM planner is the default decision engine; the
+    # deterministic ExplorationPlanner remains the automatic fallback.
+    "llm_graph_planner": "on",
     "hierarchical_delegation": "off",
     "fact_intent_protocol": "off",
     "todo_orchestration": "off",
@@ -100,6 +105,11 @@ def llm_planner_enabled() -> bool:
 
 def orchestration_mode() -> str:
     return flag_mode("orchestration")
+
+
+def llm_graph_planner_mode() -> str:
+    """The evidence-driven LLM graph planner switch (``off`` | ``shadow`` | ``on``)."""
+    return flag_mode("llm_graph_planner")
 
 
 def hierarchical_delegation_mode() -> str:
@@ -151,6 +161,7 @@ def mode_report() -> dict[str, Any]:
         "orchestration": orchestration,
         "graph_exploration": graph_exploration,
         "llm_planner": llm_planner_mode(),
+        "llm_graph_planner": llm_graph_planner_mode(),
         "effective": effective,
         "loop_enabled": effective != "off",
         "dispatch": effective == "on",

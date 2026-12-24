@@ -867,11 +867,19 @@ class PostgresControlPlaneStore:
         than blocking a reason round.
         """
         overview: dict[str, Any] = {
+            "engagement_id": engagement_id,
             "goals": [],
             "open_intents": [],
             "facts": [],
             "untested_assets": [],
             "anchors": [],
+            "assets": [],
+            "findings": [],
+            "hypotheses": [],
+            "investigation_history": [],
+            "observations": [],
+            "worker_debriefs": [],
+            "lineage": [],
             "open_todo_count": 0,
             "open_gap_keys": [],
             "open_todos": [],
@@ -906,13 +914,28 @@ class PostgresControlPlaneStore:
         ]
         overview["untested_assets"] = [
             {
+                "id": str(row.get("id") or ""),
                 "asset_type": str(row.get("asset_type") or ""),
+                "canonical_key": str(row.get("canonical_key") or ""),
                 "display": str(
                     row.get("display_value") or row.get("canonical_key") or ""
                 ),
             }
-            for row in snapshot.get("untested_assets", [])[:20]
+            for row in snapshot.get("untested_assets", [])[:50]
         ]
+        for field in (
+            "assets",
+            "findings",
+            "hypotheses",
+            "investigation_history",
+            "observations",
+            "worker_debriefs",
+            "lineage",
+        ):
+            rows = snapshot.get(field) or []
+            overview[field] = [
+                dict(row) for row in rows[:200] if isinstance(row, Mapping)
+            ]
         overview["open_todo_count"] = int(snapshot.get("open_todo_count") or 0)
         overview["open_gap_keys"] = list(snapshot.get("open_gap_keys") or [])
         overview["open_todos"] = [
@@ -1001,6 +1024,41 @@ class PostgresControlPlaneStore:
                 (engagement_id,),
             )
             rows = [dict(row) for row in cur.fetchall()]
+
+            def ids(query: str, params: tuple) -> list[str]:
+                cur.execute(query, params)
+                return [str(row["id"]) for row in cur.fetchall()]
+
+            asset_ids = ids(
+                "SELECT id FROM graph_assets WHERE scope_id = %s LIMIT 500",
+                (engagement_id,),
+            )
+            intent_ids = ids(
+                "SELECT id FROM graph_nodes WHERE engagement_id = %s "
+                "AND kind = 'intent' LIMIT 500",
+                (engagement_id,),
+            )
+            todo_ids = ids(
+                "SELECT id FROM planner_todos WHERE engagement_id = %s LIMIT 500",
+                (engagement_id,),
+            )
+            hypothesis_ids = ids(
+                "SELECT id FROM hypotheses WHERE engagement_id = %s LIMIT 500",
+                (engagement_id,),
+            )
+            finding_ids = ids(
+                "SELECT id FROM findings WHERE engagement_id = %s LIMIT 500",
+                (engagement_id,),
+            )
+            observation_ids = ids(
+                "SELECT id FROM graph_asset_observations WHERE scope_id = %s "
+                "LIMIT 500",
+                (engagement_id,),
+            )
+            trace_ids = ids(
+                "SELECT id FROM graph_traces WHERE engagement_id = %s LIMIT 500",
+                (engagement_id,),
+            )
         goals = [row for row in rows if row["kind"] == "goal"]
         facts = [
             row for row in rows if row["kind"] == "fact" and row["state"] != "cancelled"
@@ -1021,6 +1079,13 @@ class PostgresControlPlaneStore:
             "valid_fact_ids": [str(row["id"]) for row in facts],
             "hints": hints,
             "open_intents": intents,
+            "valid_asset_ids": asset_ids,
+            "valid_intent_ids": intent_ids,
+            "valid_todo_ids": todo_ids,
+            "valid_hypothesis_ids": hypothesis_ids,
+            "valid_finding_ids": finding_ids,
+            "valid_observation_ids": observation_ids,
+            "valid_trace_ids": trace_ids,
         }
 
     def apply_reason(
@@ -1028,7 +1093,24 @@ class PostgresControlPlaneStore:
     ) -> dict[str, Any]:
         self._require_live_task(task_id, engagement_id=engagement_id)
         if decision.kind == "noop":
-            return {"kind": "noop", "created": []}
+            # Both intent-creation paths share the goal-specific progress guard:
+            # an explicit no-op is only valid when every outstanding goal already
+            # has relevant active or scheduled work.
+            from orchestrator_pkg.planning.planner_progress import uncovered_goals
+
+            overview = self._graph.planner_overview(engagement_id)
+            uncovered = uncovered_goals(overview)
+            if uncovered:
+                raise ProtocolError(
+                    "reason noop is invalid: outstanding goal(s) with no relevant "
+                    f"active or scheduled work: {sorted(str(g.get('id')) for g in uncovered)}"
+                )
+            return {
+                "kind": "noop",
+                "created": [],
+                "no_new_work": bool(decision.no_new_work),
+                "rationale": decision.rationale,
+            }
         snapshot = self.reason_snapshot(engagement_id)
         valid = set(snapshot["valid_fact_ids"])
         if decision.from_fact_ids and not set(decision.from_fact_ids) <= valid:
@@ -1071,35 +1153,120 @@ class PostgresControlPlaneStore:
             }
         if decision.kind != "intents":
             raise ProtocolError(f"unknown reason decision {decision.kind!r}")
-        # Unify with the graph proposal pipeline: the reason path emits the
-        # same typed IntentProposal contract and the dispatcher/repository
-        # validates scope, fact ownership, goal ownership, duplicate
-        # suppression and lineage edges. The objective guard keeps cross-path
-        # dedup (an intent the graph planner already created for the same
-        # direction is not recreated here).
-        proposals: list[IntentProposal] = []
+
+        # Any decision that creates no intents (including a hypothesis-only
+        # reassessment) must satisfy the same goal-specific progress guard as an
+        # explicit no-op. Validate before persisting hypotheses so a rejected
+        # decision cannot leave partial state behind.
+        creates_any_intent = any(
+            not self._intent_objective_exists(engagement_id, intent.description)
+            for intent in decision.intents
+        )
+        if not creates_any_intent:
+            from orchestrator_pkg.planning.planner_progress import uncovered_goals
+
+            overview = self._graph.planner_overview(engagement_id)
+            uncovered = uncovered_goals(overview)
+            if uncovered:
+                raise ProtocolError(
+                    "reason decision created no intents while outstanding goal(s) "
+                    "have no relevant active or scheduled work: "
+                    f"{sorted(str(goal.get('id')) for goal in uncovered)}"
+                )
+
+        # Hypothesis creations/reassessments are applied before intents so an
+        # intent can attribute to a hypothesis written in this same decision.
+        hypotheses_written = None
+        if decision.hypotheses:
+            hypotheses_written = self._graph.apply_hypothesis_proposals(
+                engagement_id, [dict(entry) for entry in decision.hypotheses]
+            )
+
+        valid_assets = set(snapshot["valid_asset_ids"])
+        valid_intents = set(snapshot["valid_intent_ids"])
+        valid_todos = set(snapshot["valid_todo_ids"])
+        valid_hypotheses = set(snapshot["valid_hypothesis_ids"])
         for intent in decision.intents:
+            for asset_id in intent.target_asset_ids:
+                if asset_id not in valid_assets:
+                    raise ProtocolError(
+                        "reason intent targets an asset outside the engagement: "
+                        f"{asset_id}"
+                    )
+            if intent.hypothesis_id and intent.hypothesis_id not in valid_hypotheses:
+                raise ProtocolError(
+                    "reason intent references a hypothesis outside the engagement: "
+                    f"{intent.hypothesis_id}"
+                )
+            for dep_id in intent.depends_on_intent_ids:
+                if dep_id not in valid_intents:
+                    raise ProtocolError(
+                        "reason intent depends on an intent outside the engagement: "
+                        f"{dep_id}"
+                    )
+            for todo_id in intent.depends_on_todo_ids:
+                if todo_id not in valid_todos:
+                    raise ProtocolError(
+                        "reason intent depends on a todo outside the engagement: "
+                        f"{todo_id}"
+                    )
+
+        created: list[dict[str, Any]] = []
+        for intent in decision.intents:
+            intent_goal_id = intent.goal_node_id or (
+                str(goal["id"]) if goal else None
+            )
+            payload: dict[str, Any] = {
+                "objective": intent.description,
+                "from_fact_ids": sorted(intent.from_fact_ids),
+                "goal_node_id": intent_goal_id,
+                "origin": "reason",
+            }
+            if intent.expected_yield:
+                payload["expected_yield"] = intent.expected_yield
+            if intent.rationale:
+                payload["rationale"] = intent.rationale
+            if intent.hypothesis_id:
+                payload["hypothesis_id"] = intent.hypothesis_id
+            if intent.target_asset_ids:
+                payload["target_asset_ids"] = list(intent.target_asset_ids)
+            if intent.depends_on_intent_ids:
+                payload["depends_on_intent_ids"] = list(
+                    intent.depends_on_intent_ids
+                )
+            if intent.depends_on_todo_ids:
+                payload["depends_on_todo_ids"] = list(intent.depends_on_todo_ids)
+            if intent.evidence_refs:
+                payload["evidence_refs"] = [dict(ref) for ref in intent.evidence_refs]
             if self._intent_objective_exists(engagement_id, intent.description):
                 continue
-            proposals.append(
-                IntentProposal(
-                    objective=intent.description,
-                    from_fact_ids=tuple(sorted(intent.from_fact_ids)),
-                    goal_node_id=str(goal["id"]) if goal else None,
-                    rationale="fact-and-intent reason path",
-                )
+            node = self._graph.create_node(
+                engagement_id,
+                "intent",
+                payload=payload,
+                state="open",
+                priority=intent.priority,
+                origin="reason",
             )
-        applied = (
-            self._graph.apply_intent_proposals(engagement_id, proposals)
-            if proposals
-            else {"created": [], "suppressed": [], "proposals_received": 0}
-        )
-        return {
+            for asset_id in intent.target_asset_ids:
+                self._graph.attach_anchor(node["id"], asset_id, role="targets")
+            for fact_id in intent.from_fact_ids:
+                self._graph.attach_edge(
+                    engagement_id, fact_id, node["id"], edge_type="derived_from"
+                )
+            for dep_id in intent.depends_on_intent_ids:
+                self._graph.attach_edge(
+                    engagement_id, node["id"], dep_id, edge_type="depends_on"
+                )
+            created.append(node)
+        result: dict[str, Any] = {
             "kind": "intents",
-            "created": applied.get("created", []),
-            "suppressed": applied.get("suppressed", []),
+            "created": created,
             "truncated": decision.truncated,
         }
+        if hypotheses_written is not None:
+            result["hypotheses"] = hypotheses_written
+        return result
 
     # ----- explore -----
 

@@ -15,7 +15,7 @@ from supervision.schema import ensure_sqlite_schema
 from tools import run_engagement
 
 ROOT = Path(__file__).resolve().parent.parent
-MIGRATION = ROOT / "database" / "migrations" / "067_work_contract.sql"
+MIGRATION = ROOT / "database" / "migrations" / "068_work_contract.sql"
 
 
 def _engagement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

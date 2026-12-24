@@ -103,6 +103,7 @@ services:
       ARGUS_ORCHESTRATION_V2: ${ARGUS_ORCHESTRATION_V2:-on}
       ARGUS_GRAPH_EXPLORATION: ${ARGUS_GRAPH_EXPLORATION:-on}
       ARGUS_LLM_PLANNER: ${ARGUS_LLM_PLANNER:-off}
+      ARGUS_LLM_GRAPH_PLANNER: ${ARGUS_LLM_GRAPH_PLANNER:-on}
       # Learning/intelligence switches default on in code; forward .env values
       # so an operator can disable them for Docker/Celery workers.
       ARGUS_FF_SPEC_SELF_LEARNING: ${ARGUS_FF_SPEC_SELF_LEARNING:-1}
@@ -136,6 +137,7 @@ services:
       ARGUS_ORCHESTRATION_V2: ${ARGUS_ORCHESTRATION_V2:-on}
       ARGUS_GRAPH_EXPLORATION: ${ARGUS_GRAPH_EXPLORATION:-on}
       ARGUS_LLM_PLANNER: ${ARGUS_LLM_PLANNER:-off}
+      ARGUS_LLM_GRAPH_PLANNER: ${ARGUS_LLM_GRAPH_PLANNER:-on}
       # Beat shares the worker's feature switches so scheduled work sees the
       # same learning/intelligence setting as the execution workers.
       ARGUS_FF_SPEC_SELF_LEARNING: ${ARGUS_FF_SPEC_SELF_LEARNING:-1}

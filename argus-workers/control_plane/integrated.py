@@ -151,6 +151,18 @@ def build_integrated_runner(
         reflector=reflector,
         max_steps=max_steps,
     )
+    if reasoner is None:
+        def _default_reasoner(job: dict[str, Any]) -> dict[str, Any]:
+            from orchestrator_pkg.planning.evidence_engine import (
+                EvidenceDrivenPlanningEngine,
+            )
+
+            engine = EvidenceDrivenPlanningEngine(
+                max_intents=int(job.get("max_intents") or 5)
+            )
+            return engine.reason_payload(job)
+
+        reasoner = _default_reasoner
     return IntegratedWorkerRunner(
         intent_runner=intent_runner,
         reasoner=reasoner,

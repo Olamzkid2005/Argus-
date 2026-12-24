@@ -257,6 +257,7 @@ class DispatcherGraph:
     # ----- anchors + coverage -----
 
     @dispatcher_owned
+    @dispatcher_owned
     def attach_anchor(
         self,
         node_id: str,
@@ -851,12 +852,18 @@ class DispatcherGraph:
 
     @dispatcher_owned
     def begin_planner_turn(
-        self, engagement_id: str, *, trigger: str = "outbox"
+        self,
+        engagement_id: str,
+        *,
+        trigger: str = "outbox",
+        planner_mode: str | None = None,
     ) -> dict[str, Any]:
         """Record the start of one planning turn."""
         if not engagement_id:
             raise GraphMutationError("engagement_id is required")
-        return self._repo.begin_planner_turn(engagement_id, trigger=trigger)
+        return self._repo.begin_planner_turn(
+            engagement_id, trigger=trigger, planner_mode=planner_mode
+        )
 
     @dispatcher_owned
     def consume_planner_events(
@@ -886,8 +893,18 @@ class DispatcherGraph:
         planner_mode: str | None = None,
         proposals: Any | None = None,
         shadow_comparison: Any | None = None,
+        planner_kind: str | None = None,
+        model_provider: str | None = None,
+        model_name: str | None = None,
+        fallback_reason: str | None = None,
+        failure_class: str | None = None,
+        latency_ms: int | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cost_usd: float | None = None,
+        decision_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Mark a planning turn completed with its counts."""
+        """Mark a planning turn completed with its counts and planner telemetry."""
         if not turn_id:
             raise GraphMutationError("turn_id is required")
         return self._repo.complete_planner_turn(
@@ -899,6 +916,16 @@ class DispatcherGraph:
             planner_mode=planner_mode,
             proposals=proposals,
             shadow_comparison=shadow_comparison,
+            planner_kind=planner_kind,
+            model_provider=model_provider,
+            model_name=model_name,
+            fallback_reason=fallback_reason,
+            failure_class=failure_class,
+            latency_ms=latency_ms,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd,
+            decision_summary=decision_summary,
         )
 
     @dispatcher_owned
@@ -957,6 +984,65 @@ class DispatcherGraph:
                 detail={"proposals": [getattr(p, "objective", None) for p in proposals]},
             )
             raise
+
+    @dispatcher_owned
+    def apply_hypothesis_proposals(
+        self, engagement_id: str, hypotheses: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Validate and persist planner hypothesis creations/reassessments."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        try:
+            return self._repo.apply_hypothesis_proposals(
+                engagement_id, hypotheses
+            )
+        except GraphMutationError as exc:
+            self._repo.record_write_rejection(
+                engagement_id,
+                "apply_hypothesis_proposals",
+                str(exc),
+                detail={"count": len(hypotheses or [])},
+            )
+            raise
+
+    def find_hypotheses(
+        self, engagement_id: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Read the canonical hypotheses of one engagement."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        return self._repo.find_hypotheses(engagement_id, limit=limit)
+
+    def lineage_summary(
+        self, engagement_id: str, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """Read bounded exploration lineage edges for one engagement."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        return self._repo.lineage_summary(engagement_id, limit=limit)
+
+    def intent_lineage(
+        self, engagement_id: str, intent_node_id: str
+    ) -> dict[str, Any]:
+        """Trace one intent's source facts, dependencies and yielded evidence."""
+        return self._repo.intent_lineage(engagement_id, intent_node_id)
+
+    @dispatcher_owned
+    def record_shadow_record(
+        self, engagement_id: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Persist one durable deterministic-vs-LLM shadow comparison."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        return self._repo.record_shadow_record(engagement_id, **kwargs)
+
+    def find_shadow_records(
+        self, engagement_id: str, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """List recent shadow comparison records for one engagement."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        return self._repo.find_shadow_records(engagement_id, limit=limit)
 
     # ----- worker protocol: action ledger, traces, intent claims, proofs (A4) -----
 

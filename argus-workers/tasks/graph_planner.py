@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from database.dispatcher_graph import DispatcherGraph
 from database.graph_repository import ExplorationGraphRepository
+from orchestrator_pkg.planning.evidence_engine import EvidenceDrivenPlanningEngine
 from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
 from orchestrator_pkg.planning.llm_exploration_planner import (
     LLMExplorationPlanner,
@@ -31,6 +33,7 @@ from orchestrator_pkg.planning.llm_exploration_planner import (
     resolve_exploration_planner,
     serialize_proposals,
 )
+from orchestrator_pkg.planning.planner_progress import uncovered_goals
 
 # Worker processes and CI have the full task stack; the planner's selection,
 # dispatch and completion helpers stay importable without it (e.g. a minimal
@@ -269,26 +272,98 @@ def _has_scheduled_work(overview: dict[str, Any]) -> bool:
     return False
 
 
-def run_planner_turn(
+def _llm_planner_mode(planner_mode: str | None = None) -> str:
+    """Resolve the evidence-driven planner mode (``off`` | ``shadow`` | ``on``)."""
+    if planner_mode is not None:
+        from orchestrator_pkg.planning.flags import parse_mode
+
+        return parse_mode(planner_mode, name="ARGUS_LLM_GRAPH_PLANNER")
+    from orchestrator_pkg.planning.flags import llm_graph_planner_mode
+
+    return llm_graph_planner_mode()
+
+
+def _norm_objective(value: Any) -> str:
+    return " ".join(str(value or "").lower().split())[:300]
+
+
+def _shadow_comparison(
+    deterministic: list[Any], outcome: Any
+) -> dict[str, Any]:
+    """Compute deterministic-vs-LLM comparison metrics for a shadow turn."""
+    det_norms = {_norm_objective(p.objective) for p in deterministic}
+    llm_proposals = list(getattr(outcome, "proposals", []) or [])
+    llm_norms = {_norm_objective(p.objective) for p in llm_proposals}
+    overlap = len(det_norms & llm_norms)
+    duplicate_rate = (overlap / len(llm_norms)) if llm_norms else 0.0
+    novel = sorted(llm_norms - det_norms)
+    return {
+        "duplicate_rate": duplicate_rate,
+        "novel_directions": novel,
+        "deterministic_objectives": sorted(det_norms),
+        "llm_objectives": sorted(llm_norms),
+    }
+
+
+def planner_status(
     engagement_id: str,
     *,
     dispatcher: DispatcherGraph | None = None,
-    planner: Any | None = None,
-    trigger: str = "outbox",
-    consume_events: bool = True,
-    shadow: bool = False,
-    defer_intent_creation: bool | None = None,
 ) -> dict[str, Any]:
-    """
-    Run one persisted planning turn.
+    """Report the ACTUAL planner state for an engagement (not just the flag)."""
+    from orchestrator_pkg.planning.flags import llm_graph_planner_mode
 
-    The turn consumes the engagement's current outbox burst as one batch, asks the
-    planner for typed intent proposals, validates/persists them through the
-    dispatcher, enforces the hard floor and records the turn's counts. Any failure
-    marks the turn failed before re-raising, so a bad turn is visible rather than a
-    silent no-op.
-    """
     dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
+    mode = llm_graph_planner_mode()
+    turns = dispatcher.find_planner_turns(engagement_id, limit=1)
+    latest = turns[0] if turns else None
+    state = "idle"
+    if mode == "off":
+        state = "planner_disabled"
+    elif mode == "shadow":
+        state = "planner_shadow"
+    elif latest is None:
+        state = "idle"
+    elif latest.get("status") == "failed":
+        state = "planning_turn_failed"
+    elif latest.get("planner_kind") == "deferred":
+        state = "deferred_to_reason"
+    elif latest.get("planner_kind") == "llm":
+        state = "llm_planner_active"
+    elif latest.get("planner_kind") == "fallback":
+        failure = str(latest.get("failure_class") or "")
+        if failure == "provider_unavailable":
+            state = "llm_planner_unavailable"
+        elif failure in ("invalid_proposal", "fabricated_reference"):
+            state = "proposal_rejected"
+        else:
+            state = "deterministic_fallback_active"
+    elif latest.get("planner_kind") == "deterministic":
+        state = "deterministic"
+    return {
+        "engagement_id": engagement_id,
+        "mode": mode,
+        "state": state,
+        "latest_turn": latest,
+        "provider": (latest or {}).get("model_provider"),
+        "model": (latest or {}).get("model_name"),
+        "fallback_reason": (latest or {}).get("fallback_reason"),
+        "failure_class": (latest or {}).get("failure_class"),
+    }
+
+
+
+def _run_exploration_planner_turn(
+    engagement_id: str,
+    *,
+    dispatcher: DispatcherGraph,
+    planner: Any | None,
+    trigger: str,
+    consume_events: bool,
+    shadow: bool,
+    defer_intent_creation: bool,
+) -> dict[str, Any]:
+    """Legacy ARGUS_LLM_PLANNER exploration-planner turn path."""
     explicit_planner = planner is not None
     if planner is None:
         planner = resolve_exploration_planner()
@@ -296,11 +371,7 @@ def run_planner_turn(
     if isinstance(planner, LLMExplorationPlanner):
         planner_mode = "llm_shadow" if llm_planner_shadow() else "llm"
         if not explicit_planner and llm_planner_shadow():
-            # ARGUS_LLM_PLANNER=shadow: evaluate the LLM planner without
-            # persisting intents or tripping the live hard floor.
             shadow = True
-    if defer_intent_creation is None:
-        defer_intent_creation = protocol_owns_intent_creation()
     turn = dispatcher.begin_planner_turn(engagement_id, trigger=trigger)
     try:
         consumed = (
@@ -309,9 +380,6 @@ def run_planner_turn(
             else []
         )
         if consume_events and not consumed:
-            # Another drain won the race for this engagement's burst. Finish the
-            # turn without planning, so a concurrent double drain neither
-            # double-applies the wake nor plans against unchanged state.
             skipped = dispatcher.complete_planner_turn(
                 turn["id"],
                 events_consumed=0,
@@ -337,9 +405,6 @@ def run_planner_turn(
         shadow_comparison: dict[str, Any] | None = None
         retained_proposals: dict[str, Any] | None = None
         if planner_mode == "llm_shadow":
-            # Retain the complete LLM and deterministic proposal sets and
-            # compare them on planning-time metrics; enabling the LLM planner
-            # is a measured decision, not "it produced more intents".
             deterministic_proposals = ExplorationPlanner().plan(overview)
             meta = dict(getattr(planner, "last_meta", {}) or {})
             shadow_comparison = compare_proposals(
@@ -353,11 +418,6 @@ def run_planner_turn(
                 "deterministic": serialize_proposals(deterministic_proposals),
             }
         if shadow or defer_intent_creation:
-            # Shadow mode records what would have been proposed without creating
-            # intents, dispatching work or tripping the live hard floor. The
-            # same applies when creation is deferred to the reason path: the
-            # proposals are recorded and validated, but only the reason path
-            # may persist intents, so both flags on cannot double-dispatch.
             validated = [proposal.validated() for proposal in proposals]
             applied = {
                 "created": [],
@@ -369,8 +429,6 @@ def run_planner_turn(
             applied = dispatcher.apply_intent_proposals(engagement_id, proposals)
 
         after = dispatcher.planner_overview(engagement_id)
-        # D5: a goal whose operational work is complete is not a planning
-        # failure, even though only verifier proof may mark it concluded.
         unmet_goals = [
             goal
             for goal in after["goals"]
@@ -430,13 +488,322 @@ def run_planner_turn(
     return result
 
 
+def run_planner_turn(
+    engagement_id: str,
+    *,
+    dispatcher: DispatcherGraph | None = None,
+    planner: ExplorationPlanner | None = None,
+    planning_engine: Any | None = None,
+    trigger: str = "outbox",
+    consume_events: bool = True,
+    shadow: bool = False,
+    defer_intent_creation: bool | None = None,
+    planner_mode: str | None = None,
+) -> dict[str, Any]:
+    """
+    Run one persisted planning turn.
+
+    The turn consumes the engagement's current outbox burst as one batch, asks
+    the evidence-driven planner (or a caller-supplied planner) for typed intent
+    proposals, validates/persists them through the dispatcher, enforces the hard
+    floor and records the turn's counts and planner telemetry. Any failure marks
+    the turn failed before re-raising, so a bad turn is visible rather than a
+    silent no-op.
+    """
+    dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
+    if defer_intent_creation is None:
+        defer_intent_creation = protocol_owns_intent_creation()
+    from orchestrator_pkg.planning.flags import llm_planner_mode as _expl_mode
+
+    if planner is not None or _expl_mode() != "off":
+        return _run_exploration_planner_turn(
+            engagement_id,
+            dispatcher=dispatcher,
+            planner=planner,
+            trigger=trigger,
+            consume_events=consume_events,
+            shadow=shadow,
+            defer_intent_creation=defer_intent_creation,
+        )
+
+    resolved_mode = (
+        _llm_planner_mode(planner_mode)
+        if planner is None
+        else "off"
+    )
+    turn = dispatcher.begin_planner_turn(
+        engagement_id, trigger=trigger, planner_mode=resolved_mode
+    )
+    try:
+        consumed = (
+            dispatcher.consume_planner_events(engagement_id, turn["id"])
+            if consume_events
+            else []
+        )
+        if consume_events and not consumed:
+            # Another drain won the race for this engagement's burst. Finish the
+            # turn without planning, so a concurrent double drain neither
+            # double-applies the wake nor plans against unchanged state.
+            skipped = dispatcher.complete_planner_turn(
+                turn["id"],
+                events_consumed=0,
+                proposals_received=0,
+                intents_created=0,
+                duplicates_suppressed=0,
+                planner_kind="skipped",
+                decision_summary={"reason": "no_events"},
+            )
+            return {
+                "turn": skipped,
+                "events_consumed": 0,
+                "event_ids": [],
+                "created": [],
+                "suppressed": [],
+                "shadow": shadow,
+                "skipped": True,
+                "reason": "no_events",
+                "planner_mode": resolved_mode,
+                "planner_kind": "skipped",
+            }
+
+        overview = dispatcher.planner_overview(engagement_id)
+        unmet_goals = [
+            goal
+            for goal in overview.get("goals", [])
+            if goal.get("state") != "concluded"
+            and not goal.get("operational_complete")
+        ]
+        uncovered = uncovered_goals(overview)
+
+        planner_kind = "deterministic"
+        provider = None
+        model = None
+        fallback_reason = None
+        failure_class = None
+        latency_ms = None
+        input_tokens = None
+        output_tokens = None
+        cost_usd = None
+        decision_summary: dict[str, Any] = {}
+        hypotheses: list[dict[str, Any]] = []
+        outcome = None
+        deterministic_proposals: list[Any] | None = None
+
+        if defer_intent_creation and planner is None:
+            # The fact-and-intent reason path is the authoritative intent
+            # creator and invokes the shared evidence engine itself. Skipping
+            # inference here prevents two model calls (and two decisions) for
+            # the same engagement state.
+            proposals = []
+            planner_kind = "deferred"
+            decision_summary = {"deferred_to_reason": True}
+        elif planner is not None:
+            proposals = planner.plan(overview)
+            planner_kind = "deterministic"
+        elif resolved_mode == "off":
+            proposals = ExplorationPlanner().plan(overview)
+            planner_kind = "deterministic"
+        elif resolved_mode == "shadow":
+            deterministic_proposals = ExplorationPlanner().plan(overview)
+            engine = planning_engine or EvidenceDrivenPlanningEngine()
+            outcome = engine.plan(overview)
+            proposals = deterministic_proposals
+            planner_kind = "shadow"
+            provider = getattr(outcome, "provider", None)
+            model = getattr(outcome, "model", None)
+            latency_ms = getattr(outcome, "latency_ms", None)
+            input_tokens = getattr(outcome, "input_tokens", None)
+            output_tokens = getattr(outcome, "output_tokens", None)
+            cost_usd = getattr(outcome, "cost_usd", None)
+            failure_class = getattr(outcome, "failure_class", None)
+            fallback_reason = getattr(outcome, "failure_reason", None)
+            if not shadow:
+                comparison = _shadow_comparison(
+                    deterministic_proposals, outcome
+                )
+                dispatcher.record_shadow_record(
+                    engagement_id,
+                    planner_turn_id=turn["id"],
+                    snapshot_digest=getattr(outcome, "snapshot_digest", "") or "",
+                    deterministic_proposals=[
+                        p.to_payload() for p in deterministic_proposals
+                    ],
+                    llm_proposals=[
+                        p.to_payload()
+                        for p in getattr(outcome, "proposals", []) or []
+                    ],
+                    model_provider=provider,
+                    model_name=model,
+                    validation_results={
+                        "status": getattr(outcome, "status", "failed"),
+                        "failure_class": failure_class,
+                        "failure_reason": fallback_reason,
+                        "duplicates_suppressed": getattr(
+                            outcome, "duplicates_suppressed", 0
+                        ),
+                        "comparison": comparison,
+                    },
+                    evidence_references=getattr(
+                        outcome, "evidence_references", []
+                    ),
+                    duplicate_rate=comparison["duplicate_rate"],
+                    novel_directions=comparison["novel_directions"],
+                    latency_ms=latency_ms,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost_usd=cost_usd,
+                )
+        else:
+            engine = planning_engine or EvidenceDrivenPlanningEngine()
+            outcome = engine.plan(overview)
+            provider = getattr(outcome, "provider", None)
+            model = getattr(outcome, "model", None)
+            latency_ms = getattr(outcome, "latency_ms", None)
+            input_tokens = getattr(outcome, "input_tokens", None)
+            output_tokens = getattr(outcome, "output_tokens", None)
+            cost_usd = getattr(outcome, "cost_usd", None)
+            decision_summary = dict(getattr(outcome, "decision", {}) or {})
+            if outcome.ok and (outcome.proposals or not unmet_goals or not uncovered):
+                proposals = outcome.proposals
+                hypotheses = outcome.hypotheses
+                planner_kind = "llm"
+            else:
+                if outcome.ok:
+                    # The model returned no work while unmet goals need work and
+                    # nothing is scheduled: that is not a justified empty turn.
+                    failure_class = "empty_model_decision"
+                    fallback_reason = (
+                        outcome.no_new_work_rationale
+                        or "model returned no proposals while work is required"
+                    )
+                else:
+                    failure_class = outcome.failure_class or "planner_error"
+                    fallback_reason = outcome.failure_reason or "model planner failed"
+                logger.warning(
+                    "Evidence-driven planner fell back to deterministic planner "
+                    "for engagement %s: class=%s reason=%s",
+                    engagement_id,
+                    failure_class,
+                    fallback_reason,
+                )
+                proposals = ExplorationPlanner().plan(overview)
+                planner_kind = "fallback"
+                hypotheses = []
+
+        # When exactly one goal is outstanding, attribute proposals that omit a
+        # goal link to that goal so goal-specific progress accounting sees the
+        # work the planner just scheduled. With several goals, attribution is
+        # never guessed.
+        if proposals and len(unmet_goals) == 1:
+            sole_goal_id = str(unmet_goals[0]["id"])
+            proposals = [
+                proposal
+                if getattr(proposal, "goal_node_id", None)
+                else replace(proposal, goal_node_id=sole_goal_id)
+                for proposal in proposals
+            ]
+
+        # Apply hypothesis creations/reassessments before intents (the reason
+        # path owns both when intent creation is deferred).
+        if hypotheses and not shadow and not defer_intent_creation:
+            dispatcher.apply_hypothesis_proposals(engagement_id, hypotheses)
+
+        if shadow or defer_intent_creation:
+            # Shadow mode records what would have been proposed without creating
+            # intents, dispatching work or tripping the live hard floor. The
+            # same applies when creation is deferred to the reason path: the
+            # proposals are recorded and validated, but only the reason path
+            # may persist intents, so both flags on cannot double-dispatch.
+            validated = [proposal.validated() for proposal in proposals]
+            applied = {
+                "created": [],
+                "suppressed": [],
+                "proposals_received": len(validated),
+                "deferred_to_reason": bool(defer_intent_creation and not shadow),
+            }
+        else:
+            applied = dispatcher.apply_intent_proposals(engagement_id, proposals)
+
+        after = dispatcher.planner_overview(engagement_id)
+        # D5: a goal whose operational work is complete is not a planning
+        # failure, even though only verifier proof may mark it concluded.
+        uncovered_after = uncovered_goals(after)
+        if (
+            not shadow
+            and not defer_intent_creation
+            and uncovered_after
+        ):
+            raise PlannerHardFloorError(
+                "planner turn left unmet goal(s) "
+                f"{sorted(str(goal['id']) for goal in uncovered_after)} with no "
+                "relevant open/running intent and no relevant scheduled work; "
+                "the planner must propose applicable work or fail"
+            )
+
+        completed = dispatcher.complete_planner_turn(
+            turn["id"],
+            events_consumed=len(consumed),
+            proposals_received=applied["proposals_received"],
+            intents_created=len(applied["created"]),
+            duplicates_suppressed=len(applied["suppressed"]),
+            planner_kind=planner_kind,
+            model_provider=provider,
+            model_name=model,
+            fallback_reason=fallback_reason,
+            failure_class=failure_class,
+            latency_ms=latency_ms,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd,
+            decision_summary=decision_summary,
+        )
+    except Exception as exc:
+        dispatcher.fail_planner_turn(turn["id"], str(exc))
+        raise
+
+    logger.info(
+        "planner_turn engagement=%s kind=%s mode=%s provider=%s model=%s "
+        "proposals=%d created=%d suppressed=%d fallback=%s",
+        engagement_id,
+        planner_kind,
+        resolved_mode,
+        provider,
+        model,
+        applied["proposals_received"],
+        len(applied["created"]),
+        len(applied["suppressed"]),
+        fallback_reason,
+    )
+    return {
+        "turn": completed,
+        "events_consumed": len(consumed),
+        "event_ids": [str(event["id"]) for event in consumed],
+        "created": applied["created"],
+        "suppressed": applied["suppressed"],
+        "shadow": shadow,
+        "skipped": False,
+        "deferred_to_reason": bool(applied.get("deferred_to_reason", False)),
+        "planner_mode": resolved_mode,
+        "planner_kind": planner_kind,
+        "provider": provider,
+        "model": model,
+        "fallback_reason": fallback_reason,
+        "failure_class": failure_class,
+        "latency_ms": latency_ms,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+    }
+
+
 def run_planner_loop(
     engagement_id: str,
     *,
     max_turns: int = 10,
     dispatcher: DispatcherGraph | None = None,
-    planner: Any | None = None,
+    planner: ExplorationPlanner | None = None,
+    planning_engine: Any | None = None,
     shadow: bool = False,
+    planner_mode: str | None = None,
 ) -> dict[str, Any]:
     """
     Consume queued outbox work in bounded, debounced planning turns.
@@ -450,7 +817,6 @@ def run_planner_loop(
     if max_turns < 1:
         raise ValueError("max_turns must be at least 1")
     dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
-    planner = planner if planner is not None else resolve_exploration_planner()
 
     turns = 0
     events_consumed = 0
@@ -466,7 +832,9 @@ def run_planner_loop(
             engagement_id,
             dispatcher=dispatcher,
             planner=planner,
+            planning_engine=planning_engine,
             shadow=shadow,
+            planner_mode=planner_mode,
         )
         if result["skipped"]:
             # Lost the race for the burst; the winning drain owns this wake.
@@ -517,7 +885,8 @@ dispatch_coverage_gap = (
 def drain_planner_outbox(
     *,
     dispatcher: DispatcherGraph | None = None,
-    planner: Any | None = None,
+    planner: ExplorationPlanner | None = None,
+    planning_engine: Any | None = None,
     max_engagement_turns: int = 10,
     mode: str | None = None,
 ) -> dict[str, Any]:
@@ -560,7 +929,6 @@ def drain_planner_outbox(
         }
 
     dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
-    planner = planner if planner is not None else resolve_exploration_planner()
 
     results: list[dict[str, Any]] = []
     total_turns = 0
@@ -571,6 +939,7 @@ def drain_planner_outbox(
                 max_turns=max_engagement_turns,
                 dispatcher=dispatcher,
                 planner=planner,
+                planning_engine=planning_engine,
                 shadow=resolved == "shadow",
             )
         except PlannerHardFloorError as exc:
