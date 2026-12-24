@@ -150,6 +150,15 @@ class ExploreResult:
 class ReasonIntent:
     description: str
     from_fact_ids: tuple[str, ...] = ()
+    target_asset_ids: tuple[str, ...] = ()
+    goal_node_id: str | None = None
+    priority: int = 0
+    expected_yield: str = ""
+    rationale: str = ""
+    hypothesis_id: str | None = None
+    depends_on_intent_ids: tuple[str, ...] = ()
+    depends_on_todo_ids: tuple[str, ...] = ()
+    evidence_refs: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -158,8 +167,10 @@ class ReasonDecision:
     description: str | None = None
     from_fact_ids: tuple[str, ...] = ()
     intents: tuple[ReasonIntent, ...] = ()
+    hypotheses: tuple[dict[str, Any], ...] = ()
     truncated: bool = False
     received_intent_count: int = 0
+    planner_status: dict[str, Any] = field(default_factory=dict)
 
 
 def _mapping(value: Any, where: str) -> Mapping[str, Any]:
@@ -219,7 +230,11 @@ def _fact_ids(
 
 def _accepted(payload: Any, where: str) -> Mapping[str, Any]:
     result = _mapping(payload, where)
-    _unknown(result, ("accepted", "data"), where)
+    # Optional operational metadata about the planner itself (never graph
+    # state). It is validated as an object and ignored by the decision parser.
+    _unknown(result, ("accepted", "data", "planner"), where)
+    if "planner" in result and not isinstance(result["planner"], Mapping):
+        raise ProtocolError(f"{where}.planner must be an object")
     if "accepted" not in result or not isinstance(result["accepted"], bool):
         raise ProtocolError(f"{where}.accepted must be a boolean")
     if not result["accepted"]:
@@ -601,6 +616,31 @@ def _explore_todos(raw: Any, where: str) -> tuple[ExploreTodo, ...]:
     return tuple(todos)
 
 
+def _optional_id_array(
+    mapping: Mapping[str, Any],
+    key: str,
+    where: str,
+    allowed_ids: set[str] | None,
+) -> tuple[str, ...]:
+    if key not in mapping or mapping[key] is None:
+        return ()
+    raw = mapping[key]
+    if not isinstance(raw, (list, tuple)):
+        raise ProtocolError(f"{where}.{key} must be an array")
+    ids: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ProtocolError(f"{where}.{key} entries must be non-empty strings")
+        ids.append(item.strip())
+    if len(set(ids)) != len(ids):
+        raise ProtocolError(f"{where}.{key} must not repeat ids")
+    if allowed_ids is not None:
+        unknown = [item for item in ids if item not in allowed_ids]
+        if unknown:
+            raise ProtocolError(f"{where}.{key} references unknown ids: {unknown}")
+    return tuple(ids)
+
+
 def parse_reason_result(
     payload: Any,
     *,
@@ -609,13 +649,49 @@ def parse_reason_result(
     open_intent_count: int,
     max_intents: int = DEFAULT_MAX_INTENTS,
     allow_legacy_intent: bool = False,
+    valid_asset_ids: Iterable[str] | None = None,
+    valid_intent_ids: Iterable[str] | None = None,
+    valid_todo_ids: Iterable[str] | None = None,
+    valid_hypothesis_ids: Iterable[str] | None = None,
+    valid_finding_ids: Iterable[str] | None = None,
+    valid_observation_ids: Iterable[str] | None = None,
+    valid_trace_ids: Iterable[str] | None = None,
 ) -> ReasonDecision:
     if max_intents < 1:
         raise ProtocolError("max_intents must be positive")
     facts = {str(item) for item in valid_fact_ids}
     goals = {str(item) for item in goal_ids}
+    assets = (
+        {str(item) for item in valid_asset_ids}
+        if valid_asset_ids is not None
+        else None
+    )
+    intents_allowed = (
+        {str(item) for item in valid_intent_ids}
+        if valid_intent_ids is not None
+        else None
+    )
+    todos_allowed = (
+        {str(item) for item in valid_todo_ids}
+        if valid_todo_ids is not None
+        else None
+    )
+    hypotheses_allowed = (
+        {str(item) for item in valid_hypothesis_ids}
+        if valid_hypothesis_ids is not None
+        else None
+    )
+    evidence_allowed = {
+        "fact": facts,
+        "finding": {str(item) for item in (valid_finding_ids or ())},
+        "hypothesis": {str(item) for item in (valid_hypothesis_ids or ())},
+        "observation": {str(item) for item in (valid_observation_ids or ())},
+        "trace": {str(item) for item in (valid_trace_ids or ())},
+    }
     data = _accepted(payload, "reason")
-    allowed = ["complete", "intents"] + (["intent"] if allow_legacy_intent else [])
+    allowed = ["complete", "intents", "hypotheses"] + (
+        ["intent"] if allow_legacy_intent else []
+    )
     _unknown(data, allowed, "reason.data")
 
     has_complete = "complete" in data
@@ -653,7 +729,66 @@ def parse_reason_result(
         for index, item in enumerate(list(raw)[:max_intents]):
             where = f"reason.data.intents[{index}]"
             intent = _mapping(item, where)
-            _unknown(intent, ("description", "from"), where)
+            _unknown(
+                intent,
+                (
+                    "description",
+                    "from",
+                    "target_asset_ids",
+                    "goal_node_id",
+                    "priority",
+                    "expected_yield",
+                    "rationale",
+                    "hypothesis_id",
+                    "depends_on_intent_ids",
+                    "depends_on_todo_ids",
+                    "evidence_refs",
+                ),
+                where,
+            )
+            targets = _optional_id_array(
+                intent, "target_asset_ids", where, assets
+            )
+            goal_node_id = intent.get("goal_node_id")
+            if goal_node_id is not None:
+                goal_node_id = str(goal_node_id)
+                if goal_node_id not in goals:
+                    raise ProtocolError(
+                        f"{where}.goal_node_id is not a goal of this engagement"
+                    )
+            hypothesis_id = intent.get("hypothesis_id")
+            if hypothesis_id is not None:
+                hypothesis_id = str(hypothesis_id)
+                if (
+                    hypotheses_allowed is not None
+                    and hypothesis_id not in hypotheses_allowed
+                ):
+                    raise ProtocolError(
+                        f"{where}.hypothesis_id is not a hypothesis of this engagement"
+                    )
+            priority = intent.get("priority", 0)
+            if isinstance(priority, bool) or not isinstance(priority, int):
+                raise ProtocolError(f"{where}.priority must be an integer")
+            priority = max(0, min(100, priority))
+            refs = intent.get("evidence_refs") or []
+            if not isinstance(refs, (list, tuple)):
+                raise ProtocolError(f"{where}.evidence_refs must be an array")
+            evidence_refs: list[dict[str, str]] = []
+            for ref_index, ref in enumerate(refs[:50]):
+                ref_map = _mapping(ref, f"{where}.evidence_refs[{ref_index}]")
+                kind = str(ref_map.get("kind") or "").lower()
+                if kind not in evidence_allowed:
+                    raise ProtocolError(
+                        f"{where}.evidence_refs[{ref_index}].kind is invalid"
+                    )
+                ref_id = str(ref_map.get("id") or "")
+                if valid_asset_ids is not None or valid_finding_ids is not None:
+                    if ref_id not in evidence_allowed[kind]:
+                        raise ProtocolError(
+                            f"{where}.evidence_refs[{ref_index}] references "
+                            f"unknown {kind} {ref_id}"
+                        )
+                evidence_refs.append({"kind": kind, "id": ref_id})
             intents.append(
                 ReasonIntent(
                     description=_text(intent, "description", where),
@@ -664,14 +799,49 @@ def parse_reason_result(
                         valid_fact_ids=facts,
                         goal_ids=goals,
                     ),
+                    target_asset_ids=targets,
+                    goal_node_id=goal_node_id,
+                    priority=priority,
+                    expected_yield=str(intent.get("expected_yield") or ""),
+                    rationale=str(intent.get("rationale") or ""),
+                    hypothesis_id=hypothesis_id,
+                    depends_on_intent_ids=_optional_id_array(
+                        intent,
+                        "depends_on_intent_ids",
+                        where,
+                        intents_allowed,
+                    ),
+                    depends_on_todo_ids=_optional_id_array(
+                        intent,
+                        "depends_on_todo_ids",
+                        where,
+                        todos_allowed,
+                    ),
+                    evidence_refs=tuple(evidence_refs),
                 )
             )
+        raw_hypotheses = data.get("hypotheses") or []
+        if not isinstance(raw_hypotheses, (list, tuple)):
+            raise ProtocolError("reason.data.hypotheses must be an array")
+        hypotheses: list[dict[str, Any]] = []
+        for index, item in enumerate(raw_hypotheses[:20]):
+            entry = _mapping(item, f"reason.data.hypotheses[{index}]")
+            hypotheses.append(dict(entry))
         return ReasonDecision(
             kind="intents",
             intents=tuple(intents),
+            hypotheses=tuple(hypotheses),
             truncated=truncated,
             received_intent_count=received,
         )
+
+    raw_hypotheses = data.get("hypotheses")
+    if isinstance(raw_hypotheses, (list, tuple)) and raw_hypotheses:
+        hypotheses = [
+            dict(_mapping(item, f"reason.data.hypotheses[{index}]"))
+            for index, item in enumerate(raw_hypotheses[:20])
+        ]
+        return ReasonDecision(kind="intents", hypotheses=tuple(hypotheses))
 
     if open_intent_count < 1:
         raise ProtocolError(

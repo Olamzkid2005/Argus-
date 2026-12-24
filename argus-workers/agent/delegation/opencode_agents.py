@@ -224,6 +224,45 @@ def opencode_reasoner(
     return {"accepted": True, "data": data}
 
 
+class _OpencodeChatAdapter:
+    """LLMClient-shaped wrapper around the OpenCode server for the engine."""
+
+    provider = "opencode-server"
+
+    def __init__(self, client: OpencodeServerClient) -> None:
+        self._client = client
+        self.model = getattr(client, "model", "") or getattr(client, "model_id", "")
+
+    def is_available(self) -> bool:
+        return True
+
+    def chat_sync(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+        from llm_client import LLMResponse
+
+        response = self._client.chat(messages)
+        return LLMResponse(
+            text=response.text,
+            input_tokens=int(getattr(response, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(response, "output_tokens", 0) or 0),
+            cost_usd=float(getattr(response, "cost_usd", 0.0) or 0.0),
+        )
+
+
+def evidence_reasoner(
+    job: dict[str, Any], client: OpencodeServerClient | None = None
+) -> dict[str, Any]:
+    """Shared evidence-driven reasoner for the fact-intent protocol path."""
+    from orchestrator_pkg.planning.evidence_engine import (
+        EvidenceDrivenPlanningEngine,
+    )
+
+    adapter = _OpencodeChatAdapter(client or resolve_server())
+    engine = EvidenceDrivenPlanningEngine(
+        client=adapter, max_intents=int(job.get("max_intents") or 5)
+    )
+    return engine.reason_payload(job)
+
+
 def opencode_bootstrapper(
     job: dict[str, Any], client: OpencodeServerClient | None = None, *, conclude: bool = False
 ) -> dict[str, Any]:
@@ -260,9 +299,17 @@ def factory() -> dict[str, Any]:
     not on the first engagement.
     """
     client = resolve_server()
+
+    def _reason(job: dict[str, Any]) -> dict[str, Any]:
+        from orchestrator_pkg.planning.flags import llm_graph_planner_mode
+
+        if llm_graph_planner_mode() == "off":
+            return opencode_reasoner(job, client)
+        return evidence_reasoner(job, client)
+
     return {
         "generator": OpencodePlanGenerator(client),
-        "reasoner": lambda job: opencode_reasoner(job, client),
+        "reasoner": _reason,
         "bootstrapper": lambda job, conclude=False: opencode_bootstrapper(
             job, client, conclude=conclude
         ),

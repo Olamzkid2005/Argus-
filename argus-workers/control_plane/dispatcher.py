@@ -359,6 +359,9 @@ class ControlPlaneDispatcher:
             snapshot = self._store.reason_snapshot(engagement_id)
             job = self._reason_job(engagement_id)
             payload = self._runner.reason(job)
+            planner_meta = (
+                payload.get("planner") if isinstance(payload, dict) else None
+            )
             decision = parse_reason_result(
                 payload,
                 valid_fact_ids=snapshot["valid_fact_ids"],
@@ -366,7 +369,24 @@ class ControlPlaneDispatcher:
                 open_intent_count=len(snapshot["open_intents"]),
                 max_intents=self._max_intents,
                 allow_legacy_intent=self._allow_legacy_intent,
+                valid_asset_ids=snapshot["valid_asset_ids"],
+                valid_intent_ids=snapshot["valid_intent_ids"],
+                valid_todo_ids=snapshot["valid_todo_ids"],
+                valid_hypothesis_ids=snapshot["valid_hypothesis_ids"],
+                valid_finding_ids=snapshot["valid_finding_ids"],
+                valid_observation_ids=snapshot["valid_observation_ids"],
+                valid_trace_ids=snapshot["valid_trace_ids"],
             )
+            if isinstance(planner_meta, dict):
+                logger.info(
+                    "reason planner engagement=%s status=%s provider=%s model=%s "
+                    "failure_class=%s",
+                    engagement_id,
+                    planner_meta.get("status"),
+                    planner_meta.get("provider"),
+                    planner_meta.get("model"),
+                    planner_meta.get("failure_class"),
+                )
             try:
                 result = self._store.apply_reason(
                     engagement_id, decision, task_id=task["id"]

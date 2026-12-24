@@ -17,6 +17,9 @@
 - `061_stage_plans.sql` — todo-driven stage plans (`stage_plans`,
   `planner_todo_dependencies`, `stage_gate_events`) and planner todo plan/item,
   evidence, outcome and supersession columns
+- `067_evidence_driven_planner.sql` — LLM graph-planner telemetry columns on
+  `planner_turns`, durable `planner_shadow_records` comparisons, and hypothesis
+  evidence columns (`supporting_fact_ids`, `contradicting_fact_ids`, goal link).
 - `066_autonomous_investigation_supervision.sql` — additive live supervision,
   objective ledger, replan/strategy, skill/tool receipts and negative-result
   provenance tables (also created on SQLite by `supervision.schema`)

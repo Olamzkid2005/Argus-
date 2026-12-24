@@ -4004,7 +4004,11 @@ class ExplorationGraphRepository(BaseRepository):
     # --- planner turns and typed intent proposals (A3) ---
 
     def begin_planner_turn(
-        self, engagement_id: str, *, trigger: str = "outbox"
+        self,
+        engagement_id: str,
+        *,
+        trigger: str = "outbox",
+        planner_mode: str | None = None,
     ) -> dict[str, Any]:
         """Record the start of one planning turn; returns the turn row."""
         require_graph_write_owner("begin_planner_turn")
@@ -4015,11 +4019,12 @@ class ExplorationGraphRepository(BaseRepository):
         ) as (conn, cursor):
             cursor.execute(
                 """
-                INSERT INTO planner_turns (engagement_id, trigger, status)
-                VALUES (%s, %s, 'running')
+                INSERT INTO planner_turns
+                    (engagement_id, trigger, status, planner_mode)
+                VALUES (%s, %s, 'running', %s)
                 RETURNING *
                 """,
-                (engagement_id, trigger),
+                (engagement_id, trigger, planner_mode),
             )
             row = cursor.fetchone()
             if row is None:
@@ -4077,8 +4082,18 @@ class ExplorationGraphRepository(BaseRepository):
         proposals_received: int,
         intents_created: int,
         duplicates_suppressed: int,
+        planner_kind: str | None = None,
+        model_provider: str | None = None,
+        model_name: str | None = None,
+        fallback_reason: str | None = None,
+        failure_class: str | None = None,
+        latency_ms: int | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cost_usd: float | None = None,
+        decision_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Mark a planning turn completed with its counts."""
+        """Mark a planning turn completed with its counts and planner telemetry."""
         require_graph_write_owner("complete_planner_turn")
         if not turn_id:
             raise GraphMutationError("turn_id is required")
@@ -4093,6 +4108,16 @@ class ExplorationGraphRepository(BaseRepository):
                     proposals_received = %s,
                     intents_created = %s,
                     duplicates_suppressed = %s,
+                    planner_kind = COALESCE(%s, planner_kind),
+                    model_provider = COALESCE(%s, model_provider),
+                    model_name = COALESCE(%s, model_name),
+                    fallback_reason = COALESCE(%s, fallback_reason),
+                    failure_class = COALESCE(%s, failure_class),
+                    latency_ms = COALESCE(%s, latency_ms),
+                    input_tokens = COALESCE(%s, input_tokens),
+                    output_tokens = COALESCE(%s, output_tokens),
+                    cost_usd = COALESCE(%s, cost_usd),
+                    decision_summary = COALESCE(%s, decision_summary),
                     completed_at = NOW()
                 WHERE id = %s
                 RETURNING *
@@ -4102,6 +4127,16 @@ class ExplorationGraphRepository(BaseRepository):
                     proposals_received,
                     intents_created,
                     duplicates_suppressed,
+                    planner_kind,
+                    model_provider,
+                    model_name,
+                    fallback_reason,
+                    failure_class,
+                    latency_ms,
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    Json(decision_summary) if decision_summary is not None else None,
                     turn_id,
                 ),
             )
@@ -4311,6 +4346,112 @@ class ExplorationGraphRepository(BaseRepository):
                 for row in committed_rows
             ]
 
+            # --- Evidence-driven planning context (bounded) ---
+            cursor.execute(
+                """
+                SELECT a.id, a.canonical_key, a.asset_type, a.display_value,
+                       a.parent_asset_id, a.metadata,
+                       a.first_seen_at, a.last_seen_at,
+                       EXISTS (
+                           SELECT 1 FROM graph_anchors AS ga
+                           JOIN graph_anchor_scopes AS s ON s.anchor_id = ga.id
+                           WHERE ga.asset_id = a.id AND s.scope_id = %s
+                             AND s.coverage_state IN ('incorporated', 'covered')
+                       ) AS covered
+                FROM graph_assets AS a
+                WHERE a.scope_id = %s
+                ORDER BY a.asset_type, a.canonical_key
+                LIMIT 200
+                """,
+                (engagement_id, engagement_id),
+            )
+            assets = [dict(row) for row in cursor.fetchall()]
+
+            cursor.execute(
+                """
+                SELECT id, asset_id, asset_type, observed_value, source,
+                       parser_version, confidence, accepted, observation_count,
+                       last_observed_at
+                FROM graph_asset_observations
+                WHERE scope_id = %s AND accepted = TRUE
+                ORDER BY last_observed_at DESC, id DESC
+                LIMIT 100
+                """,
+                (engagement_id,),
+            )
+            observations = [dict(row) for row in cursor.fetchall()]
+
+            cursor.execute(
+                """
+                SELECT id, title, severity, status, source_tool, endpoint,
+                       confidence, evidence, created_at
+                FROM findings
+                WHERE engagement_id = %s
+                ORDER BY created_at DESC, id DESC
+                LIMIT 100
+                """,
+                (engagement_id,),
+            )
+            findings = [dict(row) for row in cursor.fetchall()]
+
+            cursor.execute(
+                """
+                SELECT id, description, root_cause_key, confidence, status,
+                       finding_ids, supporting_finding_ids,
+                       refuting_finding_ids, suggested_tools,
+                       supporting_fact_ids, contradicting_fact_ids,
+                       goal_node_id, origin, planner_meta,
+                       created_at, updated_at
+                FROM hypotheses
+                WHERE engagement_id = %s
+                ORDER BY confidence DESC, created_at DESC
+                LIMIT 100
+                """,
+                (engagement_id,),
+            )
+            hypotheses = [dict(row) for row in cursor.fetchall()]
+
+            cursor.execute(
+                """
+                SELECT id, kind, state, priority, payload, origin, created_at,
+                       updated_at, source_task_id
+                FROM graph_nodes
+                WHERE engagement_id = %s AND kind IN ('intent', 'hint')
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 200
+                """,
+                (engagement_id,),
+            )
+            history_nodes = [dict(row) for row in cursor.fetchall()]
+
+            cursor.execute(
+                """
+                SELECT e.source_node_id, e.target_node_id, e.edge_type,
+                       e.created_at,
+                       src.kind AS source_kind, tgt.kind AS target_kind
+                FROM graph_node_edges AS e
+                LEFT JOIN graph_nodes AS src ON src.id = e.source_node_id
+                LEFT JOIN graph_nodes AS tgt ON tgt.id = e.target_node_id
+                WHERE e.engagement_id = %s
+                ORDER BY e.created_at DESC
+                LIMIT 500
+                """,
+                (engagement_id,),
+            )
+            lineage = [dict(row) for row in cursor.fetchall()]
+
+            cursor.execute(
+                """
+                SELECT intent_node_id, worker_id, tool, summary, created_at
+                FROM graph_traces
+                WHERE engagement_id = %s
+                ORDER BY created_at DESC, id DESC
+                LIMIT 100
+                """,
+                (engagement_id,),
+            )
+            graph_traces = [dict(row) for row in cursor.fetchall()]
+
         return {
             "engagement_id": engagement_id,
             "goals": goals,
@@ -4321,6 +4462,13 @@ class ExplorationGraphRepository(BaseRepository):
             "open_gap_keys": open_gap_keys,
             "open_todos": open_todo_views,
             "committed_plan_items": committed_plan_items,
+            "assets": assets,
+            "observations": observations,
+            "findings": findings,
+            "hypotheses": hypotheses,
+            "investigation_history": history_nodes,
+            "lineage": lineage,
+            "worker_debriefs": graph_traces,
             "committed_plan_item_count": sum(
                 1
                 for item in committed_plan_items
@@ -4404,6 +4552,79 @@ class ExplorationGraphRepository(BaseRepository):
                         raise GraphMutationError(
                             "intent goal_node_id is not a goal of engagement "
                             f"{engagement_id}"
+                        )
+
+                if proposal.hypothesis_id:
+                    cursor.execute(
+                        "SELECT id FROM hypotheses "
+                        "WHERE id = %s AND engagement_id = %s",
+                        (proposal.hypothesis_id, engagement_id),
+                    )
+                    if cursor.fetchone() is None:
+                        raise GraphMutationError(
+                            "intent hypothesis_id is not a hypothesis of engagement "
+                            f"{engagement_id}"
+                        )
+
+                if proposal.depends_on_intent_ids:
+                    cursor.execute(
+                        "SELECT id::text AS id FROM graph_nodes "
+                        "WHERE id::text = ANY(%s) AND engagement_id = %s "
+                        "AND kind = 'intent'",
+                        (list(proposal.depends_on_intent_ids), engagement_id),
+                    )
+                    known_deps = {row["id"] for row in cursor.fetchall()}
+                    missing_deps = set(proposal.depends_on_intent_ids) - known_deps
+                    if missing_deps:
+                        raise GraphMutationError(
+                            "intent depends on intent(s) outside engagement "
+                            f"{engagement_id}: {sorted(missing_deps)}"
+                        )
+
+                if proposal.depends_on_todo_ids:
+                    cursor.execute(
+                        "SELECT id::text AS id FROM planner_todos "
+                        "WHERE id::text = ANY(%s) AND engagement_id = %s",
+                        (list(proposal.depends_on_todo_ids), engagement_id),
+                    )
+                    known_todos = {row["id"] for row in cursor.fetchall()}
+                    missing_todos = set(proposal.depends_on_todo_ids) - known_todos
+                    if missing_todos:
+                        raise GraphMutationError(
+                            "intent depends on todo(s) outside engagement "
+                            f"{engagement_id}: {sorted(missing_todos)}"
+                        )
+
+                _evidence_ref_checks = {
+                    "fact": (
+                        "SELECT id::text AS id FROM graph_nodes "
+                        "WHERE id::text = %s AND engagement_id = %s "
+                        "AND kind = 'fact'"
+                    ),
+                    "finding": (
+                        "SELECT id::text AS id FROM findings "
+                        "WHERE id::text = %s AND engagement_id = %s"
+                    ),
+                    "hypothesis": (
+                        "SELECT id::text AS id FROM hypotheses "
+                        "WHERE id::text = %s AND engagement_id = %s"
+                    ),
+                    "observation": (
+                        "SELECT id::text AS id FROM graph_asset_observations "
+                        "WHERE id::text = %s AND scope_id = %s"
+                    ),
+                    "trace": (
+                        "SELECT id::text AS id FROM graph_traces "
+                        "WHERE id::text = %s AND engagement_id = %s"
+                    ),
+                }
+                for ref in proposal.evidence_refs:
+                    query = _evidence_ref_checks[ref.kind]
+                    cursor.execute(query, (ref.id, engagement_id))
+                    if cursor.fetchone() is None:
+                        raise GraphMutationError(
+                            f"intent evidence_ref {ref.kind}:{ref.id} does not "
+                            f"belong to engagement {engagement_id}"
                         )
 
             keys = [proposal.intent_key() for proposal in validated]
@@ -4491,6 +4712,32 @@ class ExplorationGraphRepository(BaseRepository):
                             "while the intent was being written"
                         )
 
+                # Explicit lineage: source fact -> investigation intent.
+                for fact_id in proposal.from_fact_ids:
+                    cursor.execute(
+                        """
+                        INSERT INTO graph_node_edges
+                            (engagement_id, source_node_id, target_node_id, edge_type)
+                        VALUES (%s, %s, %s, 'derived_from')
+                        ON CONFLICT (source_node_id, target_node_id, edge_type)
+                        DO NOTHING
+                        """,
+                        (engagement_id, fact_id, node["id"]),
+                    )
+
+                # Dependency ordering between investigations.
+                for dep_id in proposal.depends_on_intent_ids:
+                    cursor.execute(
+                        """
+                        INSERT INTO graph_node_edges
+                            (engagement_id, source_node_id, target_node_id, edge_type)
+                        VALUES (%s, %s, %s, 'depends_on')
+                        ON CONFLICT (source_node_id, target_node_id, edge_type)
+                        DO NOTHING
+                        """,
+                        (engagement_id, node["id"], dep_id),
+                    )
+
                 existing[key] = node
                 created.append(node)
 
@@ -4499,6 +4746,366 @@ class ExplorationGraphRepository(BaseRepository):
             "suppressed": suppressed,
             "proposals_received": len(validated),
         }
+
+    # --- evidence-driven planner: hypotheses, lineage, shadow records ---
+
+    def find_hypotheses(self, engagement_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Read the canonical hypotheses for one engagement (bounded)."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        with self.db_operation(
+            commit=False, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT id, description, root_cause_key, confidence, status,
+                       finding_ids, supporting_finding_ids, refuting_finding_ids,
+                       supporting_fact_ids, contradicting_fact_ids, goal_node_id,
+                       origin, planner_meta, created_at, updated_at
+                FROM hypotheses
+                WHERE engagement_id = %s
+                ORDER BY confidence DESC, created_at DESC
+                LIMIT %s
+                """,
+                (engagement_id, limit),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def apply_hypothesis_proposals(
+        self, engagement_id: str, hypotheses: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Validate and persist planner hypothesis creations/reassessments.
+
+        Hypotheses are canonical rows in the existing ``hypotheses`` table; the
+        planner proposes, the dispatcher writes. Every referenced fact and goal
+        must belong to this engagement.
+        """
+        require_graph_write_owner("apply_hypothesis_proposals")
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        entries = list(hypotheses or [])
+        if not entries:
+            return {"created": [], "updated": [], "hypotheses": []}
+
+        allowed_status = {"UNVERIFIED", "CONFIRMED", "REJECTED"}
+        with self.db_operation(
+            commit=True, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            created: list[dict[str, Any]] = []
+            updated: list[dict[str, Any]] = []
+            touched: list[dict[str, Any]] = []
+
+            for raw in entries:
+                if not isinstance(raw, Mapping):
+                    raise GraphMutationError("hypothesis proposal must be an object")
+                description = sanitize_untrusted_text(
+                    str(raw.get("description") or ""), limit=1000
+                )
+                if not description:
+                    raise GraphMutationError("hypothesis description is required")
+                status = str(raw.get("status") or "UNVERIFIED").upper()
+                if status not in allowed_status:
+                    raise GraphMutationError(
+                        f"hypothesis status must be one of {sorted(allowed_status)}"
+                    )
+                confidence = raw.get("confidence", 0.5)
+                try:
+                    confidence = float(confidence)
+                except (TypeError, ValueError) as exc:
+                    raise GraphMutationError("hypothesis confidence must be numeric") from exc
+                if not 0.0 <= confidence <= 1.0:
+                    raise GraphMutationError(
+                        "hypothesis confidence must be between 0 and 1"
+                    )
+
+                supporting = [
+                    str(value) for value in (raw.get("supporting_fact_ids") or ())
+                ]
+                contradicting = [
+                    str(value) for value in (raw.get("contradicting_fact_ids") or ())
+                ]
+                for fact_id in supporting + contradicting:
+                    cursor.execute(
+                        "SELECT id FROM graph_nodes WHERE id = %s "
+                        "AND engagement_id = %s AND kind = 'fact'",
+                        (fact_id, engagement_id),
+                    )
+                    if cursor.fetchone() is None:
+                        raise GraphMutationError(
+                            f"hypothesis references fact {fact_id} outside "
+                            f"engagement {engagement_id}"
+                        )
+
+                goal_node_id = raw.get("goal_node_id")
+                if goal_node_id:
+                    cursor.execute(
+                        "SELECT id FROM graph_nodes WHERE id = %s "
+                        "AND engagement_id = %s AND kind = 'goal'",
+                        (str(goal_node_id), engagement_id),
+                    )
+                    if cursor.fetchone() is None:
+                        raise GraphMutationError(
+                            f"hypothesis goal_node_id {goal_node_id} is not a goal "
+                            f"of engagement {engagement_id}"
+                        )
+
+                meta = raw.get("planner_meta")
+                if not isinstance(meta, Mapping):
+                    meta = {}
+                meta = {str(k): v for k, v in meta.items()}
+                if raw.get("rationale"):
+                    meta["rationale"] = sanitize_untrusted_text(
+                        str(raw["rationale"]), limit=1000
+                    )
+
+                action = str(raw.get("action") or "create").lower()
+                hypothesis_id = raw.get("hypothesis_id") or raw.get("id")
+                if action == "update" or hypothesis_id:
+                    cursor.execute(
+                        "SELECT * FROM hypotheses WHERE id = %s AND engagement_id = %s",
+                        (str(hypothesis_id), engagement_id),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is None:
+                        raise GraphMutationError(
+                            f"hypothesis {hypothesis_id} is not a hypothesis of "
+                            f"engagement {engagement_id}"
+                        )
+                    cursor.execute(
+                        """
+                        UPDATE hypotheses
+                        SET description = %s,
+                            confidence = %s,
+                            status = %s,
+                            supporting_fact_ids = %s,
+                            contradicting_fact_ids = %s,
+                            goal_node_id = COALESCE(%s, goal_node_id),
+                            planner_meta = planner_meta || %s::jsonb,
+                            updated_at = NOW()
+                        WHERE id = %s AND engagement_id = %s
+                        RETURNING *
+                        """,
+                        (
+                            description,
+                            confidence,
+                            status,
+                            Json(supporting),
+                            Json(contradicting),
+                            str(goal_node_id) if goal_node_id else None,
+                            Json(meta),
+                            str(hypothesis_id),
+                            engagement_id,
+                        ),
+                    )
+                    row = dict(cursor.fetchone())
+                    updated.append(row)
+                    touched.append(row)
+                    continue
+
+                key = str(
+                    raw.get("hypothesis_key")
+                    or raw.get("root_cause_key")
+                    or hashlib.sha256(
+                        f"{engagement_id}:{description.lower()}".encode("utf-8")
+                    ).hexdigest()[:32]
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO hypotheses
+                        (engagement_id, description, root_cause_key, confidence,
+                         status, supporting_fact_ids, contradicting_fact_ids,
+                         goal_node_id, origin, planner_meta)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'planner', %s)
+                    ON CONFLICT (engagement_id, root_cause_key)
+                    WHERE root_cause_key IS NOT NULL
+                    DO UPDATE SET
+                        description = EXCLUDED.description,
+                        confidence = EXCLUDED.confidence,
+                        status = EXCLUDED.status,
+                        supporting_fact_ids = EXCLUDED.supporting_fact_ids,
+                        contradicting_fact_ids = EXCLUDED.contradicting_fact_ids,
+                        goal_node_id = COALESCE(EXCLUDED.goal_node_id, hypotheses.goal_node_id),
+                        planner_meta = hypotheses.planner_meta || EXCLUDED.planner_meta,
+                        updated_at = NOW()
+                    RETURNING *
+                    """,
+                    (
+                        engagement_id,
+                        description,
+                        key,
+                        confidence,
+                        status,
+                        Json(supporting),
+                        Json(contradicting),
+                        str(goal_node_id) if goal_node_id else None,
+                        Json(meta),
+                    ),
+                )
+                row = dict(cursor.fetchone())
+                created.append(row)
+                touched.append(row)
+
+        return {"created": created, "updated": updated, "hypotheses": touched}
+
+    def lineage_summary(
+        self, engagement_id: str, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """Read bounded exploration edges for one engagement (planner/reporting)."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        with self.db_operation(
+            commit=False, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT e.engagement_id, e.source_node_id, e.target_node_id,
+                       e.edge_type, e.created_at,
+                       src.kind AS source_kind, tgt.kind AS target_kind
+                FROM graph_node_edges AS e
+                LEFT JOIN graph_nodes AS src ON src.id = e.source_node_id
+                LEFT JOIN graph_nodes AS tgt ON tgt.id = e.target_node_id
+                WHERE e.engagement_id = %s
+                ORDER BY e.created_at DESC
+                LIMIT %s
+                """,
+                (engagement_id, limit),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def intent_lineage(
+        self, engagement_id: str, intent_node_id: str
+    ) -> dict[str, Any]:
+        """Trace source facts, dependencies and yielded evidence for one intent."""
+        if not engagement_id or not intent_node_id:
+            raise GraphMutationError(
+                "engagement_id and intent_node_id are required"
+            )
+        with self.db_operation(
+            commit=False, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT e.edge_type,
+                       e.source_node_id, e.target_node_id,
+                       src.kind AS source_kind, tgt.kind AS target_kind,
+                       src.payload AS source_payload, tgt.payload AS target_payload
+                FROM graph_node_edges AS e
+                JOIN graph_nodes AS src ON src.id = e.source_node_id
+                JOIN graph_nodes AS tgt ON tgt.id = e.target_node_id
+                WHERE e.engagement_id = %s
+                  AND (e.source_node_id = %s OR e.target_node_id = %s)
+                ORDER BY e.created_at ASC
+                """,
+                (engagement_id, intent_node_id, intent_node_id),
+            )
+            edges = [dict(row) for row in cursor.fetchall()]
+        source_facts = [
+            str(edge["source_node_id"])
+            for edge in edges
+            if edge["edge_type"] == "derived_from"
+            and str(edge["target_node_id"]) == str(intent_node_id)
+        ]
+        yielded_facts = [
+            str(edge["target_node_id"])
+            for edge in edges
+            if edge["edge_type"] == "yields"
+            and str(edge["source_node_id"]) == str(intent_node_id)
+        ]
+        dependencies = [
+            str(edge["target_node_id"])
+            for edge in edges
+            if edge["edge_type"] == "depends_on"
+            and str(edge["source_node_id"]) == str(intent_node_id)
+        ]
+        return {
+            "intent_node_id": str(intent_node_id),
+            "source_fact_ids": source_facts,
+            "yielded_fact_ids": yielded_facts,
+            "depends_on_intent_ids": dependencies,
+            "edges": edges,
+        }
+
+    def record_shadow_record(
+        self,
+        engagement_id: str,
+        *,
+        planner_turn_id: str | None,
+        snapshot_digest: str,
+        deterministic_proposals: list[dict[str, Any]],
+        llm_proposals: list[dict[str, Any]],
+        model_provider: str | None = None,
+        model_name: str | None = None,
+        validation_results: dict[str, Any] | None = None,
+        evidence_references: list[dict[str, Any]] | None = None,
+        duplicate_rate: float | None = None,
+        novel_directions: list[Any] | None = None,
+        execution_outcomes: dict[str, Any] | None = None,
+        latency_ms: int | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cost_usd: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist one durable deterministic-vs-LLM shadow comparison record."""
+        require_graph_write_owner("record_shadow_record")
+        if not engagement_id or not snapshot_digest:
+            raise GraphMutationError(
+                "engagement_id and snapshot_digest are required"
+            )
+        with self.db_operation(
+            commit=True, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            cursor.execute(
+                """
+                INSERT INTO planner_shadow_records
+                    (engagement_id, planner_turn_id, snapshot_digest,
+                     deterministic_proposals, llm_proposals, model_provider,
+                     model_name, validation_results, evidence_references,
+                     duplicate_rate, novel_directions, execution_outcomes,
+                     latency_ms, input_tokens, output_tokens, cost_usd)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    engagement_id,
+                    planner_turn_id,
+                    snapshot_digest,
+                    Json(deterministic_proposals),
+                    Json(llm_proposals),
+                    model_provider,
+                    model_name,
+                    Json(validation_results or {}),
+                    Json(evidence_references or []),
+                    duplicate_rate,
+                    Json(novel_directions or []),
+                    Json(execution_outcomes or {}),
+                    latency_ms,
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                ),
+            )
+            return dict(cursor.fetchone())
+
+    def find_shadow_records(
+        self, engagement_id: str, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """List recent shadow comparison records for an engagement."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        with self.db_operation(
+            commit=False, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT * FROM planner_shadow_records
+                WHERE engagement_id = %s
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s
+                """,
+                (engagement_id, limit),
+            )
+            return [dict(row) for row in cursor.fetchall()]
 
     # --- worker protocol: action ledger, traces, intent claims, proofs ---
 
@@ -4724,11 +5331,35 @@ class ExplorationGraphRepository(BaseRepository):
                     claim_token = gen_random_uuid(),
                     {LEASE_GRANT_SQL}, updated_at = NOW()
                 WHERE id = (
-                    SELECT id FROM graph_nodes
-                    WHERE engagement_id = %s AND kind = 'intent'
-                      AND (%s::uuid IS NULL OR id = %s::uuid)
-                      AND {claimable_sql()}
-                    ORDER BY priority DESC, created_at ASC
+                    SELECT gn.id FROM graph_nodes AS gn
+                    WHERE gn.engagement_id = %s AND gn.kind = 'intent'
+                      AND (%s::uuid IS NULL OR gn.id = %s::uuid)
+                      AND {claimable_sql(prefix='gn.')}
+                      -- Dependency-aware scheduling: an investigation is not
+                      -- claimable until its prerequisite intents concluded and
+                      -- its prerequisite todos are done.
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements_text(
+                              COALESCE(gn.payload->'depends_on_intent_ids', '[]'::jsonb)
+                          ) AS dep_id(value)
+                          JOIN graph_nodes AS dep
+                            ON dep.id::text = dep_id.value
+                           AND dep.engagement_id = gn.engagement_id
+                           AND dep.kind = 'intent'
+                          WHERE dep.state NOT IN ('concluded', 'cancelled')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements_text(
+                              COALESCE(gn.payload->'depends_on_todo_ids', '[]'::jsonb)
+                          ) AS todo_id(value)
+                          JOIN planner_todos AS todo
+                            ON todo.id::text = todo_id.value
+                           AND todo.engagement_id = gn.engagement_id
+                          WHERE todo.status NOT IN ('done', 'superseded')
+                      )
+                    ORDER BY gn.priority DESC, gn.created_at ASC
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                 )
@@ -4937,15 +5568,56 @@ class ExplorationGraphRepository(BaseRepository):
                 )
                 facts = [dict(row) for row in cursor.fetchall()]
 
+        intent_payload = intent.get("payload") or {}
+        hypothesis = None
+        hypothesis_id = intent_payload.get("hypothesis_id")
+        if hypothesis_id:
+            hypotheses = self.find_hypotheses(engagement_id, limit=100)
+            hypothesis = next(
+                (
+                    row
+                    for row in hypotheses
+                    if str(row.get("id")) == str(hypothesis_id)
+                ),
+                None,
+            )
+        dependency_ids = list(
+            intent_payload.get("depends_on_intent_ids") or ()
+        )
+        dependencies = (
+            self.find_nodes_by_engagement(
+                engagement_id, kind="intent", limit=200
+            )
+            if dependency_ids
+            else []
+        )
+        dependencies = [
+            row
+            for row in dependencies
+            if str(row.get("id")) in {str(value) for value in dependency_ids}
+        ]
+        lineage = self.intent_lineage(engagement_id, intent_node_id)
+
         return {
             "engagement_id": engagement_id,
             "intent": intent,
             # The goal this intent was proposed for. The worker stamps it on
             # the findings it produces, so the goal proof is deterministic even
             # when the engagement has several open goals.
-            "goal_node_id": (intent.get("payload") or {}).get("goal_node_id"),
+            "goal_node_id": intent_payload.get("goal_node_id"),
             "assets": assets,
             "prerequisite_facts": facts,
+            "expected_yield": intent_payload.get("expected_yield"),
+            "hypothesis": hypothesis,
+            "dependencies": [
+                {
+                    "id": str(row["id"]),
+                    "state": row.get("state"),
+                    "objective": (row.get("payload") or {}).get("objective"),
+                }
+                for row in dependencies
+            ],
+            "lineage": lineage,
             "traces": self.search_traces(
                 engagement_id, intent_node_id=intent_node_id, limit=trace_limit
             ),

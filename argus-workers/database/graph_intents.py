@@ -5,19 +5,33 @@ The planner is a proposal generator: it returns ``IntentProposal`` objects and
 the dispatcher validates and persists them. Validation lives here so an invalid
 proposal is rejected on the way in, before any graph mutation, and the derived
 ``intent_key`` gives duplicate suppression a stable identity.
+
+The evidence-driven planner extends the contract with expected yield, typed
+evidence references, hypothesis attribution and investigation dependencies.
+All new fields are optional and default to empty so existing deterministic
+proposals stay backward compatible.
 """
 
 from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 MAX_OBJECTIVE_LENGTH = 500
 MAX_RATIONALE_LENGTH = 2000
+MAX_EXPECTED_YIELD_LENGTH = 500
 MAX_TARGET_ASSETS = 25
 MAX_FROM_FACTS = 50
+MAX_EVIDENCE_REFS = 50
+MAX_DEPENDENCIES = 25
 MAX_PRIORITY = 100
+
+EVIDENCE_REF_KINDS = frozenset(
+    {"fact", "finding", "hypothesis", "observation", "trace"}
+)
 
 
 class IntentProposalError(ValueError):
@@ -33,6 +47,43 @@ def _is_uuid(value: str) -> bool:
 
 
 @dataclass(frozen=True)
+class EvidenceReference:
+    """A typed, engagement-scoped reference supporting a proposal."""
+
+    kind: str
+    id: str
+
+    def validated(self) -> EvidenceReference:
+        kind = str(self.kind or "").strip().lower()
+        if kind not in EVIDENCE_REF_KINDS:
+            raise IntentProposalError(
+                f"evidence_ref.kind must be one of {sorted(EVIDENCE_REF_KINDS)}"
+            )
+        ref_id = str(self.id or "").strip()
+        if not _is_uuid(ref_id):
+            raise IntentProposalError(f"evidence_ref.id is not a UUID: {ref_id}")
+        return EvidenceReference(kind=kind, id=ref_id)
+
+    def to_dict(self) -> dict[str, str]:
+        ref = self.validated()
+        return {"kind": ref.kind, "id": ref.id}
+
+
+def _normalize_evidence_ref(value: Any) -> EvidenceReference:
+    if isinstance(value, EvidenceReference):
+        return value.validated()
+    if isinstance(value, Mapping):
+        return EvidenceReference(
+            kind=str(value.get("kind") or ""), id=str(value.get("id") or "")
+        ).validated()
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return EvidenceReference(kind=str(value[0]), id=str(value[1])).validated()
+    raise IntentProposalError(
+        "evidence_ref must be an object with 'kind' and 'id'"
+    )
+
+
+@dataclass(frozen=True)
 class IntentProposal:
     """One typed intent proposal from the planner."""
 
@@ -42,6 +93,11 @@ class IntentProposal:
     goal_node_id: str | None = None
     priority: int = 0
     rationale: str = ""
+    expected_yield: str = ""
+    hypothesis_id: str | None = None
+    depends_on_intent_ids: tuple[str, ...] = ()
+    depends_on_todo_ids: tuple[str, ...] = ()
+    evidence_refs: tuple[Any, ...] = ()
 
     def validated(self) -> IntentProposal:
         """Return a normalized copy or raise :class:`IntentProposalError`."""
@@ -59,6 +115,13 @@ class IntentProposal:
         if len(self.rationale) > MAX_RATIONALE_LENGTH:
             raise IntentProposalError(
                 f"rationale exceeds {MAX_RATIONALE_LENGTH} characters"
+            )
+        if not isinstance(self.expected_yield, str):
+            raise IntentProposalError("expected_yield must be a string")
+        expected_yield = " ".join(self.expected_yield.split())
+        if len(expected_yield) > MAX_EXPECTED_YIELD_LENGTH:
+            raise IntentProposalError(
+                f"expected_yield exceeds {MAX_EXPECTED_YIELD_LENGTH} characters"
             )
 
         targets = tuple(dict.fromkeys(str(value) for value in self.target_asset_ids))
@@ -84,6 +147,51 @@ class IntentProposal:
         if self.goal_node_id is not None and not _is_uuid(str(self.goal_node_id)):
             raise IntentProposalError("goal_node_id is not a UUID")
 
+        if self.hypothesis_id is not None and not _is_uuid(str(self.hypothesis_id)):
+            raise IntentProposalError("hypothesis_id is not a UUID")
+
+        dependency_ids = tuple(
+            dict.fromkeys(
+                str(value) for value in (self.depends_on_intent_ids or ())
+            )
+        )
+        if len(dependency_ids) > MAX_DEPENDENCIES:
+            raise IntentProposalError(
+                f"at most {MAX_DEPENDENCIES} investigation dependencies are allowed"
+            )
+        for dep_id in dependency_ids:
+            if not _is_uuid(dep_id):
+                raise IntentProposalError(
+                    f"depends_on_intent_id is not a UUID: {dep_id}"
+                )
+
+        todo_ids = tuple(
+            dict.fromkeys(str(value) for value in (self.depends_on_todo_ids or ()))
+        )
+        if len(todo_ids) > MAX_DEPENDENCIES:
+            raise IntentProposalError(
+                f"at most {MAX_DEPENDENCIES} todo dependencies are allowed"
+            )
+        for todo_id in todo_ids:
+            if not _is_uuid(todo_id):
+                raise IntentProposalError(
+                    f"depends_on_todo_id is not a UUID: {todo_id}"
+                )
+
+        refs: list[EvidenceReference] = []
+        seen_refs: set[tuple[str, str]] = set()
+        for value in self.evidence_refs or ():
+            ref = _normalize_evidence_ref(value)
+            key = (ref.kind, ref.id)
+            if key in seen_refs:
+                continue
+            seen_refs.add(key)
+            refs.append(ref)
+        if len(refs) > MAX_EVIDENCE_REFS:
+            raise IntentProposalError(
+                f"at most {MAX_EVIDENCE_REFS} evidence references are allowed"
+            )
+
         if isinstance(self.priority, bool) or not isinstance(self.priority, int):
             raise IntentProposalError("priority must be an integer")
         if not 0 <= self.priority <= MAX_PRIORITY:
@@ -98,6 +206,11 @@ class IntentProposal:
             goal_node_id=str(self.goal_node_id) if self.goal_node_id else None,
             priority=self.priority,
             rationale=self.rationale,
+            expected_yield=expected_yield,
+            hypothesis_id=str(self.hypothesis_id) if self.hypothesis_id else None,
+            depends_on_intent_ids=dependency_ids,
+            depends_on_todo_ids=todo_ids,
+            evidence_refs=tuple(refs),
         )
 
     def intent_key(self) -> str:
@@ -115,7 +228,7 @@ class IntentProposal:
     def to_payload(self) -> dict:
         """JSON-serializable node payload for the persisted intent."""
         proposal = self.validated()
-        return {
+        payload = {
             "objective": proposal.objective,
             "intent_key": proposal.intent_key(),
             "target_asset_ids": list(proposal.target_asset_ids),
@@ -124,3 +237,16 @@ class IntentProposal:
             "rationale": proposal.rationale,
             "origin": "planner",
         }
+        if proposal.expected_yield:
+            payload["expected_yield"] = proposal.expected_yield
+        if proposal.hypothesis_id:
+            payload["hypothesis_id"] = proposal.hypothesis_id
+        if proposal.depends_on_intent_ids:
+            payload["depends_on_intent_ids"] = list(proposal.depends_on_intent_ids)
+        if proposal.depends_on_todo_ids:
+            payload["depends_on_todo_ids"] = list(proposal.depends_on_todo_ids)
+        if proposal.evidence_refs:
+            payload["evidence_refs"] = [
+                ref.to_dict() for ref in proposal.evidence_refs
+            ]
+        return payload

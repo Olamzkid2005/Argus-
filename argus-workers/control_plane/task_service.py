@@ -273,6 +273,25 @@ def dispatch_task_request(method: str, params: Any) -> dict[str, Any]:
 
     executor = get_task_executor()
     if executor is None:
+        if request.task_type == "reason":
+            try:
+                from orchestrator_pkg.planning.flags import llm_graph_planner_mode
+                from orchestrator_pkg.planning.evidence_engine import (
+                    EvidenceDrivenPlanningEngine,
+                )
+
+                if llm_graph_planner_mode() != "off":
+                    engine = EvidenceDrivenPlanningEngine(
+                        max_intents=int(request.request.get("max_intents") or 5)
+                    )
+                    return engine.reason_payload(request.request)
+            except Exception as exc:  # classified by the caller as rejected
+                logger.warning("default evidence reasoner failed: %s", exc)
+                return {
+                    "accepted": False,
+                    "data": {},
+                    "error": f"default evidence reasoner failed: {exc}",
+                }
         return {
             "accepted": False,
             "data": {},
