@@ -463,6 +463,7 @@ class ReActAgent:
         degradation_awareness=None,
         continuity_context: str = "",
         spec_service=None,
+        collaboration_handle: Any = None,
     ) -> "ReActAgent":
         """
         Create a ReActAgent for a specific phase with tools pre-registered.
@@ -495,6 +496,7 @@ class ReActAgent:
             degradation_awareness=degradation_awareness,
             continuity_context=continuity_context,
             spec_service=spec_service,
+            collaboration_handle=collaboration_handle,
         )
         # Register through the same path an existing agent uses. The phase
         # factory used to carry a near-copy of this loop that skipped login and
@@ -531,8 +533,13 @@ class ReActAgent:
         continuity_context: str = "",
         spec_service: Any = None,
         replan_db_path: Any = None,
+        collaboration_handle: Any = None,
     ):
         self.registry = registry
+        self._tool_runner = None
+        self._collaboration_handle = None
+        self._collaboration_runtime = None
+        self._max_iterations = max_iterations
         self.max_iterations = max_iterations
         self.llm_client = llm_client
         self.decision_repo = decision_repo
@@ -685,6 +692,99 @@ class ReActAgent:
         # subprocess backend and their results are persisted as artifacts.
         if self.engagement_id:
             self.register_aee_tools()
+            if collaboration_handle is not None:
+                self._attach_collaboration(collaboration_handle)
+            else:
+                try:
+                    self._ensure_collaboration()
+                except Exception as exc:  # noqa: BLE001 - collaboration is additive
+                    logger.debug("collaboration runtime unavailable: %s", exc)
+
+    def _attach_collaboration(self, handle: Any) -> None:
+        from agent.collaboration.tools import register_collaboration_tools
+
+        self._collaboration_handle = handle
+        self._collaboration_runtime = handle.runtime
+        register_collaboration_tools(self, handle)
+
+    def _ensure_collaboration(self):
+        if self._collaboration_handle is not None:
+            return self._collaboration_handle
+        if not self.engagement_id:
+            return None
+        import os
+
+        if (os.environ.get("ARGUS_COLLABORATION_DISABLED") or "") == "1":
+            return None
+        from agent.collaboration.runtime import CollaborativeRuntime
+
+        runtime = CollaborativeRuntime(
+            executor_factory=self._child_executor_factory
+        )
+        objective = self._task_objective or f"{self._phase} free conversation"
+        handle = runtime.root_for_session(
+            self.engagement_id,
+            session_key=f"conversation:{self._phase}",
+            role="Authority Coordinator",
+            objective=objective,
+            execution_mode="conversation",
+            target=self._collaboration_target(),
+        )
+        self._collaboration_runtime = runtime
+        self._attach_collaboration(handle)
+        return handle
+
+    def _collaboration_target(self) -> str:
+        recon = getattr(self, "_recon_context", None)
+        if recon is not None:
+            target = getattr(recon, "target", None)
+            if target:
+                return str(target)
+        task = str(getattr(self, "_task_objective", "") or "")
+        return task if task.startswith("http") else ""
+
+    def _child_executor_factory(self, child_record: dict[str, Any], child_handle: Any):
+        def _run_child(record: dict[str, Any], handle: Any) -> dict[str, Any]:
+            child = ReActAgent.create_for_phase(
+                self._phase,
+                tool_runner=self._tool_runner,
+                engagement_id=self.engagement_id,
+                llm_client=self.llm_client,
+                decision_repo=self.decision_repo,
+                mode=self._mode,
+                governance=self.governance,
+                engagement_state=self.engagement_state,
+                degradation_awareness=self._degradation_awareness,
+                continuity_context=self.continuity_context,
+                spec_service=self.spec_service,
+                collaboration_handle=handle,
+            )
+            results = child.run(
+                task=str(record.get("objective") or ""),
+                recon_context=self._recon_context,
+                _reset_history=True,
+            )
+            findings = []
+            evidence_refs = []
+            for result in results or []:
+                for finding in getattr(result, "findings", None) or []:
+                    if isinstance(finding, dict):
+                        findings.append(dict(finding))
+                for ref in getattr(result, "evidence_refs", None) or ():
+                    evidence_refs.append(str(ref))
+            summary = "; ".join(
+                str(getattr(r, "output", "") or "")[:200]
+                for r in (results or [])
+                if getattr(r, "output", "")
+            )[:600]
+            return {
+                "status": "completed",
+                "summary": summary or f"{handle.agent_id} completed objective",
+                "findings": findings,
+                "evidence_refs": evidence_refs,
+            }
+
+        return _run_child
 
     def register_aee_tools(self) -> None:
         """Register the structured AEE tools (idempotent).
@@ -1409,6 +1509,7 @@ class ReActAgent:
         FIX: reads real descriptions and parameter schemas from tool_definitions.py
         so the LLM receives meaningful tool information, not generic "Run <tool>" strings.
         """
+        self._tool_runner = tool_runner
         self._ensure_phase_tools()
 
         # Import SSOT so we can read real descriptions

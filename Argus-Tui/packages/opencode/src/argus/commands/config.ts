@@ -24,6 +24,8 @@ export async function configCommand(filter?: string): Promise<string> {
     "browser.verification_enabled": "true",
     "workflows.autoload": "true",
     "replan.max_cycles": "10",
+    "delegation.max_depth": "3",
+    "delegation.max_direct_children": "5",
     "credentials.default_path": StoragePaths.credentials,
     "db.path": StoragePaths.db,
     "db.wal_mode": "true",

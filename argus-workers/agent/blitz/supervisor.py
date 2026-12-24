@@ -150,6 +150,9 @@ class PhaseSupervisor:
     #: Standalone tests leave these None so they do not touch the home DB.
     replan_db_path: Any = None
     attempt_limit: int | None = None
+    #: Optional collaborative hierarchy authority (tests inject a temp store).
+    collaboration_authority: Any = None
+    collaboration_store: Any = None
 
     _planner: BlitzPlanner | None = None
     _state: _RunState = field(default_factory=_RunState)
@@ -171,6 +174,11 @@ class PhaseSupervisor:
     _verified_finding_keys: set[str] = field(default_factory=set)
     _started_agents: set[str] = field(default_factory=set)
     _started_lock: threading.Lock = field(default_factory=threading.Lock)
+    _collaboration_runtime: Any = None
+    _collaboration_root: Any = None
+    _collaboration_handles: dict[str, Any] = field(default_factory=dict)
+    _engine: Any = None
+    _catalogue: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.usage is None:
@@ -276,6 +284,25 @@ class PhaseSupervisor:
             rate_limiter=self.rate_limiter,
         )
 
+    def _shared_discoveries_lines(self) -> tuple[str, ...]:
+        if self.memory is None or self._collaboration_root is None:
+            return ()
+        try:
+            rows = self.memory.query_discoveries(
+                self._collaboration_root.agent_id, limit=12
+            )
+        except Exception:  # noqa: BLE001 - shared memory is advisory
+            return ()
+        lines = []
+        for row in rows:
+            lines.append(
+                "shared discovery "
+                f"[{row.get('status')}/{row.get('discovery_type')}] "
+                f"{str(row.get('summary') or '')[:220]} "
+                f"(by {row.get('origin_agent_id')})"
+            )
+        return tuple(lines)
+
     def _context(self) -> PhaseContext:
         return PhaseContext(
             phase=self.phase,
@@ -286,7 +313,7 @@ class PhaseSupervisor:
             tools=self.tool_catalogue,
             findings=self.prior_findings,
             recon=self.recon,
-            notes=self.notes,
+            notes=tuple(self.notes) + self._shared_discoveries_lines(),
             application_model=self.application_model,
             phase_index=self.phase_index,
             phase_total=self.phase_total,
@@ -542,6 +569,140 @@ class PhaseSupervisor:
                 )
         return ready
 
+    def _ensure_collaboration(self) -> None:
+        if self._collaboration_runtime is not None:
+            return
+        from agent.collaboration import (
+            CollaborationStore,
+            CollaborativeRuntime,
+            DelegationAuthority,
+        )
+
+        authority = self.collaboration_authority
+        if authority is None:
+            store = self.collaboration_store or CollaborationStore()
+            authority = DelegationAuthority(store=store)
+        if self.memory is None:
+            from agent.swarm_memory import SwarmMemory
+
+            self.memory = SwarmMemory(engagement_id=self.engagement_id)
+        runtime = CollaborativeRuntime(
+            authority=authority,
+            memory=self.memory,
+            executor_factory=self._child_executor_factory,
+        )
+        if self.memory is not None and hasattr(self.memory, "attach_store"):
+            self.memory.attach_store(
+                self.engagement_id, authority.store, authority
+            )
+        tools = ["*"]
+        root = runtime.root_for_session(
+            self.engagement_id,
+            session_key=f"blitz:{self.phase}",
+            role="Authority Coordinator",
+            objective=f"Coordinate Blitz phase {self.phase}",
+            execution_mode="blitz",
+            target=self.target,
+            tool_authorization="*",
+        )
+        self._collaboration_runtime = runtime
+        self._collaboration_root = root
+
+    def _ensure_agent_for_spec(self, spec: BlitzAgentSpec) -> Any:
+        self._ensure_collaboration()
+        root = self._collaboration_root
+        if root is None:
+            return None
+        cached = self._collaboration_handles.get(spec.id)
+        if cached is not None:
+            return cached
+        authority = root.authority
+        from agent.collaboration.authority import CollaborationError
+
+        agent_id = f"{root.agent_id}:{spec.id}"
+        existing = authority.get_agent(agent_id)
+        if existing is None:
+            try:
+                existing = authority.delegate(
+                    root.agent_id,
+                    objective=spec.objective,
+                    role=spec.role,
+                    task_type="blitz_specialist",
+                    reason=spec.instructions or "planned by the Blitz phase supervisor",
+                    deliverables=list(spec.deliverables),
+                    tool_authorization=list(spec.tools) if spec.tools else None,
+                    target=self.target,
+                    dedupe_key=f"blitz:{self.phase}:{spec.id}",
+                    reuse_dedupe=True,
+                    agent_id=agent_id,
+                    metadata={"blitz_spec_id": spec.id, "wave": getattr(self, "_current_wave", 0)},
+                )
+            except CollaborationError as exc:
+                self._emit(
+                    "collaboration_delegation_refused",
+                    agent_id=spec.id,
+                    reason=str(exc)[:300],
+                )
+                return None
+        handle = self._collaboration_runtime.handle(existing)
+        self._collaboration_handles[spec.id] = handle
+        return handle
+
+    def _child_executor_factory(self, child_record: dict[str, Any], child_handle: Any):
+        def _run_child(record: dict[str, Any], handle: Any) -> dict[str, Any]:
+            from .agent_runner import BlitzSubAgent
+            from .models import BlitzAgentSpec
+
+            tools = tuple(
+                tool
+                for tool in (record.get("tool_authorization") or ())
+                if tool != "*"
+            )
+            spec = BlitzAgentSpec(
+                id=str(record.get("id") or handle.agent_id),
+                role=str(record.get("role") or "Specialist"),
+                objective=str(record.get("objective") or ""),
+                instructions=str(record.get("reason") or "child investigation"),
+                deliverables=tuple(record.get("deliverables") or ()),
+                tools=tools,
+            )
+            agent = BlitzSubAgent(
+                spec=spec,
+                phase=self.phase,
+                engagement_id=self.engagement_id,
+                target=self.target,
+                llm_service=self.llm_service,
+                engine=self._engine,
+                tool_catalogue=self._catalogue,
+                limits=self.limits,
+                prior_findings=self.prior_findings,
+                memory=self.memory,
+                should_cancel=self._cancelled,
+                usage=self.usage,
+                tokens_exhausted=self._tokens_exhausted,
+                telemetry=self._telemetry,
+                governor=self._governor,
+                clock=self.clock,
+                wave=child_handle.record.get("metadata", {}).get("wave", 0),
+                rate_limiter=self.rate_limiter,
+                hypotheses=self.hypotheses,
+                access_control=self.access_control,
+                collaboration=child_handle,
+            )
+            report = agent.run()
+            return {
+                "status": report.status,
+                "summary": report.summary or f"{spec.id}: {report.status}",
+                "findings": list(report.findings or []),
+                "evidence_refs": [
+                    e.execution_id
+                    for e in getattr(agent, "_executions", [])
+                    if getattr(e, "execution_id", "")
+                ],
+            }
+
+        return _run_child
+
     def _run_agent(
         self,
         spec: BlitzAgentSpec,
@@ -560,6 +721,8 @@ class PhaseSupervisor:
         with self._started_lock:
             self._started_agents.add(spec.id)
         eligibility = self._eligibility_for(spec)
+        self._current_wave = wave
+        collaboration_handle = self._ensure_agent_for_spec(spec)
         agent = BlitzSubAgent(
             spec=spec,
             phase=self.phase,
@@ -586,8 +749,29 @@ class PhaseSupervisor:
             rate_limiter=self.rate_limiter,
             hypotheses=self.hypotheses,
             access_control=self.access_control,
+            collaboration=collaboration_handle,
         )
-        return agent.run()
+        report = agent.run()
+        if collaboration_handle is not None:
+            try:
+                if getattr(report, "status", "") in ("cancelled",):
+                    collaboration_handle.cancel("blitz agent cancelled")
+                elif getattr(report, "status", "") == "failed" and not getattr(report, "findings", None):
+                    collaboration_handle.fail(
+                        "; ".join(getattr(report, "errors", []) or ["failed"])[:500]
+                    )
+                else:
+                    collaboration_handle.complete(
+                        getattr(report, "summary", "") or "completed",
+                        findings=list(getattr(report, "findings", []) or []),
+                        result={
+                            "status": getattr(report, "status", "completed"),
+                            "summary": getattr(report, "summary", ""),
+                        },
+                    )
+            except Exception:  # noqa: BLE001 - lifecycle bookkeeping must not break Blitz
+                pass
+        return report
 
     def _monitor_active(self, specs: list[BlitzAgentSpec], wave: int) -> list[str]:
         """Emit review/intervention signals; return agents intervened now."""
@@ -1806,6 +1990,25 @@ class PhaseSupervisor:
     ) -> BlitzPhaseResult:
         result.duration_ms = int((time.time() - started) * 1000)
         self._verify_findings(result)
+        try:
+            if self._collaboration_root is not None:
+                if result.cancelled:
+                    self._collaboration_root.cancel(reason or "cancelled")
+                elif terminal == "failed":
+                    self._collaboration_root.fail(reason or "phase failed")
+                else:
+                    self._collaboration_root.complete(
+                        reason or terminal,
+                        findings=list(result.findings or []),
+                        result={
+                            "phase": self.phase,
+                            "terminal": terminal,
+                            "waves": len(result.waves),
+                            "agents": [r.agent_id for r in result.reports],
+                        },
+                    )
+        except Exception:  # noqa: BLE001 - observability bookkeeping is best-effort
+            pass
         self._emit_objective_events(result)
         result.objectives = self._objectives.as_list()
         result.limits_reached = list(self._limits_reached)
@@ -2004,6 +2207,12 @@ class PhaseSupervisor:
             for tool in self.tool_catalogue
             if tool.get("name")
         }
+        self._engine = engine
+        self._catalogue = catalogue
+        try:
+            self._ensure_collaboration()
+        except Exception as exc:  # noqa: BLE001 - collaboration runs alongside Blitz
+            result.errors.append(f"collaboration runtime unavailable: {exc}")
         self._selector = ToolSelector(
             catalogue, self.capabilities, phase=self.phase
         )

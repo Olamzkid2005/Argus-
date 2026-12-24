@@ -16,6 +16,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
 import * as Log from "@opencode-ai/core/util/log"
 import { recordSubagentResult } from "@/argus/engagement/subagent-results"
+import { ConfigLoader } from "@/argus/config/loader"
 import {
   buildProgressSnapshot,
   buildSnapshotFromText,
@@ -837,6 +838,34 @@ export const TaskTool = Tool.define(
       const parentAgent = parent.agent
         ? yield* agent.get(parent.agent).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
         : undefined
+      // Recursive delegation limits are enforced centrally from /config
+      // (argus.config.yaml delegation.max_depth / max_direct_children).
+      let parentDepth = 0
+      if (!session) {
+        const delegation = ConfigLoader.loadDelegationConfig()
+        let cursor: Session.Info | undefined = parent
+        while (cursor?.parentID && parentDepth < 100) {
+          parentDepth += 1
+          cursor = yield* sessions
+            .get(cursor.parentID)
+            .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        }
+        if (parentDepth >= delegation.max_depth) {
+          return yield* Effect.fail(
+            new Error(
+              `delegation depth limit reached: this agent is at depth ${parentDepth}, configured maximum is ${delegation.max_depth}`,
+            ),
+          )
+        }
+        const siblings = yield* sessions.children(ctx.sessionID)
+        if (siblings.length >= delegation.max_direct_children) {
+          return yield* Effect.fail(
+            new Error(
+              `direct child limit reached: this agent already has ${siblings.length} children, configured maximum is ${delegation.max_direct_children}`,
+            ),
+          )
+        }
+      }
       const nextSession =
         session ??
         (yield* sessions.create({

@@ -69,6 +69,11 @@ const StorageConfigSchema = z.object({
   encryption: EncryptionConfigSchema.default({ enabled: true }),
 })
 
+const DelegationConfigSchema = z.object({
+  max_depth: z.number().int().min(0).max(10).default(3),
+  max_direct_children: z.number().int().min(1).max(50).default(5),
+})
+
 const ScopeConfigSchema = z.object({
   mode: z.enum(["warn", "allowlist", "open"]).default("warn"),
   allowed_targets: z.array(z.string()).default([]),
@@ -81,6 +86,7 @@ const ArgusConfigSchema = z.object({
   features: FeaturesConfigSchema.optional(),
   evidence: EvidenceConfigSchema.optional(),
   storage: StorageConfigSchema.optional(),
+  delegation: DelegationConfigSchema.optional(),
   security: z.object({
     scope: ScopeConfigSchema.optional(),
   }).optional(),
@@ -119,6 +125,14 @@ export class ConfigLoader {
    * defaults would then overwrite values the user file explicitly set.
    * A malformed file throws rather than silently falling back.
    */
+  static loadDelegationConfig(): NonNullable<ArgusConfig["delegation"]> {
+    const merged = {
+      ...ConfigLoader.readRaw(ConfigLoader.USER_CONFIG_PATH).delegation,
+      ...ConfigLoader.readRaw(ConfigLoader.PROJECT_CONFIG_PATH).delegation,
+    }
+    return DelegationConfigSchema.parse(merged)
+  }
+
   static loadEvidenceConfig(): NonNullable<ArgusConfig["evidence"]> {
     const merged = {
       ...ConfigLoader.readRaw(ConfigLoader.USER_CONFIG_PATH).evidence,
@@ -198,7 +212,7 @@ export class ConfigLoader {
     if (parsed && typeof parsed === "object") {
       const knownKeys = new Set([
         "features", "evidence", "storage", "security",
-        "rate_limiting", "tools", "replan",
+        "delegation", "rate_limiting", "tools", "replan",
       ])
       for (const key of Object.keys(parsed as Record<string, unknown>)) {
         if (!knownKeys.has(key)) {

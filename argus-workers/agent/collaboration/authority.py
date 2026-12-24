@@ -1,0 +1,1002 @@
+"""Central delegation authority.
+
+Every delegation request — from Blitz specialists, free-conversation agents or
+tests — passes through :meth:`DelegationAuthority.delegate`.  Depth, direct
+child count, duplicate objective and resource budget checks are computed from
+persisted rows inside a single write transaction.  A caller-supplied ``depth``
+or ``direct_children`` value is ignored, never trusted.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+from typing import Any
+
+from .config import DelegationConfigError, get_delegation_config
+from .models import (
+    ACTIVE_AGENT_STATUSES,
+    DISCOVERY_STATUSES,
+    MESSAGE_TYPES,
+    TERMINAL_AGENT_STATUSES,
+)
+from .store import CollaborationStore, new_id, now_iso
+
+_MAX_RESULT_JSON = 65536
+
+
+class CollaborationError(RuntimeError):
+    """Base error for collaboration runtime failures."""
+
+
+class DelegationDenied(CollaborationError):
+    """The authority refused a delegation request."""
+
+    def __init__(self, message: str, *, reason: str = "denied") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class DuplicateObjectiveError(DelegationDenied):
+    """An active agent already investigates the same objective."""
+
+    def __init__(self, existing_agent_id: str, message: str) -> None:
+        super().__init__(message, reason="duplicate_objective")
+        self.existing_agent_id = existing_agent_id
+
+
+def _as_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple, set)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [str(value)]
+
+
+def _normalize_objective(objective: str) -> str:
+    return " ".join(str(objective or "").lower().split())
+
+
+def _scope_covered(child_scope: list[str], parent_scope: list[str]) -> bool:
+    """A child may only narrow its parent scope, never widen it."""
+    if not child_scope:
+        return True
+    if not parent_scope:
+        # An empty parent scope means the engagement's own scope authority is
+        # the boundary; a child may still declare a narrower explicit target.
+        return True
+    for target in child_scope:
+        lowered = target.lower()
+        if not any(
+            fnmatch.fnmatch(lowered, str(allowed).lower())
+            or lowered == str(allowed).lower()
+            for allowed in parent_scope
+        ):
+            return False
+    return True
+
+
+def _tools_covered(child_tools: list[str], parent_tools: list[str]) -> bool:
+    if not parent_tools:
+        return True
+    if not child_tools:
+        return True
+    allowed = {tool.lower() for tool in parent_tools}
+    if "*" in allowed:
+        return True
+    return all(tool.lower() in allowed for tool in child_tools)
+
+
+def _json_size(value: Any) -> int:
+    try:
+        return len(json.dumps(value, default=str))
+    except (TypeError, ValueError):
+        return _MAX_RESULT_JSON + 1
+
+
+class DelegationAuthority:
+    """Single authoritative validator and persistence owner for delegation."""
+
+    def __init__(
+        self,
+        store: CollaborationStore | None = None,
+        *,
+        config_loader=get_delegation_config,
+        journal: Any = None,
+    ) -> None:
+        self.store = store or CollaborationStore()
+        self._config_loader = config_loader or get_delegation_config
+        self.journal = journal
+
+    # ── config ───────────────────────────────────────────────────────────
+    def limits(self):
+        try:
+            return self._config_loader()
+        except DelegationConfigError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed on invalid config
+            raise DelegationDenied(
+                f"delegation configuration could not be evaluated: {exc}",
+                reason="invalid_config",
+            ) from exc
+
+    def _record_event(
+        self, agent_id: str, engagement_id: str, event_type: str, payload: dict
+    ) -> None:
+        self.store.append_event(engagement_id, agent_id, event_type, payload)
+        if self.journal is None:
+            return
+        try:
+            from agent.continuity_repository import OBSERVATION_RECORDED
+
+            self.journal.append(
+                engagement_id,
+                OBSERVATION_RECORDED,
+                session_id=agent_id,
+                payload={
+                    "kind": f"collaboration.{event_type}",
+                    "value": json.dumps(payload, default=str)[:4000],
+                },
+            )
+        except Exception:  # noqa: BLE001 - journal is additive, store is durable
+            pass
+
+    def _policy_decision(
+        self, engagement_id: str, tool: str, scope: str
+    ) -> None:
+        try:
+            from runtime.engagement_policy import evaluate_execution_gate
+
+            _, decision = evaluate_execution_gate(
+                engagement_id, tool=tool, scope=scope
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed on evaluator error
+            raise DelegationDenied(
+                f"engagement policy could not be evaluated: {exc}",
+                reason="policy_unavailable",
+            ) from exc
+        if not getattr(decision, "allowed", False):
+            raise DelegationDenied(
+                f"engagement policy refused delegation: "
+                f"{getattr(decision, 'reason', 'denied')}",
+                reason="policy_denied",
+            )
+
+    # ── creation ─────────────────────────────────────────────────────────
+    def create_root(
+        self,
+        engagement_id: str,
+        *,
+        role: str,
+        objective: str,
+        session_id: str = "",
+        execution_mode: str = "conversation",
+        scope: Any = None,
+        tool_authorization: Any = None,
+        resource_budget: dict[str, Any] | None = None,
+        target: str = "",
+        metadata: dict[str, Any] | None = None,
+        agent_id: str | None = None,
+        root_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not str(engagement_id or "").strip():
+            raise DelegationDenied(
+                "an engagement_id is required to create an agent",
+                reason="missing_engagement",
+            )
+        if not str(objective or "").strip():
+            raise DelegationDenied(
+                "an agent objective is required", reason="missing_objective"
+            )
+        self._policy_decision(engagement_id, "delegate", "collaboration.create_root")
+        aid = agent_id or new_id("agent")
+        stamp = now_iso()
+        budget = dict(resource_budget or {})
+        row = {
+            "id": aid,
+            "engagement_id": str(engagement_id),
+            "parent_agent_id": None,
+            "root_agent_id": root_id or aid,
+            "depth": 0,
+            "session_id": session_id or "",
+            "role": role or "Agent",
+            "objective": str(objective).strip(),
+            "task_type": "root",
+            "reason": "",
+            "deliverables": [],
+            "completion_conditions": [],
+            "scope": _as_list(scope),
+            "tool_authorization": _as_list(tool_authorization),
+            "execution_mode": execution_mode or "conversation",
+            "target": target or "",
+            "status": "running",
+            "progress": "",
+            "resource_budget": budget,
+            "budget_remaining": dict(budget),
+            "result": {},
+            "error": "",
+            "dedupe_key": "",
+            "metadata": dict(metadata or {}),
+            "created_at": stamp,
+            "updated_at": stamp,
+            "started_at": stamp,
+            "completed_at": "",
+        }
+        with self.store.transaction() as conn:
+            self.store.insert_agent(conn, row)
+        self._record_event(aid, row["engagement_id"], "agent_created", {"depth": 0, "role": row["role"]})
+        return self.store.get_agent(aid) or row
+
+    def delegate(
+        self,
+        parent_agent_id: str,
+        *,
+        objective: str,
+        role: str = "Specialist",
+        task_type: str = "specialist",
+        reason: str = "",
+        scope: Any = None,
+        deliverables: Any = None,
+        completion_conditions: Any = None,
+        resource_budget: dict[str, Any] | None = None,
+        tool_authorization: Any = None,
+        session_id: str | None = None,
+        engagement_id: str | None = None,
+        execution_mode: str | None = None,
+        target: str = "",
+        dedupe_key: str = "",
+        metadata: dict[str, Any] | None = None,
+        agent_id: str | None = None,
+        reuse_dedupe: bool = False,
+        # Caller-supplied limits are accepted only so they can be ignored.
+        depth: Any = None,
+        direct_children: Any = None,
+    ) -> dict[str, Any]:
+        del depth, direct_children  # never trusted; calculated from persisted rows
+        if not str(objective or "").strip():
+            raise DelegationDenied(
+                "a child objective is required", reason="missing_objective"
+            )
+        if not str(reason or "").strip():
+            raise DelegationDenied(
+                "a reason for delegation is required", reason="missing_reason"
+            )
+        config = self.limits()
+
+        with self.store.transaction() as conn:
+            parent = self.store.get_agent(parent_agent_id, conn)
+            if parent is None:
+                raise DelegationDenied(
+                    f"parent agent {parent_agent_id!r} does not exist",
+                    reason="unknown_parent",
+                )
+            if engagement_id and str(engagement_id) != str(parent["engagement_id"]):
+                raise DelegationDenied(
+                    "child engagement does not match the parent's engagement",
+                    reason="engagement_mismatch",
+                )
+            if parent["status"] not in ACTIVE_AGENT_STATUSES:
+                raise DelegationDenied(
+                    f"parent agent {parent_agent_id!r} is {parent['status']} and "
+                    "cannot delegate",
+                    reason="parent_inactive",
+                )
+            effective_session = (
+                session_id if session_id is not None else parent.get("session_id", "")
+            )
+            if (
+                session_id is not None
+                and parent.get("session_id")
+                and str(session_id) != str(parent.get("session_id"))
+            ):
+                raise DelegationDenied(
+                    "child session does not match the parent session",
+                    reason="session_mismatch",
+                )
+
+            child_depth = int(parent.get("depth") or 0) + 1
+            if child_depth > config.max_depth:
+                raise DelegationDenied(
+                    f"delegation depth {child_depth} exceeds configured "
+                    f"maximum depth {config.max_depth}",
+                    reason="max_depth",
+                )
+            existing_children = self.store.count_children(conn, parent_agent_id)
+            if existing_children >= config.max_direct_children:
+                raise DelegationDenied(
+                    f"parent {parent_agent_id!r} already has "
+                    f"{existing_children} direct children; configured maximum is "
+                    f"{config.max_direct_children}",
+                    reason="max_children",
+                )
+
+            if dedupe_key:
+                existing = self.store.find_child_by_dedupe(
+                    conn, parent_agent_id, dedupe_key
+                )
+                if existing is not None:
+                    if reuse_dedupe:
+                        return existing
+                    raise DuplicateObjectiveError(
+                        existing["id"],
+                        f"a child already exists for dedupe key {dedupe_key!r}",
+                    )
+
+            normalized = _normalize_objective(objective)
+            duplicate = self.store.find_active_by_objective(
+                conn,
+                parent["engagement_id"],
+                normalized,
+                exclude_agent_id=parent_agent_id,
+            )
+            if duplicate is not None:
+                raise DuplicateObjectiveError(
+                    duplicate["id"],
+                    f"an active agent {duplicate['id']!r} already investigates "
+                    f"objective {objective!r} in this engagement",
+                )
+
+            child_scope = _as_list(scope)
+            parent_scope = _as_list(parent.get("scope"))
+            if not _scope_covered(child_scope, parent_scope):
+                raise DelegationDenied(
+                    "child scope is not a subset of the parent's authorized scope",
+                    reason="scope_escape",
+                )
+            effective_scope = child_scope or parent_scope
+
+            requested_tools = _as_list(tool_authorization)
+            parent_tools = _as_list(parent.get("tool_authorization"))
+            if not _tools_covered(requested_tools, parent_tools):
+                raise DelegationDenied(
+                    "child requested tools outside the parent's authorization",
+                    reason="tool_escape",
+                )
+            effective_tools = requested_tools or parent_tools
+
+            parent_remaining = dict(parent.get("budget_remaining") or {})
+            requested_budget = dict(resource_budget or {})
+            if parent_remaining and requested_budget:
+                for key, value in requested_budget.items():
+                    if key not in parent_remaining:
+                        continue
+                    try:
+                        requested_val = float(value)
+                        remaining_val = float(parent_remaining[key])
+                    except (TypeError, ValueError):
+                        raise DelegationDenied(
+                            f"resource budget {key} must be numeric",
+                            reason="invalid_budget",
+                        ) from None
+                    if requested_val < 0:
+                        raise DelegationDenied(
+                            f"resource budget {key} cannot be negative",
+                            reason="invalid_budget",
+                        )
+                    if requested_val > remaining_val:
+                        raise DelegationDenied(
+                            f"requested {key}={requested_val} exceeds parent's "
+                            f"remaining budget {remaining_val}",
+                            reason="budget_exhausted",
+                        )
+                # Reserve the child's request from the parent atomically.
+                next_remaining = dict(parent_remaining)
+                for key, value in requested_budget.items():
+                    if key in next_remaining:
+                        try:
+                            next_remaining[key] = float(next_remaining[key]) - float(value)
+                        except (TypeError, ValueError):
+                            continue
+                self.store.update_agent(
+                    conn,
+                    parent_agent_id,
+                    budget_remaining=next_remaining,
+                    updated_at=now_iso(),
+                )
+
+            self._policy_decision(
+                parent["engagement_id"], "delegate", "collaboration.delegate"
+            )
+
+            aid = agent_id or new_id("agent")
+            stamp = now_iso()
+            row = {
+                "id": aid,
+                "engagement_id": parent["engagement_id"],
+                "parent_agent_id": parent_agent_id,
+                "root_agent_id": parent.get("root_agent_id") or parent_agent_id,
+                "depth": child_depth,
+                "session_id": effective_session or "",
+                "role": role or "Specialist",
+                "objective": str(objective).strip(),
+                "task_type": task_type or "specialist",
+                "reason": str(reason).strip(),
+                "deliverables": _as_list(deliverables),
+                "completion_conditions": _as_list(completion_conditions),
+                "scope": effective_scope,
+                "tool_authorization": _as_list(tool_authorization),
+                "execution_mode": execution_mode
+                or parent.get("execution_mode")
+                or "conversation",
+                "target": target or parent.get("target", ""),
+                "status": "created",
+                "progress": "",
+                "resource_budget": requested_budget,
+                "budget_remaining": dict(requested_budget),
+                "result": {},
+                "error": "",
+                "dedupe_key": dedupe_key or "",
+                "metadata": dict(metadata or {}),
+                "created_at": stamp,
+                "updated_at": stamp,
+                "started_at": "",
+                "completed_at": "",
+            }
+            self.store.insert_agent(conn, row)
+
+        self._record_event(
+            aid,
+            row["engagement_id"],
+            "agent_spawned",
+            {
+                "parent_agent_id": parent_agent_id,
+                "depth": child_depth,
+                "role": row["role"],
+                "reason": row["reason"],
+            },
+        )
+        return self.store.get_agent(aid) or row
+
+    def create_child(
+        self, parent_agent_id: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Compatibility alias used by both orchestration modes."""
+        return self.delegate(parent_agent_id, **kwargs)
+
+    # ── lifecycle ────────────────────────────────────────────────────────
+    def get_agent(self, agent_id: str) -> dict[str, Any] | None:
+        return self.store.get_agent(agent_id)
+
+    def is_active(self, agent_id: str) -> bool:
+        row = self.store.get_agent(agent_id)
+        return bool(row and row.get("status") in ACTIVE_AGENT_STATUSES)
+
+    def update_status(
+        self,
+        agent_id: str,
+        status: str,
+        *,
+        progress: str | None = None,
+        result: dict[str, Any] | None = None,
+        error: str = "",
+    ) -> dict[str, Any]:
+        allowed = ACTIVE_AGENT_STATUSES | TERMINAL_AGENT_STATUSES
+        if status not in allowed:
+            raise DelegationDenied(
+                f"unknown agent status {status!r}", reason="invalid_status"
+            )
+        stamp = now_iso()
+        fields: dict[str, Any] = {"status": status, "updated_at": stamp}
+        if progress is not None:
+            fields["progress"] = str(progress)[:4000]
+        if result is not None:
+            if _json_size(result) > _MAX_RESULT_JSON:
+                raise DelegationDenied(
+                    "agent result exceeds the durable result size limit",
+                    reason="result_too_large",
+                )
+            fields["result"] = result
+        if error:
+            fields["error"] = str(error)[:4000]
+        if status == "running":
+            row = self.store.get_agent(agent_id)
+            if row and not row.get("started_at"):
+                fields["started_at"] = stamp
+        if status in TERMINAL_AGENT_STATUSES:
+            fields["completed_at"] = stamp
+        with self.store.transaction() as conn:
+            row = self.store.get_agent(agent_id, conn)
+            if row is None:
+                raise DelegationDenied(
+                    f"agent {agent_id!r} does not exist", reason="unknown_agent"
+                )
+            self.store.update_agent(conn, agent_id, **fields)
+            updated = self.store.get_agent(agent_id, conn)
+        engagement_id = (updated or row)["engagement_id"]
+        self._record_event(agent_id, engagement_id, f"agent_{status}", {"status": status})
+        return updated or row
+
+    def record_progress(
+        self, agent_id: str, progress: str, *, objective: str | None = None
+    ) -> dict[str, Any]:
+        with self.store.transaction() as conn:
+            row = self.store.get_agent(agent_id, conn)
+            if row is None:
+                raise DelegationDenied(
+                    f"agent {agent_id!r} does not exist", reason="unknown_agent"
+                )
+            fields: dict[str, Any] = {
+                "progress": str(progress)[:4000],
+                "updated_at": now_iso(),
+            }
+            if objective is not None and str(objective).strip():
+                fields["objective"] = str(objective).strip()
+            if row["status"] == "created":
+                fields["status"] = "running"
+                fields["started_at"] = now_iso()
+            self.store.update_agent(conn, agent_id, **fields)
+        return self.store.get_agent(agent_id) or row
+
+    def complete_agent(
+        self, agent_id: str, *, result: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return self.update_status(
+            agent_id, "completed", result=result or {}, progress="completed"
+        )
+
+    def fail_agent(self, agent_id: str, error: str) -> dict[str, Any]:
+        return self.update_status(agent_id, "failed", error=str(error)[:4000])
+
+    def cancel_agent(self, agent_id: str, *, reason: str = "cancelled") -> list[str]:
+        """Cancel an agent and every active descendant atomically."""
+        cancelled: list[str] = []
+        stamp = now_iso()
+        with self.store.transaction() as conn:
+            rows = self.store.list_agents(conn=conn)
+            by_id = {row["id"]: row for row in rows if row}
+            target = by_id.get(agent_id)
+            if target is None:
+                raise DelegationDenied(
+                    f"agent {agent_id!r} does not exist", reason="unknown_agent"
+                )
+            to_cancel = [agent_id]
+            changed = True
+            while changed:
+                changed = False
+                for row in by_id.values():
+                    if (
+                        row["parent_agent_id"] in to_cancel
+                        and row["id"] not in to_cancel
+                        and row["status"] in ACTIVE_AGENT_STATUSES
+                    ):
+                        to_cancel.append(row["id"])
+                        changed = True
+            for aid in to_cancel:
+                row = by_id.get(aid)
+                if row is None or row["status"] in TERMINAL_AGENT_STATUSES:
+                    continue
+                self.store.update_agent(
+                    conn,
+                    aid,
+                    status="cancelled",
+                    error=reason,
+                    updated_at=stamp,
+                    completed_at=stamp,
+                )
+                cancelled.append(aid)
+        for aid in cancelled:
+            row = by_id[aid]
+            self._record_event(
+                aid,
+                row["engagement_id"],
+                "agent_cancelled",
+                {"reason": reason, "root": agent_id},
+            )
+        return cancelled
+
+    # ── hierarchy / observability ────────────────────────────────────────
+    def get_hierarchy(self, root_agent_id: str) -> dict[str, Any] | None:
+        root = self.store.get_agent(root_agent_id)
+        if root is None:
+            return None
+        rows = self.store.list_agents(root_agent_id=root.get("root_agent_id") or root_agent_id)
+        by_parent: dict[str | None, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_parent.setdefault(row.get("parent_agent_id"), []).append(row)
+
+        def build(node: dict[str, Any]) -> dict[str, Any]:
+            children = [
+                build(child)
+                for child in sorted(
+                    by_parent.get(node["id"], []), key=lambda r: (r["created_at"], r["id"])
+                )
+            ]
+            return {
+                "id": node["id"],
+                "parent_agent_id": node.get("parent_agent_id"),
+                "root_agent_id": node.get("root_agent_id"),
+                "depth": node.get("depth"),
+                "role": node.get("role"),
+                "objective": node.get("objective"),
+                "status": node.get("status"),
+                "progress": node.get("progress"),
+                "result": node.get("result") or {},
+                "children": children,
+            }
+
+        return build(root)
+
+    def hierarchy_for_engagement(self, engagement_id: str) -> list[dict[str, Any]]:
+        rows = self.store.list_agents(engagement_id=engagement_id)
+        roots = [r for r in rows if not r.get("parent_agent_id")]
+        return [h for r in roots if (h := self.get_hierarchy(r["id"]))]
+
+    def list_children(self, agent_id: str) -> list[dict[str, Any]]:
+        return self.store.list_agents(parent_agent_id=agent_id)
+
+    def descendants(self, agent_id: str) -> list[dict[str, Any]]:
+        rows = self.store.list_agents(engagement_id=(self.get_agent(agent_id) or {}).get("engagement_id"))
+        children_map: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            children_map.setdefault(row.get("parent_agent_id") or "", []).append(row)
+        result: list[dict[str, Any]] = []
+        stack = list(children_map.get(agent_id, []))
+        while stack:
+            node = stack.pop(0)
+            result.append(node)
+            stack.extend(children_map.get(node["id"], []))
+        return result
+
+    # ── messages ─────────────────────────────────────────────────────────
+    def _relation_allowed(self, sender: dict, recipient: dict) -> bool:
+        """Allowed: ancestor/descendant, siblings, or same root in engagement."""
+        if sender["engagement_id"] != recipient["engagement_id"]:
+            return False
+        if sender.get("root_agent_id") == recipient.get("root_agent_id"):
+            return True
+        # Same engagement but separate root: allow only explicit parent chain.
+        return False
+
+    def send_message(
+        self,
+        sender_agent_id: str,
+        recipient_agent_id: str,
+        message_type: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        correlation_id: str = "",
+        evidence_refs: Any = None,
+        engagement_id: str | None = None,
+    ) -> dict[str, Any]:
+        normalized_type = str(message_type or "").upper()
+        if normalized_type not in MESSAGE_TYPES:
+            raise DelegationDenied(
+                f"unsupported message type {message_type!r}",
+                reason="invalid_message_type",
+            )
+        with self.store.transaction() as conn:
+            sender = self.store.get_agent(sender_agent_id, conn)
+            recipient = self.store.get_agent(recipient_agent_id, conn)
+            if sender is None:
+                raise DelegationDenied(
+                    f"sender agent {sender_agent_id!r} does not exist",
+                    reason="unknown_sender",
+                )
+            if recipient is None:
+                raise DelegationDenied(
+                    f"recipient agent {recipient_agent_id!r} does not exist",
+                    reason="unknown_recipient",
+                )
+            if engagement_id and str(engagement_id) not in (
+                sender["engagement_id"],
+                recipient["engagement_id"],
+            ):
+                raise DelegationDenied(
+                    "message engagement does not match agents",
+                    reason="engagement_mismatch",
+                )
+            if not self._relation_allowed(sender, recipient):
+                raise DelegationDenied(
+                    "agents are not related within the same engagement",
+                    reason="cross_engagement_or_unrelated",
+                )
+            if sender["status"] not in ACTIVE_AGENT_STATUSES and normalized_type not in {
+                "COMPLETION",
+                "CANCELLATION",
+                "STATUS_UPDATE",
+                "BLOCKER",
+            }:
+                raise DelegationDenied(
+                    f"sender {sender_agent_id!r} is {sender['status']}",
+                    reason="sender_inactive",
+                )
+            # Bounded pending queue per recipient to prevent flooding.
+            pending = conn.execute(
+                "SELECT COUNT(*) AS n FROM collab_messages WHERE engagement_id = ? "
+                "AND recipient_id = ? AND status != 'read'",
+                (sender["engagement_id"], recipient_agent_id),
+            ).fetchone()
+            if pending and int(pending["n"]) >= 500:
+                raise DelegationDenied(
+                    "recipient message queue is full", reason="message_flood"
+                )
+            row = {
+                "id": new_id("msg"),
+                "engagement_id": sender["engagement_id"],
+                "sender_id": sender_agent_id,
+                "recipient_id": recipient_agent_id,
+                "message_type": normalized_type,
+                "correlation_id": correlation_id or "",
+                "payload": dict(payload or {}),
+                "evidence_refs": _as_list(evidence_refs),
+                "status": "queued",
+                "created_at": now_iso(),
+                "delivered_at": "",
+                "read_at": "",
+            }
+            self.store.insert_message(conn, row)
+        self._record_event(
+            sender_agent_id,
+            row["engagement_id"],
+            "message_sent",
+            {
+                "message_id": row["id"],
+                "recipient_id": recipient_agent_id,
+                "message_type": normalized_type,
+                "correlation_id": row["correlation_id"],
+            },
+        )
+        return row
+
+    def read_messages(
+        self,
+        agent_id: str,
+        *,
+        unacknowledged: bool = True,
+        message_types: Any = None,
+        limit: int = 100,
+        mark_delivered: bool = True,
+    ) -> list[dict[str, Any]]:
+        agent = self.store.get_agent(agent_id)
+        if agent is None:
+            raise DelegationDenied(
+                f"agent {agent_id!r} does not exist", reason="unknown_agent"
+            )
+        types = (
+            [str(t).upper() for t in message_types]
+            if isinstance(message_types, (list, tuple, set))
+            else None
+        )
+        rows = self.store.read_messages(
+            agent["engagement_id"],
+            recipient_id=agent_id,
+            unacknowledged=unacknowledged,
+            message_types=types,
+            limit=limit,
+            mark_delivered=mark_delivered,
+        )
+        return rows
+
+    def acknowledge_messages(self, agent_id: str, message_ids: list[str]) -> int:
+        agent = self.store.get_agent(agent_id)
+        if agent is None:
+            raise DelegationDenied(
+                f"agent {agent_id!r} does not exist", reason="unknown_agent"
+            )
+        return self.store.acknowledge_messages(agent["engagement_id"], message_ids)
+
+    def list_messages(self, agent_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        agent = self.store.get_agent(agent_id)
+        if agent is None:
+            raise DelegationDenied(
+                f"agent {agent_id!r} does not exist", reason="unknown_agent"
+            )
+        return self.store.read_messages(
+            agent["engagement_id"],
+            recipient_id=agent_id,
+            unacknowledged=False,
+            limit=limit,
+            mark_delivered=False,
+        )
+
+    # ── shared discoveries (durable persistence used by SwarmMemory) ─────
+    def publish_discovery(
+        self,
+        origin_agent_id: str,
+        discovery_type: str,
+        summary: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        confidence: float = 0.5,
+        status: str = "observed",
+        evidence_refs: Any = None,
+        provenance: dict[str, Any] | None = None,
+        discovery_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not str(summary or "").strip():
+            raise DelegationDenied(
+                "a discovery summary is required", reason="missing_summary"
+            )
+        if status not in DISCOVERY_STATUSES:
+            raise DelegationDenied(
+                f"unsupported discovery status {status!r}",
+                reason="invalid_discovery_status",
+            )
+        agent = self.store.get_agent(origin_agent_id)
+        if agent is None:
+            raise DelegationDenied(
+                f"origin agent {origin_agent_id!r} does not exist",
+                reason="unknown_agent",
+            )
+        if agent["status"] not in ACTIVE_AGENT_STATUSES | {"completed"}:
+            raise DelegationDenied(
+                f"origin agent {origin_agent_id!r} cannot publish "
+                f"({agent['status']})",
+                reason="origin_inactive",
+            )
+        engagement_id = agent["engagement_id"]
+        import hashlib
+
+        normalized_summary = " ".join(str(summary).lower().split())
+        fingerprint = hashlib.sha256(
+            f"{discovery_type}|{normalized_summary}".encode()
+        ).hexdigest()[:32]
+        content_payload = {
+            "payload": payload or {},
+            "confidence": float(confidence),
+            "status": status,
+            "evidence_refs": _as_list(evidence_refs),
+        }
+        content_hash = hashlib.sha256(
+            json.dumps(content_payload, sort_keys=True, default=str).encode()
+        ).hexdigest()[:32]
+        record_provenance = dict(provenance or {})
+        record_provenance.setdefault("origin_agent_id", origin_agent_id)
+        record_provenance.setdefault("root_agent_id", agent.get("root_agent_id"))
+        record_provenance.setdefault("execution_mode", agent.get("execution_mode"))
+        record_provenance.setdefault("engagement_id", engagement_id)
+
+        with self.store.transaction() as conn:
+            existing = self.store.find_discovery_by_content(
+                conn, engagement_id, content_hash
+            )
+            if existing is not None:
+                return {**existing, "deduplicated": True}
+            conflict = self.store.find_discoveries_by_fingerprint(
+                conn, engagement_id, fingerprint
+            )
+            stamp = now_iso()
+            row = {
+                "id": discovery_id or new_id("disc"),
+                "engagement_id": engagement_id,
+                "origin_agent_id": origin_agent_id,
+                "discovery_type": str(discovery_type),
+                "summary": str(summary).strip(),
+                "payload": dict(payload or {}),
+                "confidence": float(confidence),
+                "status": status,
+                "evidence_refs": _as_list(evidence_refs),
+                "provenance": record_provenance,
+                "fingerprint": fingerprint,
+                "content_hash": content_hash,
+                "conflict_of": conflict[0]["id"] if conflict else "",
+                "superseded_by": "",
+                "created_at": stamp,
+                "updated_at": stamp,
+            }
+            self.store.insert_discovery(conn, row)
+        self._record_event(
+            origin_agent_id,
+            engagement_id,
+            "discovery_published",
+            {
+                "discovery_id": row["id"],
+                "discovery_type": row["discovery_type"],
+                "status": row["status"],
+                "conflict_of": row["conflict_of"],
+            },
+        )
+        result = dict(row)
+        result["deduplicated"] = False
+        result["conflict"] = bool(row["conflict_of"])
+        return result
+
+    def query_discoveries(
+        self,
+        agent_id: str,
+        *,
+        query: str = "",
+        discovery_type: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        include_own: bool = True,
+    ) -> list[dict[str, Any]]:
+        agent = self.store.get_agent(agent_id)
+        if agent is None:
+            raise DelegationDenied(
+                f"agent {agent_id!r} does not exist", reason="unknown_agent"
+            )
+        rows = self.store.query_discoveries(
+            agent["engagement_id"],
+            discovery_type=discovery_type,
+            status=status,
+            limit=500,
+        )
+        if not include_own:
+            rows = [r for r in rows if r["origin_agent_id"] != agent_id]
+        # Ensure no cross-engagement leakage even if a caller supplied ids.
+        rows = [r for r in rows if r["engagement_id"] == agent["engagement_id"]]
+        if query:
+            terms = [t for t in str(query).lower().split() if t]
+            scored = []
+            for row in rows:
+                haystack = (
+                    f"{row.get('discovery_type','')} {row.get('summary','')} "
+                    f"{json.dumps(row.get('payload') or {}, default=str)}"
+                ).lower()
+                score = sum(1 for term in terms if term in haystack)
+                if score:
+                    scored.append((score, row))
+            scored.sort(key=lambda item: (-item[0], item[1]["created_at"]))
+            rows = [row for _, row in scored]
+        return rows[: max(1, min(int(limit), 200))]
+
+    def update_discovery_status(
+        self,
+        discovery_id: str,
+        status: str,
+        *,
+        actor_agent_id: str,
+        evidence_refs: Any = None,
+        superseded_by: str = "",
+    ) -> dict[str, Any]:
+        if status not in DISCOVERY_STATUSES:
+            raise DelegationDenied(
+                f"unsupported discovery status {status!r}",
+                reason="invalid_discovery_status",
+            )
+        discovery = self.store.get_discovery(discovery_id)
+        if discovery is None:
+            raise DelegationDenied(
+                f"discovery {discovery_id!r} does not exist",
+                reason="unknown_discovery",
+            )
+        actor = self.store.get_agent(actor_agent_id)
+        if actor is None or actor["engagement_id"] != discovery["engagement_id"]:
+            raise DelegationDenied(
+                "actor is not authorized for this engagement",
+                reason="engagement_mismatch",
+            )
+        fields: dict[str, Any] = {"status": status, "updated_at": now_iso()}
+        refs = _as_list(evidence_refs)
+        if refs:
+            existing = list(discovery.get("evidence_refs") or [])
+            for ref in refs:
+                if ref not in existing:
+                    existing.append(ref)
+            fields["evidence_refs"] = existing
+        if superseded_by:
+            target = self.store.get_discovery(superseded_by)
+            if target is None or target["engagement_id"] != discovery["engagement_id"]:
+                raise DelegationDenied(
+                    "superseding discovery must belong to the same engagement",
+                    reason="engagement_mismatch",
+                )
+            fields["superseded_by"] = superseded_by
+        elif status == "superseded":
+            raise DelegationDenied(
+                "superseding requires superseded_by", reason="missing_superseder"
+            )
+        updated = self.store.update_discovery(discovery_id, **fields)
+        self._record_event(
+            actor_agent_id,
+            discovery["engagement_id"],
+            "discovery_updated",
+            {"discovery_id": discovery_id, "status": status},
+        )
+        return updated or discovery
+
+    def discovery_conflicts(self, agent_id: str) -> list[dict[str, Any]]:
+        rows = self.query_discoveries(agent_id, limit=500, include_own=True)
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            groups.setdefault(row.get("fingerprint") or row["id"], []).append(row)
+        conflicts = []
+        for fingerprint, group in groups.items():
+            distinct = {r.get("content_hash") for r in group}
+            if len(distinct) > 1:
+                conflicts.append({"fingerprint": fingerprint, "discoveries": group})
+        return conflicts

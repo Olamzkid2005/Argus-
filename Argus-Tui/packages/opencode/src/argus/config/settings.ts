@@ -127,6 +127,16 @@ const CAPTURE_THRESHOLDS: SettingChoice[] = [
   { value: "CONFIRMED", label: "CONFIRMED" },
 ]
 
+const DELEGATION_DEPTHS: SettingChoice[] = Array.from({ length: 11 }, (_, depth) => ({
+  value: String(depth),
+  label: depth === 1 ? "1 LEVEL" : `${depth} LEVELS`,
+}))
+
+const DELEGATION_CHILDREN: SettingChoice[] = Array.from({ length: 20 }, (_, index) => {
+  const count = index + 1
+  return { value: String(count), label: count === 1 ? "1 CHILD" : `${count} CHILDREN` }
+})
+
 const RETENTION_DAYS: SettingChoice[] = [7, 14, 30, 60, 90, 180, 365].map((days) => ({
   value: String(days),
   label: `${days} DAYS`,
@@ -346,6 +356,32 @@ export const SETTINGS: SettingDefinition[] = [
   },
 
   {
+    id: "delegation.max_depth",
+    category: "DELEGATION",
+    label: "Max delegation depth",
+    description: "Maximum recursive subagent depth from the root agent (0 = no delegation)",
+    choices: DELEGATION_DEPTHS,
+    defaultValue: "3",
+    env: () => {
+      const raw = process.env.ARGUS_DELEGATION_MAX_DEPTH?.trim()
+      return raw ? { value: raw, source: "environment" as ConfigSource } : undefined
+    },
+    effect: "next-engagement",
+  },
+  {
+    id: "delegation.max_direct_children",
+    category: "DELEGATION",
+    label: "Max direct children",
+    description: "Maximum direct children each individual agent may create",
+    choices: DELEGATION_CHILDREN,
+    defaultValue: "5",
+    env: () => {
+      const raw = process.env.ARGUS_DELEGATION_MAX_DIRECT_CHILDREN?.trim()
+      return raw ? { value: raw, source: "environment" as ConfigSource } : undefined
+    },
+    effect: "next-engagement",
+  },
+  {
     id: "storage.encryption.enabled",
     category: "STORAGE",
     label: "Encryption at rest",
@@ -358,7 +394,7 @@ export const SETTINGS: SettingDefinition[] = [
 ]
 
 /** Overlay categories in display order. */
-export const SETTING_CATEGORIES = ["SPEC", "INTELLIGENCE", "FEATURES", "EVIDENCE", "SECURITY", "STORAGE"] as const
+export const SETTING_CATEGORIES = ["SPEC", "INTELLIGENCE", "FEATURES", "EVIDENCE", "DELEGATION", "SECURITY", "STORAGE"] as const
 
 /** Settings that hold a free-form comma-separated list rather than fixed choices. */
 export function isListSetting(setting: SettingDefinition): boolean {
@@ -647,7 +683,12 @@ function parseSettingValue(setting: SettingDefinition, value: string): unknown {
       .map((entry) => entry.trim())
       .filter(Boolean)
   }
-  if (setting.id === "evidence.retention_days" || setting.id === "evidence.max_engagement_size_mb") {
+  if (
+    setting.id === "evidence.retention_days" ||
+    setting.id === "evidence.max_engagement_size_mb" ||
+    setting.id === "delegation.max_depth" ||
+    setting.id === "delegation.max_direct_children"
+  ) {
     return Number(value)
   }
   return value
