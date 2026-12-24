@@ -963,14 +963,27 @@ def _planner_todos(runtime: Any, engagement_id: str) -> list[dict[str, str]]:
         if raw_status in {"done", "cancelled"}:
             continue
         payload = row.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (ValueError, TypeError):
+                payload = {}
         if not isinstance(payload, dict):
             payload = {}
-        content = str(
-            payload.get("objective")
-            or payload.get("coverage_gap_key")
-            or row.get("todo_type")
-            or "planner task"
-        ).strip()
+        objective = str(payload.get("objective") or "").strip()
+        if objective:
+            content = objective
+        else:
+            # Internal keys are readable enough after separators become spaces;
+            # prefer item_key over the opaque coverage_gap_key.
+            fallback = str(
+                payload.get("title")
+                or payload.get("item_key")
+                or payload.get("coverage_gap_key")
+                or row.get("todo_type")
+                or "planner task"
+            ).strip()
+            content = " ".join(part for part in re.split(r"[_:/|]+", fallback) if part)
         if not content:
             continue
         todos.append(
@@ -996,15 +1009,16 @@ def _suggested_todos(
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
 
-    def add(content: Any, priority: str) -> None:
+    def add(content: Any, priority: str, status: str = "pending") -> None:
         if len(todos) >= _MAX_TODOS:
             return
         text = " ".join(str(content or "").split())[:180]
         if not text or text.lower() in seen:
             return
         seen.add(text.lower())
+        todo_status = status if status in {"pending", "in_progress", "completed", "cancelled"} else "pending"
         todos.append(
-            {"content": text, "status": "pending", "priority": priority}
+            {"content": text, "status": todo_status, "priority": priority}
         )
 
     if isinstance(ctf, dict) and ctf.get("tracked"):
@@ -1148,9 +1162,11 @@ def _suggested_todos(
         ]
         if not objective_id and not name:
             continue
-        label = objective_id or name
-        if name and name != objective_id:
-            label = f"{label} ({name})"
+        # Lead with the human-readable name; keep the taxonomy id for lookup.
+        if name and objective_id and name != objective_id:
+            label = f"{name} ({objective_id})"
+        else:
+            label = name or objective_id
         tool_text = f" — run {', '.join(tools[:4])}" if tools else ""
         add(
             f"SPEC {label}{tool_text}",
@@ -1158,7 +1174,11 @@ def _suggested_todos(
         )
 
     for todo in planner_todos:
-        add(todo.get("content"), todo.get("priority") or "medium")
+        add(
+            todo.get("content"),
+            todo.get("priority") or "medium",
+            todo.get("status") or "pending",
+        )
 
     return todos
 

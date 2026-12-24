@@ -169,13 +169,26 @@ describe("argus-intelligence todo sync", () => {
       4,
     )
     expect(merged.added).toBe(2)
+    expect(merged.updated).toBe(0)
     expect(merged.todos).toEqual([
       { content: "Check auth", status: "in_progress", priority: "high" },
       { content: "Read scope", status: "completed", priority: "low" },
       { content: "SPEC WEB.INJECTION.SQL_INJECTION", status: "pending", priority: "high" },
       { content: "Inspect headers", status: "pending", priority: "medium" },
     ])
-    expect(mergeTodos(existing, [{ content: "One", status: "pending", priority: "high" }], 2).added).toBe(0)
+    // Completed items no longer consume the cap, so finished work cannot
+    // freeze suggestion sync; two active items still block a third.
+    expect(mergeTodos(existing, [{ content: "One", status: "pending", priority: "high" }], 2).added).toBe(1)
+    expect(
+      mergeTodos(
+        [
+          { content: "A", status: "pending", priority: "high" },
+          { content: "B", status: "in_progress", priority: "high" },
+        ],
+        [{ content: "One", status: "pending", priority: "high" }],
+        2,
+      ).added,
+    ).toBe(0)
   })
 
   test("syncSuggestedTodos writes only when new work is added and respects sync_todos=false", async () => {
@@ -199,20 +212,20 @@ describe("argus-intelligence todo sync", () => {
     const disabled = await Effect.runPromise(
       syncSuggestedTodos(todo, "sess-1" as never, brief, false),
     )
-    expect(disabled).toEqual({ added: 0, total: 0 })
+    expect(disabled).toEqual({ added: 0, updated: 0, total: 1 })
     expect(updates).toBe(0)
 
     const first = await Effect.runPromise(
       syncSuggestedTodos(todo, "sess-1" as never, brief, true),
     )
-    expect(first).toEqual({ added: 1, total: 2 })
+    expect(first).toEqual({ added: 1, updated: 0, total: 2 })
     expect(updates).toBe(1)
     expect(stored[0]).toEqual({ content: "Check auth", status: "in_progress", priority: "high" })
 
     const second = await Effect.runPromise(
       syncSuggestedTodos(todo, "sess-1" as never, brief, true),
     )
-    expect(second).toEqual({ added: 0, total: 2 })
+    expect(second).toEqual({ added: 0, updated: 0, total: 2 })
     expect(updates).toBe(1)
   })
 })

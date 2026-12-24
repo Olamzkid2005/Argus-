@@ -324,6 +324,14 @@ const TODO_STATUS_RANK: Record<string, number> = {
   cancelled: 2,
 }
 const TODO_PRIORITY_RANK: Record<string, number> = { low: 0, medium: 1, high: 2 }
+const TODO_STATUSES = new Set(["pending", "in_progress", "completed", "cancelled"])
+
+function normalizeTodoContent(value: unknown): string {
+  return String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180)
+}
 
 /** Merge suggested todos into the session list without overwriting user work. */
 export function mergeTodos(
@@ -333,13 +341,16 @@ export function mergeTodos(
 ): { todos: Todo.Info[]; added: number; updated: number } {
   const todos: Todo.Info[] = existing.map((todo) => ({ ...todo }))
   const byContent = new Map<string, number>()
-  todos.forEach((todo, index) => byContent.set(todo.content.trim().toLowerCase(), index))
+  todos.forEach((todo, index) => {
+    const key = normalizeTodoContent(todo.content).toLowerCase()
+    if (key && !byContent.has(key)) byContent.set(key, index)
+  })
+  const activeCount = () =>
+    todos.filter((todo) => todo.status !== "completed" && todo.status !== "cancelled").length
   let added = 0
   let updated = 0
   for (const item of suggested) {
-    const content = String(item?.content ?? "")
-      .replace(/\s+/g, " ")
-      .trim()
+    const content = normalizeTodoContent(item?.content)
     if (!content) continue
     const key = content.toLowerCase()
     const existingIndex = byContent.get(key)
@@ -350,7 +361,7 @@ export function mergeTodos(
       const current = todos[existingIndex]
       let next = current
       let changed = false
-      const suggestedStatus = String(item?.status ?? "")
+      const suggestedStatus = TODO_STATUSES.has(String(item?.status)) ? String(item.status) : ""
       if (
         suggestedStatus in TODO_STATUS_RANK &&
         TODO_STATUS_RANK[suggestedStatus] > (TODO_STATUS_RANK[current.status] ?? 0)
@@ -371,7 +382,7 @@ export function mergeTodos(
       if (changed) todos[existingIndex] = next
       continue
     }
-    if (todos.length >= maxTodos) break
+    if (activeCount() >= maxTodos) continue
     byContent.set(key, todos.length)
     todos.push({
       content: content.slice(0, 180),
