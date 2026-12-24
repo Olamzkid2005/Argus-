@@ -136,9 +136,31 @@ def _is_prerequisite_work(item: Mapping[str, Any]) -> bool:
         payload = {}
     if payload.get("coverage_gap_key") or payload.get("gap_type"):
         return True
+    if payload.get("engagement_level") is True:
+        return True
+    if str(payload.get("scope") or "").lower() in ("engagement", "global"):
+        return True
     if str(item.get("todo_type") or "").lower() in ("expand", "recon"):
         return True
     return False
+
+
+def _intent_text(intent: Mapping[str, Any]) -> str:
+    payload = intent.get("payload")
+    if not isinstance(payload, Mapping):
+        payload = {}
+    parts: list[Any] = [
+        payload.get("objective"),
+        payload.get("description"),
+        payload.get("intent"),
+        payload.get("scope"),
+        payload.get("coverage_gap_key"),
+        payload.get("gap_type"),
+    ]
+    targets = payload.get("targets") or payload.get("target_asset_ids")
+    if isinstance(targets, (list, tuple)):
+        parts.extend(targets)
+    return " ".join(str(part) for part in parts if part)
 
 
 def _intent_goal_link(intent: Mapping[str, Any]) -> str | None:
@@ -200,6 +222,7 @@ def goal_coverage(overview: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         goal_tokens = _tokens(_goal_text(goal))
 
         relevant_intents: list[str] = []
+        reasons: list[str] = []
         for intent in intents:
             intent_id = str(intent.get("id") or "")
             link = _intent_goal_link(intent)
@@ -208,12 +231,20 @@ def goal_coverage(overview: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
                 continue
             if link is not None and link != goal_id:
                 continue
-            # Unlinked active investigations count as engagement-level work: the
-            # hard floor is specifically about stalled goals with nothing working.
-            relevant_intents.append(intent_id)
+            # An unlinked investigation only covers this goal when it is an
+            # explicit engagement-level prerequisite or its objective shares
+            # meaningful vocabulary with the goal. An unrelated investigation
+            # must not mask an unfinished goal.
+            if _is_prerequisite_work(intent):
+                relevant_intents.append(intent_id)
+                reasons.append("engagement_prerequisite_intent")
+                continue
+            if goal_tokens and (_tokens(_intent_text(intent)) & goal_tokens):
+                relevant_intents.append(intent_id)
+                reasons.append("goal_overlap")
+                continue
 
         relevant_todos: list[str] = []
-        reasons: list[str] = []
         for item in items:
             item_id = str(item.get("id") or item.get("item_key") or "")
             link = _todo_goal_link(item)

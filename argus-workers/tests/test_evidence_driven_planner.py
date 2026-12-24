@@ -111,7 +111,7 @@ class TestRuntimeEntryPoint:
         """The normal entry point resolves the configured LLMClient, not a mock engine."""
         import llm_client as llm_client_module
 
-        engagement_id, d, assets, _goal = engagement_with_goal(assets=1)
+        engagement_id, d, assets, goal = engagement_with_goal(assets=1)
         created_clients = []
 
         class FakeConfiguredClient(ScriptedLLMClient):
@@ -123,6 +123,7 @@ class TestRuntimeEntryPoint:
                                 _proposal_dict(
                                     "Probe the configured endpoint surface",
                                     str(assets[0]["id"]),
+                                    goal_node_id=str(goal["id"]),
                                 )
                             ]
                         )
@@ -251,7 +252,7 @@ class TestEvidenceDrivenReasoning:
         assert "UNTRUSTED DATA" in client.last_prompt or True
 
     def test_finding_aware_planning_accepts_finding_references(self):
-        engagement_id, d, assets, _goal = engagement_with_goal(assets=1)
+        engagement_id, d, assets, goal = engagement_with_goal(assets=1)
         finding_id = str(uuid.uuid4())
         raw_query(
             "INSERT INTO findings (id, engagement_id, type, title, severity, status, source_tool) "
@@ -274,6 +275,7 @@ class TestEvidenceDrivenReasoning:
                             "Investigate the endpoint that leaked the stack trace",
                             str(assets[0]["id"]),
                             [],
+                            goal_node_id=str(goal["id"]),
                             evidence_refs=[{"kind": "finding", "id": finding_id}],
                         )
                     ]
@@ -404,13 +406,16 @@ class TestEvidenceDrivenReasoning:
         assert outcome.duplicates_suppressed == 1
 
     def test_negative_result_and_no_new_work(self):
-        engagement_id, d, assets, _goal = engagement_with_goal(assets=1)
+        engagement_id, d, assets, goal = engagement_with_goal(assets=1)
         neg = add_fact(d, engagement_id, "negative result: authentication enforced")
         # Existing open intent so the no-work decision is valid.
         d.create_node(
             engagement_id,
             GraphNodeKind.INTENT,
-            payload={"objective": "already scheduled investigation"},
+            payload={
+                "objective": "already scheduled investigation",
+                "goal_node_id": str(goal["id"]),
+            },
         )
         client = ScriptedLLMClient(
             [
@@ -871,7 +876,7 @@ class TestFallbackAndFlags:
 
 class TestReviewFixes:
     def test_trace_evidence_reference_is_exposed_and_validated(self):
-        engagement_id, d, assets, _goal = engagement_with_goal(assets=1)
+        engagement_id, d, assets, goal = engagement_with_goal(assets=1)
         trace_id = str(uuid.uuid4())
         raw_query(
             "INSERT INTO graph_traces (id, engagement_id, worker_id, tool, summary) "
@@ -890,6 +895,7 @@ class TestReviewFixes:
                             "Follow up the redirect observed in the trace",
                             str(assets[0]["id"]),
                             [],
+                            goal_node_id=str(goal["id"]),
                             evidence_refs=[{"kind": "trace", "id": trace_id}],
                         )
                     ]
@@ -992,11 +998,14 @@ class TestReviewFixes:
         from control_plane.contracts import parse_reason_result
         from control_plane.store import PostgresControlPlaneStore
 
-        engagement_id, d, _assets, _goal = engagement_with_goal(assets=1)
+        engagement_id, d, _assets, goal = engagement_with_goal(assets=1)
         d.create_node(
             engagement_id,
             GraphNodeKind.INTENT,
-            payload={"objective": "already running investigation"},
+            payload={
+                "objective": "already running investigation",
+                "goal_node_id": str(goal["id"]),
+            },
         )
         client = ScriptedLLMClient(
             [decision(proposals=[], no_new_work=True, rationale="already covered")]
@@ -1090,6 +1099,7 @@ class TestReviewFixes:
                             "Verify the model-confirmed hypothesis",
                             str(assets[0]["id"]),
                             [str(fact["id"])],
+                            goal_node_id=str(goal["id"]),
                         )
                     ],
                 )
@@ -1130,3 +1140,106 @@ class TestReviewFixes:
         assert result["deferred_to_reason"] is True
         assert client.calls == []
         assert planner_status(engagement_id, dispatcher=d)["state"] == "deferred_to_reason"
+
+
+class TestRemainingReviewFixes:
+    def test_unlinked_intent_only_covers_goal_with_overlap_or_prerequisite(self):
+        from orchestrator_pkg.planning.planner_progress import (
+            goal_coverage,
+            uncovered_goals,
+        )
+
+        engagement_id, d, _assets, goal = engagement_with_goal(assets=0)
+        unrelated = d.create_node(
+            engagement_id,
+            GraphNodeKind.INTENT,
+            payload={"objective": "rotate the weekly backup archive"},
+        )
+        overview = d.planner_overview(engagement_id)
+        assert goal_coverage(overview)[str(goal["id"])]["covered"] is False
+        assert len(uncovered_goals(overview)) == 1
+
+        # A semantically related unlinked investigation does cover the goal.
+        d.update_node_state(unrelated["id"], "cancelled")
+        d.create_node(
+            engagement_id,
+            GraphNodeKind.INTENT,
+            payload={
+                "objective": "investigate tenant authorization boundaries across the API"
+            },
+        )
+        overview = d.planner_overview(engagement_id)
+        assert goal_coverage(overview)[str(goal["id"])]["covered"] is True
+        assert uncovered_goals(overview) == []
+
+        # An explicit engagement-level prerequisite intent also covers it.
+        engagement_id_2, d2, _assets2, goal2 = engagement_with_goal(assets=0)
+        d2.create_node(
+            engagement_id_2,
+            GraphNodeKind.INTENT,
+            payload={
+                "objective": "enumerate scope entries",
+                "engagement_level": True,
+            },
+        )
+        assert uncovered_goals(d2.planner_overview(engagement_id_2)) == []
+
+    def test_hypothesis_only_reason_decision_cannot_bypass_progress_guard(self):
+        from control_plane.contracts import ProtocolError, parse_reason_result
+        from control_plane.store import PostgresControlPlaneStore
+
+        engagement_id, d, assets, goal = engagement_with_goal(assets=1)
+        fact = add_fact(d, engagement_id, "supporting evidence")
+        client = ScriptedLLMClient(
+            [
+                decision(
+                    hypotheses=[
+                        {
+                            "action": "create",
+                            "hypothesis_key": "hypothesis-only",
+                            "description": "A hypothesis without any investigation",
+                            "confidence": 0.6,
+                            "status": "UNVERIFIED",
+                            "supporting_fact_ids": [str(fact["id"])],
+                            "goal_node_id": str(goal["id"]),
+                        }
+                    ]
+                )
+            ]
+        )
+        payload = _engine(client).reason_payload(
+            {
+                "engagement_id": engagement_id,
+                "max_intents": 5,
+                "overview": d.planner_overview(engagement_id),
+            }
+        )
+        assert "intents" not in payload["data"]
+        assert payload["data"]["hypotheses"]
+
+        store = PostgresControlPlaneStore(d)
+        snapshot = store.reason_snapshot(engagement_id)
+        parsed = parse_reason_result(
+            payload,
+            valid_fact_ids=snapshot["valid_fact_ids"],
+            goal_ids=snapshot["goal_ids"],
+            open_intent_count=len(snapshot["open_intents"]),
+            valid_asset_ids=snapshot["valid_asset_ids"],
+            valid_intent_ids=snapshot["valid_intent_ids"],
+            valid_todo_ids=snapshot["valid_todo_ids"],
+            valid_hypothesis_ids=snapshot["valid_hypothesis_ids"],
+            valid_finding_ids=snapshot["valid_finding_ids"],
+            valid_observation_ids=snapshot["valid_observation_ids"],
+            valid_trace_ids=snapshot["valid_trace_ids"],
+        )
+        assert parsed.kind == "intents"
+        assert parsed.intents == ()
+        assert parsed.hypotheses
+
+        task = store.start_task(
+            engagement_id, "reason", "test-worker", request={"trigger": "test"}
+        )
+        with pytest.raises(ProtocolError, match="created no intents"):
+            store.apply_reason(engagement_id, parsed, task_id=str(task["id"]))
+        # The rejected decision left no partial hypothesis state behind.
+        assert d.find_hypotheses(engagement_id) == []

@@ -60,9 +60,13 @@ suppression and lineage edges.
   (`data.no_new_work = true` with `rationale`). Both intent-creation paths apply
   the same goal-specific progress guard: a no-op is rejected while any unmet goal
   lacks relevant active or scheduled work.
-- The hard floor now evaluates each outstanding goal. Work explicitly linked to
-  another goal never covers it; unlinked work must either overlap the goal's
-  vocabulary or be engagement-level prerequisite work.
+- The hard floor evaluates each outstanding goal. Work explicitly linked to
+  another goal never covers it; unlinked work (intents as well as scheduled
+  todos) must either overlap the goal's vocabulary or be explicit
+  engagement-level prerequisite work.
+- A reason decision that creates no intents — including a hypothesis-only
+  reassessment — must satisfy the same goal-specific progress guard before any
+  hypothesis is persisted.
 - A cancelled prerequisite does not satisfy dependency ordering: dependent work
   stays unclaimable until the prerequisite concludes or the planner re-plans it.
 - Model-assessed hypothesis status (`CONFIRMED`/`REJECTED`) is stored in
@@ -71,6 +75,8 @@ suppression and lineage edges.
 - When the fact-intent protocol owns intent creation, the deferred graph planning
   turn does not call the model again; the authoritative reason path invokes the
   shared engine once.
+- When exactly one goal is outstanding, proposals that omit a goal link are
+  attributed to that goal; with several goals attribution is never guessed.
 - Trace evidence references carry actual `graph_traces.id` values.
 
 ## Operational visibility

@@ -1153,6 +1153,26 @@ class PostgresControlPlaneStore:
         if decision.kind != "intents":
             raise ProtocolError(f"unknown reason decision {decision.kind!r}")
 
+        # Any decision that creates no intents (including a hypothesis-only
+        # reassessment) must satisfy the same goal-specific progress guard as an
+        # explicit no-op. Validate before persisting hypotheses so a rejected
+        # decision cannot leave partial state behind.
+        creates_any_intent = any(
+            not self._intent_objective_exists(engagement_id, intent.description)
+            for intent in decision.intents
+        )
+        if not creates_any_intent:
+            from orchestrator_pkg.planning.planner_progress import uncovered_goals
+
+            overview = self._graph.planner_overview(engagement_id)
+            uncovered = uncovered_goals(overview)
+            if uncovered:
+                raise ProtocolError(
+                    "reason decision created no intents while outstanding goal(s) "
+                    "have no relevant active or scheduled work: "
+                    f"{sorted(str(goal.get('id')) for goal in uncovered)}"
+                )
+
         # Hypothesis creations/reassessments are applied before intents so an
         # intent can attribute to a hypothesis written in this same decision.
         hypotheses_written = None

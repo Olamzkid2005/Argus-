@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from database.dispatcher_graph import DispatcherGraph
@@ -532,6 +533,19 @@ def run_planner_turn(
                 proposals = ExplorationPlanner().plan(overview)
                 planner_kind = "fallback"
                 hypotheses = []
+
+        # When exactly one goal is outstanding, attribute proposals that omit a
+        # goal link to that goal so goal-specific progress accounting sees the
+        # work the planner just scheduled. With several goals, attribution is
+        # never guessed.
+        if proposals and len(unmet_goals) == 1:
+            sole_goal_id = str(unmet_goals[0]["id"])
+            proposals = [
+                proposal
+                if getattr(proposal, "goal_node_id", None)
+                else replace(proposal, goal_node_id=sole_goal_id)
+                for proposal in proposals
+            ]
 
         # Apply hypothesis creations/reassessments before intents (the reason
         # path owns both when intent creation is deferred).
