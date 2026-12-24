@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 from typing import Any
 
 from .config import DelegationConfigError, get_delegation_config
@@ -23,6 +24,47 @@ from .models import (
 from .store import CollaborationStore, new_id, now_iso
 
 _MAX_RESULT_JSON = 65536
+
+logger = logging.getLogger(__name__)
+
+_UNSET = object()
+
+
+def open_collaboration_journal() -> Any:
+    """Return the shared continuity journal, or None when unavailable.
+
+    Collaboration events are additive: the durable collaboration store is the
+    source of truth, and a missing continuity table must not break delegation.
+    """
+    try:
+        from agent.continuity_repository import get_continuity_journal
+
+        return get_continuity_journal()
+    except Exception as exc:  # noqa: BLE001 - journal is an additive integration
+        logger.debug("collaboration continuity journal unavailable: %s", exc)
+        return None
+
+
+def _tool_allowed(tool: str, tools: list[str]) -> bool:
+    """Whether a tool is inside an explicit authorization grant.
+
+    ``["*"]`` means unrestricted; an empty grant means no tools are
+    authorized (fail closed)."""
+    if not tools:
+        return False
+    allowed = {str(item).lower() for item in tools if str(item).strip()}
+    if "*" in allowed:
+        return True
+    lowered = str(tool or "").lower()
+    if not lowered:
+        return False
+    if lowered in allowed:
+        return True
+    return any(
+        fnmatch.fnmatch(lowered, pattern)
+        for pattern in allowed
+        if "*" in pattern or "?" in pattern
+    )
 
 
 class CollaborationError(RuntimeError):
@@ -80,14 +122,30 @@ def _scope_covered(child_scope: list[str], parent_scope: list[str]) -> bool:
 
 
 def _tools_covered(child_tools: list[str], parent_tools: list[str]) -> bool:
-    if not parent_tools:
-        return True
+    """A child may only narrow its parent's tool grant, never widen it.
+
+    An empty child request means "inherit the parent's grant", not "allow
+    everything". An empty parent grant authorizes no tools, so any non-empty
+    child request fails closed."""
     if not child_tools:
         return True
+    if not parent_tools:
+        return False
     allowed = {tool.lower() for tool in parent_tools}
     if "*" in allowed:
         return True
-    return all(tool.lower() in allowed for tool in child_tools)
+    for tool in child_tools:
+        lowered = tool.lower()
+        if lowered in allowed:
+            continue
+        if any(
+            fnmatch.fnmatch(lowered, pattern)
+            for pattern in allowed
+            if "*" in pattern or "?" in pattern
+        ):
+            continue
+        return False
+    return True
 
 
 def _json_size(value: Any) -> int:
@@ -105,11 +163,17 @@ class DelegationAuthority:
         store: CollaborationStore | None = None,
         *,
         config_loader=get_delegation_config,
-        journal: Any = None,
+        journal: Any = _UNSET,
     ) -> None:
-        self.store = store or CollaborationStore()
+        if store is None:
+            from .store import create_collaboration_store
+
+            store = create_collaboration_store()
+        self.store = store
         self._config_loader = config_loader or get_delegation_config
-        self.journal = journal
+        # Production callers get the continuity journal by default; tests and
+        # embedders can pass an explicit journal (or None to disable it).
+        self.journal = open_collaboration_journal() if journal is _UNSET else journal
 
     # ── config ───────────────────────────────────────────────────────────
     def limits(self):
@@ -136,13 +200,14 @@ class DelegationAuthority:
                 engagement_id,
                 OBSERVATION_RECORDED,
                 session_id=agent_id,
+                action_id=f"collaboration:{agent_id}:{event_type}",
                 payload={
                     "kind": f"collaboration.{event_type}",
                     "value": json.dumps(payload, default=str)[:4000],
                 },
             )
-        except Exception:  # noqa: BLE001 - journal is additive, store is durable
-            pass
+        except Exception as exc:  # noqa: BLE001 - journal is additive, store is durable
+            logger.debug("collaboration journal append failed: %s", exc)
 
     def _policy_decision(
         self, engagement_id: str, tool: str, scope: str
@@ -278,6 +343,9 @@ class DelegationAuthority:
                     "child engagement does not match the parent's engagement",
                     reason="engagement_mismatch",
                 )
+            # Serialize concurrent delegation decisions for this engagement so
+            # two requests cannot both pass the depth/child/duplicate checks.
+            self.store.lock_engagement(conn, parent["engagement_id"])
             if parent["status"] not in ACTIVE_AGENT_STATUSES:
                 raise DelegationDenied(
                     f"parent agent {parent_agent_id!r} is {parent['status']} and "
@@ -417,7 +485,7 @@ class DelegationAuthority:
                 "deliverables": _as_list(deliverables),
                 "completion_conditions": _as_list(completion_conditions),
                 "scope": effective_scope,
-                "tool_authorization": _as_list(tool_authorization),
+                "tool_authorization": effective_tools,
                 "execution_mode": execution_mode
                 or parent.get("execution_mode")
                 or "conversation",
@@ -537,6 +605,101 @@ class DelegationAuthority:
             agent_id, "completed", result=result or {}, progress="completed"
         )
 
+    def resume_agent(
+        self, agent_id: str, *, reason: str = "session resumed"
+    ) -> dict[str, Any]:
+        """Reopen a terminal agent so its existing hierarchy can continue.
+
+        Lowering a configured limit must never destroy or reopen a hierarchy by
+        itself; this is an explicit resume of one known agent record.
+        """
+        stamp = now_iso()
+        with self.store.transaction() as conn:
+            row = self.store.get_agent(agent_id, conn)
+            if row is None:
+                raise DelegationDenied(
+                    f"agent {agent_id!r} does not exist", reason="unknown_agent"
+                )
+            if row["status"] in TERMINAL_AGENT_STATUSES:
+                fields: dict[str, Any] = {
+                    "status": "running",
+                    "error": "",
+                    "completed_at": "",
+                    "updated_at": stamp,
+                }
+                if not row.get("started_at"):
+                    fields["started_at"] = stamp
+                self.store.update_agent(conn, agent_id, **fields)
+            updated = self.store.get_agent(agent_id, conn) or row
+        self._record_event(
+            agent_id,
+            updated["engagement_id"],
+            "agent_resumed",
+            {"reason": reason, "previous_status": row["status"]},
+        )
+        return updated
+
+    def reconcile_interrupted(
+        self,
+        engagement_id: str,
+        *,
+        keep_agent_ids: Any = None,
+        reason: str = "orphaned: no active worker after restart",
+    ) -> list[dict[str, Any]]:
+        """Fail active agents that have no live worker after a runtime restart.
+
+        Relationships, messages and discoveries are preserved. Marking orphans
+        failed prevents them from blocking duplicate-objective checks forever
+        and makes the interruption visible to the parent and operator.
+        """
+        keep = {str(item) for item in (keep_agent_ids or ())}
+        stamp = now_iso()
+        stale: list[dict[str, Any]] = []
+        with self.store.transaction() as conn:
+            self.store.lock_engagement(conn, engagement_id)
+            rows = self.store.list_agents(engagement_id=engagement_id, conn=conn)
+            for row in rows:
+                if row["status"] not in ACTIVE_AGENT_STATUSES:
+                    continue
+                if row["id"] in keep:
+                    continue
+                self.store.update_agent(
+                    conn,
+                    row["id"],
+                    status="failed",
+                    error=reason,
+                    updated_at=stamp,
+                    completed_at=stamp,
+                )
+                stale.append(row)
+        for row in stale:
+            self._record_event(
+                row["id"],
+                engagement_id,
+                "agent_reconciled",
+                {"reason": reason, "previous_status": row["status"]},
+            )
+            parent_id = row.get("parent_agent_id")
+            if not parent_id:
+                continue
+            try:
+                self.send_message(
+                    row["id"],
+                    parent_id,
+                    "BLOCKER",
+                    payload={
+                        "agent_id": row["id"],
+                        "status": "failed",
+                        "reason": reason,
+                        "previous_status": row["status"],
+                    },
+                    correlation_id=row["id"],
+                    engagement_id=engagement_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - notification is best effort
+                logger.debug("orphan notification failed for %s: %s", row["id"], exc)
+        return stale
+
     def fail_agent(self, agent_id: str, error: str) -> dict[str, Any]:
         return self.update_status(agent_id, "failed", error=str(error)[:4000])
 
@@ -586,6 +749,23 @@ class DelegationAuthority:
                 {"reason": reason, "root": agent_id},
             )
         return cancelled
+
+    # ── tool authorization (execution boundary) ──────────────────────────
+    def is_tool_authorized(self, agent_id: str, tool_name: str) -> bool:
+        """Whether this agent's persisted grant permits a tool execution."""
+        row = self.store.get_agent(agent_id)
+        if row is None:
+            return False
+        return _tool_allowed(tool_name, _as_list(row.get("tool_authorization")))
+
+    def authorize_tool(self, agent_id: str, tool_name: str) -> bool:
+        """Raise :class:`DelegationDenied` unless the grant permits the tool."""
+        if not self.is_tool_authorized(agent_id, tool_name):
+            raise DelegationDenied(
+                f"tool {tool_name!r} is not authorized for agent {agent_id!r}",
+                reason="tool_escape",
+            )
+        return True
 
     # ── hierarchy / observability ────────────────────────────────────────
     def get_hierarchy(self, root_agent_id: str) -> dict[str, Any] | None:
@@ -850,6 +1030,7 @@ class DelegationAuthority:
         record_provenance.setdefault("engagement_id", engagement_id)
 
         with self.store.transaction() as conn:
+            self.store.lock_engagement(conn, engagement_id)
             existing = self.store.find_discovery_by_content(
                 conn, engagement_id, content_hash
             )
@@ -1000,3 +1181,300 @@ class DelegationAuthority:
             if len(distinct) > 1:
                 conflicts.append({"fingerprint": fingerprint, "discoveries": group})
         return conflicts
+
+    # ── challenge / independent verification workflow ────────────────────
+    def _select_independent_verifier(
+        self, requester: dict[str, Any], discovery: dict[str, Any]
+    ) -> str:
+        rows = self.store.list_agents(engagement_id=discovery["engagement_id"])
+        by_id = {row["id"]: row for row in rows}
+        origin = str(discovery.get("origin_agent_id") or "")
+        excluded = {origin, str(requester["id"])}
+        ancestors: set[str] = set()
+        cursor = requester
+        while cursor and cursor.get("parent_agent_id"):
+            parent_id = str(cursor["parent_agent_id"])
+            ancestors.add(parent_id)
+            cursor = by_id.get(parent_id)
+        candidates = [
+            row
+            for row in rows
+            if row["id"] not in excluded
+            and row["status"] in ACTIVE_AGENT_STATUSES
+            and row.get("root_agent_id") == requester.get("root_agent_id")
+        ]
+        if not candidates:
+            raise DelegationDenied(
+                "no independent active verifier is available in this hierarchy",
+                reason="no_verifier",
+            )
+        # Prefer a lateral peer over an ancestor, and a dedicated verification
+        # role over an ordinary specialist; independent means not the origin
+        # and not the requester, ideally not an orchestrating ancestor.
+        candidates.sort(
+            key=lambda row: (
+                1 if row["id"] in ancestors else 0,
+                0 if "verif" in str(row.get("role") or "").lower() else 1,
+                str(row.get("created_at") or ""),
+            )
+        )
+        return candidates[0]["id"]
+
+    def raise_challenge(
+        self,
+        challenger_agent_id: str,
+        discovery_id: str,
+        *,
+        reason: str,
+        evidence_refs: Any = None,
+    ) -> dict[str, Any]:
+        """Record a structured challenge against another agent's discovery."""
+        if not str(reason or "").strip():
+            raise DelegationDenied(
+                "a challenge reason is required", reason="missing_reason"
+            )
+        discovery = self.store.get_discovery(discovery_id)
+        if discovery is None:
+            raise DelegationDenied(
+                f"discovery {discovery_id!r} does not exist",
+                reason="unknown_discovery",
+            )
+        challenger = self.store.get_agent(challenger_agent_id)
+        if challenger is None:
+            raise DelegationDenied(
+                f"agent {challenger_agent_id!r} does not exist",
+                reason="unknown_agent",
+            )
+        if challenger["engagement_id"] != discovery["engagement_id"]:
+            raise DelegationDenied(
+                "challenger is not authorized for this engagement",
+                reason="engagement_mismatch",
+            )
+        if str(discovery.get("origin_agent_id") or "") == str(challenger_agent_id):
+            raise DelegationDenied(
+                "an agent cannot challenge its own discovery; independent "
+                "verification is required",
+                reason="self_verification",
+            )
+        message = self.send_message(
+            challenger_agent_id,
+            str(discovery["origin_agent_id"]),
+            "CHALLENGE",
+            payload={
+                "discovery_id": discovery_id,
+                "claim": discovery.get("summary", ""),
+                "reason": str(reason).strip(),
+            },
+            correlation_id=discovery_id,
+            evidence_refs=evidence_refs,
+            engagement_id=discovery["engagement_id"],
+        )
+        self._record_event(
+            challenger_agent_id,
+            discovery["engagement_id"],
+            "challenge_raised",
+            {"discovery_id": discovery_id, "challenge_message_id": message["id"]},
+        )
+        return {"challenge": message, "discovery": discovery}
+
+    def request_verification(
+        self,
+        requester_agent_id: str,
+        discovery_id: str,
+        *,
+        verifier_agent_id: str | None = None,
+        reason: str = "",
+        evidence_refs: Any = None,
+    ) -> dict[str, Any]:
+        """Send an independent verification request for one discovery."""
+        discovery = self.store.get_discovery(discovery_id)
+        if discovery is None:
+            raise DelegationDenied(
+                f"discovery {discovery_id!r} does not exist",
+                reason="unknown_discovery",
+            )
+        requester = self.store.get_agent(requester_agent_id)
+        if requester is None:
+            raise DelegationDenied(
+                f"agent {requester_agent_id!r} does not exist",
+                reason="unknown_agent",
+            )
+        if requester["engagement_id"] != discovery["engagement_id"]:
+            raise DelegationDenied(
+                "requester is not authorized for this engagement",
+                reason="engagement_mismatch",
+            )
+        if verifier_agent_id is None:
+            verifier_agent_id = self._select_independent_verifier(requester, discovery)
+        verifier = self.store.get_agent(verifier_agent_id)
+        if verifier is None:
+            raise DelegationDenied(
+                f"verifier agent {verifier_agent_id!r} does not exist",
+                reason="unknown_verifier",
+            )
+        if verifier["engagement_id"] != discovery["engagement_id"]:
+            raise DelegationDenied(
+                "verifier is not authorized for this engagement",
+                reason="engagement_mismatch",
+            )
+        if str(verifier_agent_id) == str(discovery.get("origin_agent_id") or ""):
+            raise DelegationDenied(
+                "the discovery origin cannot verify its own claim",
+                reason="self_verification",
+            )
+        if str(verifier_agent_id) == str(requester_agent_id):
+            raise DelegationDenied(
+                "requester cannot verify its own request",
+                reason="self_verification",
+            )
+        if verifier["status"] not in ACTIVE_AGENT_STATUSES:
+            raise DelegationDenied(
+                f"verifier {verifier_agent_id!r} is {verifier['status']}",
+                reason="verifier_inactive",
+            )
+        message = self.send_message(
+            requester_agent_id,
+            verifier_agent_id,
+            "VERIFICATION_REQUEST",
+            payload={
+                "discovery_id": discovery_id,
+                "claim": discovery.get("summary", ""),
+                "claim_status": discovery.get("status", "observed"),
+                "origin_agent_id": discovery.get("origin_agent_id"),
+                "reason": str(reason or "").strip(),
+                "requester_id": requester_agent_id,
+            },
+            correlation_id=discovery_id,
+            evidence_refs=evidence_refs or discovery.get("evidence_refs"),
+            engagement_id=discovery["engagement_id"],
+        )
+        self._record_event(
+            requester_agent_id,
+            discovery["engagement_id"],
+            "verification_requested",
+            {
+                "discovery_id": discovery_id,
+                "verifier_agent_id": verifier_agent_id,
+                "request_message_id": message["id"],
+            },
+        )
+        return {
+            "request": message,
+            "verifier_agent_id": verifier_agent_id,
+            "discovery": discovery,
+        }
+
+    def record_verification_result(
+        self,
+        verifier_agent_id: str,
+        discovery_id: str,
+        outcome: str,
+        *,
+        evidence_refs: Any = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Apply an independent verifier's verdict to the discovery state."""
+        normalized = str(outcome or "").strip().lower().replace("-", "_")
+        if normalized in {
+            "verified",
+            "confirmed",
+            "reproduced",
+            "passed",
+            "supported",
+        }:
+            status = "verified"
+        elif normalized in {
+            "disproved",
+            "refuted",
+            "rejected",
+            "failed",
+            "not_reproduced",
+            "ruled_out",
+        }:
+            status = "disproved"
+        else:
+            raise DelegationDenied(
+                f"unsupported verification outcome {outcome!r}",
+                reason="invalid_verification_outcome",
+            )
+        discovery = self.store.get_discovery(discovery_id)
+        if discovery is None:
+            raise DelegationDenied(
+                f"discovery {discovery_id!r} does not exist",
+                reason="unknown_discovery",
+            )
+        verifier = self.store.get_agent(verifier_agent_id)
+        if verifier is None:
+            raise DelegationDenied(
+                f"verifier agent {verifier_agent_id!r} does not exist",
+                reason="unknown_agent",
+            )
+        if verifier["engagement_id"] != discovery["engagement_id"]:
+            raise DelegationDenied(
+                "verifier is not authorized for this engagement",
+                reason="engagement_mismatch",
+            )
+        if str(verifier_agent_id) == str(discovery.get("origin_agent_id") or ""):
+            raise DelegationDenied(
+                "the discovery origin cannot verify its own claim",
+                reason="self_verification",
+            )
+        updated = self.update_discovery_status(
+            discovery_id,
+            status,
+            actor_agent_id=verifier_agent_id,
+            evidence_refs=evidence_refs,
+        )
+        requests = self.store.read_messages(
+            discovery["engagement_id"],
+            recipient_id=verifier_agent_id,
+            unacknowledged=False,
+            message_types=["VERIFICATION_REQUEST"],
+            limit=200,
+            mark_delivered=False,
+        )
+        request = next(
+            (
+                row
+                for row in requests
+                if row.get("correlation_id") == discovery_id
+                and row.get("sender_id")
+            ),
+            None,
+        )
+        requester_id = (
+            (request or {}).get("sender_id")
+            or str(discovery.get("origin_agent_id") or "")
+        )
+        result_message = self.send_message(
+            verifier_agent_id,
+            requester_id,
+            "VERIFICATION_RESULT",
+            payload={
+                "discovery_id": discovery_id,
+                "outcome": normalized,
+                "verification_status": status,
+                "notes": str(notes or "")[:2000],
+            },
+            correlation_id=discovery_id,
+            evidence_refs=evidence_refs,
+            engagement_id=discovery["engagement_id"],
+        )
+        if request is not None:
+            self.acknowledge_messages(verifier_agent_id, [request["id"]])
+        self._record_event(
+            verifier_agent_id,
+            discovery["engagement_id"],
+            "verification_result",
+            {
+                "discovery_id": discovery_id,
+                "verification_status": status,
+                "outcome": normalized,
+            },
+        )
+        return {
+            "discovery": updated,
+            "message": result_message,
+            "requester_id": requester_id,
+            "verification_status": status,
+        }

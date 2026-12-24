@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -48,8 +49,8 @@ CREATE TABLE IF NOT EXISTS collab_agents (
     metadata TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    started_at TEXT NOT NULL DEFAULT '',
-    completed_at TEXT NOT NULL DEFAULT ''
+    started_at TEXT,
+    completed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_collab_agents_engagement
     ON collab_agents(engagement_id, created_at);
@@ -69,8 +70,8 @@ CREATE TABLE IF NOT EXISTS collab_messages (
     evidence_refs TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'queued',
     created_at TEXT NOT NULL,
-    delivered_at TEXT NOT NULL DEFAULT '',
-    read_at TEXT NOT NULL DEFAULT ''
+    delivered_at TEXT,
+    read_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_collab_messages_recipient
     ON collab_messages(engagement_id, recipient_id, created_at);
@@ -148,7 +149,7 @@ def default_db_path() -> Path:
     return Path.home() / ".argus" / "collaboration.db"
 
 
-def _decode_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def _decode_row(row: Any | None) -> dict[str, Any] | None:
     if row is None:
         return None
     data = dict(row)
@@ -158,11 +159,29 @@ def _decode_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
                 data[key] = json.loads(value)
             except (TypeError, ValueError):
                 data[key] = [] if key.endswith("s") else {}
+        elif key in _TIMESTAMP_COLUMNS:
+            # SQLite returns '' for "not set"; PostgreSQL returns None for a
+            # nullable timestamptz. Normalise both to the store's '' contract.
+            if value is None:
+                data[key] = ""
+            elif not isinstance(value, str) and hasattr(value, "isoformat"):
+                data[key] = value.isoformat()
     return data
 
 
+_TIMESTAMP_COLUMNS = frozenset(
+    {"created_at", "updated_at", "started_at", "completed_at", "delivered_at", "read_at"}
+)
+
+
 class CollaborationStore:
-    """Thread-safe SQLite store with atomic delegation transactions."""
+    """Thread-safe SQLite store with atomic delegation transactions.
+
+    :class:`PostgresCollaborationStore` implements the same surface against
+    PostgreSQL (``DATABASE_URL``) using migration 074's schema.
+    """
+
+    backend = "sqlite"
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self._explicit_path = str(db_path) if db_path is not None else None
@@ -205,6 +224,15 @@ class CollaborationStore:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+    def lock_engagement(self, conn: Any, engagement_id: str) -> None:
+        """Serialize collaboration writes for one engagement.
+
+        SQLite takes the write lock at ``BEGIN IMMEDIATE``; PostgreSQL uses a
+        transaction-scoped advisory lock so concurrent delegations cannot
+        both pass the child-count or duplicate-objective checks.
+        """
+        return None
 
     # ── agents ───────────────────────────────────────────────────────────
     def insert_agent(self, conn: sqlite3.Connection, row: dict[str, Any]) -> None:
@@ -417,13 +445,27 @@ class CollaborationStore:
         with self.transaction() as conn:
             count = 0
             for message_id in message_ids:
-                cur = conn.execute(
-                    "UPDATE collab_messages SET status = 'read', read_at = ?, "
-                    "delivered_at = CASE WHEN delivered_at = '' THEN ? ELSE delivered_at END "
+                existing = conn.execute(
+                    "SELECT id, delivered_at FROM collab_messages "
                     "WHERE id = ? AND engagement_id = ?",
-                    (stamp, stamp, message_id, engagement_id),
-                )
-                count += cur.rowcount
+                    (message_id, engagement_id),
+                ).fetchone()
+                if existing is None:
+                    continue
+                delivered = existing["delivered_at"]
+                if delivered in (None, ""):
+                    conn.execute(
+                        "UPDATE collab_messages SET status = 'read', read_at = ?, "
+                        "delivered_at = ? WHERE id = ? AND engagement_id = ?",
+                        (stamp, stamp, message_id, engagement_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE collab_messages SET status = 'read', read_at = ? "
+                        "WHERE id = ? AND engagement_id = ?",
+                        (stamp, message_id, engagement_id),
+                    )
+                count += 1
             return count
 
     def all_messages(
@@ -569,3 +611,304 @@ class CollaborationStore:
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self.transaction() as conn:
             yield conn
+
+
+# ── PostgreSQL backend ───────────────────────────────────────────────────
+
+_POSTGRES_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS collab_agents (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    parent_agent_id TEXT,
+    root_agent_id TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    session_id TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    objective TEXT NOT NULL,
+    task_type TEXT NOT NULL DEFAULT 'specialist',
+    reason TEXT NOT NULL DEFAULT '',
+    deliverables TEXT NOT NULL DEFAULT '[]',
+    completion_conditions TEXT NOT NULL DEFAULT '[]',
+    scope TEXT NOT NULL DEFAULT '[]',
+    tool_authorization TEXT NOT NULL DEFAULT '[]',
+    execution_mode TEXT NOT NULL DEFAULT 'conversation',
+    target TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'created',
+    progress TEXT NOT NULL DEFAULT '',
+    resource_budget TEXT NOT NULL DEFAULT '{}',
+    budget_remaining TEXT NOT NULL DEFAULT '{}',
+    result TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT '',
+    dedupe_key TEXT NOT NULL DEFAULT '',
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_collab_agents_engagement
+    ON collab_agents(engagement_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_collab_agents_parent
+    ON collab_agents(parent_agent_id);
+CREATE INDEX IF NOT EXISTS idx_collab_agents_root
+    ON collab_agents(root_agent_id, depth);
+
+CREATE TABLE IF NOT EXISTS collab_messages (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    message_type TEXT NOT NULL,
+    correlation_id TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '{}',
+    evidence_refs TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'queued',
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_collab_messages_recipient
+    ON collab_messages(engagement_id, recipient_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_collab_messages_correlation
+    ON collab_messages(correlation_id);
+
+CREATE TABLE IF NOT EXISTS collab_discoveries (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    origin_agent_id TEXT NOT NULL,
+    discovery_type TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    confidence DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+    status TEXT NOT NULL DEFAULT 'observed',
+    evidence_refs TEXT NOT NULL DEFAULT '[]',
+    provenance TEXT NOT NULL DEFAULT '{}',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
+    conflict_of TEXT NOT NULL DEFAULT '',
+    superseded_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collab_discoveries_engagement
+    ON collab_discoveries(engagement_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_collab_discoveries_fingerprint
+    ON collab_discoveries(engagement_id, fingerprint);
+
+CREATE TABLE IF NOT EXISTS collab_events (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collab_events_engagement
+    ON collab_events(engagement_id, created_at);
+"""
+
+_INSERT_COLUMNS_RE = re.compile(
+    r"INSERT\s+INTO\s+\w+\s*\(([^)]+)\)\s*VALUES", re.IGNORECASE
+)
+_UPDATE_COLUMNS_RE = re.compile(
+    r"UPDATE\s+\w+\s+SET\s+(.*?)\s+WHERE", re.IGNORECASE | re.DOTALL
+)
+
+
+def _adapt_sql(sql: str) -> str:
+    return sql.replace("?", "%s")
+
+
+def _split_assignments(text: str) -> list[str]:
+    """Split a SQL SET clause on top-level commas (not inside quotes/parens)."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    quoted = False
+    for char in text:
+        if char == "'":
+            quoted = not quoted
+        elif not quoted:
+            if char == "(":
+                depth += 1
+            elif char == ")" and depth:
+                depth -= 1
+            elif char == "," and depth == 0:
+                parts.append("".join(current))
+                current = []
+                continue
+        current.append(char)
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
+def _adapt_params(sql: str, params: Any) -> Any:
+    """Convert empty timestamp strings to NULL for PostgreSQL columns."""
+    if not isinstance(params, (list, tuple)):
+        return params
+    values = list(params)
+    indices: list[int] = []
+    insert = _INSERT_COLUMNS_RE.search(sql)
+    if insert:
+        columns = [c.strip().strip('"') for c in insert.group(1).split(",")]
+        indices = [i for i, c in enumerate(columns) if c in _TIMESTAMP_COLUMNS]
+    else:
+        update = _UPDATE_COLUMNS_RE.search(sql)
+        if update:
+            position = 0
+            for assignment in _split_assignments(update.group(1)):
+                column = assignment.split("=", 1)[0].strip().strip('"')
+                placeholders = assignment.count("?")
+                if column in _TIMESTAMP_COLUMNS:
+                    indices.extend(range(position, position + placeholders))
+                position += placeholders
+    for index in indices:
+        if index < len(values):
+            value = values[index]
+            if value == "":
+                values[index] = None
+            elif not isinstance(value, str) and hasattr(value, "isoformat"):
+                values[index] = value.isoformat()
+    return tuple(values)
+
+
+class _PgCursor:
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+
+    def fetchone(self) -> Any:
+        row = self._cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self) -> list[Any]:
+        return [dict(row) for row in self._cursor.fetchall()]
+
+    @property
+    def rowcount(self) -> int:
+        return self._cursor.rowcount
+
+
+class _PgConnection:
+    """Small DB-API adapter so the store's portable SQL also runs on psycopg2."""
+
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+
+    def execute(self, sql: str, params: Any = ()) -> _PgCursor:
+        from psycopg2.extras import RealDictCursor
+
+        cursor = self.raw.cursor(cursor_factory=RealDictCursor)
+        cursor.execute(_adapt_sql(sql), _adapt_params(sql, params))
+        return _PgCursor(cursor)
+
+    def commit(self) -> None:
+        self.raw.commit()
+
+    def rollback(self) -> None:
+        self.raw.rollback()
+
+    def close(self) -> None:
+        self.raw.close()
+
+
+class PostgresCollaborationStore(CollaborationStore):
+    """PostgreSQL-backed collaboration store (``DATABASE_URL``)."""
+
+    backend = "postgres"
+
+    def __init__(self, dsn: str | None = None) -> None:
+        super().__init__()
+        self._dsn = (dsn or os.getenv("DATABASE_URL") or "").strip()
+        if not self._dsn:
+            raise ValueError(
+                "PostgresCollaborationStore requires a DSN or DATABASE_URL"
+            )
+        self._pg_conn: _PgConnection | None = None
+
+    @property
+    def path(self) -> str:
+        return "postgres"
+
+    def _connect(self) -> _PgConnection:  # type: ignore[override]
+        if self._pg_conn is not None:
+            return self._pg_conn
+        try:
+            import psycopg2
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "PostgreSQL collaboration store requires psycopg2-binary"
+            ) from exc
+        raw = psycopg2.connect(self._dsn)
+        raw.autocommit = True
+        adapter = _PgConnection(raw)
+        try:
+            cursor = raw.cursor()
+            cursor.execute(_POSTGRES_TABLES_SQL)
+            cursor.close()
+        except Exception:
+            raw.close()
+            raise
+        raw.autocommit = False
+        self._pg_conn = adapter
+        return adapter
+
+    @contextmanager
+    def transaction(self) -> Iterator[Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            if self._pg_conn is not None:
+                try:
+                    self._pg_conn.close()
+                except Exception:  # noqa: BLE001 - closing is best-effort
+                    pass
+                self._pg_conn = None
+
+    def lock_engagement(self, conn: Any, engagement_id: str) -> None:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(?))", (str(engagement_id),)
+        )
+
+    # The base methods annotate sqlite3.Connection; the adapter implements the
+    # same execute/fetch surface. These overrides keep linters from flagging
+    # the cursor type where the base selects rows through a connection method.
+    def get_agent(self, agent_id: str, conn: Any = None) -> dict[str, Any] | None:
+        return super().get_agent(agent_id, conn)  # type: ignore[arg-type]
+
+
+def create_collaboration_store(
+    db_path: str | Path | None = None,
+) -> CollaborationStore:
+    """Select the collaboration backend for this process.
+
+    Explicit ``db_path`` always means SQLite (tests, local runs). Otherwise a
+    configured ``DATABASE_URL`` selects PostgreSQL unless local mode is active.
+    """
+    if db_path is not None:
+        return CollaborationStore(db_path)
+    try:
+        from database.connection import local_mode_active
+
+        local = local_mode_active()
+    except Exception:  # noqa: BLE001 - absent helper means check the env
+        local = (os.getenv("ARGUS_LOCAL_MODE") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+    dsn = (os.getenv("DATABASE_URL") or "").strip()
+    if dsn and not local:
+        try:
+            return PostgresCollaborationStore(dsn)
+        except Exception:  # noqa: BLE001 - fall back to local SQLite
+            pass
+    return CollaborationStore()

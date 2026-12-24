@@ -248,9 +248,13 @@ class BlitzSubAgent:
     def _permitted_tools(self) -> tuple[str, ...]:
         """Tools actually exposed and executable for this objective."""
         assigned = self._assigned_tools()
-        if self.eligible_tools is None:
-            return assigned
-        return tuple(name for name in assigned if name in self.eligible_tools)
+        if self.eligible_tools is not None:
+            assigned = tuple(name for name in assigned if name in self.eligible_tools)
+        if self.collaboration is not None:
+            assigned = tuple(
+                name for name in assigned if self.collaboration.is_tool_authorized(name)
+            )
+        return assigned
 
     def _render_tools(self) -> str:
         lines: list[str] = []
@@ -368,14 +372,21 @@ class BlitzSubAgent:
             "",
             "Collaboration capabilities (structured actions, not in permitted tools):",
             f"  agent_id={self.collaboration.agent_id} depth={depth} parent={parent}",
-            "  - delegate_agent {objective, role, reason, deliverables, tool_authorization}: "
-            "launch a child specialist with its own context (bounded by configured depth/children).",
+            "  - delegate_agent {objective, role, reason, deliverables, tool_authorization, wait}: "
+            "launch a child specialist with its own context (bounded by configured depth/children). "
+            "Runs asynchronously unless wait=true; collect later with wait_for_agent.",
+            "  - delegate_agents_parallel {tasks, reason, wait}: launch several specialists concurrently.",
+            "  - wait_for_agent {agent_id, timeout}: collect a delegated child's result.",
             "  - send_agent_message {recipient_id, message_type, payload, correlation_id, evidence_refs}: "
             "communicate with a related agent.",
             "  - read_agent_messages {message_types, limit}: read messages addressed to you.",
             "  - publish_discovery {discovery_type, summary, payload, confidence, status, evidence_refs}: "
             "share a discovery with the engagement.",
             "  - query_discoveries {query, discovery_type, status, limit}: retrieve peer discoveries.",
+            "  - challenge_discovery {discovery_id, reason, wait}: challenge a peer discovery and "
+            "launch an independent verification task.",
+            "  - submit_verification_result {discovery_id, outcome, evidence_refs, notes}: "
+            "record the verdict of your verification task.",
             "  - collaboration_hierarchy {}: inspect the hierarchy and statuses.",
         ]
 
@@ -427,6 +438,14 @@ class BlitzSubAgent:
             )
             self._errors.append(message)
             self._emit("tool_ineligible_refused", tool=tool, error=message)
+            return None
+        if self.collaboration is not None and not self.collaboration.is_tool_authorized(tool):
+            message = (
+                f"refused tool {tool!r}: not authorized by this agent's "
+                "persisted tool grant"
+            )
+            self._errors.append(message)
+            self._emit("tool_authorization_refused", tool=tool, error=message)
             return None
         permitted = self._permitted_tools()
         if tool not in permitted:

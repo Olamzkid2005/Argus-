@@ -88,6 +88,7 @@ def test_blitz_recursive_delegation_shared_discovery_and_communication(tmp_path)
                 "objective": "Reconnaissance of API perimeter",
                 "role": "Recon Agent",
                 "reason": "need endpoint inventory",
+                "wait": "true",
             },
         },
         "complete": False,
@@ -100,6 +101,7 @@ def test_blitz_recursive_delegation_shared_discovery_and_communication(tmp_path)
                 "objective": "API Discovery details",
                 "role": "API Discovery Agent",
                 "reason": "need endpoint details",
+                "wait": "true",
             },
         },
         "complete": False,
@@ -217,8 +219,15 @@ def test_blitz_recursive_delegation_shared_discovery_and_communication(tmp_path)
     )
     assert rows and rows[0]["summary"] == "/api/v1/orders"
     assert rows[0]["evidence_refs"] == ["exec-api"]
-    # Shared discovery influences the next planner context.
-    assert any("/api/v1/orders" in line for line in supervisor._shared_discoveries_lines())
+    # The discovery is not merely queryable: the actual review planner prompt
+    # built after the wave must contain it, proving the context was refreshed.
+    review_prompts = [
+        user
+        for system, user in llm.calls
+        if "One execution wave has finished" in str(system)
+    ]
+    assert review_prompts, "review_wave was not called"
+    assert any("/api/v1/orders" in prompt for prompt in review_prompts)
     # Child completion messages flow up the hierarchy.
     recon_messages = authority.read_messages(specialist["id"])
     assert any(m["message_type"] == "COMPLETION" for m in recon_messages)
@@ -274,6 +283,7 @@ def test_free_conversation_recursive_delegation_and_shared_discovery(
                 "objective": "Specialized attack on auth boundary",
                 "role": "Specialized Attacker",
                 "reason": "auth expertise needed",
+                "wait": "true",
             },
             "reasoning": "delegate to attacker",
         },
@@ -284,6 +294,7 @@ def test_free_conversation_recursive_delegation_and_shared_discovery(
                 "objective": "Recon conversation perimeter",
                 "role": "Recon Agent",
                 "reason": "need recon context",
+                "wait": "true",
             },
             "reasoning": "delegate to recon",
         },
@@ -294,6 +305,7 @@ def test_free_conversation_recursive_delegation_and_shared_discovery(
                 "objective": "API discovery in conversation",
                 "role": "API Discovery Agent",
                 "reason": "need api details",
+                "wait": "true",
             },
             "reasoning": "delegate to api",
         },
@@ -342,10 +354,14 @@ def test_free_conversation_recursive_delegation_and_shared_discovery(
     # The ReActAgent registered collaboration tools on construction.
     for name in (
         "delegate_agent",
+        "delegate_agents_parallel",
+        "wait_for_agent",
         "send_agent_message",
         "read_agent_messages",
         "publish_discovery",
         "query_discoveries",
+        "challenge_discovery",
+        "submit_verification_result",
         "collaboration_hierarchy",
     ):
         assert agent.registry.get_tool(name) is not None
@@ -371,6 +387,24 @@ def test_free_conversation_recursive_delegation_and_shared_discovery(
     assert rows and rows[0]["summary"] == "Conversation discovered /api/v2/orders"
     assert rows[0]["evidence_refs"] == ["conv-exec-1"]
     assert rows[0]["provenance"]["origin_agent_id"] == api["id"]
+    # The tool wrapper must return the real AgentResult, not None, and the
+    # parent ReAct history must contain the actual discovery output it received.
+    from agent.agent_result import AgentResult
+
+    query_tool = agent.registry.get_tool("query_discoveries")
+    direct = query_tool(query="orders")
+    assert isinstance(direct, AgentResult)
+    assert direct.success is True
+    assert "Conversation discovered /api/v2/orders" in str(direct.output)
+    history_text = "\n".join(
+        str(entry.get("content", ""))
+        for entry in agent.history
+        if isinstance(entry, dict)
+    )
+    # The parent's own history carries the real delegate_agent payload (the
+    # produced child id), proving the ReAct loop received the wrapper result.
+    assert "delegate_agent: found" in history_text
+    assert attacker["id"] in history_text
     # Completion notifications reached parents.
     assert any(
         m["message_type"] == "COMPLETION" for m in handle.authority.read_messages(attacker["id"])
@@ -392,17 +426,36 @@ def test_mcp_call_tool_exposes_collaboration_authority(tmp_path, monkeypatch):
     from mcp_server import MCPServer
 
     server = MCPServer()
+    # MCP has no agent executor: execution-requiring delegation must fail
+    # honestly instead of reporting "created" as a successful delegation.
     result = server.call_tool(
         "delegate_agent",
         {"objective": "MCP delegated recon", "role": "Recon Agent", "reason": "mcp test"},
         engagement_id="ENG-MCP-COLLAB",
     )
-    assert result["isError"] is False
-    payload = json.loads(result["content"][0]["text"])
-    assert payload["status"] == "created"
+    assert result["isError"] is True
+    assert "no agent executor" in result["content"][0]["text"].lower()
     hierarchy = server.call_tool(
         "collaboration_hierarchy", {}, engagement_id="ENG-MCP-COLLAB"
     )
     assert hierarchy["isError"] is False
     tree = json.loads(hierarchy["content"][0]["text"])["hierarchy"]
-    assert tree["children"][0]["objective"] == "MCP delegated recon"
+    assert tree["children"] == []
+
+    # Non-execution collaboration tools still work through the same boundary.
+    published = server.call_tool(
+        "publish_discovery",
+        {
+            "discovery_type": "endpoint",
+            "summary": "/mcp/status",
+            "evidence_refs": "ev-mcp-1",
+        },
+        engagement_id="ENG-MCP-COLLAB",
+    )
+    assert published["isError"] is False
+    queried = server.call_tool(
+        "query_discoveries", {"query": "mcp"}, engagement_id="ENG-MCP-COLLAB"
+    )
+    assert queried["isError"] is False
+    discoveries = json.loads(queried["content"][0]["text"])["discoveries"]
+    assert discoveries[0]["summary"] == "/mcp/status"

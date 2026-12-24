@@ -1497,6 +1497,20 @@ class MCPServer:
                     error="collaboration tools require an engagement_id",
                     tool=name,
                 ).to_dict()
+            # This MCP boundary has no agent executor: a child record created
+            # here would never run. Refuse execution-requiring delegation
+            # honestly instead of reporting "created" as success.
+            execution_tools = {"delegate_agent", "delegate_agents_parallel", "challenge_discovery"}
+            if name in execution_tools:
+                return MCPToolResult(
+                    success=False,
+                    error=(
+                        f"collaboration tool '{name}' is unavailable over MCP: "
+                        "no agent executor is configured for delegated work. "
+                        "Delegate from an active agent session instead."
+                    ),
+                    tool=name,
+                ).to_dict()
             try:
                 from agent.collaboration.runtime import CollaborativeRuntime
 

@@ -27,10 +27,10 @@ CREATE TABLE IF NOT EXISTS collab_agents (
     error TEXT NOT NULL DEFAULT '',
     dedupe_key TEXT NOT NULL DEFAULT '',
     metadata TEXT NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    completed_at TIMESTAMPTZ
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_collab_agents_engagement ON collab_agents(engagement_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_collab_agents_parent ON collab_agents(parent_agent_id);
@@ -46,9 +46,9 @@ CREATE TABLE IF NOT EXISTS collab_messages (
     payload TEXT NOT NULL DEFAULT '{}',
     evidence_refs TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'queued',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    delivered_at TIMESTAMPTZ,
-    read_at TIMESTAMPTZ
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    read_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_collab_messages_recipient ON collab_messages(engagement_id, recipient_id, created_at);
 
@@ -67,8 +67,8 @@ CREATE TABLE IF NOT EXISTS collab_discoveries (
     content_hash TEXT NOT NULL DEFAULT '',
     conflict_of TEXT NOT NULL DEFAULT '',
     superseded_by TEXT NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_collab_discoveries_engagement ON collab_discoveries(engagement_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_collab_discoveries_fingerprint ON collab_discoveries(engagement_id, fingerprint);
@@ -79,6 +79,6 @@ CREATE TABLE IF NOT EXISTS collab_events (
     agent_id TEXT NOT NULL DEFAULT '',
     event_type TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_collab_events_engagement ON collab_events(engagement_id, created_at);

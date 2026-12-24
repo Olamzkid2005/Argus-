@@ -12,12 +12,16 @@ COLLABORATION_TOOL_NAMES = frozenset(
     {
         "delegate_agent",
         "delegate_agents_parallel",
+        "wait_for_agent",
         "list_agent_children",
         "send_agent_message",
         "read_agent_messages",
         "acknowledge_agent_messages",
         "publish_discovery",
         "query_discoveries",
+        "challenge_discovery",
+        "request_verification",
+        "submit_verification_result",
         "collaboration_hierarchy",
         "update_agent_progress",
         "cancel_agent_subtree",
@@ -39,6 +43,7 @@ _METADATA = {
             {"name": "deliverables", "type": "string", "required": False},
             {"name": "tool_authorization", "type": "string", "required": False},
             {"name": "target", "type": "string", "required": False},
+            {"name": "wait", "type": "string", "required": False},
         ],
     },
     "delegate_agents_parallel": {
@@ -47,6 +52,15 @@ _METADATA = {
         "parameters": [
             {"name": "tasks", "type": "string", "required": True},
             {"name": "reason", "type": "string", "required": False},
+            {"name": "wait", "type": "string", "required": False},
+        ],
+    },
+    "wait_for_agent": {
+        "name": "wait_for_agent",
+        "description": "Collect the result of a delegated child by agent id.",
+        "parameters": [
+            {"name": "agent_id", "type": "string", "required": True},
+            {"name": "timeout", "type": "number", "required": False},
         ],
     },
     "list_agent_children": {
@@ -102,6 +116,37 @@ _METADATA = {
             {"name": "limit", "type": "integer", "required": False},
         ],
     },
+    "challenge_discovery": {
+        "name": "challenge_discovery",
+        "description": (
+            "Challenge another agent's discovery and launch an independent "
+            "verification task for it."
+        ),
+        "parameters": [
+            {"name": "discovery_id", "type": "string", "required": True},
+            {"name": "reason", "type": "string", "required": True},
+            {"name": "wait", "type": "string", "required": False},
+        ],
+    },
+    "request_verification": {
+        "name": "request_verification",
+        "description": "Ask an independent peer agent to verify a discovery.",
+        "parameters": [
+            {"name": "discovery_id", "type": "string", "required": True},
+            {"name": "verifier_agent_id", "type": "string", "required": False},
+            {"name": "reason", "type": "string", "required": False},
+        ],
+    },
+    "submit_verification_result": {
+        "name": "submit_verification_result",
+        "description": "Record the outcome of an independent verification task.",
+        "parameters": [
+            {"name": "discovery_id", "type": "string", "required": True},
+            {"name": "outcome", "type": "string", "required": True},
+            {"name": "evidence_refs", "type": "string", "required": False},
+            {"name": "notes", "type": "string", "required": False},
+        ],
+    },
     "collaboration_hierarchy": {
         "name": "collaboration_hierarchy",
         "description": "Inspect the complete agent hierarchy, statuses and objectives.",
@@ -149,6 +194,14 @@ def _as_list_arg(value: Any) -> list[str]:
     return [part.strip() for part in text.split(",") if part.strip()]
 
 
+def _as_bool_arg(value: Any, default: bool = False) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _result(tool: str, payload: dict[str, Any], *, success: bool = True, error: str = ""):
     from agent.agent_result import AgentResult
 
@@ -172,7 +225,9 @@ def build_collaboration_tool_callables(handle: AgentHandle) -> dict[str, Any]:
         deliverables: str = "",
         tool_authorization: str = "",
         target: str = "",
+        wait: Any = False,
     ):
+        wait_flag = _as_bool_arg(wait, False)
         try:
             result = handle.delegate(
                 objective,
@@ -182,23 +237,38 @@ def build_collaboration_tool_callables(handle: AgentHandle) -> dict[str, Any]:
                 tool_authorization=_as_list_arg(tool_authorization) or None,
                 target=target,
                 execute=True,
-                wait=True,
+                wait=wait_flag,
             )
             child = result.get("child")
+            status = result.get("status")
+            error = str(result.get("error") or "")
             payload = {
-                "status": result.get("status"),
+                "status": status,
                 "agent_id": result.get("agent_id"),
                 "summary": result.get("summary", ""),
                 "findings": result.get("findings", []),
                 "evidence_refs": result.get("evidence_refs", []),
             }
+            if error:
+                payload["error"] = error
             if child is not None:
                 payload["depth"] = child.depth
-            return _result("delegate_agent", payload)
+            if not wait_flag:
+                payload["note"] = (
+                    "child is running asynchronously; collect its result with "
+                    "wait_for_agent or read its parent messages"
+                )
+            failed = status in {"failed", "unavailable"} or bool(error)
+            return _result(
+                "delegate_agent",
+                payload,
+                success=not failed,
+                error=error if failed else "",
+            )
         except CollaborationError as exc:
             return _result("delegate_agent", {"error": str(exc)}, success=False, error=str(exc))
 
-    def delegate_agents_parallel(tasks: str, reason: str = ""):
+    def delegate_agents_parallel(tasks: str, reason: str = "", wait: Any = False):
         parsed = _parse_json_arg(tasks, None)
         if not isinstance(parsed, list) or not parsed:
             return _result(
@@ -207,23 +277,28 @@ def build_collaboration_tool_callables(handle: AgentHandle) -> dict[str, Any]:
                 success=False,
                 error="invalid tasks",
             )
+        wait_flag = _as_bool_arg(wait, False)
         launched = []
-        try:
-            for item in parsed[:5]:
-                if isinstance(item, str):
-                    entry = {"objective": item}
-                elif isinstance(item, dict):
-                    entry = dict(item)
-                else:
-                    continue
-                objective = str(entry.get("objective") or "").strip()
-                if not objective:
-                    continue
+        rejected = []
+        # The central authority enforces the per-agent child limit; this loop
+        # reports each refusal instead of hardcoding a smaller batch size.
+        for item in parsed:
+            if isinstance(item, str):
+                entry = {"objective": item}
+            elif isinstance(item, dict):
+                entry = dict(item)
+            else:
+                continue
+            objective = str(entry.get("objective") or "").strip()
+            if not objective:
+                continue
+            try:
                 result = handle.delegate(
                     objective,
                     role=str(entry.get("role") or "Specialist"),
                     reason=str(entry.get("reason") or reason or "parallel specialist request"),
                     deliverables=_as_list_arg(entry.get("deliverables")),
+                    tool_authorization=_as_list_arg(entry.get("tool_authorization")) or None,
                     target=str(entry.get("target") or ""),
                     execute=True,
                     wait=False,
@@ -231,21 +306,64 @@ def build_collaboration_tool_callables(handle: AgentHandle) -> dict[str, Any]:
                 launched.append(
                     {"agent_id": result["agent_id"], "objective": objective}
                 )
-        except CollaborationError as exc:
+            except CollaborationError as exc:
+                rejected.append({"objective": objective, "error": str(exc)})
+        if not launched:
             return _result(
                 "delegate_agents_parallel",
-                {"error": str(exc), "launched": launched},
+                {"error": rejected[0]["error"] if rejected else "no valid tasks", "rejected": rejected},
                 success=False,
-                error=str(exc),
+                error=str(rejected[0]["error"]) if rejected else "no valid tasks",
             )
-        collected = []
-        for item in launched:
-            collected.append(
-                {"objective": item["objective"], **handle.wait_for(item["agent_id"])}
+        if wait_flag:
+            collected = []
+            for item in launched:
+                collected.append(
+                    {"objective": item["objective"], **handle.wait_for(item["agent_id"])}
+                )
+            payload = {"children": collected, "count": len(collected)}
+        else:
+            payload = {
+                "children": [
+                    {
+                        "objective": item["objective"],
+                        "agent_id": item["agent_id"],
+                        "status": "running",
+                    }
+                    for item in launched
+                ],
+                "count": len(launched),
+                "note": "children are running asynchronously; collect results with wait_for_agent",
+            }
+        if rejected:
+            payload["rejected"] = rejected
+        return _result("delegate_agents_parallel", payload)
+
+    def wait_for_agent(agent_id: str, timeout: float | None = None):
+        try:
+            result = handle.wait_for(
+                agent_id, timeout=float(timeout) if timeout not in (None, "") else None
             )
+        except CollaborationError as exc:
+            return _result(
+                "wait_for_agent", {"error": str(exc)}, success=False, error=str(exc)
+            )
+        status = result.get("status")
+        error = str(result.get("error") or "")
+        payload = {
+            "agent_id": agent_id,
+            "status": status,
+            "summary": result.get("summary", ""),
+            "result": result.get("result") or result,
+        }
+        if error:
+            payload["error"] = error
+        failed = status in {"failed", "unavailable"} or bool(error)
         return _result(
-            "delegate_agents_parallel",
-            {"children": collected, "count": len(collected)},
+            "wait_for_agent",
+            payload,
+            success=not failed,
+            error=error if failed else "",
         )
 
     def list_agent_children():
@@ -343,6 +461,98 @@ def build_collaboration_tool_callables(handle: AgentHandle) -> dict[str, Any]:
         )
         return _result("query_discoveries", {"discoveries": rows})
 
+    def challenge_discovery(discovery_id: str, reason: str, wait: Any = False):
+        wait_flag = _as_bool_arg(wait, False)
+        try:
+            result = handle.challenge_discovery(
+                discovery_id,
+                reason,
+                execute=True,
+                wait=wait_flag,
+            )
+        except CollaborationError as exc:
+            return _result(
+                "challenge_discovery",
+                {"error": str(exc)},
+                success=False,
+                error=str(exc),
+            )
+        status = result.get("status")
+        error = str(result.get("error") or "")
+        payload = {
+            "discovery_id": discovery_id,
+            "verification_agent_id": result.get("agent_id"),
+            "status": status,
+            "summary": result.get("summary", ""),
+            "challenge_message_id": (result.get("challenge") or {}).get("id", ""),
+        }
+        if result.get("verification") is not None:
+            payload["verification"] = result["verification"]
+        if error:
+            payload["error"] = error
+        failed = status in {"failed", "unavailable"} or bool(error)
+        return _result(
+            "challenge_discovery",
+            payload,
+            success=not failed,
+            error=error if failed else "",
+        )
+
+    def request_verification(
+        discovery_id: str,
+        verifier_agent_id: str = "",
+        reason: str = "",
+    ):
+        try:
+            result = handle.request_verification(
+                discovery_id,
+                verifier_agent_id=verifier_agent_id or None,
+                reason=reason,
+            )
+        except CollaborationError as exc:
+            return _result(
+                "request_verification",
+                {"error": str(exc)},
+                success=False,
+                error=str(exc),
+            )
+        return _result(
+            "request_verification",
+            {
+                "request": result.get("request"),
+                "verifier_agent_id": result.get("verifier_agent_id"),
+            },
+        )
+
+    def submit_verification_result(
+        discovery_id: str,
+        outcome: str,
+        evidence_refs: str = "",
+        notes: str = "",
+    ):
+        try:
+            result = handle.submit_verification_result(
+                discovery_id,
+                outcome,
+                evidence_refs=_as_list_arg(evidence_refs),
+                notes=notes or "",
+            )
+        except CollaborationError as exc:
+            return _result(
+                "submit_verification_result",
+                {"error": str(exc)},
+                success=False,
+                error=str(exc),
+            )
+        return _result(
+            "submit_verification_result",
+            {
+                "discovery": result.get("discovery"),
+                "verification_status": result.get("verification_status"),
+                "message_id": (result.get("message") or {}).get("id", ""),
+            },
+        )
+
     def collaboration_hierarchy():
         hierarchy = handle.hierarchy()
         return _result("collaboration_hierarchy", {"hierarchy": hierarchy})
@@ -361,12 +571,16 @@ def build_collaboration_tool_callables(handle: AgentHandle) -> dict[str, Any]:
     return {
         "delegate_agent": delegate_agent,
         "delegate_agents_parallel": delegate_agents_parallel,
+        "wait_for_agent": wait_for_agent,
         "list_agent_children": list_agent_children,
         "send_agent_message": send_agent_message,
         "read_agent_messages": read_agent_messages,
         "acknowledge_agent_messages": acknowledge_agent_messages,
         "publish_discovery": publish_discovery,
         "query_discoveries": query_discoveries,
+        "challenge_discovery": challenge_discovery,
+        "request_verification": request_verification,
+        "submit_verification_result": submit_verification_result,
         "collaboration_hierarchy": collaboration_hierarchy,
         "update_agent_progress": update_agent_progress,
         "cancel_agent_subtree": cancel_agent_subtree,
@@ -379,7 +593,9 @@ def register_collaboration_tools(agent: Any, handle: AgentHandle) -> None:
     for name, func in callables.items():
         if agent.registry.get_tool(name) is None:
             def _wrapped(*args, _func=func, timeout=None, **kwargs):
-                _func(*args, **kwargs)
+                # The ReAct loop only sees what dispatch returns; the result
+                # must be propagated, never discarded.
+                return _func(*args, **kwargs)
 
             agent.registry.register(name, _wrapped, dict(_METADATA[name]))
 

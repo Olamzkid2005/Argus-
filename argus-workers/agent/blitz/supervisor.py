@@ -303,6 +303,14 @@ class PhaseSupervisor:
             )
         return tuple(lines)
 
+    def _refresh_collaboration_context(self, context: PhaseContext) -> None:
+        """Refresh shared discoveries into the planner context.
+
+        Discoveries published during a wave must reach the next review/replan
+        decision, not stay frozen at the snapshot taken before wave 0.
+        """
+        context.notes = tuple(self.notes) + self._shared_discoveries_lines()
+
     def _context(self) -> PhaseContext:
         return PhaseContext(
             phase=self.phase,
@@ -2452,6 +2460,7 @@ class PhaseSupervisor:
             ]
             if accepted:
                 context.findings = tuple(accepted[:40])
+            self._refresh_collaboration_context(context)
             # Verify this wave's findings now, so a rejection reaches the
             # shared hypothesis state before the next wave is planned.
             wave_findings = [
@@ -2463,6 +2472,9 @@ class PhaseSupervisor:
             if wave_findings:
                 self._verify_findings(result, wave_findings)
                 result.synthesis = synthesize(result.reports)
+            # Verification may publish or update discoveries too; refresh again
+            # before replanning and wave review consume the context.
+            self._refresh_collaboration_context(context)
             self._emit(
                 "synthesis",
                 wave=wave,

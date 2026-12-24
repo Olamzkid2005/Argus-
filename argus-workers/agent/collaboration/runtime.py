@@ -9,12 +9,33 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 from .authority import CollaborationError, DelegationAuthority, DelegationDenied
+from .models import ACTIVE_AGENT_STATUSES
 from .store import CollaborationStore
 
 logger = logging.getLogger(__name__)
 
 Executor = Callable[[dict[str, Any], "AgentHandle"], dict[str, Any]]
 ExecutorFactory = Callable[[dict[str, Any], "AgentHandle"], Executor]
+
+#: Agents whose worker thread is alive in this process. Reconciliation keeps
+#: these while failing persisted active rows left behind by a dead process.
+_LIVE_AGENT_IDS: set[str] = set()
+_LIVE_LOCK = threading.Lock()
+
+
+def _mark_live(agent_id: str) -> None:
+    with _LIVE_LOCK:
+        _LIVE_AGENT_IDS.add(agent_id)
+
+
+def _mark_dead(agent_id: str) -> None:
+    with _LIVE_LOCK:
+        _LIVE_AGENT_IDS.discard(agent_id)
+
+
+def _live_agent_ids() -> set[str]:
+    with _LIVE_LOCK:
+        return set(_LIVE_AGENT_IDS)
 
 
 class CollaborativeRuntime:
@@ -112,30 +133,69 @@ class CollaborativeRuntime:
         resource_budget: dict[str, Any] | None = None,
         executor: Executor | None = None,
         executor_factory: ExecutorFactory | None = None,
+        resume: bool = True,
+        reconcile: bool = True,
     ) -> "AgentHandle":
-        """Reuse a root per engagement/session so resume keeps the hierarchy."""
+        """Reuse the session's root so resume keeps one durable hierarchy.
+
+        A completed root is reopened for continuation instead of starting a
+        second unrelated hierarchy. Any active descendant left behind by a
+        dead worker is reconciled (marked failed, preserving its messages and
+        discoveries) because this process has no live execution for it.
+        """
         rows = self.authority.store.list_agents(engagement_id=engagement_id)
-        for row in rows:
-            if (
-                not row.get("parent_agent_id")
-                and row.get("session_id") == session_key
-                and row.get("status") in {"created", "running", "waiting"}
-            ):
-                return self.handle(
-                    row, executor=executor, executor_factory=executor_factory
-                )
-        return self.create_root(
-            engagement_id,
-            role=role,
-            objective=objective,
-            execution_mode=execution_mode,
-            session_id=session_key,
-            target=target,
-            scope=scope,
-            tool_authorization=tool_authorization,
-            resource_budget=resource_budget,
-            executor=executor,
-            executor_factory=executor_factory,
+        roots = [
+            row
+            for row in rows
+            if not row.get("parent_agent_id") and row.get("session_id") == session_key
+        ]
+        chosen = None
+        active = [row for row in roots if row.get("status") in ACTIVE_AGENT_STATUSES]
+        if active:
+            chosen = active[-1]
+        elif roots and resume:
+            # Continue the latest root of this session. Reopening it preserves
+            # parent/child relationships, messages and discoveries.
+            latest = roots[-1]
+            chosen = self.authority.resume_agent(latest["id"], reason="session resumed")
+        if chosen is None:
+            return self.create_root(
+                engagement_id,
+                role=role,
+                objective=objective,
+                execution_mode=execution_mode,
+                session_id=session_key,
+                target=target,
+                scope=scope,
+                tool_authorization=tool_authorization,
+                resource_budget=resource_budget,
+                executor=executor,
+                executor_factory=executor_factory,
+            )
+        handle = self.handle(
+            chosen, executor=executor, executor_factory=executor_factory
+        )
+        if reconcile:
+            self.reconcile(engagement_id, keep_agent_ids={chosen["id"]})
+        return handle
+
+    def reconcile(
+        self,
+        engagement_id: str,
+        *,
+        keep_agent_ids: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Fail persisted active agents that have no live worker in this process."""
+        keep = set(_live_agent_ids())
+        keep.update(str(item) for item in (keep_agent_ids or ()))
+        with self._lock:
+            keep.update(
+                agent_id
+                for agent_id, future in self._futures.items()
+                if not future.done()
+            )
+        return self.authority.reconcile_interrupted(
+            engagement_id, keep_agent_ids=keep
         )
 
     # ── execution ────────────────────────────────────────────────────────
@@ -160,68 +220,108 @@ class CollaborativeRuntime:
                 child_handle.record, child_handle
             )
         if chosen is None:
-            if wait:
-                return {
-                    "status": "created",
-                    "agent_id": child_handle.agent_id,
-                    "summary": "agent created without an executor",
-                }
+            error = "no executor is configured for delegated agent execution"
+            try:
+                child_handle.update_status("failed", error=error)
+            except Exception as exc:  # noqa: BLE001 - surface the failed record
+                logger.debug("could not mark unexecuted child failed: %s", exc)
+            result = {
+                "status": "unavailable",
+                "agent_id": child_handle.agent_id,
+                "error": error,
+                "summary": f"delegation was not executed: {error}",
+            }
             future: Future = Future()
-            future.set_result(
-                {
-                    "status": "created",
-                    "agent_id": child_handle.agent_id,
-                    "summary": "agent created without an executor",
-                }
-            )
+            future.set_result(result)
             with self._lock:
                 self._futures[child_handle.agent_id] = future
-            return {"status": "created", "agent_id": child_handle.agent_id, "future": future}
+            if wait:
+                return result
+            return {**result, "future": future}
 
         def _run() -> dict[str, Any]:
-            if child_handle.record.get("status") == "created":
-                child_handle.update_status("running")
+            _mark_live(child_handle.agent_id)
             try:
-                result = chosen(child_handle.record, child_handle) or {}
-                if not isinstance(result, dict):
-                    result = {"summary": str(result)}
-                enriched = {
-                    **result,
-                    "agent_id": child_handle.agent_id,
-                    "status": result.get("status") or "completed",
-                }
-                if child_handle.record.get("status") not in {
-                    "completed",
-                    "failed",
-                    "cancelled",
-                }:
-                    child_handle.update_status("completed", result=enriched)
-                    parent_id = child_handle.parent_agent_id
-                    if parent_id:
-                        try:
-                            child_handle.authority.send_message(
-                                child_handle.agent_id,
-                                parent_id,
-                                "COMPLETION",
-                                payload=enriched,
-                                correlation_id=child_handle.agent_id,
-                                evidence_refs=enriched.get("evidence_refs"),
-                                engagement_id=child_handle.engagement_id,
-                            )
-                        except Exception:  # noqa: BLE001 - notification is best-effort
-                            pass
-                return enriched
-            except Exception as exc:  # noqa: BLE001 - a worker failure must not crash the parent
-                logger.exception("child agent %s failed", child_handle.agent_id)
+                if child_handle.record.get("status") == "created":
+                    child_handle.update_status("running")
                 try:
-                    child_handle.update_status("failed", error=str(exc))
-                except Exception:  # noqa: BLE001
-                    pass
-                return {
-                    "status": "failed",
-                    "agent_id": child_handle.agent_id,
-                    "error": str(exc),
-                }
+                    result = chosen(child_handle.record, child_handle) or {}
+                    if not isinstance(result, dict):
+                        result = {"summary": str(result)}
+                    enriched = {
+                        **result,
+                        "agent_id": child_handle.agent_id,
+                        "status": result.get("status") or "completed",
+                    }
+                    # Independent verification tasks feed their verdict back
+                    # into the challenged discovery before the child closes.
+                    if str(child_handle.record.get("task_type") or "") == "verification":
+                        metadata = child_handle.record.get("metadata") or {}
+                        discovery_id = str(metadata.get("discovery_id") or "")
+                        outcome = (
+                            result.get("verification_outcome")
+                            or result.get("verification_status")
+                            or result.get("outcome")
+                        )
+                        if discovery_id and outcome:
+                            try:
+                                verification = child_handle.authority.record_verification_result(
+                                    child_handle.agent_id,
+                                    discovery_id,
+                                    str(outcome),
+                                    evidence_refs=result.get("evidence_refs"),
+                                    notes=str(
+                                        result.get("summary")
+                                        or result.get("notes")
+                                        or ""
+                                    ),
+                                )
+                                enriched["verification"] = verification
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "verification result for %s could not be applied: %s",
+                                    discovery_id,
+                                    exc,
+                                )
+                                enriched["verification_error"] = str(exc)
+                    if child_handle.record.get("status") not in {
+                        "completed",
+                        "failed",
+                        "cancelled",
+                    }:
+                        child_handle.update_status("completed", result=enriched)
+                        parent_id = child_handle.parent_agent_id
+                        if parent_id:
+                            try:
+                                child_handle.authority.send_message(
+                                    child_handle.agent_id,
+                                    parent_id,
+                                    "COMPLETION",
+                                    payload=enriched,
+                                    correlation_id=child_handle.agent_id,
+                                    evidence_refs=enriched.get("evidence_refs"),
+                                    engagement_id=child_handle.engagement_id,
+                                )
+                            except Exception as exc:  # noqa: BLE001 - notification is best-effort
+                                logger.debug(
+                                    "completion notification failed for %s: %s",
+                                    child_handle.agent_id,
+                                    exc,
+                                )
+                    return enriched
+                except Exception as exc:  # noqa: BLE001 - a worker failure must not crash the parent
+                    logger.exception("child agent %s failed", child_handle.agent_id)
+                    try:
+                        child_handle.fail(str(exc))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return {
+                        "status": "failed",
+                        "agent_id": child_handle.agent_id,
+                        "error": str(exc),
+                    }
+            finally:
+                _mark_dead(child_handle.agent_id)
 
         if not wait:
             future = self._pool_instance().submit(_run)
@@ -251,6 +351,7 @@ class CollaborativeRuntime:
                 "agent_id": agent_id,
                 "summary": (row.get("result") or {}).get("summary", ""),
                 "result": row.get("result") or {},
+                "error": row.get("error", ""),
             }
         try:
             return future.result(timeout=timeout)
@@ -300,6 +401,27 @@ class AgentHandle:
     @property
     def authority(self) -> DelegationAuthority:
         return self.runtime.authority
+
+    @property
+    def execution_available(self) -> bool:
+        """True when a delegated child can actually run in this runtime."""
+        return bool(
+            self.executor
+            or self._executor_factory
+            or self.runtime._executor_factory
+        )
+
+    def is_tool_authorized(self, tool_name: str) -> bool:
+        """Check this agent's persisted tool grant at the execution boundary."""
+        return self.authority.is_tool_authorized(self.agent_id, tool_name)
+
+    def authorize_tool(self, tool_name: str) -> bool:
+        self.authority.authorize_tool(self.agent_id, tool_name)
+        return True
+
+    @property
+    def authorized_tools(self) -> list[str]:
+        return list(self.record.get("tool_authorization") or [])
 
     @property
     def cancelled(self) -> bool:
@@ -395,6 +517,98 @@ class AgentHandle:
 
     def wait_for(self, agent_id: str, timeout: float | None = None) -> dict[str, Any]:
         return self.runtime.wait_for(agent_id, timeout=timeout)
+
+    # ── challenge / verification ─────────────────────────────────────────
+    def request_verification(
+        self,
+        discovery_id: str,
+        *,
+        verifier_agent_id: str | None = None,
+        reason: str = "",
+        evidence_refs: Any = None,
+    ) -> dict[str, Any]:
+        return self.authority.request_verification(
+            self.agent_id,
+            discovery_id,
+            verifier_agent_id=verifier_agent_id,
+            reason=reason,
+            evidence_refs=evidence_refs,
+        )
+
+    def challenge_discovery(
+        self,
+        discovery_id: str,
+        reason: str,
+        *,
+        execute: bool = True,
+        wait: bool = True,
+        executor: Executor | None = None,
+    ) -> dict[str, Any]:
+        """Challenge a peer discovery and launch an independent verifier."""
+        challenged = self.authority.raise_challenge(
+            self.agent_id, discovery_id, reason=reason
+        )
+        discovery = challenged["discovery"]
+        summary = str(discovery.get("summary") or "")[:200]
+        created = self.delegate(
+            f"Independently verify discovery {discovery_id}: {summary}",
+            role="Verification Agent",
+            task_type="verification",
+            reason=str(reason).strip(),
+            deliverables=["verification outcome with independent evidence"],
+            completion_conditions=[
+                "report verified or disproved with independent evidence"
+            ],
+            metadata={
+                "discovery_id": discovery_id,
+                "challenge_message_id": challenged["challenge"]["id"],
+            },
+            execute=False,
+        )
+        verification_agent_id = created["agent_id"]
+        # Message tracking: the request names the discovery so the verifier's
+        # result is delivered back to this challenger and the request can be
+        # acknowledged when the verdict is recorded.
+        self.authority.request_verification(
+            self.agent_id,
+            discovery_id,
+            verifier_agent_id=verification_agent_id,
+            reason=reason,
+        )
+        if not execute:
+            return {
+                **created,
+                "challenge": challenged["challenge"],
+                "discovery_id": discovery_id,
+                "verifier_agent_id": verification_agent_id,
+            }
+        child_handle = created.get("child") or self.runtime.handle(verification_agent_id)
+        executed = self.runtime.run_child(
+            child_handle, wait=wait, executor=executor
+        )
+        return {
+            **executed,
+            "agent_id": verification_agent_id,
+            "challenge": challenged["challenge"],
+            "discovery_id": discovery_id,
+            "verifier_agent_id": verification_agent_id,
+        }
+
+    def submit_verification_result(
+        self,
+        discovery_id: str,
+        outcome: str,
+        *,
+        evidence_refs: Any = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        return self.authority.record_verification_result(
+            self.agent_id,
+            discovery_id,
+            outcome,
+            evidence_refs=evidence_refs,
+            notes=notes,
+        )
 
     # ── messaging ────────────────────────────────────────────────────────
     def send(

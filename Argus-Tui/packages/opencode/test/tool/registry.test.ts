@@ -135,6 +135,8 @@ describe("tool.registry", () => {
       expect(ids).toContain("httpx")
       // The free-form intelligence brief is available to the conversation.
       expect(ids).toContain("argus-intelligence")
+      // The native collaboration surface is available to the conversation.
+      expect(ids).toContain("argus-collaboration")
       // The definition is still registered (the pipeline/registry can use it).
       expect(yield* registry.ids()).toContain("assessment-orchestrator")
     }),
@@ -146,6 +148,7 @@ describe("tool.registry", () => {
       const registry = yield* ToolRegistry.Service
       const ids = yield* registry.ids()
       expect(ids).not.toContain("argus-intelligence")
+      expect(ids).not.toContain("argus-collaboration")
     }),
   )
 

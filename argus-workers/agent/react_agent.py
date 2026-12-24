@@ -729,6 +729,10 @@ class ReActAgent:
             objective=objective,
             execution_mode="conversation",
             target=self._collaboration_target(),
+            # The main conversation agent uses its own scope/policy-gated tool
+            # registry; the collaboration grant starts unrestricted and every
+            # delegated child narrows or inherits it explicitly.
+            tool_authorization=["*"],
         )
         self._collaboration_runtime = runtime
         self._attach_collaboration(handle)
@@ -5857,6 +5861,16 @@ Based on these findings, what capabilities should the next phase use?
         from config.constants import TOOL_TIMEOUT_DEFAULT
 
         tool = action.tool
+        # Execution-boundary authorization: a delegated agent can only run a
+        # tool its persisted grant permits. Collaboration meta-tools are
+        # governed by the delegation authority itself.
+        if self._collaboration_handle is not None:
+            from agent.collaboration.tools import COLLABORATION_TOOL_NAMES
+
+            if tool not in COLLABORATION_TOOL_NAMES and not self._collaboration_handle.is_tool_authorized(tool):
+                message = f"Tool '{tool}' is not authorized for agent {self._collaboration_handle.agent_id}"
+                logger.warning(message)
+                return AgentResult(tool=tool, success=False, error=message)
         args = dict(action.arguments or {}) if isinstance(action.arguments, dict) else {}
         original_timeout = args.pop("timeout", TOOL_TIMEOUT_DEFAULT)
         try:
