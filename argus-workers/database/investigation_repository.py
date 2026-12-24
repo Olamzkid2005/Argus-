@@ -221,6 +221,7 @@ CREATE TABLE IF NOT EXISTS attack_path_candidates (
     confirmed_conditions TEXT NOT NULL DEFAULT '[]',
     unknown_conditions TEXT NOT NULL DEFAULT '[]',
     contradicted_conditions TEXT NOT NULL DEFAULT '[]',
+    blocked_conditions TEXT NOT NULL DEFAULT '[]',
     condition_details TEXT NOT NULL DEFAULT '[]',
     feasibility_state TEXT NOT NULL DEFAULT 'CANDIDATE',
     confidence REAL NOT NULL DEFAULT 0,
@@ -384,6 +385,7 @@ _PATH_JSON = {
     "confirmed_conditions": [],
     "unknown_conditions": [],
     "contradicted_conditions": [],
+    "blocked_conditions": [],
     "condition_details": [],
     "evidence_refs": [],
     "blocked_reasons": [],
@@ -1804,10 +1806,11 @@ class InvestigationRepository:
                 "INSERT INTO attack_path_candidates ("
                 "path_id, engagement_id, source_node, target_node, node_sequence, edge_sequence, "
                 "required_conditions, confirmed_conditions, unknown_conditions, "
-                "contradicted_conditions, condition_details, feasibility_state, confidence, "
+                "contradicted_conditions, blocked_conditions, condition_details, "
+                "feasibility_state, confidence, "
                 "impact, evidence_refs, blocked_reasons, path_meta, path_version, "
                 "last_recalculated_at, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) "
                 "ON CONFLICT (engagement_id, path_id) DO UPDATE SET "
                 "source_node = excluded.source_node, target_node = excluded.target_node, "
                 "node_sequence = excluded.node_sequence, edge_sequence = excluded.edge_sequence, "
@@ -1815,6 +1818,7 @@ class InvestigationRepository:
                 "confirmed_conditions = excluded.confirmed_conditions, "
                 "unknown_conditions = excluded.unknown_conditions, "
                 "contradicted_conditions = excluded.contradicted_conditions, "
+                "blocked_conditions = excluded.blocked_conditions, "
                 "condition_details = excluded.condition_details, "
                 "feasibility_state = excluded.feasibility_state, "
                 "confidence = excluded.confidence, impact = excluded.impact, "
@@ -1834,6 +1838,7 @@ class InvestigationRepository:
                     json_values["confirmed_conditions"],
                     json_values["unknown_conditions"],
                     json_values["contradicted_conditions"],
+                    json_values["blocked_conditions"],
                     json_values["condition_details"],
                     str(path.get("feasibility_state") or "CANDIDATE").upper(),
                     float(path.get("confidence", 0.0) or 0.0),
@@ -1846,7 +1851,15 @@ class InvestigationRepository:
                     now_iso,
                 ),
             )
-            conditions = list(path.get("conditions") or [])
+            conditions = list(path.get("conditions") or path.get("condition_details") or [])
+            existing_conditions = {
+                str(row["condition_id"]): row["created_at"]
+                for row in self._fetchall(
+                    "SELECT condition_id, created_at FROM attack_path_conditions "
+                    "WHERE engagement_id = ? AND path_id = ?",
+                    (engagement_id, path_id),
+                )
+            }
             self._execute(
                 "DELETE FROM attack_path_conditions WHERE engagement_id = ? AND path_id = ?",
                 (engagement_id, path_id),
@@ -1889,7 +1902,7 @@ class InvestigationRepository:
                         str(condition.get("node_id") or ""),
                         _dumps(list(condition.get("evidence_refs") or [])),
                         _dumps(dict(condition.get("details") or {})),
-                        now_iso,
+                        existing_conditions.get(condition_id, now_iso),
                         now_iso,
                     ),
                 )

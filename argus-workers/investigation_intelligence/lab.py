@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import tempfile
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -251,6 +252,29 @@ def run_multi_path_lab(
             "wall_finished_at": finished,
         }
 
+    def lab_verification_authority(raw, evidence_id):
+        """Synthetic lab verification authority: verifies only positive lab probes."""
+        provenance = raw.get("provenance") or {}
+        if not isinstance(provenance, Mapping):
+            return None
+        if raw.get("source") != "lab-probe":
+            return None
+        if not str(evidence_id).startswith("ev:lab:success:"):
+            return None
+        if provenance.get("verifier_id") != "lab-independent-verifier":
+            return None
+        if provenance.get("proof_status") != "verified":
+            return None
+        contract = str(provenance.get("contract_id") or "")
+        if not contract:
+            return None
+        return {
+            "verifier_id": "lab-independent-verifier",
+            "contract_id": contract,
+            "proof_status": "verified",
+            "evidence_refs": [str(evidence_id)],
+        }
+
     runtime = ObjectiveRuntime(
         repo,
         engagement_id,
@@ -258,6 +282,7 @@ def run_multi_path_lab(
         executor=AdaptiveObjectiveExecutor(tool_runner),
         clock=clock,
         lease_seconds=600,
+        verification_authority=lab_verification_authority,
     )
 
     def apply_success(key: str, evidence_rows: list[dict[str, Any]], changed: set[str], ev_refs: set[str]):

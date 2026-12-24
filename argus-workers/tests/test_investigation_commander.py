@@ -8,7 +8,12 @@ from investigation_intelligence.commander import InvestigationCommander
 from investigation_intelligence.contracts import ObjectiveStatus
 from investigation_intelligence.objective_service import ObjectiveContractService
 from investigation_intelligence.relationship_graph import NodeType, RelationshipGraph
-from tests.investigation_support import open_repo
+from tests.investigation_support import (
+    claim_ready,
+    commit_plan,
+    make_contract,
+    open_repo,
+)
 
 
 def make_fixture(
@@ -501,3 +506,168 @@ def test_cmd09_replanning_is_bounded_and_terminates_safely(tmp_path):
     assert len(repo.list_plans("eng-1")) == 2
     assert len(repo.list_objectives("eng-1")) == 2
     fixture["repo"].close()
+
+
+def test_relationship_change_reassessment_works_without_passed_graph(tmp_path):
+    fixture = make_fixture(tmp_path)
+    repo = fixture["repo"]
+    initial = fixture["commander"].reassess("cycle")
+    objective_id = initial["plan"]["proposals"][0].objective_id
+    fixture["graph"].contradict(
+        fixture["connect"].relationship_id,
+        contradiction_ref="contradiction:no-graph",
+        reason="connection contradicted",
+    )
+    commander = InvestigationCommander(
+        repo,
+        "eng-1",
+        graph=None,
+        clock=fixture["clock"],
+        capabilities_by_agent={"agent-a": {"*"}, "agent-b": {"*"}},
+        policy_gate=lambda objective, targets: (True, ""),
+        scope_check=lambda target: True,
+    )
+    result = commander.reassess(
+        "relationship_contradicted",
+        changed_relationship_ids=[fixture["connect"].relationship_id],
+        evidence_refs=["ev:contradiction"],
+    )
+    assert result["relationship_change"] is not None
+    stored = repo.get_attack_path("eng-1", fixture["path"]["path_id"])
+    assert stored["feasibility_state"] == "CONTRADICTED"
+    assert repo.get_objective("eng-1", objective_id)["status"] == "SUPERSEDED"
+    repo.close()
+
+
+def test_verify_awaiting_passes_context_evidence(tmp_path):
+    repo = open_repo(tmp_path)
+    contract = make_contract(
+        objective_id="obj-context",
+        completion_contract={
+            "contract_version": 1,
+            "all_conditions_required": True,
+            "conditions": [
+                {
+                    "type": "evidence_exists",
+                    "evidence_type": "http_observation",
+                    "require_verified": True,
+                }
+            ],
+        },
+    )
+    commit_plan(repo, [contract])
+    service = ObjectiveContractService(repo)
+    claim = claim_ready(repo, "obj-context")
+    row = service.transition(
+        "eng-1", "obj-context", "RUNNING", expected_version=claim["version"]
+    )
+    service.transition(
+        "eng-1",
+        "obj-context",
+        "AWAITING_VERIFICATION",
+        expected_version=row["version"],
+    )
+    commander = InvestigationCommander(
+        repo,
+        "eng-1",
+        graph=None,
+        clock=lambda: 1000.0,
+        capabilities_by_agent={"agent-a": {"*"}},
+        policy_gate=lambda objective, targets: (True, ""),
+        scope_check=lambda target: True,
+    )
+    outcomes = commander.verify_awaiting(
+        context={
+            "evidence": [
+                {
+                    "evidence_type": "http_observation",
+                    "verification_status": "verified",
+                }
+            ]
+        }
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0]["satisfied"] is True
+    assert repo.get_objective("eng-1", "obj-context")["status"] == "COMPLETED"
+    repo.close()
+
+
+def test_recovery_budget_survives_commander_restart(tmp_path):
+    fixture = make_fixture(tmp_path)
+    repo = fixture["repo"]
+    commander = fixture["commander"]
+    service = ObjectiveContractService(repo)
+    initial = commander.reassess("cycle")
+    objective_id = initial["plan"]["proposals"][0].objective_id
+    now = fixture["now"]
+
+    def run_and_stall(at):
+        promoted = commander.scheduler.promote_ready()
+        assert objective_id in promoted["ready"]
+        claimed = commander.scheduler.claim_next("agent-a")
+        assert claimed is not None and claimed["objective_id"] == objective_id
+        service.transition(
+            "eng-1", objective_id, "RUNNING", expected_version=claimed["version"]
+        )
+        now[0] = at
+        return commander.supervise()
+
+    assert run_and_stall(1400.0)["recovered"] == [objective_id]
+    assert run_and_stall(1800.0)["recovered"] == [objective_id]
+
+    restarted = InvestigationCommander(
+        repo,
+        "eng-1",
+        graph=fixture["graph"],
+        clock=fixture["clock"],
+        capabilities_by_agent={"agent-a": {"*"}, "agent-b": {"*"}},
+        policy_gate=lambda objective, targets: (True, ""),
+        scope_check=lambda target: True,
+    )
+    promoted = restarted.scheduler.promote_ready()
+    assert objective_id in promoted["ready"]
+    claimed = restarted.scheduler.claim_next("agent-a")
+    assert claimed is not None and claimed["objective_id"] == objective_id
+    service.transition(
+        "eng-1", objective_id, "RUNNING", expected_version=claimed["version"]
+    )
+    now[0] = 2200.0
+    third = restarted.supervise()
+    assert third["recovered"] == []
+    assert any(item["objective_id"] == objective_id for item in third["bounded"])
+    assert repo.get_objective("eng-1", objective_id)["status"] == "STALLED"
+    repo.close()
+
+
+def test_relationship_supersession_respects_replan_budget(tmp_path):
+    fixture = make_fixture(tmp_path, max_replans=1)
+    repo = fixture["repo"]
+    commander = fixture["commander"]
+    initial = commander.reassess("cycle")
+    objective_id = initial["plan"]["proposals"][0].objective_id
+    fixture["graph"].contradict(
+        fixture["connect"].relationship_id,
+        contradiction_ref="contradiction:budget",
+        reason="connection contradicted",
+    )
+    first = commander.reassess(
+        "relationship_contradicted",
+        graph=fixture["graph"],
+        changed_relationship_ids=[fixture["connect"].relationship_id],
+        evidence_refs=["ev:contradiction"],
+    )
+    assert first["relationship_change"]["contradicted_path_ids"] == [
+        fixture["path"]["path_id"]
+    ]
+    assert repo.get_objective("eng-1", objective_id)["status"] == "SUPERSEDED"
+    assert len(repo.list_plans("eng-1")) == 2
+    second = commander.reassess(
+        "relationship_contradicted",
+        graph=fixture["graph"],
+        changed_relationship_ids=[fixture["connect"].relationship_id],
+        evidence_refs=["ev:contradiction"],
+    )
+    assert second["bounded"] is True
+    assert second["decision"]["trigger_event"] == "replan_bounded"
+    assert len(repo.list_plans("eng-1")) == 2
+    repo.close()

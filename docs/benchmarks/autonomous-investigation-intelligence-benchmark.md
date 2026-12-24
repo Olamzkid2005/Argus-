@@ -22,7 +22,7 @@ This benchmark compares two planning behaviors on the same deterministic multi-p
 - Agents: `agent-a` and `agent-b`, max 1 claim per agent per round.
 - New configuration tool call delay: 0.01 s; two concurrent agents; commander selects all objectives from current state/evidence without operator-specified targets.
 - Baseline budget: 16 sequential probes (all candidate path edges).
-- Timing model: **logical tool-seconds**, one logical second per tool call. New parallel waves of up to two claims last one logical second per wave; baseline sequential probes last one logical second each. Actual wall time for the recorded new run was ~1.09 s (`new_actual_wall_seconds` in JSON) and is not used for comparisons.
+- Timing model: **logical tool-seconds**, one logical second per tool call. New parallel waves of up to two claims last one logical second per wave; baseline sequential probes last one logical second each. Actual wall time for the recorded new run was ~1.60 s (`new_actual_wall_seconds` in JSON) and is not used for comparisons.
 
 ## 3. Results (recorded run)
 
@@ -41,7 +41,7 @@ This benchmark compares two planning behaviors on the same deterministic multi-p
 | Legacy tool successes per hour / verified objectives per hour | 2700.0 (tool successes, unverified) | 3600.0 (independently verified objectives) |
 | Unresolved or false candidate paths / rate | 5 / 1.0 | 0 / 0.0 |
 | Effective concurrency | 1 | 2 |
-| Policy gate calls | 0 (no gate) | 35 |
+| Policy gate calls | 0 (no gate) | 41 |
 | Decisions recorded | 0 | 18 |
 
 Metric notes:

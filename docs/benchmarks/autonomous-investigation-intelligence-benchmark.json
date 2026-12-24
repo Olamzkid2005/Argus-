@@ -68,7 +68,7 @@
     "baseline_max_probes": 16,
     "lab": "deterministic multi-path lab",
     "logical_tool_seconds_per_call": 1.0,
-    "new_actual_wall_seconds": 1.0925,
+    "new_actual_wall_seconds": 1.5992,
     "note": "Baseline is a deterministic simulated legacy flat planner on the same synthetic topology and world rules. It is not the production Argus agent runtime. Logical timing gives one second per tool call; the new configuration runs independent claims in parallel waves of up to two agents.",
     "tool_delay_seconds_per_call": 0.01
   },
@@ -104,7 +104,7 @@
     },
     "objectives_completed": 3,
     "objectives_superseded": 2,
-    "policy_gate_calls": 35,
+    "policy_gate_calls": 41,
     "rounds": 5,
     "tool_calls": 6,
     "verified_paths": 2
@@ -123,7 +123,7 @@
     "failed_executions": 3,
     "false_path_rate": 0.0,
     "independently_verified_findings": 3,
-    "policy_gate_calls": 35,
+    "policy_gate_calls": 41,
     "recovery_retries": 1,
     "time_to_first_meaningful_discovery_seconds": 1.0,
     "time_to_first_verified_finding_seconds": 2.0,

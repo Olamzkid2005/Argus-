@@ -114,6 +114,11 @@ class InvestigationPlanService:
         emit_events: bool = True,
     ) -> dict[str, Any]:
         resolved_plan_id = plan_id or uuid.uuid4().hex
+        removed_ids = list(removed_objectives)
+        modified_dependency_list = list(modified_dependencies)
+        supersede_ids = list(dict.fromkeys(supersede_objective_ids or ()))
+        superseded = list(superseded_objectives or ())
+        evidence_list = list(evidence_refs)
         contracts = self._coerce(
             objectives,
             plan_id=resolved_plan_id,
@@ -136,15 +141,13 @@ class InvestigationPlanService:
             contract.objective_id
             for contract in contracts
             if contract.objective_id in existing_ids
-            and contract.objective_id not in set(supersede_objective_ids or ())
+            and contract.objective_id not in set(supersede_ids)
         ]
         if duplicates:
             raise ObjectiveContractError(
                 [f"duplicate objective_id {objective_id!r}" for objective_id in duplicates]
             )
 
-        supersede_ids = list(dict.fromkeys(supersede_objective_ids or ()))
-        superseded = list(superseded_objectives or ())
         for objective_id in supersede_ids:
             if objective_id not in superseded:
                 superseded.append(objective_id)
@@ -180,10 +183,10 @@ class InvestigationPlanService:
                 "trigger_event": trigger_event,
                 "reason": reason,
                 "added_objectives": added,
-                "removed_objectives": list(removed_objectives),
+                "removed_objectives": removed_ids,
                 "superseded_objectives": superseded,
                 "retained_completed": retained,
-                "evidence_refs": list(evidence_refs),
+                "evidence_refs": evidence_list,
             },
             timestamp=utc_now_iso(),
         )
@@ -197,11 +200,11 @@ class InvestigationPlanService:
                 trigger_event=trigger_event,
                 reason=reason,
                 added_objectives=added,
-                removed_objectives=removed_objectives,
-                modified_dependencies=modified_dependencies,
+                removed_objectives=removed_ids,
+                modified_dependencies=modified_dependency_list,
                 retained_completed=retained,
                 superseded_objectives=superseded,
-                evidence_refs=evidence_refs,
+                evidence_refs=evidence_list,
                 objectives=contracts,
                 supersede_objective_ids=supersede_ids,
                 expected_previous_plan_id=expected_previous_plan_id,

@@ -461,6 +461,16 @@ class RelationshipGraph:
 
         existing = self.relationships.get(rid)
         if existing is not None:
+            if (
+                state_value == RelationshipState.CONFIRMED.value
+                and authoritative_verification_proof(verification_proof) is not None
+            ):
+                return self.confirm(
+                    rid,
+                    verification_proof=verification_proof,
+                    evidence_refs=evidence_refs,
+                    observed_at=now_iso,
+                )
             return self.observe(
                 rid,
                 evidence_refs=evidence_refs,
@@ -569,6 +579,7 @@ class RelationshipGraph:
             rel.state = RelationshipState.OBSERVED.value
         elif rel.state == RelationshipState.STALE.value and rel.evidence_refs:
             rel.state = RelationshipState.OBSERVED.value
+            rel.invalidation_reason = ""
         rel.updated_at = now_iso
         rel.version += 1
         # Provenance history is preserved in the persisted history log; an
@@ -597,13 +608,16 @@ class RelationshipGraph:
         rel = self.relationships.get(relationship_id)
         if rel is None:
             raise KeyError(f"unknown relationship {relationship_id!r}")
-        if rel.state == RelationshipState.CONTRADICTED.value:
-            raise ValueError("a contradicted relationship cannot be confirmed without new evidence")
-        merged_refs = _unique(
-            list(rel.evidence_refs)
-            + _string_list(evidence_refs)
-            + list(proof.get("evidence_refs") or [])
+        evidence_added = _unique(
+            _string_list(evidence_refs) + list(proof.get("evidence_refs") or [])
         )
+        if rel.state == RelationshipState.CONTRADICTED.value and not any(
+            ref not in rel.evidence_refs for ref in evidence_added
+        ):
+            raise ValueError(
+                "a contradicted relationship cannot be confirmed without new evidence"
+            )
+        merged_refs = _unique(list(rel.evidence_refs) + evidence_added)
         if not merged_refs:
             raise ValueError("a confirmed relationship requires evidence references")
         now_iso = to_iso(observed_at) if observed_at else self.now()

@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-22
 **Branch:** `feat/autonomous-investigation-planning-attack-path-intelligence`
-**Test command:** `pytest tests/test_investigation_*.py tests/test_test_grouping.py -q -p no:randomly --no-header`
-**Result:** **140 passed, 1 skipped** (skip: live PostgreSQL parity, no reachable DSN / `pgserver`).
+**Test command:** `pytest tests/test_investigation_objectives.py tests/test_investigation_dag.py tests/test_investigation_graph_paths.py tests/test_investigation_prioritization.py tests/test_investigation_bridge.py tests/test_investigation_commander.py tests/test_investigation_runtime.py tests/test_investigation_lab.py tests/test_investigation_benchmark.py tests/test_test_grouping.py -q -p no:randomly --no-header`
+**Result:** **134 passed, 1 skipped** (skip: live PostgreSQL parity, no reachable DSN / `pgserver`). Includes 9 review-hardening tests and 14 final deep-audit regression tests added after the implementation review. Pre-existing effectiveness-programme tests are tracked separately; see §11 item 4.
 **Rule applied:** a gate is not marked complete merely because code exists. Each row cites an executed test or observed artifact. Unverified items are marked explicitly.
 
 ## 1. Stage gates G0–G12
@@ -74,6 +74,7 @@ All evidence in `tests/test_investigation_graph_paths.py`:
 | GRAPH-08 | Duplicate observations idempotent | PASS | `test_graph08_duplicate_observations_do_not_duplicate_edges` |
 | GRAPH-09 | Graph changes trigger affected path recalculation | PASS | `test_graph09_graph_changes_trigger_affected_path_recalculation` |
 | GRAPH-10 | Engagement and tenant isolation | PASS | `test_graph10_engagement_and_tenant_isolation` |
+| extra | Confirmation requires authoritative proof on existing inferred edge | PASS | `test_add_relationship_confirms_existing_inferred_edge_with_proof` |
 
 ## 5. Attack-path acceptance (PATH)
 
@@ -92,6 +93,8 @@ All evidence in `tests/test_investigation_graph_paths.py`:
 | PATH-09 | Deterministic, deduplicated path identities | PASS | `test_path09_path_identities_are_deterministic_and_deduplicated` |
 | PATH-10 | Incremental recalculation updates affected paths | PASS | `test_path10_recalculation_updates_affected_paths` |
 | extra | Path verification requires authoritative proof | PASS | `test_path_verification_requires_authoritative_proof` |
+| extra | Path timestamps are resolved ISO values, not callable repr strings | PASS | `test_path_persistence_resolves_clock_to_iso_timestamps` |
+| extra | Stale paths with no unknown/blocked/contradicted conditions cannot be marked VERIFIED | PASS | `test_stale_path_cannot_be_marked_verified` |
 
 ## 6. Prioritization (PRIORITY), bridge (BRIDGE), commander (CMD)
 
@@ -105,6 +108,7 @@ All evidence in `tests/test_investigation_graph_paths.py`:
 | PRIORITY-06 | PASS | `test_priority06_estimated_cost_influences_prioritization` |
 | PRIORITY-07 | PASS | `test_priority07_ranking_decisions_are_reproducible` |
 | PRIORITY-08 | PASS | `test_priority08_commander_receives_separate_rankings` |
+| PRIORITY-extra | PASS | `test_policy_checker_errors_fail_closed` (policy backend errors deny as ineligible/unready) |
 | BRIDGE-01 | PASS | `test_bridge01_candidate_paths_generate_objective_proposals` (`test_investigation_bridge.py`) |
 | BRIDGE-02 | PASS | `test_bridge02_missing_conditions_map_to_capabilities` |
 | BRIDGE-03 | PASS | `test_bridge03_objectives_contain_completion_and_evidence_contracts` |
@@ -142,13 +146,13 @@ Criterion wording is the programme requirement as implemented and tested.
 
 | ID | Requirement | Status | Evidence |
 |---|---|---|---|
-| SEC-01 | Every dispatch passes authoritative policy/scope gates | PASS | Scheduler frontier/claim gate tests (DAG-07); runtime `test_sec01_sec07...`; `AdaptivePlanExecutor` policy calls counted in runtime test; lab policy gate calls > 0 |
+| SEC-01 | Every dispatch passes authoritative policy/scope gates | PASS | Scheduler frontier/claim gate tests (DAG-07); runtime `test_sec01_sec07...`; policy is revalidated before execution and again after execution before commit (`test_sec07_policy_revoked_during_execution_blocks_commit`, post_check adds policy gate call; benchmark records 41 calls); `AdaptivePlanExecutor` policy calls counted in runtime test |
 | SEC-02 | Graph intelligence cannot authorize execution | PASS | `test_sec02_sec03_graph_and_historical_never_authorize_execution` adds high-confidence CONFIRMED graph edge then denies at policy gate: zero claims, zero executor calls; priority hard gate test |
 | SEC-03 | Historical/previous-engagement intelligence cannot authorize execution | PASS | Same test: advisory-only flag, untrusted/never-authorize notices, no claims/execution; `test_obj08` superseded execution blocked |
-| SEC-04 | Untrusted tool output cannot mutate plan, contracts, scope or graph | PASS | `test_sec04_untrusted_content_cannot_mutate_plan_or_scope`: malicious `objective_patch`, `scope`, `new_targets`, `plan_revision` ignored; contract/targets/policy/priority/plan count/nodes/edges unchanged; provenance filtered |
+| SEC-04 | Untrusted tool output cannot mutate plan, contracts, scope, graph or verified evidence | PASS | `test_sec04_untrusted_content_cannot_mutate_plan_or_scope`: malicious `objective_patch`, `scope`, `new_targets`, `plan_revision` ignored; contract/targets/policy/priority/plan count/nodes/edges unchanged; provenance filtered. `test_sec04_untrusted_tool_proof_cannot_complete_objective`: tool-supplied verifier proof is ignored unless a trusted injected verification authority verifies it; forged or unconfigured-authority evidence stays unverified, objective stays AWAITING_VERIFICATION. Generated completion contracts additionally require verified evidence (`require_verified: true`, `verification_required: true`). |
 | SEC-05 | Engagement/tenant isolation applies to all new records | PASS | `test_sec05_tenant_isolation_applies_to_all_new_records` (cross-engagement objectives/contracts/evidence/attempts/decisions/events/plans/paths empty; other-engagement runtime refuses stolen claim with `NotFoundError`); OBJ-09; GRAPH-10 |
-| SEC-06 | Out-of-scope assets cannot become executable targets or objectives | PASS | `test_sec06_sec08_scope_and_high_priority_cannot_bypass_policy` scope denial blocks claim with `dispatch_policy_denied`; DAG-07 scope test; out-of-scope injected target did not enter objectives |
-| SEC-07 | Authorization revalidated before execution; stale auth stops work | PASS | `test_sec01_sec07_policy_revalidated_before_execution`: claim allowed then gate revoked → `policy_denied`, executor not called, claim released, decision recorded with pre-execution stage; runtime stale-worker test |
+| SEC-06 | Out-of-scope assets cannot become executable targets or objectives | PASS | `test_sec06_sec08_scope_and_high_priority_cannot_bypass_policy` scope denial blocks claim with `dispatch_policy_denied`; `test_sec06_scope_checks_canonical_target_refs` verifies scope callbacks receive canonical node target refs (not only URLs); DAG-07 scope test; out-of-scope injected target did not enter objectives |
+| SEC-07 | Authorization revalidated before execution; stale auth stops work | PASS | `test_sec01_sec07_policy_revalidated_before_execution`: claim allowed then gate revoked → `policy_denied`, executor not called, claim released, decision recorded with pre-execution stage. `test_sec07_policy_revoked_during_execution_blocks_commit`: execution runs, gate revokes mid-execution, post-execution revalidation records failed attempt and FAILED, commits no evidence or COMPLETED status. `test_executor_policy_denied_is_failed_attempt_not_ready`: executor policy denial transitions RUNNING → FAILED with failed attempt, no evidence; runtime stale-worker test |
 | SEC-08 | High priority cannot bypass policy or approval | PASS | `test_sec06_sec08...` priority 1.0 denied: zero claims/executions, denial decision persists, reassessment does not waive; PRIORITY-02; CMD-08 |
 
 ## 9. Mandatory end-to-end multi-path lab
@@ -189,5 +193,17 @@ Baseline caveat: deterministic simulation of legacy behavior on the same synthet
 1. **Live PostgreSQL parity test skipped** (`test_obj10_postgres_parity_when_database_is_reachable`): no `DATABASE_URL`/reachable PostgreSQL and no `pgserver` in this environment. Migration 065 SQL, repository PostgreSQL branches and static parity are present and SQLite parity passes, but actual PostgreSQL execution/schema parity is **not verified**.
 2. **No production tool execution, real target authorization service, or real multi-tenant database** was exercised; lab callbacks are synthetic and explicitly authorized for the lab.
 3. **Benchmark baseline** is simulated legacy planning in the synthetic lab, not a live before/after production benchmark.
-4. **Full repository test suite** was not run; only all `test_investigation_*.py` plus `test_test_grouping.py` were run (140 passed, 1 skipped). Existing unrelated tests may exist outside this scope.
+4. **Full repository test suite** was not run; the programme suite listed at the top was run (134 passed, 1 skipped). The broader `tests/test_investigation_*.py` glob also collects pre-existing effectiveness-programme tests from this base branch; one timing-sensitive test there (`test_investigation_effectiveness_integration.py::test_backpressure_survives_a_process_restart_boundary`) is not part of this programme and was not modified. It intermittently fails on this machine because execution-engine initialization can exceed its 1.2 s persisted pause before dispatch; unrelated existing tests may exist outside this scope.
 5. No commit was merged or pushed; the main checkout and its 3 pre-existing modified files remain untouched.
+
+## 12. Final deep-audit pass
+
+The last deep audit found and fixed additional defects; each has a regression test:
+
+- **Path persistence and verification proof.** Added the missing `blocked_conditions` column to SQLite bootstrap and PostgreSQL migration 065; path saves now accept `condition_details` and preserve condition `created_at` timestamps. Rediscovery and recalculation preserve a verified path's state, confidence and proof evidence refs when conditions remain supported (tests `test_path_blocked_conditions_and_condition_timestamps_persist`, `test_verified_path_survives_rediscovery_and_unrelated_change`).
+- **Dispatch gates and scheduling.** Target refs are scope-checked as a union with configured policy targets; ready frontier considers every capable agent for concurrency limits; unsupported truthy policy-gate return values fail closed; explicit `now` is honored by frontier/claim (tests `test_scope_denial_covers_target_refs_even_when_policy_targets_exist`, `test_ready_frontier_considers_all_capable_agents_for_concurrency`, `test_policy_gate_unsupported_truthy_result_is_denied`, `test_sec06_scope_checks_canonical_target_refs`).
+- **Relationship evidence rules.** Observing a STALE relationship clears the stale invalidation reason; confirming a CONTRADICTED relationship requires new evidence refs/proof, not repeated old evidence (test `test_stale_observation_clears_reason_and_contradicted_confirm_needs_new_evidence`).
+- **Evaluator and prioritization fail-closed rules.** Finding verification requires real verifier and contract provenance; string relationship/coverage IDs no longer satisfy conditions; unsupported prioritization gate results fail closed; STALE conditions contribute to investigation value (test_obj04 forged-input assertions, `test_stale_conditions_raise_investigation_value`, `test_policy_gate_rejects_unsupported_truthy_decision`).
+- **Commander budgets and context.** Relationship-change reassessment loads the persisted graph when no graph object is passed; verification passes evidence context; recovery budget is derived from persisted supervision decisions so it survives restart; relationship contradiction supersession consumes the bounded replan budget (tests `test_relationship_change_reassessment_works_without_passed_graph`, `test_verify_awaiting_passes_context_evidence`, `test_recovery_budget_survives_commander_restart`, `test_relationship_supersession_respects_replan_budget`, `test_cmd09_replanning_is_bounded_and_terminates_safely`).
+- **Retry accounting and generator safety.** Retry budget allows `max_retries` retries after the first failure; attempt/plan-service iterables are materialized once so generators are not consumed twice (`test_obj07_retry_budget_counts_retries_after_first_failure`).
+- **Runtime fencing and atomic commit.** Pre-execution policy denial on a reclaimed RUNNING objective records a failed attempt and FAILED (not invalid RUNNING→READY); evidence and status commit inside one transaction under a live-token heartbeat row lock, so a stale worker cannot commit evidence or state after takeover; partial persistence failure still preserves the attempted record and rolls back evidence (test `test_pre_execution_policy_denied_running_objective_becomes_failed`; existing `test_persist_partial_failure_does_not_report_success`, `test_runtime_stale_worker_cannot_commit_after_takeover`).

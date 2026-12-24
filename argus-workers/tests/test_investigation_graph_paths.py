@@ -890,3 +890,279 @@ class TestAttackPathFeasibility:
         assert "ev:path-verification" in verified["evidence_refs"]
         assert verified["path_meta"]["verification"]["verifier_id"] == "verifier-1"
         repo.close()
+
+
+def test_path_persistence_resolves_clock_to_iso_timestamps(tmp_path):
+    repo = open_repo(tmp_path)
+    clock = lambda: 1700000000.0
+    graph = RelationshipGraph("eng-1", repository=repo, clock=clock)
+    entry = graph.add_node("ENTRY_POINT", "entry:e")
+    app = graph.add_node("APPLICATION", "app:a")
+    target = graph.add_node("RESOURCE", "resource:r")
+    graph.add_relationship(
+        entry.node_id, "EXPOSES", app.node_id, state="OBSERVED", evidence_refs=["ev:1"]
+    )
+    graph.add_relationship(
+        app.node_id, "RUNS_AS", target.node_id, state="OBSERVED", evidence_refs=["ev:2"]
+    )
+    service = AttackPathAnalysisService(repo, engagement_id="eng-1", clock=clock)
+    row = service.discover_and_persist(
+        graph, sources=[entry.node_id], targets=[target.node_id]
+    )["paths"][0]
+    expected_prefix = "2023-11-14T22:13:20"
+    assert row["created_at"].startswith(expected_prefix)
+    assert row["updated_at"].startswith(expected_prefix)
+    assert row["last_recalculated_at"].startswith(expected_prefix)
+    assert "function" not in row["created_at"]
+    for condition in row["conditions"]:
+        assert condition["created_at"].startswith(expected_prefix)
+        assert condition["updated_at"].startswith(expected_prefix)
+        assert "function" not in condition["created_at"]
+    verified = service.apply_path_verification(
+        "eng-1",
+        row["path_id"],
+        {
+            "verifier_id": "verifier-1",
+            "contract_id": "contract:path",
+            "proof_status": "verified",
+            "evidence_refs": ["ev:path-verification"],
+        },
+    )
+    assert verified["feasibility_state"] == "VERIFIED"
+    assert verified["last_recalculated_at"].startswith(expected_prefix)
+    assert verified["updated_at"].startswith(expected_prefix)
+    assert "function" not in verified["updated_at"]
+    repo.close()
+
+
+def test_stale_path_cannot_be_marked_verified(tmp_path):
+    repo = open_repo(tmp_path)
+    graph = RelationshipGraph("eng-1", repository=repo)
+    entry = graph.add_node("ENTRY_POINT", "entry:e")
+    app = graph.add_node("APPLICATION", "app:a")
+    target = graph.add_node("RESOURCE", "resource:r")
+    graph.add_relationship(
+        entry.node_id,
+        "EXPOSES",
+        app.node_id,
+        state="OBSERVED",
+        evidence_refs=["ev:old-1"],
+        observed_at="2026-01-01T00:00:00+00:00",
+        freshness_ttl_seconds=10,
+    )
+    graph.add_relationship(
+        app.node_id,
+        "RUNS_AS",
+        target.node_id,
+        state="OBSERVED",
+        evidence_refs=["ev:old-2"],
+        observed_at="2026-01-01T00:00:00+00:00",
+        freshness_ttl_seconds=10,
+    )
+    service = AttackPathAnalysisService(repo, engagement_id="eng-1")
+    row = service.discover_and_persist(
+        graph,
+        sources=[entry.node_id],
+        targets=[target.node_id],
+        context={"now": "2026-01-01T00:10:00+00:00"},
+    )["paths"][0]
+    assert row["feasibility_state"] == "STALE"
+    assert not row["unknown_conditions"]
+    assert not row.get("blocked_conditions", [])
+    assert not row["contradicted_conditions"]
+    assert all(
+        condition["status"] == "STALE" for condition in row["condition_details"]
+    )
+    with pytest.raises(ValueError):
+        service.apply_path_verification(
+            "eng-1",
+            row["path_id"],
+            {
+                "verifier_id": "verifier-1",
+                "contract_id": "contract:path",
+                "proof_status": "verified",
+                "evidence_refs": ["ev:path-verification"],
+            },
+        )
+    repo.close()
+
+
+def test_add_relationship_confirms_existing_inferred_edge_with_proof(tmp_path):
+    repo = open_repo(tmp_path)
+    graph = RelationshipGraph("eng-1", repository=repo)
+    source = graph.add_node("IDENTITY", "identity:a")
+    target = graph.add_node("RESOURCE", "resource:r")
+    initial = graph.add_relationship(source.node_id, "CAN_ACCESS", target.node_id)
+    assert initial.state == "INFERRED"
+    proof = {
+        "verifier_id": "verifier-1",
+        "contract_id": "contract:access",
+        "proof_status": "verified",
+        "evidence_refs": ["ev:verified-access"],
+    }
+    confirmed = graph.add_relationship(
+        source.node_id,
+        "CAN_ACCESS",
+        target.node_id,
+        state="CONFIRMED",
+        evidence_refs=["ev:verified-access"],
+        verification_proof=proof,
+    )
+    assert confirmed.relationship_id == initial.relationship_id
+    assert confirmed.state == "CONFIRMED"
+    assert confirmed.verification["verifier_id"] == "verifier-1"
+    stored = repo.get_relationship("eng-1", initial.relationship_id)
+    assert stored["state"] == "CONFIRMED"
+    assert stored["verification"]["proof_status"] == "verified"
+    repo.close()
+
+
+def test_verified_path_survives_rediscovery_and_unrelated_change(tmp_path):
+    repo = open_repo(tmp_path)
+    graph = RelationshipGraph("eng-1", repository=repo)
+    entry = graph.add_node("ENTRY_POINT", "entry:e")
+    app = graph.add_node("APPLICATION", "app:a")
+    target = graph.add_node("RESOURCE", "resource:r")
+    graph.add_relationship(
+        entry.node_id, "EXPOSES", app.node_id, state="OBSERVED", evidence_refs=["ev:1"]
+    )
+    graph.add_relationship(
+        app.node_id, "RUNS_AS", target.node_id, state="OBSERVED", evidence_refs=["ev:2"]
+    )
+    service = AttackPathAnalysisService(repo, engagement_id="eng-1")
+    row = service.discover_and_persist(
+        graph, sources=[entry.node_id], targets=[target.node_id]
+    )["paths"][0]
+    proof = {
+        "verifier_id": "verifier-1",
+        "contract_id": "contract:path",
+        "proof_status": "verified",
+        "evidence_refs": ["ev:path-verification"],
+    }
+    verified = service.apply_path_verification("eng-1", row["path_id"], proof)
+    assert verified["feasibility_state"] == "VERIFIED"
+
+    # Rediscovering the same route must not downgrade a verified path.
+    rediscovered = service.discover_and_persist(
+        graph, sources=[entry.node_id], targets=[target.node_id]
+    )["paths"][0]
+    assert rediscovered["feasibility_state"] == "VERIFIED"
+    assert rediscovered["path_meta"]["verification"]["verifier_id"] == "verifier-1"
+    assert rediscovered["confidence"] >= 0.95
+
+    # Unrelated graph changes trigger recalculation/discovery; proof survives.
+    side_a = graph.add_node("ASSET", "asset:side-a")
+    side_b = graph.add_node("SERVICE", "service:side-b")
+    unrelated = graph.add_relationship(
+        side_a.node_id,
+        "CONNECTS_TO",
+        side_b.node_id,
+        state="OBSERVED",
+        evidence_refs=["ev:side"],
+    )
+    recalculated = service.recalculate_for_relationship_change(
+        graph, [unrelated.relationship_id]
+    )
+    stored = repo.get_attack_path("eng-1", row["path_id"])
+    assert stored is not None
+    assert stored["feasibility_state"] == "VERIFIED"
+    assert stored["path_meta"]["verification"]["contract_id"] == "contract:path"
+    assert "ev:path-verification" in stored["evidence_refs"]
+    assert row["path_id"] in recalculated["paths"] or any(
+        item["path_id"] == row["path_id"] for item in recalculated["paths"]
+    )
+    repo.close()
+
+
+def test_path_blocked_conditions_and_condition_timestamps_persist(tmp_path):
+    repo = open_repo(tmp_path)
+    graph = RelationshipGraph("eng-1", repository=repo)
+    entry = graph.add_node("ENTRY_POINT", "entry:e")
+    app = graph.add_node("APPLICATION", "app:a")
+    target = graph.add_node("RESOURCE", "resource:r")
+    graph.add_relationship(
+        entry.node_id, "EXPOSES", app.node_id, state="OBSERVED", evidence_refs=["ev:1"]
+    )
+    graph.add_relationship(
+        app.node_id, "RUNS_AS", target.node_id, state="OBSERVED", evidence_refs=["ev:2"]
+    )
+    service = AttackPathAnalysisService(repo, engagement_id="eng-1")
+    row = service.discover_and_persist(
+        graph, sources=[entry.node_id], targets=[target.node_id]
+    )["paths"][0]
+    condition_ids = [
+        item["condition_id"]
+        for item in row["conditions"]
+    ]
+    assert condition_ids
+    before = {
+        item["condition_id"]: item["created_at"] for item in row["conditions"]
+    }
+    blocked = dict(row)
+    blocked["blocked_conditions"] = condition_ids[:1]
+    blocked["blocked_reasons"] = ["ACCESS_DENIED:c1"]
+    blocked["feasibility_state"] = "BLOCKED"
+    first = repo.save_attack_path("eng-1", blocked, now="2030-01-01T00:00:00+00:00")
+    assert first["blocked_conditions"] == condition_ids[:1]
+    second = repo.save_attack_path("eng-1", first, now="2030-01-02T00:00:00+00:00")
+    assert second["blocked_conditions"] == condition_ids[:1]
+    assert second["created_at"] == first["created_at"]
+    after = {
+        item["condition_id"]: item["created_at"] for item in second["conditions"]
+    }
+    assert after == before
+    repo.close()
+
+
+def test_stale_observation_clears_reason_and_contradicted_confirm_needs_new_evidence(tmp_path):
+    repo = open_repo(tmp_path)
+    graph = RelationshipGraph("eng-1", repository=repo)
+    source = graph.add_node("ASSET", "asset:a")
+    target = graph.add_node("SERVICE", "service:b")
+    rel = observed(
+        graph,
+        source.node_id,
+        "CONNECTS_TO",
+        target.node_id,
+        evidence="ev:first",
+        ttl=60,
+        observed_at=to_iso(1000.0),
+    )
+    assert graph.refresh_freshness(1100.0) == [rel.relationship_id]
+    stale = graph.get_relationship(rel.relationship_id)
+    assert stale is not None and stale.state == "STALE"
+    assert stale.invalidation_reason
+    refreshed = graph.observe(
+        rel.relationship_id,
+        evidence_refs=["ev:refresh"],
+        observed_at=to_iso(1200.0),
+    )
+    assert refreshed.state == "OBSERVED"
+    assert refreshed.invalidation_reason == ""
+    graph.contradict(
+        rel.relationship_id,
+        evidence_refs=["ev:counter"],
+        reason="counter-evidence",
+    )
+    old_proof = {
+        "verifier_id": "verifier-1",
+        "contract_id": "contract:connect",
+        "proof_status": "verified",
+        "evidence_refs": ["ev:refresh"],
+    }
+    with pytest.raises(ValueError):
+        graph.confirm(rel.relationship_id, verification_proof=old_proof)
+    new_proof = {
+        **old_proof,
+        "evidence_refs": ["ev:new-proof"],
+    }
+    confirmed = graph.confirm(
+        rel.relationship_id,
+        verification_proof=new_proof,
+        evidence_refs=["ev:new-proof"],
+    )
+    assert confirmed.state == "CONFIRMED"
+    assert confirmed.invalidation_reason == ""
+    assert confirmed.contradiction_refs == []
+    assert "ev:new-proof" in confirmed.evidence_refs
+    repo.close()

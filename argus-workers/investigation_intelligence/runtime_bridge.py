@@ -292,6 +292,8 @@ class ObjectiveRuntime:
         clock: Any = None,
         lease_seconds: int = 90,
         historical_intelligence: Iterable[Mapping[str, Any]] | None = None,
+        verification_authority: Callable[[Mapping[str, Any], str], Mapping[str, Any] | None]
+        | None = None,
     ) -> None:
         if not engagement_id:
             raise ValueError("engagement_id is required")
@@ -308,6 +310,9 @@ class ObjectiveRuntime:
         self.graph = graph
         self.clock = clock
         self.lease_seconds = int(lease_seconds)
+        # Only this trusted callback may turn tool-reported evidence into
+        # verified evidence. Raw tool output/provenance is untrusted data.
+        self.verification_authority = verification_authority
         self.historical_intelligence = [
             {
                 "advisory_only": True,
@@ -456,6 +461,24 @@ class ObjectiveRuntime:
             return None
         return authoritative_verification_proof(raw)
 
+    def _proof_from_authority(
+        self, raw: Mapping[str, Any], evidence_id: str
+    ) -> dict[str, Any] | None:
+        """Ask the injected verification authority; tool-supplied proof is ignored."""
+        authority = self.verification_authority
+        if not callable(authority):
+            return None
+        try:
+            supplied = authority(copy.deepcopy(dict(raw)), evidence_id)
+        except Exception:  # fail closed: authority errors never verify evidence
+            return None
+        proof = self._valid_proof(supplied)
+        if proof is None:
+            return None
+        if evidence_id and not proof.get("evidence_refs"):
+            proof["evidence_refs"] = [evidence_id]
+        return proof
+
     def _prepare_evidence(
         self,
         objective_id: str,
@@ -482,9 +505,7 @@ class ObjectiveRuntime:
             content_digest = str(raw.get("content_digest") or "").strip() or hashlib.sha256(
                 json.dumps(digest_payload, sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()
-            proof = self._valid_proof(
-                raw.get("provenance") or raw.get("verification")
-            )
+            proof = self._proof_from_authority(raw, evidence_id)
             declared_status = str(raw.get("verification_status") or "").lower()
             if proof is not None:
                 verification_status = "verified"
@@ -629,19 +650,47 @@ class ObjectiveRuntime:
         # SEC-07: revalidate authorization immediately before execution.
         allowed, reason = self.scheduler.authorize_dispatch(row)
         if not allowed:
-            self.repo.release_objective_claim(
-                self.engagement_id,
-                objective_id,
-                claim_token=claim_token,
-                new_status=ObjectiveStatus.READY.value,
-                reason=f"policy_revoked_before_execution: {reason}",
-                now=self.now_epoch(),
-            )
-            self._record_policy_denial(row, reason, "pre_execution")
+            if row["status"] == ObjectiveStatus.RUNNING.value:
+                denied_at = self.now_iso()
+                return self._record_policy_denied_failure(
+                    objective_id=objective_id,
+                    claim_token=claim_token,
+                    reason=reason,
+                    stage="pre_execution",
+                    agent_id=str(
+                        row.get("assigned_agent_id")
+                        or claimed.get("assigned_agent_id")
+                        or ""
+                    ),
+                    started_at=denied_at,
+                    finished_at=denied_at,
+                    input_digest=stable_digest(
+                        {
+                            "objective_id": objective_id,
+                            "version": row["version"],
+                            "stage": "pre_execution",
+                        }
+                    ),
+                    trace={"started_at": denied_at, "finished_at": denied_at},
+                    outcome=None,
+                )
+            try:
+                released = self.repo.release_objective_claim(
+                    self.engagement_id,
+                    objective_id,
+                    claim_token=claim_token,
+                    new_status=ObjectiveStatus.READY.value,
+                    reason=f"policy_revoked_before_execution: {reason}",
+                    now=self.now_epoch(),
+                )
+            except ClaimLostError:
+                return {"status": "claim_lost", "objective_id": objective_id}
+            self._record_policy_denial(released, reason, "pre_execution")
             return {
                 "status": "policy_denied",
                 "objective_id": objective_id,
                 "reason": reason,
+                "final_row": released,
             }
         if row["status"] == ObjectiveStatus.ASSIGNED.value:
             row = self.objectives.transition(
@@ -731,29 +780,43 @@ class ObjectiveRuntime:
             "wall_started_at": outcome.wall_started_at or started_wall,
             "wall_finished_at": outcome.wall_finished_at or finished_wall,
         }
+        current_row = self.repo.get_objective(self.engagement_id, objective_id)
+        if current_row is None or current_row.get("claim_token") != claim_token:
+            return {"status": "claim_lost", "objective_id": objective_id}
+        # SEC-07 / policy boundary: revalidate authorization again after
+        # execution and before any evidence or status commit.
+        allowed_after, reason_after = self.scheduler.authorize_dispatch(current_row)
+        if not allowed_after:
+            return self._record_policy_denied_failure(
+                objective_id=objective_id,
+                claim_token=claim_token,
+                reason=reason_after or "policy revoked during execution",
+                stage="post_execution",
+                agent_id=agent_id,
+                started_at=started_at,
+                finished_at=finished_at,
+                input_digest=input_digest,
+                trace=trace,
+                outcome=outcome,
+            )
         classification = str(outcome.result_classification or "completed").lower()
         failed = (
             outcome.status in {"failed", "stalled", "blocked"}
             or classification in _FAILED_CLASSIFICATIONS
         )
         if outcome.status == "policy_denied":
-            self.repo.release_objective_claim(
-                self.engagement_id,
-                objective_id,
+            return self._record_policy_denied_failure(
+                objective_id=objective_id,
                 claim_token=claim_token,
-                new_status=ObjectiveStatus.READY.value,
-                reason="policy_denied_during_execution",
-                now=self.now_epoch(),
+                reason="; ".join(outcome.errors) or "policy denied during execution",
+                stage="execution",
+                agent_id=agent_id,
+                started_at=started_at,
+                finished_at=finished_at,
+                input_digest=input_digest,
+                trace=trace,
+                outcome=outcome,
             )
-            self._record_policy_denial(
-                row, "; ".join(outcome.errors) or "policy denied during execution", "execution"
-            )
-            return {
-                "status": "policy_denied",
-                "objective_id": objective_id,
-                "errors": list(outcome.errors),
-                **trace,
-            }
         attempt_number = self.objectives.next_attempt_number(
             self.engagement_id, objective_id
         )
@@ -783,22 +846,31 @@ class ObjectiveRuntime:
                     recovery_action=outcome.recovery_action,
                     verification_result={},
                 )
-                recorded_evidence = self._persist_evidence(
-                    objective_id, attempt["attempt_id"], prepared_evidence
-                )
-                current = self.repo.get_objective(self.engagement_id, objective_id)
                 target_status = (
                     ObjectiveStatus.STALLED.value
                     if final_classification == "stalled"
                     else ObjectiveStatus.FAILED.value
                 )
-                updated = self.objectives.transition(
-                    self.engagement_id,
-                    objective_id,
-                    target_status,
-                    expected_version=current["version"],
-                    reason=errors[0],
-                )
+                # Fence and commit evidence plus failed state atomically, so a
+                # stale worker cannot commit after another worker takes over.
+                with self.repo.transaction():
+                    locked = self.repo.heartbeat_objective(
+                        self.engagement_id,
+                        objective_id,
+                        claim_token=claim_token,
+                        lease_seconds=self.lease_seconds,
+                        now=self.now_epoch(),
+                    )
+                    recorded_evidence = self._persist_evidence(
+                        objective_id, attempt["attempt_id"], prepared_evidence
+                    )
+                    updated = self.objectives.transition(
+                        self.engagement_id,
+                        objective_id,
+                        target_status,
+                        expected_version=locked["version"],
+                        reason=errors[0],
+                    )
             except ClaimLostError:
                 return {"status": "claim_lost", "objective_id": objective_id}
             except Exception as exc:  # noqa: BLE001
@@ -842,19 +914,27 @@ class ObjectiveRuntime:
                 recovery_action=outcome.recovery_action,
                 verification_result=preverification,
             )
-            recorded_evidence = self._persist_evidence(
-                objective_id, attempt["attempt_id"], prepared_evidence
-            )
-            current = self.repo.get_objective(self.engagement_id, objective_id)
-            await_row = self.objectives.transition(
-                self.engagement_id,
-                objective_id,
-                ObjectiveStatus.AWAITING_VERIFICATION,
-                expected_version=current["version"],
-            )
-            verification = self.objectives.verify_completion(
-                self.engagement_id, objective_id
-            )
+            # Fence and commit evidence plus awaiting/completed state atomically.
+            with self.repo.transaction():
+                locked = self.repo.heartbeat_objective(
+                    self.engagement_id,
+                    objective_id,
+                    claim_token=claim_token,
+                    lease_seconds=self.lease_seconds,
+                    now=self.now_epoch(),
+                )
+                recorded_evidence = self._persist_evidence(
+                    objective_id, attempt["attempt_id"], prepared_evidence
+                )
+                await_row = self.objectives.transition(
+                    self.engagement_id,
+                    objective_id,
+                    ObjectiveStatus.AWAITING_VERIFICATION,
+                    expected_version=locked["version"],
+                )
+                verification = self.objectives.verify_completion(
+                    self.engagement_id, objective_id
+                )
         except ClaimLostError:
             return {"status": "claim_lost", "objective_id": objective_id}
         except Exception as exc:  # noqa: BLE001 - PERSIST-08: never report false success
@@ -876,6 +956,91 @@ class ObjectiveRuntime:
             "verification": verification,
             "final_row": final_row,
             "awaiting_row": await_row,
+            **trace,
+        }
+
+    def _record_policy_denied_failure(
+        self,
+        *,
+        objective_id: str,
+        claim_token: str,
+        reason: str,
+        stage: str,
+        agent_id: str,
+        started_at: str,
+        finished_at: str,
+        input_digest: str,
+        trace: Mapping[str, Any],
+        outcome: ExecutionOutcome | None = None,
+    ) -> dict[str, Any]:
+        """Record a policy denial as a failed attempt and FAILED objective.
+
+        A policy revocation during execution must not release the objective
+        straight to READY (invalid RUNNING -> READY transition) and must not
+        commit evidence or completion.
+        """
+        errors = [f"policy denied at {stage}: {reason}"]
+        if outcome is not None:
+            errors.extend(list(outcome.errors or []))
+        current = self.repo.get_objective(self.engagement_id, objective_id)
+        if current is None or current.get("claim_token") != claim_token:
+            return {"status": "claim_lost", "objective_id": objective_id}
+        try:
+            attempt = self.objectives.record_attempt(
+                self.engagement_id,
+                objective_id,
+                agent_id=agent_id,
+                result_classification="failed",
+                status="failed",
+                input_state_digest=input_digest,
+                started_at=started_at,
+                completed_at=finished_at,
+                tool_executions=outcome.tool_executions if outcome is not None else [],
+                errors=errors,
+                policy_decisions=[
+                    {"allowed": False, "stage": stage, "reason": reason}
+                ]
+                + (list(outcome.policy_decisions) if outcome is not None else []),
+                verification_result={},
+            )
+            with self.repo.transaction():
+                locked = self.repo.heartbeat_objective(
+                    self.engagement_id,
+                    objective_id,
+                    claim_token=claim_token,
+                    lease_seconds=self.lease_seconds,
+                    now=self.now_epoch(),
+                )
+                if locked["status"] == ObjectiveStatus.RUNNING.value:
+                    updated = self.objectives.transition(
+                        self.engagement_id,
+                        objective_id,
+                        ObjectiveStatus.FAILED,
+                        expected_version=locked["version"],
+                        reason=errors[0],
+                    )
+                else:
+                    updated = locked
+            current = updated
+        except ClaimLostError:
+            return {"status": "claim_lost", "objective_id": objective_id}
+        except Exception as exc:  # noqa: BLE001 - never report false success
+            return {
+                "status": "persistence_error",
+                "objective_id": objective_id,
+                "errors": [f"{type(exc).__name__}: {exc}"],
+                **trace,
+            }
+        self._record_policy_denial(current, reason, stage)
+        return {
+            "status": "policy_denied",
+            "objective_id": objective_id,
+            "attempt_id": attempt["attempt_id"],
+            "attempt_number": attempt["attempt_number"],
+            "attempt": attempt,
+            "evidence": [],
+            "errors": errors,
+            "final_row": updated,
             **trace,
         }
 

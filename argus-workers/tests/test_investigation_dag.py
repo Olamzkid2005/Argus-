@@ -525,3 +525,73 @@ class TestFencingRecoveryAndRestart:
         assert attempts[0]["result_classification"] == "failed"
         assert repo.get_objective("eng-1", "obj-r")["attempt_count"] == 2
         repo.close()
+
+
+def test_scope_denial_covers_target_refs_even_when_policy_targets_exist(tmp_path):
+    repo = open_repo(tmp_path)
+    commit_plan(
+        repo,
+        [
+            make_contract(
+                objective_id="obj-scope-union",
+                target_refs=("https://outside.example.test",),
+                policy_requirements={"targets": ["https://inside.example.test"]},
+            )
+        ],
+    )
+    scheduler = make_scheduler(
+        repo, scope_check=lambda target: "outside" not in target
+    )
+    assert scheduler.claim_next("agent-a") is None
+    frontier = scheduler.ready_frontier()
+    assert frontier[0]["policy_eligible"] is False
+    assert any("scope" in item for item in frontier[0]["blockers"])
+    repo.close()
+
+
+def test_ready_frontier_considers_all_capable_agents_for_concurrency(tmp_path):
+    repo = open_repo(tmp_path)
+    commit_plan(
+        repo,
+        [
+            make_contract(
+                objective_id="obj-first",
+                required_capabilities=("shared",),
+                priority=1.0,
+            ),
+            make_contract(
+                objective_id="obj-second",
+                required_capabilities=("shared",),
+                priority=0.5,
+            ),
+        ],
+    )
+    scheduler = make_scheduler(
+        repo,
+        capabilities_by_agent={
+            "agent-a": {"shared"},
+            "agent-b": {"shared"},
+        },
+        max_concurrent_per_engagement=2,
+        max_concurrent_per_agent=1,
+    )
+    first = scheduler.claim_next("agent-a")
+    assert first is not None and first["objective_id"] == "obj-first"
+    frontier = scheduler.ready_frontier()
+    entry = next(e for e in frontier if e["objective_id"] == "obj-second")
+    assert entry["eligible"] is True
+    second = scheduler.claim_next("agent-b")
+    assert second is not None and second["objective_id"] == "obj-second"
+    assert second["assigned_agent_id"] == "agent-b"
+    repo.close()
+
+
+def test_policy_gate_unsupported_truthy_result_is_denied(tmp_path):
+    repo = open_repo(tmp_path)
+    commit_plan(repo, [make_contract(objective_id="obj-gate-object")])
+    scheduler = make_scheduler(repo, policy_gate=lambda objective, targets: object())
+    assert scheduler.claim_next("agent-a") is None
+    frontier = scheduler.ready_frontier()
+    assert frontier[0]["policy_eligible"] is False
+    assert "unsupported" in frontier[0]["policy_reason"]
+    repo.close()

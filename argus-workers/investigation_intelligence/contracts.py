@@ -581,8 +581,6 @@ def _ev_relationship_observed(condition: Mapping[str, Any], context: Mapping[str
                 state = str(rel.get("state") or "").upper()
                 if state in {"OBSERVED", "CONFIRMED", "VERIFIED"} and rel.get("evidence_refs"):
                     return ConditionVerdict("relationship_observed", "PASS", "relationship observed")
-        elif isinstance(rel, str) and relationship_id and rel == relationship_id:
-            return ConditionVerdict("relationship_observed", "PASS", "relationship observed")
     return ConditionVerdict(
         "relationship_observed",
         "FAIL",
@@ -674,12 +672,11 @@ def _ev_finding_verified(condition: Mapping[str, Any], context: Mapping[str, Any
             continue
         # Independence: the verification must be attributed to a verifier and
         # contract, not asserted by the finding author.
-        verifier = finding.get("verifier_id") or finding.get("verified_by")
-        contract = finding.get("verification_contract") or finding.get("contract_id")
-        independently_verified = finding.get("independently_verified") is True and (
-            bool(str(verifier or "").strip()) or finding.get("verifier_provenance") is True
-        )
-        if (verifier and contract) or independently_verified:
+        verifier_raw = finding.get("verifier_id") or finding.get("verified_by")
+        contract_raw = finding.get("verification_contract") or finding.get("contract_id")
+        verifier = verifier_raw.strip() if isinstance(verifier_raw, str) else ""
+        contract = contract_raw.strip() if isinstance(contract_raw, str) else ""
+        if verifier and contract:
             return ConditionVerdict(
                 "finding_independently_verified",
                 "PASS",
@@ -713,12 +710,7 @@ def _ev_coverage(condition: Mapping[str, Any], context: Mapping[str, Any]) -> Co
     raw = context.get("coverage_objectives") or context.get("coverage_satisfied") or []
     wanted = str(condition.get("objective_id") or condition.get("target") or "")
     for item in raw:
-        if isinstance(item, str):
-            if not wanted or item == wanted:
-                return ConditionVerdict(
-                    "coverage_objective_satisfied", "PASS", "coverage objective satisfied"
-                )
-        elif isinstance(item, Mapping) and item.get("evidence_backed"):
+        if isinstance(item, Mapping) and item.get("evidence_backed") is True:
             item_id = str(item.get("objective_id") or item.get("id") or "")
             if not wanted or item_id == wanted:
                 return ConditionVerdict(

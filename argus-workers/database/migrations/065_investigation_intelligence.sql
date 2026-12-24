@@ -211,6 +211,7 @@ CREATE TABLE IF NOT EXISTS attack_path_candidates (
     confirmed_conditions TEXT NOT NULL DEFAULT '[]',
     unknown_conditions TEXT NOT NULL DEFAULT '[]',
     contradicted_conditions TEXT NOT NULL DEFAULT '[]',
+    blocked_conditions TEXT NOT NULL DEFAULT '[]',
     condition_details TEXT NOT NULL DEFAULT '[]',
     feasibility_state TEXT NOT NULL DEFAULT 'CANDIDATE',
     confidence REAL NOT NULL DEFAULT 0,

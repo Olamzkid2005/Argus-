@@ -144,6 +144,17 @@ class InvestigationCommander:
         self._replan_counts[self.engagement_id] = self._replan_used() + 1
         return True
 
+    def _persisted_recovery_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for decision in self.repo.list_decisions(self.engagement_id, limit=10000):
+            selected = decision.get("selected") or {}
+            if selected.get("action") != "stalled_work_handled":
+                continue
+            for objective_id in selected.get("recovered") or []:
+                key = str(objective_id)
+                counts[key] = counts.get(key, 0) + 1
+        return counts
+
     # ── 1. Observe ──────────────────────────────────────────────────────
 
     def observe(self) -> dict[str, Any]:
@@ -593,6 +604,7 @@ class InvestigationCommander:
         stalled: list[str] = []
         recovered: list[str] = []
         bounded: list[dict[str, Any]] = []
+        persisted_recoveries = self._persisted_recovery_counts()
         for initial in rows:
             objective_id = str(initial["objective_id"])
             row = initial
@@ -658,7 +670,10 @@ class InvestigationCommander:
             }:
                 retry_policy = row.get("retry_policy") or {}
                 max_retries = int(retry_policy.get("max_retries", 2))
-                used = self._recovery_counts.get(objective_id, 0)
+                used = max(
+                    self._recovery_counts.get(objective_id, 0),
+                    persisted_recoveries.get(objective_id, 0),
+                )
                 if used >= max_retries:
                     bounded.append(
                         {
@@ -737,7 +752,9 @@ class InvestigationCommander:
                 )
             ]
             result = self.objectives.verify_completion(
-                self.engagement_id, objective_id
+                self.engagement_id,
+                objective_id,
+                evidence_context=context,
             )
             if result.get("satisfied"):
                 outcomes.append(
@@ -849,14 +866,22 @@ class InvestigationCommander:
         ]
         supersession: dict[str, Any] = {"superseded": [], "plan": None}
         if contradicted_path_ids:
-            supersession = self.generator.supersede_for_invalidation(
-                self.engagement_id,
-                plan_service=self.plans,
-                contradicted_path_ids=contradicted_path_ids,
-                trigger_event="relationship_contradicted",
-                reason="contradictory evidence invalidated candidate path objectives",
-                evidence_refs=evidence_refs,
-            )
+            if self._take_replan_budget():
+                supersession = self.generator.supersede_for_invalidation(
+                    self.engagement_id,
+                    plan_service=self.plans,
+                    contradicted_path_ids=contradicted_path_ids,
+                    trigger_event="relationship_contradicted",
+                    reason="contradictory evidence invalidated candidate path objectives",
+                    evidence_refs=evidence_refs,
+                )
+            else:
+                supersession = {
+                    "superseded": [],
+                    "plan": None,
+                    "bounded": True,
+                    "reason": "replan_budget_exhausted",
+                }
         return {
             "recalculation": recalc,
             "supersession": supersession,
@@ -908,9 +933,10 @@ class InvestigationCommander:
                 "supervision": None,
             }
         relationship_change = None
-        if graph is not None and list(changed_relationship_ids):
+        changed_ids = list(changed_relationship_ids)
+        if changed_ids:
             relationship_change = self.handle_relationship_change(
-                list(changed_relationship_ids),
+                changed_ids,
                 graph=graph,
                 context=context,
                 sources=sources,

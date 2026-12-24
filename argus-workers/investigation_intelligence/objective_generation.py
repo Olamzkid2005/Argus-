@@ -153,6 +153,9 @@ def completion_contract_for(spec: ObjectiveSpec) -> dict[str, Any]:
             "type": "evidence_exists",
             "evidence_type": spec.evidence_type,
             "required": True,
+            # Tool output is never trusted by itself: only evidence verified by
+            # the verification authority satisfies an objective contract.
+            "require_verified": True,
         }
     ]
     if spec.verification_required:
@@ -168,9 +171,8 @@ def evidence_requirements_for(spec: ObjectiveSpec) -> tuple[dict[str, Any], ...]
     requirement: dict[str, Any] = {
         "evidence_type": spec.evidence_type,
         "required": True,
+        "verification_required": True,
     }
-    if spec.verification_required:
-        requirement["verification_required"] = True
     return (requirement,)
 
 

@@ -297,6 +297,33 @@ class TestCompletionContracts:
         )
         assert failed.status == "FAIL"
         assert not failed.satisfied
+        # Self-asserted independence, string relationship IDs and string
+        # coverage IDs do not carry evidence and must fail closed.
+        forged = evaluate_completion_contract(
+            {
+                "contract_version": 1,
+                "all_conditions_required": True,
+                "conditions": [
+                    {"type": "finding_independently_verified", "finding_id": "f-1"},
+                    {"type": "relationship_observed", "relationship_id": "rel-1"},
+                    {"type": "coverage_objective_satisfied", "objective_id": "cov-1"},
+                ],
+            },
+            {
+                "findings": [
+                    {
+                        "finding_id": "f-1",
+                        "status": "CONFIRMED",
+                        "independently_verified": True,
+                        "verifier_provenance": True,
+                    }
+                ],
+                "relationships": ["rel-1"],
+                "coverage_satisfied": ["cov-1"],
+            },
+        )
+        assert forged.status == "FAIL"
+        assert not forged.satisfied
 
     def test_obj05_unsupported_condition_cannot_pass(self):
         contract = {
@@ -529,6 +556,66 @@ class TestEvidenceAndHistory:
         )
         assert ready["status"] == "READY"
         assert len(repo.list_attempts("eng-1", "obj-retry")) == 1
+        repo.close()
+
+
+    def test_obj07_retry_budget_counts_retries_after_first_failure(self, tmp_path):
+        repo = open_repo(tmp_path)
+        service = _objective_service(repo)
+        commit_plan(
+            repo,
+            [
+                make_contract(
+                    objective_id="obj-retry-budget",
+                    retry_policy={"max_retries": 2, "stall_seconds": 300},
+                )
+            ],
+        )
+        claimed = claim_ready(repo, "obj-retry-budget")
+        service.transition(
+            "eng-1",
+            "obj-retry-budget",
+            "RUNNING",
+            expected_version=claimed["version"],
+        )
+        for expected_remaining in (True, True, False):
+            service.record_attempt(
+                "eng-1",
+                "obj-retry-budget",
+                agent_id="agent-a",
+                result_classification="failed",
+            )
+            row = service.transition(
+                "eng-1",
+                "obj-retry-budget",
+                "FAILED",
+                expected_version=repo.get_objective("eng-1", "obj-retry-budget")["version"],
+                reason="boom",
+            )
+            assert (
+                service.retry_budget_remaining("eng-1", "obj-retry-budget")
+                is expected_remaining
+            )
+            if expected_remaining:
+                ready = service.transition(
+                    "eng-1",
+                    "obj-retry-budget",
+                    "READY",
+                    expected_version=row["version"],
+                    recovery_decision=True,
+                    retry_allowed=True,
+                )
+                assigned = repo.claim_objective(
+                    "eng-1", "obj-retry-budget", "agent-a"
+                )
+                assert assigned is not None
+                service.transition(
+                    "eng-1",
+                    "obj-retry-budget",
+                    "RUNNING",
+                    expected_version=assigned["version"],
+                )
+        assert len(repo.list_attempts("eng-1", "obj-retry-budget")) == 3
         repo.close()
 
 

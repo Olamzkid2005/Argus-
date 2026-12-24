@@ -275,11 +275,13 @@ def test_bridge03_objectives_contain_completion_and_evidence_contracts(tmp_path)
             "type": "evidence_exists",
             "evidence_type": "authorization_observation",
             "required": True,
+            "require_verified": True,
         }
     ]
     assert auth_contract.evidence_requirements
     assert auth_contract.evidence_requirements[0]["evidence_type"] == "authorization_observation"
     assert auth_contract.evidence_requirements[0]["required"] is True
+    assert auth_contract.evidence_requirements[0]["verification_required"] is True
 
     access_condition = unknown_condition(
         "c-access",

@@ -137,14 +137,34 @@ class ObjectiveScheduler:
     def _target_refs(self, objective: Mapping[str, Any]) -> list[str]:
         policy_req = objective.get("policy_requirements") or {}
         configured = policy_req.get("targets") if isinstance(policy_req, Mapping) else None
-        if isinstance(configured, (list, tuple)) and configured:
-            return [str(item) for item in configured]
-        refs = [str(ref) for ref in objective.get("target_refs") or []]
-        return [ref for ref in refs if "://" in ref]
+        refs: list[str] = []
+        if isinstance(configured, (list, tuple)):
+            refs.extend(str(item) for item in configured)
+        # Every target reference must be scope-checked, including canonical
+        # target_refs when policy_requirements also lists targets.
+        refs.extend(str(ref) for ref in objective.get("target_refs") or [])
+        return list(dict.fromkeys(ref for ref in refs if ref.strip()))
 
     def authorize_dispatch(self, objective: Mapping[str, Any]) -> tuple[bool, str]:
         """Authoritative dispatch authorization: policy gate plus target scope."""
         return self._check_policy(objective)
+
+    @staticmethod
+    def _coerce_gate_result(result: Any) -> tuple[bool, str]:
+        if isinstance(result, bool):
+            return result, ""
+        if isinstance(result, Mapping):
+            allowed = result.get("allowed", result.get("eligible", False))
+            reason = str(result.get("reason") or result.get("policy_reason") or "")
+            return (allowed is True), reason
+        if isinstance(result, (tuple, list)):
+            allowed = result[0] if result else False
+            reason = str(result[1]) if len(result) > 1 else ""
+            return (allowed is True), reason
+        allowed_attr = getattr(result, "allowed", None)
+        if isinstance(allowed_attr, bool):
+            return allowed_attr, str(getattr(result, "reason", "") or "")
+        return False, "policy gate returned unsupported decision"
 
     def _check_policy(self, objective: Mapping[str, Any]) -> tuple[bool, str]:
         policy_req = objective.get("policy_requirements") or {}
@@ -161,14 +181,9 @@ class ObjectiveScheduler:
                 result = self.policy_gate(dict(objective), targets)
             except Exception as exc:  # fail closed
                 return False, f"policy evaluation failed: {exc}"
-            if isinstance(result, tuple):
-                allowed = bool(result[0]) if result else False
-                reason = str(result[1]) if len(result) > 1 else ""
-                if not allowed:
-                    return False, reason or "engagement policy denied execution"
-                return self._check_scope(targets)
-            if not result:
-                return False, "engagement policy denied execution"
+            allowed, denied_reason = self._coerce_gate_result(result)
+            if not allowed:
+                return False, denied_reason or "engagement policy denied execution"
             return self._check_scope(targets)
         try:
             from runtime.engagement_policy import evaluate_execution_gate
@@ -272,8 +287,9 @@ class ObjectiveScheduler:
         *,
         prerequisite_context: Mapping[str, Any] | None = None,
         check_policy: bool = True,
+        now: Any = None,
     ) -> list[dict[str, Any]]:
-        now_iso = self._now_iso()
+        now_iso = to_iso(now if now is not None else self._now_epoch())
         active_claims = self._active_claims(now_iso)
         entries: list[dict[str, Any]] = []
         objectives = self.repo.list_objectives(self.engagement_id)
@@ -314,13 +330,13 @@ class ObjectiveScheduler:
                 policy_eligible, policy_reason = self._check_policy(row)
                 if not policy_eligible:
                     blockers.append(f"policy_denied: {policy_reason}")
-            for agent in agents or [""]:
-                if any(item.startswith("concurrency_limit") for item in blockers):
-                    break
-                blockers.extend(
-                    self._concurrency_blockers(row, agent, active_claims)
-                )
-                break
+            concurrency_candidates = agents or [""]
+            per_agent_blockers = {
+                agent: self._concurrency_blockers(row, agent, active_claims)
+                for agent in concurrency_candidates
+            }
+            if not any(not items for items in per_agent_blockers.values()):
+                blockers.extend(per_agent_blockers[concurrency_candidates[0]])
             if self.rate_budget is not None and self.rate_budget.remaining(
                 self._budget_key(), self._now_epoch()
             ) <= 0:
@@ -415,7 +431,9 @@ class ObjectiveScheduler:
         now_iso = to_iso(now if now is not None else self._now_epoch())
         with self._claim_lock:
             frontier = self.ready_frontier(
-                prerequisite_context=prerequisite_context, check_policy=True
+                prerequisite_context=prerequisite_context,
+                check_policy=True,
+                now=now,
             )
             for entry in frontier:
                 if not entry["eligible"]:

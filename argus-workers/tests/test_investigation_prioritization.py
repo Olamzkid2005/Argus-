@@ -421,6 +421,56 @@ def test_prioritization_config_validation():
     assert raised
 
 
+def test_policy_checker_errors_fail_closed():
+    service = AttackPathPrioritizationService()
+    paths = [
+        {
+            "path_id": "path:x",
+            "feasibility_state": "FEASIBLE_FOR_VALIDATION",
+            "impact": 1.0,
+            "confidence": 0.9,
+            "required_conditions": ["c1"],
+            "condition_details": [
+                {
+                    "condition_id": "c1",
+                    "kind": "access_authorization",
+                    "status": "UNKNOWN",
+                    "required": True,
+                    "details": {"missing_fact_key": "access_authorization:a->b"},
+                }
+            ],
+        }
+    ]
+
+    def exploding_path_checker(path):
+        raise RuntimeError("policy backend unavailable")
+
+    result = service.rank_investigations(paths, policy_checker=exploding_path_checker)
+    assert result["path_priority"] == []
+    assert result["investigation_value"] == []
+    assert result["ineligible"]
+    assert "policy checker failed" in result["ineligible"][0]["policy_reason"]
+
+    objectives = [
+        {
+            "objective_id": "obj-ready",
+            "title": "ready work",
+            "status": "READY",
+            "priority": 1.0,
+        }
+    ]
+
+    def exploding_objective_checker(objective):
+        raise RuntimeError("policy backend unavailable")
+
+    readiness = service.rank_investigations(
+        [],
+        ready_objectives=objectives,
+        objective_policy_checker=exploding_objective_checker,
+    )
+    assert readiness["execution_readiness"] == []
+
+
 def test_prioritization_with_repository_linked_objectives(tmp_path):
     from database.investigation_repository import InvestigationRepository
     from investigation_intelligence.attack_paths import AttackPathAnalysisService
@@ -455,3 +505,38 @@ def test_prioritization_with_repository_linked_objectives(tmp_path):
     assert breakdown.linked_objective_count == 1
     assert breakdown.investigation_value > 0
     repo.close()
+
+
+def test_stale_conditions_raise_investigation_value():
+    service = AttackPathPrioritizationService()
+    stale = make_path(
+        "path-stale",
+        feasibility_state="STALE",
+        conditions=[
+            condition("c1", status="STALE", missing_fact_key="fact:stale")
+        ],
+    )
+    breakdown = service.score_paths([stale])[0]
+    assert breakdown.policy_eligible is True
+    assert breakdown.investigation_value > 0
+
+
+def test_policy_gate_rejects_unsupported_truthy_decision():
+    service = AttackPathPrioritizationService()
+    path = make_path(
+        "path-gate-object",
+        conditions=[condition("c1", status="UNKNOWN", missing_fact_key="fact:x")],
+    )
+    breakdown = service.score_paths(
+        [path], policy_checker=lambda item: object()
+    )[0]
+    assert breakdown.policy_eligible is False
+    assert breakdown.score is None
+    readiness = service.rank_investigations(
+        [],
+        ready_objectives=[
+            {"objective_id": "obj-ready", "status": "READY", "priority": 1.0}
+        ],
+        objective_policy_checker=lambda objective: object(),
+    )
+    assert readiness["execution_readiness"] == []

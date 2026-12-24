@@ -916,7 +916,36 @@ class AttackPathAnalysisService:
             return path.to_dict() if isinstance(path, CandidatePath) else dict(path)
         payload = path.to_dict() if isinstance(path, CandidatePath) else dict(path)
         payload.setdefault("engagement_id", engagement_id)
-        return self.repo.save_attack_path(engagement_id, payload, now=self.clock)
+        # ``clock`` is a callable; resolve it to an ISO timestamp. Passing the
+        # callable itself persisted its repr as timestamps.
+        return self.repo.save_attack_path(
+            engagement_id, payload, now=_now_iso(self.clock)
+        )
+
+    @staticmethod
+    def _restore_verification(
+        evaluated: CandidatePath,
+        previous_verification: Any,
+    ) -> CandidatePath:
+        """Preserve a VERIFIED path only when its conditions remain supported."""
+        if (
+            evaluated.feasibility_state == FeasibilityState.FEASIBLE_FOR_VALIDATION.value
+            and previous_verification
+            and not evaluated.unknown_conditions
+            and not evaluated.contradicted_conditions
+            and not evaluated.blocked_conditions
+        ):
+            proof = authoritative_verification_proof(previous_verification)
+            if proof is not None:
+                evaluated.feasibility_state = FeasibilityState.VERIFIED.value
+                evaluated.path_meta["verification"] = proof
+                evaluated.path_meta["has_unknown_conditions"] = False
+                evaluated.confidence = max(float(evaluated.confidence or 0.0), 0.95)
+                evaluated.evidence_refs = sorted(
+                    set(evaluated.evidence_refs)
+                    | set(proof.get("evidence_refs") or [])
+                )
+        return evaluated
 
     def discover_and_persist(
         self,
@@ -949,6 +978,11 @@ class AttackPathAnalysisService:
                 if self.repo is not None
                 else None
             )
+            if prior is not None:
+                candidate = self._restore_verification(
+                    candidate,
+                    (prior.get("path_meta") or {}).get("verification"),
+                )
             row = self._persist_path(engagement_id, candidate)
             if self.repo is not None and emit_events:
                 if prior is None:
@@ -1026,18 +1060,7 @@ class AttackPathAnalysisService:
         )
         # Preserve verification only if the path identity and evidence still match.
         previous_verification = (stored.get("path_meta") or {}).get("verification")
-        if (
-            evaluated.feasibility_state == FeasibilityState.FEASIBLE_FOR_VALIDATION.value
-            and previous_verification
-            and not evaluated.unknown_conditions
-            and not evaluated.contradicted_conditions
-            and not evaluated.blocked_conditions
-        ):
-            proof = authoritative_verification_proof(previous_verification)
-            if proof is not None:
-                evaluated.feasibility_state = FeasibilityState.VERIFIED.value
-                evaluated.path_meta["verification"] = proof
-        return evaluated
+        return self._restore_verification(evaluated, previous_verification)
 
     def recalculate_for_relationship_change(
         self,
@@ -1059,12 +1082,19 @@ class AttackPathAnalysisService:
         recalced_ids: list[str] = []
         for stored in stored_paths:
             edge_ids = {str(item) for item in stored.get("edge_sequence") or []}
-            endpoints = {str(stored.get("source_node") or ""), str(stored.get("target_node") or "")}
+            path_nodes = {str(item) for item in stored.get("node_sequence") or []}
+            path_nodes.update(
+                {
+                    str(stored.get("source_node") or ""),
+                    str(stored.get("target_node") or ""),
+                }
+            )
+            path_nodes.discard("")
             affected = (
                 not changed
                 or bool(edge_ids & changed)
                 or any(
-                    rel.source_node in endpoints or rel.target_node in endpoints
+                    rel.source_node in path_nodes or rel.target_node in path_nodes
                     for rel in (
                         graph.get_relationship(rel_id) for rel_id in changed
                     )
@@ -1169,8 +1199,32 @@ class AttackPathAnalysisService:
         row = self.repo.get_attack_path(engagement_id, path_id)
         if row is None:
             raise KeyError(f"unknown attack path {path_id!r} for engagement {engagement_id!r}")
-        if row.get("unknown_conditions") or row.get("contradicted_conditions") or row.get(
-            "blocked_conditions"
+        conditions = [
+            condition
+            for condition in (
+                row.get("condition_details") or row.get("conditions") or []
+            )
+            if isinstance(condition, Mapping) and condition.get("required", True)
+        ]
+        unresolved = [
+            condition
+            for condition in conditions
+            if str(condition.get("status") or "").upper()
+            not in {
+                ConditionStatus.OBSERVED.value,
+                ConditionStatus.CONFIRMED.value,
+            }
+        ]
+        if (
+            row.get("unknown_conditions")
+            or row.get("contradicted_conditions")
+            or row.get("blocked_conditions")
+            or unresolved
+            or row.get("feasibility_state")
+            not in {
+                FeasibilityState.FEASIBLE_FOR_VALIDATION.value,
+                FeasibilityState.VERIFIED.value,
+            }
         ):
             raise ValueError("path still has unresolved conditions and cannot be VERIFIED")
         if row.get("feasibility_state") == FeasibilityState.VERIFIED.value:
@@ -1185,7 +1239,9 @@ class AttackPathAnalysisService:
         )
         row["evidence_refs"] = merged_refs
         row["last_recalculated_at"] = _now_iso(self.clock)
-        saved = self.repo.save_attack_path(engagement_id, row, now=self.clock)
+        saved = self.repo.save_attack_path(
+            engagement_id, row, now=_now_iso(self.clock)
+        )
         self._emit_path_event(
             event_type="ATTACK_PATH_RECALCULATED",
             engagement_id=engagement_id,

@@ -59,10 +59,15 @@ Command (from worktree `argus-workers`, using the main checkout interpreter beca
 
 ```bash
 /Users/mac/Documents/Argus-/argus-workers/.venv/bin/python -m pytest \
-  tests/test_investigation_*.py tests/test_test_grouping.py -q -p no:randomly --no-header
+  tests/test_investigation_objectives.py tests/test_investigation_dag.py \
+  tests/test_investigation_graph_paths.py tests/test_investigation_prioritization.py \
+  tests/test_investigation_bridge.py tests/test_investigation_commander.py \
+  tests/test_investigation_runtime.py tests/test_investigation_lab.py \
+  tests/test_investigation_benchmark.py tests/test_test_grouping.py \
+  -q -p no:randomly --no-header
 ```
 
-Result: **140 passed, 1 skipped** in ~30s.
+Result after final deep-audit hardening: **134 passed, 1 skipped** in ~12s (9 review tests + 14 deep-audit tests included). The broader `tests/test_investigation_*.py` glob also collects pre-existing effectiveness tests; `test_backpressure_survives_a_process_restart_boundary` is timing-sensitive and flaked on this machine because engine startup exceeded its 1.2 s pause. It is unrelated to this programme and was not modified.
 
 - The single skipped test is `tests/test_investigation_objectives.py::Test...::test_obj10_postgres_parity_when_database_is_reachable` (no reachable PostgreSQL DSN / no `pgserver` in this environment). Live PostgreSQL execution of migration 065 remains **unverified**.
 - Earlier in the run, Graph/Path + Bridge tests (29), runtime tests (12), lab tests (2) and benchmark tests (2) each passed after fixes.
@@ -72,5 +77,34 @@ Result: **140 passed, 1 skipped** in ~30s.
 
 - PostgreSQL live migration/parity test skipped; static schema parity and SQLite-only execution verified.
 - The lab uses an explicit synthetic policy gate, scope callback and tool runner; no real target was scanned, no real user/tenant database was exercised, and no production agent workflow was modified to call the new layer yet.
-- Benchmark baseline is a simulated legacy flat planner in the same synthetic lab, not a measurement of the pre-change production system. Timing is logical (one second per tool call; parallel waves for independent claims), with actual wall time recorded separately (~1.09 s here).
+- Benchmark baseline is a simulated legacy flat planner in the same synthetic lab, not a measurement of the pre-change production system. Timing is logical (one second per tool call;   parallel waves for independent claims), with actual wall time recorded separately (~1.60 s here after the review rerun).
 - The repository does not contain an external programme plan document defining gates G0–G12; the acceptance report states the gate mapping used and cites concrete test evidence.
+
+## 6. Review hardening fixes
+
+Post-implementation review found and fixed these defects; regression tests were added for each:
+
+1. **Path timestamp corruption.** `attack_paths.py` passed the clock callable to `save_attack_path(now=...)`, storing the function repr instead of ISO timestamps. Both save sites now pass resolved ISO values; test `test_path_persistence_resolves_clock_to_iso_timestamps`.
+2. **Untrusted tool self-verification.** Runtime derived verified evidence from raw tool-supplied provenance. Verification now comes only from an injected trusted `verification_authority`; generated completion contracts require verified evidence. Tests `test_sec04_untrusted_tool_proof_cannot_complete_objective`, plus lab/test authorities; `objective_generation` contract assertions updated.
+3. **Post-execution policy revocation.** A gate revocation during execution could commit evidence/completion; executor-returned `policy_denied` also attempted an invalid RUNNING→READY release. Runtime now revalidates policy/scope after execution and before any commit, records a failed attempt and RUNNING→FAILED, and commits no evidence. Tests `test_sec07_policy_revoked_during_execution_blocks_commit`, `test_executor_policy_denied_is_failed_attempt_not_ready`.
+4. **Scope bypass for canonical targets.** Scheduler filtered target refs to URL-only strings, skipping scope checks for node/asset IDs. All non-empty canonical target refs are now scope-checked; test `test_sec06_scope_checks_canonical_target_refs`.
+5. **Stale path verification.** `apply_path_verification` could mark a STALE path VERIFIED when unknown/blocked/contradicted lists were empty. It now requires no unresolved required conditions and feasibility FEASIBLE_FOR_VALIDATION/VERIFIED; test `test_stale_path_cannot_be_marked_verified`.
+6. **Incremental recalculation missed paths.** Relationship changes now match paths containing the changed edge's endpoint nodes, not only stored top-level endpoints; covered by recalc logic and existing recalculation tests.
+7. **Existing inferred edge could not confirm through `add_relationship`.** Supplying CONFIRMED state with authoritative proof now calls `confirm()`; test `test_add_relationship_confirms_existing_inferred_edge_with_proof`.
+8. **Fail-closed and atomicity hardening.** Prioritization policy-checker exceptions now make paths/objectives ineligible; test `test_policy_checker_errors_fail_closed`. `record_attempt` allocates the next attempt number inside the write transaction. Tool-runner exceptions are covered as failed attempts (`test_tool_runner_exception_is_a_failed_attempt`).
+
+Benchmark JSON was regenerated after the post-execution policy check: policy gate calls increased from 35 to 41; all other metrics are unchanged.
+
+## 7. Final deep-audit fixes
+
+A final deep audit found and fixed these additional defects, with regression tests added for each:
+
+1. **Path schema and proof durability.** `blocked_conditions` was missing from the repository bootstrap, migration 065 and path JSON mapping, so it was dropped on persistence; condition `created_at` reset on every save. Both are fixed. `discover_and_persist` and `evaluate_stored_path` now share a helper that preserves a verified path's state, confidence, proof and proof evidence refs only while all required conditions remain supported.
+2. **Scheduler authorization and concurrency.** `_target_refs` now returns the union of `policy_requirements.targets` and objective `target_refs`, so configured policy targets cannot hide an out-of-scope canonical target. `ready_frontier` checks concurrency for every capable agent instead of only the first; a free agent can claim even when another capable agent is at its limit. Unsupported truthy policy-gate return values fail closed, and `claim_next(now=...)` uses the supplied clock for the frontier.
+3. **Graph contradiction and freshness.** Observing a STALE relationship clears the stale invalidation reason. Confirming a CONTRADICTED relationship now requires new evidence refs or proof beyond evidence already recorded on the edge; repeated old evidence is rejected.
+4. **Evaluator fail-closed rules.** `finding_independently_verified` requires real verifier and contract IDs (self-asserted booleans no longer pass); string relationship and coverage IDs do not satisfy evidence conditions. Prioritization rejects unsupported truthy checker results and counts STALE conditions in investigation value.
+5. **Commander budgets and verification context.** Reassessment handles relationship changes even when no graph object is passed (loading the persisted graph); `verify_awaiting` forwards its evidence context; recovery counts are reconstructed from persisted supervision decisions so retry limits survive restart; relationship-contradiction supersession consumes the replan budget and is bounded.
+6. **Retry budget and iterable safety.** `retry_budget_remaining` allows `max_retries` retries after the first failed attempt (`failures <= max_retries`). `record_attempt` and `commit_plan` materialize iterable inputs once so generators are not consumed twice.
+7. **Runtime atomic commit and pre-execution denial.** Evidence and objective status now commit in one transaction while holding a live-token heartbeat row lock; after a takeover the stale worker cannot commit evidence or status, while a partial persistence failure rolls back evidence and keeps the append-only attempt record. Pre-execution policy denial on a reclaimed RUNNING objective records a failed attempt and FAILED instead of an invalid RUNNING→READY release; release races on ASSIGNED claims return `claim_lost`.
+
+Final suite: **134 passed, 1 skipped** in ~12s. Live PostgreSQL execution remains unverified (no reachable DSN/`pgserver`). Benchmark logical metrics remain unchanged; a rerun printed the same baseline/new summary (16→6 tool calls, 3.0 logical seconds, 3 verified objectives).

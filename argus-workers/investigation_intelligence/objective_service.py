@@ -345,31 +345,37 @@ class ObjectiveContractService:
         recovery_action: str = "",
         verification_result: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        existing = self.repo.list_attempts(engagement_id, objective_id)
-        attempt_number = len(existing) + 1
-        attempt = ExecutionAttempt(
-            attempt_id=uuid.uuid4().hex,
-            engagement_id=engagement_id,
-            objective_id=objective_id,
-            attempt_number=attempt_number,
-            agent_id=agent_id,
-            status=status,
-            result_classification=result_classification,
-            input_state_digest=input_state_digest,
-            started_at=started_at,
-            completed_at=completed_at,
-            tool_executions=tuple(tool_executions),
-            evidence_generated=tuple(evidence_generated),
-            errors=tuple(errors),
-            policy_decisions=tuple(policy_decisions),
-            recovery_action=recovery_action,
-            verification_result=dict(verification_result or {}),
-            created_at=utc_now_iso(),
-        )
-        errors_found = attempt.validate()
-        if errors_found:
-            raise ValueError("; ".join(errors_found))
         with self.repo.transaction():
+            # Compute the next attempt number inside the write transaction so
+            # concurrent recorders cannot allocate the same number.
+            existing = self.repo.list_attempts(engagement_id, objective_id)
+            attempt_number = len(existing) + 1
+            tool_list = list(tool_executions)
+            evidence_list = list(evidence_generated)
+            error_list = list(errors)
+            policy_list = list(policy_decisions)
+            attempt = ExecutionAttempt(
+                attempt_id=uuid.uuid4().hex,
+                engagement_id=engagement_id,
+                objective_id=objective_id,
+                attempt_number=attempt_number,
+                agent_id=agent_id,
+                status=status,
+                result_classification=result_classification,
+                input_state_digest=input_state_digest,
+                started_at=started_at,
+                completed_at=completed_at,
+                tool_executions=tuple(tool_list),
+                evidence_generated=tuple(evidence_list),
+                errors=tuple(error_list),
+                policy_decisions=tuple(policy_list),
+                recovery_action=recovery_action,
+                verification_result=dict(verification_result or {}),
+                created_at=utc_now_iso(),
+            )
+            errors_found = attempt.validate()
+            if errors_found:
+                raise ValueError("; ".join(errors_found))
             row = self.repo.record_attempt(engagement_id, attempt, now=self.now())
             if result_classification in _STALLED_RESULTS:
                 event_type = "OBJECTIVE_STALLED"
@@ -389,7 +395,7 @@ class ObjectiveContractService:
                         "attempt_number": row["attempt_number"],
                         "result_classification": result_classification,
                         "agent_id": agent_id,
-                        "evidence_generated": list(evidence_generated),
+                        "evidence_generated": evidence_list,
                     },
                     timestamp=utc_now_iso(),
                 ),
@@ -579,7 +585,7 @@ class ObjectiveContractService:
             for attempt in attempts
             if attempt.get("result_classification") in (_FAILED_RESULTS | _STALLED_RESULTS)
         )
-        return failures < max_retries
+        return failures <= max_retries
 
 
 __all__ = ["ObjectiveContractService"]

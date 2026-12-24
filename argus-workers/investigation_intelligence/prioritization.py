@@ -147,6 +147,29 @@ class AttackPathPrioritizationService:
 
     # ── helpers ─────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _coerce_policy_result(result: Any, denial_reason: str) -> tuple[bool, str]:
+        if isinstance(result, bool):
+            return (True, "") if result else (False, denial_reason)
+        if isinstance(result, Mapping):
+            allowed = result.get("allowed", result.get("eligible", False))
+            reason = str(result.get("reason") or result.get("policy_reason") or "")
+            if allowed is not True:
+                return False, reason or denial_reason
+            return True, ""
+        if isinstance(result, (tuple, list)):
+            allowed = result[0] if result else False
+            reason = str(result[1]) if len(result) > 1 else ""
+            if allowed is not True:
+                return False, reason or denial_reason
+            return True, ""
+        allowed_attr = getattr(result, "allowed", None)
+        if isinstance(allowed_attr, bool):
+            if allowed_attr:
+                return True, ""
+            return False, str(getattr(result, "reason", "") or "") or denial_reason
+        return False, denial_reason
+
     def _policy_gate(
         self,
         path: Mapping[str, Any],
@@ -158,17 +181,15 @@ class AttackPathPrioritizationService:
         if meta.get("authorized") is False:
             return False, str(meta.get("policy_reason") or "path not authorized")
         if checker is not None:
-            result = checker(path)
-            if isinstance(result, tuple):
-                allowed = bool(result[0]) if result else False
-                reason = str(result[1]) if len(result) > 1 else ""
-                if not allowed:
-                    return False, reason or "policy gate denied path"
-            elif isinstance(result, Mapping):
-                if not bool(result.get("allowed", result.get("eligible", False))):
-                    return False, str(result.get("reason") or "policy gate denied path")
-            elif not bool(result):
-                return False, "policy gate denied path"
+            try:
+                result = checker(path)
+            except Exception as exc:  # fail closed
+                return False, f"policy checker failed: {exc}"
+            allowed, denied_reason = self._coerce_policy_result(
+                result, "policy gate denied path"
+            )
+            if not allowed:
+                return False, denied_reason
         return True, ""
 
     @staticmethod
@@ -181,7 +202,10 @@ class AttackPathPrioritizationService:
                     continue
                 if not condition.get("required", True):
                     continue
-                if str(condition.get("status") or "").upper() != "UNKNOWN":
+                if str(condition.get("status") or "").upper() not in {
+                    "UNKNOWN",
+                    "STALE",
+                }:
                     continue
                 details = dict(condition.get("details") or {})
                 unknown.append(
@@ -580,17 +604,15 @@ class AttackPathPrioritizationService:
             if requirements.get("denied") or requirements.get("policy_eligible") is False:
                 return False, str(requirements.get("reason") or "objective policy denied")
         if checker is not None:
-            result = checker(objective)
-            if isinstance(result, tuple):
-                allowed = bool(result[0]) if result else False
-                reason = str(result[1]) if len(result) > 1 else ""
-                if not allowed:
-                    return False, reason or "policy gate denied objective"
-            elif isinstance(result, Mapping):
-                if not bool(result.get("allowed", result.get("eligible", False))):
-                    return False, str(result.get("reason") or "policy gate denied objective")
-            elif not bool(result):
-                return False, "policy gate denied objective"
+            try:
+                result = checker(objective)
+            except Exception as exc:  # fail closed
+                return False, f"policy checker failed: {exc}"
+            allowed, denied_reason = AttackPathPrioritizationService._coerce_policy_result(
+                result, "policy gate denied objective"
+            )
+            if not allowed:
+                return False, denied_reason
         return True, ""
 
     def explain(self, breakdown: Mapping[str, Any]) -> str:
