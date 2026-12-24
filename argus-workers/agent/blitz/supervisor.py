@@ -136,6 +136,13 @@ class PhaseSupervisor:
     #: Shared hypothesis state across agents and waves. When omitted an
     #: in-memory store is created so standalone use still deduplicates.
     hypotheses: Any = None
+    #: Shared access-control boundary investigator. When omitted a shared
+    #: investigator with configured limits is created (never one per agent).
+    access_control: Any = None
+    #: Optional existing dual-graph activator and SPEC service for integration.
+    graph_activator: Any = None
+    spec_service: Any = None
+    tenant_id: str = ""
     #: Bound on findings sent to the independent verifier per phase.
     max_findings_to_verify: int = 10
     #: WP2 durable replan store path and engagement attempt-limit override.
@@ -184,6 +191,18 @@ class PhaseSupervisor:
             from .hypotheses import HypothesisStore
 
             self.hypotheses = HypothesisStore(self.engagement_id, persist=False)
+        if self.access_control is None:
+            from agent.access_control import AccessControlLimits, BoundaryInvestigator
+
+            self.access_control = BoundaryInvestigator(
+                self.engagement_id,
+                target=self.target,
+                limits=AccessControlLimits.from_blitz_limits(self.limits),
+                hypothesis_store=self.hypotheses,
+                graph=self.graph_activator,
+                spec_service=self.spec_service,
+                clock=self.clock,
+            )
         self._deadline_clock: Callable[[], float] = self.clock or time.time
         self._clock: Callable[[], float] = self.clock or time.monotonic
         if self.governor is None:
@@ -270,6 +289,12 @@ class PhaseSupervisor:
             application_model=self.application_model,
             phase_index=self.phase_index,
             phase_total=self.phase_total,
+            access_control=(
+                {"summary": self.access_control.prompt_summary(limit=1400)}
+                if self.access_control is not None
+                and self.access_control.boundaries()
+                else {}
+            ),
         )
 
     @property
@@ -559,6 +584,7 @@ class PhaseSupervisor:
             wave=wave,
             rate_limiter=self.rate_limiter,
             hypotheses=self.hypotheses,
+            access_control=self.access_control,
         )
         return agent.run()
 
@@ -793,10 +819,39 @@ class PhaseSupervisor:
 
     # ── tool relevance & replanning ───────────────────────────────────────
 
+    def _sync_access_control_state(self) -> None:
+        """Generate missing boundary hypotheses and sync the existing graph."""
+        if self.access_control is None:
+            return
+        try:
+            eligible = sorted(
+                getattr(self._eligibility, "eligible_tools", []) or []
+            )
+            for boundary in self.access_control.boundaries():
+                if boundary.observations and not self.access_control.hypotheses_for(
+                    boundary.boundary_id
+                ):
+                    self.access_control.generate_hypotheses(
+                        boundary.boundary_id, tools=eligible
+                    )
+            self.access_control.sync_to_graph()
+        except Exception as exc:  # noqa: BLE001 - integration is non-fatal
+            self._emit("access_control_sync_failed", error=str(exc)[:300])
+
     def _reconsider_tools(self, reports: list[BlitzAgentReport], wave: int) -> None:
+        self._sync_access_control_state()
         if self._selector is None or not reports:
             return
         facts = discoverable_facts(reports)
+        if self.access_control is not None:
+            for boundary in self.access_control.boundaries():
+                marker = (
+                    f"access_control boundary {boundary.service} "
+                    f"{boundary.mechanism}"
+                )
+                bucket = facts.setdefault("access_control_boundary", [])
+                if marker not in bucket:
+                    bucket.append(marker[:200])
         if not facts:
             return
         added = self._selector.reconsider(facts)
@@ -1796,6 +1851,38 @@ class PhaseSupervisor:
                 hypothesis_snapshot = self.hypotheses.snapshot()
             except Exception:  # noqa: BLE001 - advisory state
                 hypothesis_snapshot = {}
+        self._sync_access_control_state()
+        if self.access_control is not None:
+            try:
+                snapshot = self.access_control.snapshot()
+                sections = self.access_control.report_sections()
+                snapshot["report_sections"] = sections
+                if self.spec_service is not None:
+                    submissions = []
+                    for test in snapshot.get("tests") or []:
+                        if not isinstance(test, dict) or test.get("blocked"):
+                            continue
+                        if not str(test.get("tool_used") or test.get("tool") or ""):
+                            continue
+                        submissions.append(
+                            self.access_control.submit_experience(
+                                str(test.get("test_id") or ""),
+                                engagement_id=self.engagement_id,
+                                tenant_id=self.tenant_id,
+                                service=self.spec_service,
+                            )
+                        )
+                    if submissions:
+                        snapshot["spec_submissions"] = submissions
+                result.access_control = snapshot
+                result.synthesis["access_control"] = {
+                    "boundary_count": len(sections),
+                    "report_sections": sections,
+                }
+            except Exception as exc:  # noqa: BLE001 - reporting stays non-fatal
+                result.errors.append(
+                    f"access-control investigation snapshot unavailable: {exc}"
+                )
         result.governor = {
             "states": self._governor.snapshot(now=self._clock()),
             "limits": self.limits.as_dict(),
@@ -1804,6 +1891,16 @@ class PhaseSupervisor:
             "replans": [dict(item) for item in result.replans],
             "replan_requests": [dict(item) for item in self._replan_requests],
             "spec_learning": spec_learning,
+            "access_control": {
+                "boundaries": len(self.access_control.boundaries())
+                if self.access_control is not None
+                else 0,
+                "hypotheses": len(result.access_control.get("hypotheses") or []),
+                "tests": len(result.access_control.get("tests") or []),
+                "blocked_attempts": len(
+                    result.access_control.get("blocked_attempts") or []
+                ),
+            },
             "eligibility": (
                 self._eligibility.as_dict() if self._eligibility is not None else {}
             ),

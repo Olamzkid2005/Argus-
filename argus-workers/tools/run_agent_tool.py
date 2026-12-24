@@ -60,6 +60,7 @@ _STATIC_ALLOWED_TOOLS = frozenset({
     "evidence_intelligence_engine",
     "executive_report_generator",
     "finding_correlation_engine",
+    "http_request",
     "infrastructure_security_analyzer",
     "login",
     "register",
@@ -280,6 +281,21 @@ def main():
             "never a tool choice."
         ),
     )
+    parser.add_argument(
+        "--method",
+        default="",
+        help="Optional HTTP method for the http_request probe",
+    )
+    parser.add_argument(
+        "--headers",
+        default="",
+        help='Optional JSON object of request headers for the http_request probe',
+    )
+    parser.add_argument(
+        "--body",
+        default="",
+        help="Optional request body for an approved http_request operation",
+    )
     args = parser.parse_args()
 
     engagement_id = str(args.engagement_id or "").strip()
@@ -305,6 +321,10 @@ def main():
         sys.exit(2)
 
     extra = json.loads(args.extra)
+    for _flag_name in ("method", "headers", "body"):
+        _flag_value = getattr(args, _flag_name, "")
+        if _flag_value and _flag_name not in extra:
+            extra[_flag_name] = _flag_value
     start = time.time()
 
     from tool_core.base import ToolContext

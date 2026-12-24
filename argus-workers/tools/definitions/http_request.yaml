@@ -1,0 +1,36 @@
+name: http_request
+command: python3
+args:
+  - argus-workers/tools/run_agent_tool.py
+  - http_request
+description: "Single read-only HTTP probe that records status, headers, body, redirect behaviour and TLS certificate metadata for access-control boundary investigation; supports optional method, request headers JSON and body for approved state-changing flows"
+parameters:
+  - name: target
+    type: string
+    description: "Target URL"
+    required: true
+    flag: "--target"
+  - name: method
+    type: string
+    description: "HTTP method (default GET; POST/PUT/PATCH/DELETE require engagement policy and recorded approval)"
+    required: false
+    flag: "--method"
+  - name: headers
+    type: string
+    description: 'JSON object of request headers, e.g. {"X-Estate-Peer":"peer-01"}'
+    required: false
+    flag: "--headers"
+  - name: body
+    type: string
+    description: "Request body for an approved operation"
+    required: false
+    flag: "--body"
+capabilities:
+  - http_probe
+  - auth_detection
+  - api_probing
+signal_quality: PROBABLE
+risk_level: low
+priority: 90
+cost: low
+timeout: 60

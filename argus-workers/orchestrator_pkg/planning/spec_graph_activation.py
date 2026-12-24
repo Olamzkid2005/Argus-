@@ -729,6 +729,15 @@ class DualGraphActivator:
             evidence_ref = str(payload.get("evidence_ref") or "").strip()
             if evidence_ref:
                 return ("evidence_ref", evidence_ref)
+        if payload_type == "access_control_boundary" or kind == "boundary":
+            boundary_id = str(payload.get("boundary_id") or "").strip()
+            if boundary_id:
+                return ("boundary_id", boundary_id)
+        if payload_type == "security_model_stage":
+            boundary_id = str(payload.get("boundary_id") or "").strip()
+            stage = str(payload.get("stage") or "").strip()
+            if boundary_id and stage:
+                return ("security_model_stage", f"{boundary_id}:{stage}")
         return None
 
     def _get_or_create_node(self, kind: str, payload: dict) -> dict:
@@ -840,6 +849,279 @@ class DualGraphActivator:
             if asset is not None:
                 self.graph.attach_anchor(node["id"], asset["id"], role="observed_on")
         return node
+
+    def _attach_edge_once(
+        self, source_node_id: str, target_node_id: str, edge_type: str
+    ) -> dict:
+        repo = self._repo()
+        finder = getattr(repo, "find_edges_for_engagement", None)
+        if callable(finder):
+            try:
+                existing = finder(
+                    self.engagement_id,
+                    source_node_id=source_node_id,
+                    target_node_id=target_node_id,
+                    edge_type=edge_type,
+                )
+                if existing:
+                    return existing[0]
+            except Exception:
+                pass
+        return self.graph.attach_edge(
+            self.engagement_id,
+            source_node_id,
+            target_node_id,
+            edge_type=edge_type,
+        )
+
+    def record_access_control_boundary(
+        self,
+        boundary: dict[str, Any],
+        *,
+        hypotheses: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Record a boundary, its security model and hypotheses in both graphs.
+
+        Infrastructure assets capture the service/endpoint/identity-mechanism
+        dependencies; the investigation graph keeps the boundary object,
+        security-model stages, hypotheses and evidence links. Nothing here
+        promotes a hypothesis to a finding or grants authorization.
+        """
+        if not isinstance(boundary, dict):
+            raise ValueError("boundary must be an object")
+        boundary_id = str(boundary.get("boundary_id") or "").strip()
+        if not boundary_id:
+            raise ValueError("boundary_id is required")
+        service = str(boundary.get("service") or "").strip()
+        resources = [
+            str(item).strip()
+            for item in boundary.get("resources") or []
+            if str(item or "").strip()
+        ]
+        if not resources and boundary.get("resource"):
+            resources = [str(boundary.get("resource"))]
+        observations = [
+            item for item in boundary.get("observations") or [] if isinstance(item, dict)
+        ]
+        evidence_refs: list[str] = []
+        for observation in observations[-20:]:
+            ref = str(observation.get("observation_id") or "").strip()
+            if ref and ref not in evidence_refs:
+                evidence_refs.append(ref)
+            for supporting in observation.get("supporting_evidence_refs") or []:
+                value = str(supporting or "").strip()
+                if value and value not in evidence_refs:
+                    evidence_refs.append(value)
+        first_ref = evidence_refs[0] if evidence_refs else ""
+        mechanism = str(boundary.get("mechanism") or "authentication_boundary")
+        required_headers = [
+            str(item).strip()
+            for item in boundary.get("required_headers") or []
+            if str(item or "").strip()
+        ]
+        identity = boundary.get("identity") if isinstance(boundary.get("identity"), dict) else {}
+        security_model = (
+            boundary.get("security_model")
+            if isinstance(boundary.get("security_model"), dict)
+            else {}
+        )
+        stages = security_model.get("stages") if isinstance(security_model.get("stages"), dict) else {}
+        related_assets: list[dict[str, str]] = []
+
+        service_key = service or "unknown-service"
+        try:
+            self.record_recon_asset(
+                "service",
+                service_key,
+                source="access_control_boundary",
+                evidence_ref=first_ref,
+            )
+            related_assets.append({"key": service_key, "type": "service"})
+        except Exception as exc:  # noqa: BLE001 - asset write is best effort
+            logger.debug("access-control service asset skipped: %s", exc)
+        for resource in resources[:20]:
+            try:
+                self.record_asset_relationship(
+                    service_key,
+                    "service",
+                    resource,
+                    "endpoint",
+                    relationship="exposes",
+                    evidence_ref=first_ref,
+                )
+                related_assets.append({"key": resource, "type": "endpoint"})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("access-control endpoint asset skipped: %s", exc)
+        identity_key = ""
+        if required_headers or "peer" in mechanism.lower() or "identity" in mechanism.lower() or "tls" in mechanism.lower():
+            header = required_headers[0] if required_headers else "client-certificate"
+            identity_key = f"identity:{header}:{service_key}"
+            try:
+                self.record_asset_relationship(
+                    service_key,
+                    "service",
+                    identity_key,
+                    "identity_mechanism",
+                    relationship="requires",
+                    evidence_ref=first_ref,
+                )
+                related_assets.append({"key": identity_key, "type": "identity_mechanism"})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("access-control identity asset skipped: %s", exc)
+        enrolment_state = str((stages.get("enrolment") or {}).get("state") or "")
+        if enrolment_state in ("confirmed_fact", "observed", "hypothesis"):
+            authority_key = f"enrolment-authority:{service_key}"
+            parent_key = identity_key or service_key
+            parent_type = "identity_mechanism" if identity_key else "service"
+            try:
+                self.record_asset_relationship(
+                    parent_key,
+                    parent_type,
+                    authority_key,
+                    "enrolment_authority",
+                    relationship="enrolment_required_by",
+                    evidence_ref=first_ref,
+                )
+                related_assets.append(
+                    {"key": authority_key, "type": "enrolment_authority"}
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("access-control enrolment asset skipped: %s", exc)
+            if identity_key and any(
+                isinstance(obs.get("tls"), dict) and obs.get("tls")
+                for obs in observations
+            ):
+                cert_key = f"certificate:{service_key}"
+                try:
+                    self.record_asset_relationship(
+                        authority_key,
+                        "enrolment_authority",
+                        cert_key,
+                        "certificate",
+                        relationship="issues",
+                        evidence_ref=first_ref,
+                    )
+                    related_assets.append({"key": cert_key, "type": "certificate"})
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("access-control certificate asset skipped: %s", exc)
+
+        payload = {
+            "type": "access_control_boundary",
+            "boundary_id": boundary_id,
+            "engagement_id": self.engagement_id,
+            "service": service_key,
+            "resource": str(boundary.get("resource") or ""),
+            "resources": resources,
+            "mechanism": mechanism,
+            "required_headers": required_headers,
+            "status": str(boundary.get("status") or "open"),
+            "identity_stage": str(identity.get("stage") or "identity_unknown"),
+            "classification": str(
+                (boundary.get("classifications") or [{}])[-1].get("primary") or ""
+            )
+            if isinstance(boundary.get("classifications"), list)
+            and boundary.get("classifications")
+            and isinstance(boundary["classifications"][-1], dict)
+            else "",
+            "confirmed_facts": list(security_model.get("confirmed_facts") or [])[:20],
+            "unresolved_questions": list(
+                security_model.get("unresolved_questions") or []
+            )[:20],
+            "related_assets": related_assets,
+            "evidence_refs": evidence_refs[:40],
+            "verification_state": "unverified",
+        }
+        node = self._get_or_create_node("boundary", payload)
+        for ref in evidence_refs[:20]:
+            try:
+                self.link_evidence_to_entity(node["id"], ref, relationship="supports")
+            except Exception:  # noqa: BLE001 - evidence link is best effort
+                pass
+        for asset in related_assets[:20]:
+            asset_type = asset.get("type") or "asset"
+            found = self._existing_asset(asset.get("key") or "", asset_type)
+            if found is None and asset_type == "endpoint":
+                found = self._existing_asset(asset.get("key") or "", "endpoint")
+            if found is not None:
+                try:
+                    self.graph.attach_anchor(
+                        node["id"], found["id"], role="protects"
+                    )
+                except Exception:  # noqa: BLE001 - anchor is best effort
+                    pass
+
+        stage_nodes: list[str] = []
+        for stage, entry in stages.items():
+            if not isinstance(entry, dict):
+                continue
+            state = str(entry.get("state") or "unknown")
+            if state == "unknown":
+                continue
+            stage_payload = {
+                "type": "security_model_stage",
+                "boundary_id": boundary_id,
+                "stage": str(stage),
+                "state": state,
+                "detail": str(entry.get("detail") or ""),
+                "evidence_refs": _string_list(entry.get("evidence_refs"))[:20],
+            }
+            try:
+                stage_node = self._get_or_create_node("security_model", stage_payload)
+                stage_nodes.append(stage_node["id"])
+                self._attach_edge_once(
+                    node["id"], stage_node["id"], "has_security_model_stage"
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("access-control stage node skipped: %s", exc)
+
+        hypothesis_nodes: list[str] = []
+        for hypothesis in hypotheses or []:
+            if not isinstance(hypothesis, dict):
+                continue
+            hypothesis_id = str(hypothesis.get("hypothesis_id") or "").strip()
+            if not hypothesis_id:
+                continue
+            status = str(hypothesis.get("status") or "introduced")
+            verification_state = "refuted" if status == "rejected" else "unverified"
+            hyp_refs = _string_list(hypothesis.get("evidence_refs"))[:20]
+            hyp_payload = {
+                "type": "hypothesis",
+                "hypothesis_id": hypothesis_id,
+                "boundary_id": boundary_id,
+                "category": str(hypothesis.get("category") or ""),
+                "description": str(hypothesis.get("description") or ""),
+                "status": status,
+                "verification_state": verification_state,
+                "risk_classification": str(
+                    hypothesis.get("risk_classification") or ""
+                ),
+                "required_tools": _string_list(hypothesis.get("required_tools")),
+                "prerequisites": _string_list(hypothesis.get("prerequisites")),
+                "confirm_evidence": _string_list(hypothesis.get("confirm_evidence")),
+                "reject_evidence": _string_list(hypothesis.get("reject_evidence")),
+                "evidence_refs": hyp_refs,
+                "suggested_objective_ids": [],
+            }
+            try:
+                hyp_node = self._get_or_create_node("hint", hyp_payload)
+                hypothesis_nodes.append(hyp_node["id"])
+                self._attach_edge_once(
+                    node["id"], hyp_node["id"], "investigated_by"
+                )
+                for ref in hyp_refs:
+                    self.link_evidence_to_entity(
+                        hyp_node["id"], ref, relationship="supports"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("access-control hypothesis node skipped: %s", exc)
+        return {
+            "recorded": True,
+            "boundary_id": boundary_id,
+            "node_id": node["id"],
+            "security_model_node_ids": stage_nodes,
+            "hypothesis_node_ids": hypothesis_nodes,
+            "related_assets": related_assets,
+        }
 
     def record_hypothesis(
         self,
