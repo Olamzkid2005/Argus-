@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 from .authority import CollaborationError, DelegationAuthority, DelegationDenied
-from .models import ACTIVE_AGENT_STATUSES
+from .models import ACTIVE_AGENT_STATUSES, TERMINAL_AGENT_STATUSES
 from .store import CollaborationStore
 
 logger = logging.getLogger(__name__)
@@ -260,6 +260,25 @@ class CollaborativeRuntime:
                 )
             return self._pool
 
+    @staticmethod
+    def _terminal_result(row: dict[str, Any]) -> dict[str, Any]:
+        payload = dict(row.get("result") or {})
+        return {
+            "status": row.get("status") or "cancelled",
+            "agent_id": row.get("id") or "",
+            "summary": payload.get("summary", ""),
+            "result": payload,
+            "error": row.get("error", ""),
+        }
+
+    def _resolved_terminal(self, child_handle: "AgentHandle") -> dict[str, Any] | None:
+        row = child_handle.refresh()
+        if row.get("status") in TERMINAL_AGENT_STATUSES:
+            result = self._terminal_result(row)
+            result["agent_id"] = child_handle.agent_id
+            return result
+        return None
+
     def run_child(
         self,
         child_handle: "AgentHandle",
@@ -267,6 +286,16 @@ class CollaborativeRuntime:
         wait: bool = True,
         executor: Executor | None = None,
     ) -> dict[str, Any]:
+        terminal_result = self._resolved_terminal(child_handle)
+        if terminal_result is not None:
+            future: Future = Future()
+            future.set_result(terminal_result)
+            with self._lock:
+                self._futures[child_handle.agent_id] = future
+            if wait:
+                return terminal_result
+            return {**terminal_result, "future": future}
+
         chosen = executor or child_handle.executor
         if chosen is None and child_handle._executor_factory is not None:
             chosen = child_handle._executor_factory(
@@ -275,7 +304,17 @@ class CollaborativeRuntime:
         if chosen is None:
             error = "no executor is configured for delegated agent execution"
             try:
-                child_handle.update_status("failed", error=error)
+                updated = child_handle.update_status("failed", error=error)
+                if updated.get("status") in TERMINAL_AGENT_STATUSES and updated.get("status") != "failed":
+                    result = self._terminal_result(updated)
+                    result["agent_id"] = child_handle.agent_id
+                    future: Future = Future()
+                    future.set_result(result)
+                    with self._lock:
+                        self._futures[child_handle.agent_id] = future
+                    if wait:
+                        return result
+                    return {**result, "future": future}
             except Exception as exc:  # noqa: BLE001 - surface the failed record
                 logger.debug("could not mark unexecuted child failed: %s", exc)
             result = {
@@ -284,7 +323,7 @@ class CollaborativeRuntime:
                 "error": error,
                 "summary": f"delegation was not executed: {error}",
             }
-            future: Future = Future()
+            future = Future()
             future.set_result(result)
             with self._lock:
                 self._futures[child_handle.agent_id] = future
@@ -294,12 +333,23 @@ class CollaborativeRuntime:
 
         def _run() -> dict[str, Any]:
             try:
+                terminal_result = self._resolved_terminal(child_handle)
+                if terminal_result is not None:
+                    return terminal_result
                 if child_handle.record.get("status") == "created":
                     child_handle.update_status("running")
+                terminal_result = self._resolved_terminal(child_handle)
+                if terminal_result is not None:
+                    return terminal_result
                 try:
                     result = chosen(child_handle.record, child_handle) or {}
                     if not isinstance(result, dict):
                         result = {"summary": str(result)}
+                    # A cancellation or completion that landed while the
+                    # executor was running is terminal and must win.
+                    terminal_result = self._resolved_terminal(child_handle)
+                    if terminal_result is not None:
+                        return terminal_result
                     enriched = {
                         **result,
                         "agent_id": child_handle.agent_id,
@@ -336,32 +386,35 @@ class CollaborativeRuntime:
                                     exc,
                                 )
                                 enriched["verification_error"] = str(exc)
-                    if child_handle.record.get("status") not in {
-                        "completed",
-                        "failed",
-                        "cancelled",
-                    }:
-                        child_handle.update_status("completed", result=enriched)
-                        parent_id = child_handle.parent_agent_id
-                        if parent_id:
-                            try:
-                                child_handle.authority.send_message(
-                                    child_handle.agent_id,
-                                    parent_id,
-                                    "COMPLETION",
-                                    payload=enriched,
-                                    correlation_id=child_handle.agent_id,
-                                    evidence_refs=enriched.get("evidence_refs"),
-                                    engagement_id=child_handle.engagement_id,
-                                )
-                            except Exception as exc:  # noqa: BLE001 - notification is best-effort
-                                logger.debug(
-                                    "completion notification failed for %s: %s",
-                                    child_handle.agent_id,
-                                    exc,
-                                )
+                    terminal_result = self._resolved_terminal(child_handle)
+                    if terminal_result is not None:
+                        return terminal_result
+                    updated = child_handle.update_status("completed", result=enriched)
+                    if updated.get("status") != "completed":
+                        return self._terminal_result(updated)
+                    parent_id = child_handle.parent_agent_id
+                    if parent_id:
+                        try:
+                            child_handle.authority.send_message(
+                                child_handle.agent_id,
+                                parent_id,
+                                "COMPLETION",
+                                payload=enriched,
+                                correlation_id=child_handle.agent_id,
+                                evidence_refs=enriched.get("evidence_refs"),
+                                engagement_id=child_handle.engagement_id,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - notification is best-effort
+                            logger.debug(
+                                "completion notification failed for %s: %s",
+                                child_handle.agent_id,
+                                exc,
+                            )
                     return enriched
                 except Exception as exc:  # noqa: BLE001 - a worker failure must not crash the parent
+                    terminal_result = self._resolved_terminal(child_handle)
+                    if terminal_result is not None:
+                        return terminal_result
                     logger.exception("child agent %s failed", child_handle.agent_id)
                     try:
                         child_handle.fail(str(exc))
@@ -779,7 +832,8 @@ class AgentHandle:
         if evidence_refs is not None:
             payload.setdefault("evidence_refs", list(evidence_refs))
         updated = self.authority.complete_agent(self.agent_id, result=payload)
-        if self.parent_agent_id:
+        self.record = updated
+        if updated.get("status") == "completed" and self.parent_agent_id:
             try:
                 self.authority.send_message(
                     self.agent_id,
@@ -796,7 +850,8 @@ class AgentHandle:
 
     def fail(self, error: str) -> dict[str, Any]:
         updated = self.authority.fail_agent(self.agent_id, error)
-        if self.parent_agent_id:
+        self.record = updated
+        if updated.get("status") == "failed" and self.parent_agent_id:
             try:
                 self.authority.send_message(
                     self.agent_id,
@@ -812,6 +867,7 @@ class AgentHandle:
 
     def cancel(self, reason: str = "cancelled") -> list[str]:
         cancelled = self.authority.cancel_agent(self.agent_id, reason=reason)
+        self.refresh()
         if self.parent_agent_id and self.agent_id in cancelled:
             try:
                 self.authority.send_message(

@@ -1166,3 +1166,301 @@ def test_tui_lifecycle_bridge_keeps_single_record_and_ignores_late_running(tmp_p
     )
     assert looked_up["agent_id"] == task_id
     assert looked_up["status"] == "cancelled"
+
+
+# ── I. Terminal-state and replacement race regressions ───────────────
+
+
+class TestLifecycleRaceRegressions:
+    def test_terminal_state_is_immutable_and_late_progress_is_ignored(self, tmp_path):
+        auth = _authority(tmp_path)
+        root = auth.create_root(
+            "ENG-TERMINAL",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        child = auth.delegate(root["id"], objective="terminal child", reason="x")
+        auth.update_status(child["id"], "running")
+        auth.cancel_agent(child["id"], reason="operator stop")
+        cancelled = auth.get_agent(child["id"])
+        assert cancelled["status"] == "cancelled"
+        completed_at = cancelled["completed_at"]
+
+        assert auth.update_status(child["id"], "running")["status"] == "cancelled"
+        assert auth.update_status(child["id"], "completed")["status"] == "cancelled"
+        assert auth.fail_agent(child["id"], "late failure")["status"] == "cancelled"
+        assert auth.record_progress(child["id"], "late progress")["status"] == "cancelled"
+        final = auth.get_agent(child["id"])
+        assert final["status"] == "cancelled"
+        assert final["error"] == "operator stop"
+        assert final["progress"] == ""
+        assert final["completed_at"] == completed_at
+
+    def test_run_child_cancellation_wins_and_pre_cancelled_never_executes(self, tmp_path):
+        auth = _authority(tmp_path)
+        runtime = CollaborativeRuntime(authority=auth)
+        root = runtime.create_root(
+            "ENG-CANCEL-RACE",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        child = auth.delegate(root.agent_id, objective="running child", reason="x")
+        started = threading.Event()
+        release = threading.Event()
+
+        def executor(_record, _handle):
+            started.set()
+            release.wait(timeout=5)
+            return {"status": "completed", "summary": "late executor result"}
+
+        outcome = runtime.run_child(
+            runtime.handle(child["id"]), wait=False, executor=executor
+        )
+        assert started.wait(timeout=3)
+        assert auth.cancel_agent(child["id"], reason="operator stop") == [child["id"]]
+        release.set()
+        result = outcome["future"].result(timeout=5)
+        assert result["status"] == "cancelled"
+        final = auth.get_agent(child["id"])
+        assert final["status"] == "cancelled"
+        assert final["error"] == "operator stop"
+
+        pre_cancelled = auth.delegate(
+            root.agent_id, objective="pre-cancelled child", reason="x"
+        )
+        auth.cancel_agent(pre_cancelled["id"], reason="stop before start")
+        executed = []
+
+        def must_not_run(_record, _handle):
+            executed.append(True)
+            return {"status": "completed", "summary": "should not run"}
+
+        pre_result = runtime.run_child(
+            runtime.handle(pre_cancelled["id"]), wait=True, executor=must_not_run
+        )
+        assert executed == []
+        assert pre_result["status"] == "cancelled"
+        assert auth.get_agent(pre_cancelled["id"])["status"] == "cancelled"
+        runtime.shutdown()
+
+    def test_replacement_excludes_only_target_and_keeps_child_limit(self, tmp_path):
+        from agent.collaboration.config import validate_limits
+
+        auth = _authority(tmp_path, "replace.db")
+        root = auth.create_root(
+            "ENG-REPLACE",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        other_root = auth.create_root(
+            "ENG-REPLACE",
+            role="Coordinator",
+            objective="other root",
+            tool_authorization=["*"],
+        )
+        old = auth.delegate(root["id"], objective="same objective", reason="initial")
+        replacement = auth.delegate(
+            root["id"],
+            objective="same objective",
+            reason="replace old child",
+            replace_agent_id=old["id"],
+        )
+        assert replacement["id"] != old["id"]
+        assert auth.get_agent(old["id"])["status"] == "created"
+
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.delegate(root["id"], objective="same objective", reason="duplicate")
+        assert excinfo.value.reason == "duplicate_objective"
+
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.delegate(
+                other_root["id"],
+                objective="same objective",
+                reason="wrong parent replace",
+                replace_agent_id=old["id"],
+            )
+        assert excinfo.value.reason == "invalid_replacement"
+
+        limited_config = validate_limits(3, 1, source="test")
+        limited = DelegationAuthority(
+            store=CollaborationStore(tmp_path / "limited.db"),
+            config_loader=lambda: limited_config,
+            journal=None,
+        )
+        limited_root = limited.create_root(
+            "ENG-LIMIT",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        only_child = limited.delegate(
+            limited_root["id"], objective="replace limit", reason="initial"
+        )
+        with pytest.raises(DelegationDenied) as excinfo:
+            limited.delegate(
+                limited_root["id"],
+                objective="replace limit",
+                reason="blocked replacement",
+                replace_agent_id=only_child["id"],
+            )
+        assert excinfo.value.reason == "max_children"
+        assert limited.get_agent(only_child["id"])["status"] == "created"
+
+    def test_lifecycle_register_replacement_target_and_duplicate_guard(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+        monkeypatch.setenv("ARGUS_COLLABORATION_DB", str(tmp_path / "lifecycle.db"))
+        monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "journal.db"))
+        monkeypatch.setenv("ARGUS_DELEGATION_CONFIG", str(tmp_path / "none.yaml"))
+        from tools.collaboration_tool import run_lifecycle_command
+
+        engagement = "ENG-LIFECYCLE-REPLACE"
+        common = {
+            "engagement_id": engagement,
+            "parent_session_id": "parent",
+            "objective": "shared objective",
+            "reason": "validation",
+            "execution_mode": "tui",
+            "agent": "general",
+            "task_type": "tui_task",
+        }
+        old = run_lifecycle_command(
+            engagement_id=engagement,
+            command="register",
+            payload={**common, "session_id": "old-task"},
+        )
+        assert old["success"] is True
+        replacement = run_lifecycle_command(
+            engagement_id=engagement,
+            command="register",
+            payload={
+                **common,
+                "session_id": "new-task",
+                "replace_agent_id": "old-task",
+            },
+        )
+        assert replacement["success"] is True
+        assert replacement["created"] is True
+        duplicate = run_lifecycle_command(
+            engagement_id=engagement,
+            command="register",
+            payload={**common, "session_id": "third-task"},
+        )
+        assert duplicate["success"] is False
+        assert duplicate.get("reason") == "duplicate_objective"
+        cancelled = run_lifecycle_command(
+            engagement_id=engagement,
+            command="cancelled",
+            payload={
+                "engagement_id": engagement,
+                "session_id": "old-task",
+                "reason": "replaced",
+            },
+        )
+        assert cancelled["status"] == "cancelled"
+        assert cancelled["success"] is True
+
+    def test_concurrent_lifecycle_running_cannot_resurrect_cancelled(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+        monkeypatch.setenv("ARGUS_COLLABORATION_DB", str(tmp_path / "race.db"))
+        monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "race-journal.db"))
+        monkeypatch.setenv("ARGUS_DELEGATION_CONFIG", str(tmp_path / "none.yaml"))
+        from tools.collaboration_tool import run_lifecycle_command
+
+        previous_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            for index in range(60):
+                engagement = f"ENG-LIFECYCLE-RACE-{index}"
+                session_id = f"task-race-{index}"
+                parent_id = f"main-race-{index}"
+                registered = run_lifecycle_command(
+                    engagement_id=engagement,
+                    command="register",
+                    payload={
+                        "engagement_id": engagement,
+                        "session_id": session_id,
+                        "parent_session_id": parent_id,
+                        "objective": "race validation",
+                        "reason": "validation",
+                        "execution_mode": "tui",
+                        "agent": "general",
+                        "task_type": "tui_task",
+                    },
+                )
+                assert registered["success"] is True
+                barrier = threading.Barrier(2)
+                outcomes = []
+
+                def call(command: str):
+                    barrier.wait()
+                    outcomes.append(
+                        (
+                            command,
+                            run_lifecycle_command(
+                                engagement_id=engagement,
+                                command=command,
+                                payload={
+                                    "engagement_id": engagement,
+                                    "session_id": session_id,
+                                    **({"progress": "racing"} if command == "running" else {"reason": "racing cancel"}),
+                                },
+                            ),
+                        )
+                    )
+
+                threads = [
+                    threading.Thread(target=call, args=("running",)),
+                    threading.Thread(target=call, args=("cancelled",)),
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=10)
+                final = run_lifecycle_command(
+                    engagement_id=engagement,
+                    command="lookup",
+                    payload={"engagement_id": engagement, "session_id": session_id},
+                )
+                assert final["status"] == "cancelled", (index, outcomes, final)
+        finally:
+            sys.setswitchinterval(previous_interval)
+
+    def test_concurrent_root_for_session_is_idempotent(self, tmp_path):
+        db = tmp_path / "roots.db"
+        attempts = 8
+        barrier = threading.Barrier(attempts)
+        results = []
+        lock = threading.Lock()
+
+        def worker(index: int):
+            auth = DelegationAuthority(store=CollaborationStore(db), journal=None)
+            runtime = CollaborativeRuntime(authority=auth)
+            barrier.wait()
+            try:
+                handle = runtime.root_for_session(
+                    "ENG-CONCURRENT-ROOT",
+                    session_key="tui:parent-session",
+                    objective="coordination",
+                    execution_mode="tui",
+                    tool_authorization=["*"],
+                    agent_id="parent-session",
+                )
+                with lock:
+                    results.append(("ok", handle.agent_id))
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    results.append(("error", repr(exc)))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(attempts)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert all(item[0] == "ok" for item in results), results
+        assert {item[1] for item in results} == {"parent-session"}
+        check = DelegationAuthority(store=CollaborationStore(db), journal=None)
+        rows = check.store.list_agents(engagement_id="ENG-CONCURRENT-ROOT")
+        assert [row["id"] for row in rows] == ["parent-session"]

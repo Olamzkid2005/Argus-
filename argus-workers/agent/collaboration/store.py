@@ -361,7 +361,13 @@ class CollaborationStore:
         engagement_id: str,
         normalized_objective: str,
         exclude_agent_id: str = "",
+        exclude_agent_ids: Any = None,
     ) -> dict[str, Any] | None:
+        excluded = {
+            str(item) for item in (exclude_agent_ids or ()) if str(item)
+        }
+        if exclude_agent_id:
+            excluded.add(str(exclude_agent_id))
         rows = conn.execute(
             "SELECT * FROM collab_agents WHERE engagement_id = ? "
             "AND status IN ('created','running','waiting') ORDER BY created_at",
@@ -369,7 +375,7 @@ class CollaborationStore:
         ).fetchall()
         for raw in rows:
             row = _decode_row(raw)
-            if not row or row["id"] == exclude_agent_id:
+            if not row or row["id"] in excluded:
                 continue
             existing = " ".join(str(row.get("objective") or "").lower().split())
             if existing == normalized_objective:

@@ -308,6 +308,23 @@ class DelegationAuthority:
             "completed_at": "",
         }
         with self.store.transaction() as conn:
+            self.store.lock_engagement(conn, str(engagement_id))
+            if agent_id:
+                existing = self.store.get_agent(aid, conn)
+                if existing is not None:
+                    same_root = (
+                        str(existing.get("engagement_id") or "")
+                        == str(engagement_id)
+                        and existing.get("parent_agent_id") is None
+                        and str(existing.get("session_id") or "")
+                        == str(session_id or "")
+                    )
+                    if same_root:
+                        return existing
+                    raise DelegationDenied(
+                        f"agent id {aid!r} is already used by another agent",
+                        reason="agent_conflict",
+                    )
             self.store.insert_agent(conn, row)
         self._record_event(aid, row["engagement_id"], "agent_created", {"depth": 0, "role": row["role"]})
         return self.store.get_agent(aid) or row
@@ -333,6 +350,7 @@ class DelegationAuthority:
         metadata: dict[str, Any] | None = None,
         agent_id: str | None = None,
         reuse_dedupe: bool = False,
+        replace_agent_id: str = "",
         # Caller-supplied limits are accepted only so they can be ignored.
         depth: Any = None,
         direct_children: Any = None,
@@ -410,12 +428,34 @@ class DelegationAuthority:
                         f"a child already exists for dedupe key {dedupe_key!r}",
                     )
 
+            # A replacement may reuse the objective of the child it replaces,
+            # but only when that child belongs to the same parent in the same
+            # engagement. All other duplicate-objective checks still apply.
+            replacement_id = str(replace_agent_id or "").strip()
+            if replacement_id:
+                replaced = self.store.get_agent(replacement_id, conn)
+                if replaced is not None:
+                    if (
+                        str(replaced.get("parent_agent_id") or "")
+                        != str(parent_agent_id)
+                        or str(replaced.get("engagement_id") or "")
+                        != str(parent["engagement_id"])
+                    ):
+                        raise DelegationDenied(
+                            f"agent {replacement_id!r} cannot be replaced by "
+                            f"{parent_agent_id!r}",
+                            reason="invalid_replacement",
+                        )
+                else:
+                    replacement_id = ""
+
             normalized = _normalize_objective(objective)
             duplicate = self.store.find_active_by_objective(
                 conn,
                 parent["engagement_id"],
                 normalized,
                 exclude_agent_id=parent_agent_id,
+                exclude_agent_ids={replacement_id} if replacement_id else None,
             )
             if duplicate is not None:
                 raise DuplicateObjectiveError(
@@ -563,36 +603,45 @@ class DelegationAuthority:
             raise DelegationDenied(
                 f"unknown agent status {status!r}", reason="invalid_status"
             )
+        if result is not None and _json_size(result) > _MAX_RESULT_JSON:
+            raise DelegationDenied(
+                "agent result exceeds the durable result size limit",
+                reason="result_too_large",
+            )
         stamp = now_iso()
-        fields: dict[str, Any] = {"status": status, "updated_at": stamp}
-        if progress is not None:
-            fields["progress"] = str(progress)[:4000]
-        if result is not None:
-            if _json_size(result) > _MAX_RESULT_JSON:
-                raise DelegationDenied(
-                    "agent result exceeds the durable result size limit",
-                    reason="result_too_large",
-                )
-            fields["result"] = result
-        if error:
-            fields["error"] = str(error)[:4000]
-        if status == "running":
-            row = self.store.get_agent(agent_id)
-            if row and not row.get("started_at"):
-                fields["started_at"] = stamp
-        if status in TERMINAL_AGENT_STATUSES:
-            fields["completed_at"] = stamp
+        changed = False
         with self.store.transaction() as conn:
             row = self.store.get_agent(agent_id, conn)
             if row is None:
                 raise DelegationDenied(
                     f"agent {agent_id!r} does not exist", reason="unknown_agent"
                 )
+            if row["status"] in TERMINAL_AGENT_STATUSES:
+                # Terminal states are immutable. Reopening a record is only
+                # possible through the explicit resume_agent operation.
+                return row
+            fields: dict[str, Any] = {"status": status, "updated_at": stamp}
+            if progress is not None:
+                fields["progress"] = str(progress)[:4000]
+            if result is not None:
+                fields["result"] = result
+            if error:
+                fields["error"] = str(error)[:4000]
+            if status == "running" and not row.get("started_at"):
+                fields["started_at"] = stamp
+            if status in TERMINAL_AGENT_STATUSES:
+                fields["completed_at"] = stamp
             self.store.update_agent(conn, agent_id, **fields)
-            updated = self.store.get_agent(agent_id, conn)
-        engagement_id = (updated or row)["engagement_id"]
-        self._record_event(agent_id, engagement_id, f"agent_{status}", {"status": status})
-        return updated or row
+            updated = self.store.get_agent(agent_id, conn) or row
+            changed = True
+        if changed:
+            self._record_event(
+                agent_id,
+                updated["engagement_id"],
+                f"agent_{status}",
+                {"status": status},
+            )
+        return updated
 
     def record_progress(
         self, agent_id: str, progress: str, *, objective: str | None = None
@@ -603,17 +652,20 @@ class DelegationAuthority:
                 raise DelegationDenied(
                     f"agent {agent_id!r} does not exist", reason="unknown_agent"
                 )
+            if row["status"] in TERMINAL_AGENT_STATUSES:
+                return row
+            stamp = now_iso()
             fields: dict[str, Any] = {
                 "progress": str(progress)[:4000],
-                "updated_at": now_iso(),
+                "updated_at": stamp,
             }
             if objective is not None and str(objective).strip():
                 fields["objective"] = str(objective).strip()
             if row["status"] == "created":
                 fields["status"] = "running"
-                fields["started_at"] = now_iso()
+                fields["started_at"] = stamp
             self.store.update_agent(conn, agent_id, **fields)
-        return self.store.get_agent(agent_id) or row
+            return self.store.get_agent(agent_id, conn) or row
 
     def complete_agent(
         self, agent_id: str, *, result: dict[str, Any] | None = None

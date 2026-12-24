@@ -591,6 +591,7 @@ export const TaskTool = Tool.define(
         execution_mode: "tui",
         agent: next.name,
         task_type: "tui_task",
+        replace_agent_id: taskIdText,
       }).pipe(Effect.catch((error) => Effect.succeed({ success: false, error: error.message })))
       if (registration?.success === false) {
         const denied = registration as { reason?: string; error?: string }
@@ -651,6 +652,11 @@ export const TaskTool = Tool.define(
       const startedAt = Date.now()
       let replacementLogged = false
       const runReplacement = Effect.gen(function* () {
+        yield* collaborationBestEffort("running", {
+          engagement_id: engagementId,
+          session_id: String(newSession.id),
+          progress: description,
+        })
         const parts = yield* ops.resolvePromptParts(replacementPrompt)
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),

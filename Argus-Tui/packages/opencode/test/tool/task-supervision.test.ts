@@ -374,6 +374,21 @@ describe("tool.task supervision actions", () => {
         authorization: auth,
         limits: { stagnation_seconds: 9, hard_runtime_seconds: 42, checkpoint_grace_seconds: 3 },
       })
+      const trackedOld = yield* Effect.promise(() =>
+        callCollaborationLifecycle("register", {
+          engagement_id: env.engagementId,
+          session_id: oldTask,
+          parent_session_id: String(chat.id),
+          objective: "Test partner JWT",
+          role: "general",
+          reason: "Tracked replacement test",
+          execution_mode: "tui",
+          agent: "general",
+          task_type: "tui_task",
+        }),
+      )
+      expect(trackedOld.success).toBe(true)
+      expect(trackedOld.status).toBe("created")
       bridge(env.env, "progress", {
         engagement_id: env.engagementId,
         task_id: oldTask,
@@ -427,6 +442,20 @@ describe("tool.task supervision actions", () => {
       const child = yield* sessions.get(newTask as SessionID)
       expect(child.parentID).toBe(chat.id)
 
+      const oldCollab = yield* Effect.promise(() =>
+        callCollaborationLifecycle("lookup", {
+          engagement_id: env.engagementId,
+          session_id: oldTask,
+        }),
+      )
+      expect(oldCollab.agent?.status).toBe("cancelled")
+      const newCollab = yield* Effect.promise(() =>
+        callCollaborationLifecycle("lookup", {
+          engagement_id: env.engagementId,
+          session_id: newTask,
+        }),
+      )
+      expect(newCollab.agent?.status).toBe("completed")
       const oldState = bridge(env.env, "state", { engagement_id: env.engagementId, task_id: oldTask })
       expect(oldState.lifecycle.status).toBe("replaced")
       expect(oldState.lifecycle.replaced_by).toBe(newTask)

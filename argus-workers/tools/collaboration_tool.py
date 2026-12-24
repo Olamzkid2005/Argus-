@@ -77,6 +77,7 @@ def resolve_handle(
     agent_name: str = "",
     task_type: str = "specialist",
     resume_terminal: bool = True,
+    replace_agent_id: str = "",
 ) -> Any:
     """Resolve (or create) the collaboration agent for one TUI session."""
     from agent.collaboration.models import ACTIVE_AGENT_STATUSES
@@ -135,6 +136,7 @@ def resolve_handle(
             reuse_dedupe=True,
             agent_id=chosen_id,
             metadata=metadata,
+            replace_agent_id=replace_agent_id,
         )
         return runtime.handle(child)
 
@@ -220,6 +222,11 @@ def run_lifecycle_command(
                 agent_name=str(data.get("agent") or ""),
                 task_type=str(data.get("task_type") or "tui_task"),
                 resume_terminal=False,
+                replace_agent_id=str(
+                    data.get("replace_agent_id")
+                    or data.get("replacement_of")
+                    or ""
+                ).strip(),
             )
             row = handle.refresh()
             return {
@@ -262,6 +269,15 @@ def run_lifecycle_command(
             updated = handle.update_status(
                 "running", progress=progress[:4000] if progress else None
             )
+            if updated.get("status") in TERMINAL_AGENT_STATUSES:
+                return {
+                    "success": True,
+                    "command": command,
+                    "ignored": True,
+                    "agent_id": updated["id"],
+                    "status": updated.get("status", ""),
+                    "agent": updated,
+                }
             return {
                 "success": True,
                 "command": command,
@@ -284,6 +300,15 @@ def run_lifecycle_command(
                 progress,
                 objective=str(data.get("objective") or "").strip() or None,
             )
+            if updated.get("status") not in ACTIVE_AGENT_STATUSES:
+                return {
+                    "success": True,
+                    "command": command,
+                    "ignored": True,
+                    "agent_id": updated["id"],
+                    "status": updated.get("status", ""),
+                    "agent": updated,
+                }
             return {
                 "success": True,
                 "command": command,
@@ -316,6 +341,14 @@ def run_lifecycle_command(
             if isinstance(result_dict.get("output"), str):
                 result_dict["output"] = result_dict["output"][:20000]
             updated = handle.complete(summary=summary, result=result_dict)
+            if updated.get("status") != "completed":
+                return {
+                    "success": False,
+                    "command": command,
+                    "agent_id": updated["id"],
+                    "status": updated.get("status", ""),
+                    "error": f"agent is already {updated.get('status')}",
+                }
             return {
                 "success": True,
                 "command": command,
@@ -344,6 +377,14 @@ def run_lifecycle_command(
             updated = handle.fail(
                 str(data.get("error") or "task failed")[:4000]
             )
+            if updated.get("status") != "failed":
+                return {
+                    "success": False,
+                    "command": command,
+                    "agent_id": updated["id"],
+                    "status": updated.get("status", ""),
+                    "error": f"agent is already {updated.get('status')}",
+                }
             return {
                 "success": True,
                 "command": command,
@@ -372,6 +413,14 @@ def run_lifecycle_command(
                 }
             cancelled = handle.cancel(str(data.get("reason") or "cancelled"))
             updated = handle.refresh()
+            if updated.get("status") != "cancelled":
+                return {
+                    "success": False,
+                    "command": command,
+                    "agent_id": updated["id"],
+                    "status": updated.get("status", ""),
+                    "error": f"agent is already {updated.get('status')}",
+                }
             return {
                 "success": True,
                 "command": command,
