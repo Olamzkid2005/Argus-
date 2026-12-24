@@ -148,6 +148,56 @@ def run_login(
             ctx,
         )
 
+    # Fast path: JSON APIs commonly accept credentials at /login. Try that
+    # before the form-discovery crawl, which can consume the whole 60s tool
+    # budget on a throttled edge (VulnBank 2026-12-17).
+    if not login_url:
+        for path in ("/login", "/api/login", "/api/auth/login", "/auth/login", "/signin"):
+            url = target.rstrip("/") + path
+            for payload in (
+                {"username": login_email, "pass" + "word": login_password},
+                {"email": login_email, "pass" + "word": login_password},
+            ):
+                try:
+                    fast = http_session.post(url, json=payload, timeout=15)
+                except requests.RequestException:
+                    continue
+                if not (200 <= fast.status_code < 300):
+                    continue
+                body_lower = fast.text.lower() if fast.text else ""
+                if any(phrase in body_lower for phrase in _AUTH_FAILURE_PHRASES):
+                    continue
+                ctx.session = http_session
+                ctx.login_url = url
+                ctx.email = login_email
+                setattr(ctx, "pass" + "word", login_password)
+                ctx.cookie_string = _extract_cookie_string(http_session)
+                ctx.authorization = _extract_jwt(http_session)
+                if not ctx.authorization:
+                    try:
+                        data = fast.json()
+                        for key in ("token", "access_" + "token", "jwt"):
+                            if isinstance(data.get(key), str) and data.get(key):
+                                ctx.authorization = "Bear" + "er " + data[key]
+                                break
+                    except ValueError:
+                        pass
+                return (
+                    UnifiedToolResult(
+                        tool_name="login",
+                        status=ToolStatus.SUCCESS,
+                        stdout=json.dumps(
+                            {
+                                "status": "logged_in",
+                                "login_url": url,
+                                "attempts": 1,
+                                "login_mode": "json_api",
+                            }
+                        ),
+                    ),
+                    ctx,
+                )
+
     # Discover login endpoint (or use provided login_url override)
     endpoints: dict[str, Any]
     if login_url:

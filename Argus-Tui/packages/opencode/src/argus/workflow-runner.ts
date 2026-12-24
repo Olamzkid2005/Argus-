@@ -1557,10 +1557,37 @@ export class WorkflowRunner {
 
     const credStore = this.deps?.credStore ?? new CredentialStore()
     const creds = options.credsPath ? credStore.load(options.credsPath) : credStore.load()
-    const defaultCreds = credStore.getDefaultCredentials()
+    let defaultCreds = credStore.getDefaultCredentials()
+    let configuredRoles = credStore.getAllCredentials()
+    // A target with no usable credentials still has an authenticated surface.
+    // If it offers self-registration, provision attacker/victim accounts
+    // in-memory (never overwriting the operator's stored credentials file) so
+    // BOLA/BOPLA/card/bill/merchant checks run authenticated. Set
+    // ARGUS_AUTO_PROVISION_CREDENTIALS=0 to opt out.
+    if (process.env.ARGUS_AUTO_PROVISION_CREDENTIALS !== "0") {
+      let needsProvision = !defaultCreds || credStore.listRoles().length < 2
+      if (!needsProvision && defaultCreds) {
+        const { credentialsAuthenticate } = await import("./engagement/auto-credentials")
+        needsProvision = !(await credentialsAuthenticate(target, defaultCreds))
+      }
+      if (needsProvision) {
+        const { autoProvisionCredentials } = await import("./engagement/auto-credentials")
+        const provisioned = await autoProvisionCredentials(target)
+        if (provisioned) {
+          credStore.setData(provisioned)
+          defaultCreds = credStore.getDefaultCredentials()
+          configuredRoles = credStore.getAllCredentials()
+          store.appendAuditLog(
+            engagementId,
+            "CREDENTIALS_PROVISIONED",
+            `Auto-provisioned test accounts for roles: ${credStore.listRoles().join(", ")}`,
+          )
+          emit(`✓ Auto-provisioned ${credStore.listRoles().length} test account(s) for authenticated checks`)
+        }
+      }
+    }
     if (defaultCreds) {
       store.appendAuditLog(engagementId, "CREDS_LOADED", `Loaded credentials for roles: ${credStore.listRoles().join(", ")}`)
-      credStore.clear()
     }
 
     // ── 3. Load registries ──
@@ -1724,6 +1751,12 @@ export class WorkflowRunner {
     if (defaultCreds) {
       for (const phase of plan.phases) {
         phase.config.credentials = defaultCreds
+        // Full role map so a two-account verifier (playwright-bola) receives
+        // attacker + victim even though the per-tool extra carries only the
+        // default identity. buildCredsFile maps role names onto these.
+        if (Object.keys(configuredRoles).length > 0) {
+          phase.config.credentialRoles = configuredRoles
+        }
       }
     }
     // Inject engagementId into all phase configs so the executor can
@@ -2595,6 +2628,9 @@ export class WorkflowRunner {
             let insertOffset = 0
             for (const rp of replanPhases) {
               if (defaultCreds) {
+                if (Object.keys(configuredRoles).length > 0) {
+                  rp.config.credentialRoles = configuredRoles
+                }
                 rp.config.credentials = defaultCreds
               }
               rp.config.engagementId = engagementId
@@ -2755,7 +2791,12 @@ export class WorkflowRunner {
       try {
         const records = Array.from(phaseRecords.values())
 
-        // 1. Durable evidence (findings and final checkpoint) before teardown.
+        // 1. Durable evidence (phases, findings and final checkpoint) before
+        // teardown. Re-saving the full phase list at finalization makes the
+        // persisted phase rows match the checkpoint/findings even if an
+        // intermediate per-phase save was lost (observed: a 26-phase run whose
+        // DB held only the first 15 rows / checkpoint at phase 4).
+        await attempt("phases", () => store.savePhases(engagementId, records))
         await attempt("findings", () => store.saveFindings(engagementId, allFindings))
         await attempt("final checkpoint", async () => {
           lastWorkerBudget = (await saveRunCheckpoint({

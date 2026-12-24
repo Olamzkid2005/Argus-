@@ -801,8 +801,8 @@ domains:
               Verify that fields which an identity may not read or write are
               not exposed or mass-assignable through API objects.
             status: supported
-            applies_to: [api]
-            required_capabilities: [finding_verification]
+            applies_to: [api, web]
+            required_capabilities: [finding_verification, api_probing]
             evidence:
               - kind: execution
                 required: true
@@ -811,7 +811,7 @@ domains:
               - kind: verification
                 required: true
             verification_categories: [bopla]
-            finding_types: [BOPLA]
+            finding_types: [BOPLA, SENSITIVE_FIELD_EXPOSURE, MASS_ASSIGNMENT, MASS_ASSIGNMENT_CARD_LIMITS, CARD_DETAILS_EXPOSED]
             finding_sources: [finding_verifier]
             implementation_note: "Verified by security_verification.bola.verify_bopla under contract bopla-property-exposure."
             frameworks:
@@ -895,7 +895,7 @@ domains:
               registration and password change.
             status: planned
             applies_to: [web, api]
-            required_capabilities: []
+            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -922,7 +922,7 @@ domains:
               exist.
             status: planned
             applies_to: [web, api]
-            required_capabilities: []
+            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -1080,7 +1080,7 @@ domains:
               non-forgeable proof of user intent.
             status: supported
             applies_to: [web]
-            required_capabilities: [finding_verification]
+            required_capabilities: [finding_verification, vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -1089,7 +1089,7 @@ domains:
               - kind: verification
                 required: true
             verification_categories: [csrf]
-            finding_types: [CSRF]
+            finding_types: [CSRF, MISSING_CSRF_TOKEN]
             finding_sources: [finding_verifier]
             implementation_note: "Verified by security_verification.csrf.verify_csrf_flow under contract csrf-token-boundary with state read-back."
             frameworks:
@@ -1112,8 +1112,8 @@ domains:
               Check that logout invalidates the session server-side and that
               idle and absolute timeouts are enforced.
             status: supported
-            applies_to: [web]
-            required_capabilities: [finding_verification]
+            applies_to: [web, api]
+            required_capabilities: [finding_verification, api_probing]
             evidence:
               - kind: execution
                 required: true
@@ -1122,7 +1122,7 @@ domains:
               - kind: verification
                 required: true
             verification_categories: [session_lifecycle]
-            finding_types: [SESSION_LOGOUT_NOT_INVALIDATED, SESSION_EXPIRED_ACCEPTED, SESSION_TOKEN_IN_BROWSER_STORAGE, SESSION_COOKIE_FLAGS]
+            finding_types: [SESSION_LOGOUT_NOT_INVALIDATED, SESSION_EXPIRED_ACCEPTED, SESSION_TOKEN_IN_BROWSER_STORAGE, SESSION_COOKIE_FLAGS, NO_SERVER_SIDE_TOKEN_INVALIDATION, NO_TOKEN_EXPIRATION, EXCESSIVE_TOKEN_LIFETIME]
             finding_sources: [finding_verifier]
             implementation_note: "Verified by security_verification.session_lifecycle.verify_session_lifecycle under contract session-lifecycle-invalidation."
             frameworks:
@@ -1273,7 +1273,7 @@ domains:
               or sensitive fields.
             status: planned
             applies_to: [web, api]
-            required_capabilities: []
+            required_capabilities: [api_probing]
             evidence:
               - kind: execution
                 required: true
@@ -1675,7 +1675,7 @@ domains:
               automated beyond their intended use.
             status: supported
             applies_to: [web, api]
-            required_capabilities: [finding_verification]
+            required_capabilities: [finding_verification, api_probing]
             evidence:
               - kind: execution
                 required: true
@@ -1684,7 +1684,7 @@ domains:
               - kind: verification
                 required: true
             verification_categories: [business_flow]
-            finding_types: [BUSINESS_FLOW_ABUSE]
+            finding_types: [BUSINESS_FLOW_ABUSE, NEGATIVE_AMOUNT_ACCEPTED, NO_TRANSACTION_LIMIT, RACE_CONDITION, REPLAY_VULNERABLE, PREDICTABLE_IDENTIFIERS, PREDICTABLE_CARD_NUMBER, NO_TRANSACTION_VERIFICATION, LACK_OF_CARD_ACTIVITY_MONITORING]
             finding_sources: [finding_verifier]
             implementation_note: "Verified by the state-readback flow engine and contract business-flow-abuse."
             frameworks:
@@ -1728,7 +1728,7 @@ domains:
               content and stored outside executable paths.
             status: supported
             applies_to: [web]
-            required_capabilities: [finding_verification]
+            required_capabilities: [finding_verification, vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -1737,7 +1737,7 @@ domains:
               - kind: verification
                 required: true
             verification_categories: [upload]
-            finding_types: [UNRESTRICTED_FILE_UPLOAD, UPLOAD_SIZE_LIMIT_MISSING, PATH_TRAVERSAL]
+            finding_types: [UNRESTRICTED_FILE_UPLOAD, UPLOAD_SIZE_LIMIT_MISSING, PATH_TRAVERSAL, PATH_TRAVERSAL_IN_FILENAME]
             finding_sources: [finding_verifier]
             implementation_note: "Verified by security_verification.upload.verify_upload under contract upload-validation."
             frameworks:

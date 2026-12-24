@@ -57,13 +57,24 @@ MAX_OPERATIONS = 25
 BURST = 12
 
 #: Document locations, in the order an API gateway usually serves them.
+#: Frameworks commonly serve the contract from a static directory instead of
+#: the origin root (Flask `static/`, Swagger UI, FastAPI docs). Without these
+#: a live app that publishes its whole surface at `/static/openapi.json` was
+#: reported as "no API specification published" (VulnBank, 2026-12-17).
 SPEC_PATHS = (
     "/openapi.json",
-    "/v3/api-docs",
+    "/static/openapi.json",
+    "/api/openapi.json",
+    "/api/swagger.json",
     "/swagger.json",
+    "/static/swagger.json",
     "/swagger/v1/swagger.json",
+    "/v3/api-docs",
     "/api-docs",
+    "/docs/openapi.json",
+    "/api-docs/openapi.json",
     "/openapi.yaml",
+    "/static/openapi.yaml",
 )
 
 GRAPHQL_PATHS = ("/graphql", "/api/graphql", "/v1/graphql", "/query", "/gql")

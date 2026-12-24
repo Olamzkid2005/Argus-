@@ -503,6 +503,16 @@ class ReActAgent:
         # log in and never sent sessions to the tools that support them.
         if tool_runner:
             agent.set_tool_runner(tool_runner)
+        # The phase factory is a production construction path (used by the
+        # coordinator and the orchestrator's agent-first scan). Route it through
+        # the same attach helper as AgentRuntime and the MCP server so SPEC
+        # recall/learning and Incremental Intelligence are available here too.
+        try:
+            from spec.service import attach_spec
+
+            attach_spec(agent)
+        except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+            logger.debug("SPEC could not be attached to phase agent: %s", exc)
         return agent
 
     def __init__(

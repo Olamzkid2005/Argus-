@@ -93,6 +93,15 @@ def llm_replan_from_findings(
             engagement_id=engagement_id,
             phase=phase,
         )
+        # Route the last direct construction through the shared attach helper so
+        # SPEC and Incremental Intelligence follow the same construction path.
+        # plan_next_phase does no recall, so behaviour is unchanged.
+        try:
+            from spec.service import attach_spec
+
+            attach_spec(agent)
+        except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+            logger.debug("SPEC could not be attached to refiner agent: %s", exc)
 
         result = agent.plan_next_phase(
             findings=findings,

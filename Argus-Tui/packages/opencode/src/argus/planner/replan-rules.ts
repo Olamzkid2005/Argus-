@@ -70,9 +70,43 @@ export const REPLAN_INSERTABLE: Record<string, Capability> = {
   // NO_HTTPS, RACE_CONDITION, HTTP_VERB_TAMPERING) stay unmapped by design:
   // a hypothesis without a verification step is not a hypothesis.
   graphql_depth_limit_missing: Capability.GRAPHQL_ASSESSMENT,
+  graphql_introspection_enabled: Capability.GRAPHQL_ASSESSMENT,
+  graphql_deep_introspection: Capability.GRAPHQL_ASSESSMENT,
+  graphql_sqli_resolver: Capability.GRAPHQL_ASSESSMENT,
   mass_assignment: Capability.API_PROBING,
+  mass_assignment_card_limits: Capability.API_PROBING,
   exposed_sensitive_file: Capability.CONTENT_DISCOVERY,
   exposed_debug_endpoint: Capability.SECURITY_ANALYSIS,
+  openapi_spec_exposed: Capability.API_DOCS_ANALYSIS,
+  // AI surface findings from ai-surface/ai_surface_detected: queue the prompt-
+  // injection / AI-disclosure scanner. Without this the LLM plan (which often
+  // omits an ai_testing phase) never reaches ai_vuln_scanner on an app whose
+  // AI surface recon just found.
+  ai_surface_detected: Capability.AI_VULNERABILITY_TESTING,
+  ai_endpoint: Capability.AI_VULNERABILITY_TESTING,
+  ai_endpoints: Capability.AI_VULNERABILITY_TESTING,
+  ai_surface_mapping: Capability.AI_VULNERABILITY_TESTING,
+  // JWT / session lifecycle signals from web_scanner & jwt_tool.
+  no_token_expiration: Capability.JWT_ANALYSIS,
+  excessive_token_lifetime: Capability.JWT_ANALYSIS,
+  token_in_localstorage: Capability.JWT_ANALYSIS,
+  token_in_url: Capability.JWT_ANALYSIS,
+  jwt_weakness: Capability.JWT_ANALYSIS,
+  // Reset-token strength is assessed by the web scanner; requeue a scan when
+  // it reports a weak/short token so the finding is carried into verification.
+  weak_reset_token: Capability.VULNERABILITY_SCANNING,
+  short_reset_token: Capability.VULNERABILITY_SCANNING,
+  // Business-logic findings no longer disappear from the decision loop.
+  no_rate_limiting: Capability.SECURITY_ANALYSIS,
+  race_condition: Capability.API_PROBING,
+  negative_amount_accepted: Capability.API_PROBING,
+  no_transaction_limit: Capability.API_PROBING,
+  replay_vulnerable: Capability.API_PROBING,
+  predictable_identifiers: Capability.API_PROBING,
+  predictable_card_number: Capability.API_PROBING,
+  sensitive_field_exposure: Capability.API_PROBING,
+  card_details_exposed: Capability.API_PROBING,
+  unrestricted_file_upload: Capability.CONTENT_DISCOVERY,
   // testssl emits TLS_VULNERABILITY for protocol/cipher weaknesses. There is no
   // dedicated TLS capability, so route it to the generic scan; the
   // executedCapabilities guard keeps a re-check from queuing a duplicate phase.

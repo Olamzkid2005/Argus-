@@ -764,12 +764,35 @@ export function loadToolVersionChecks(definitionsPath?: string): Map<string, Too
  */
 function findOnPath(tool: string): string | null {
   const rawPath = process.env.PATH ?? ""
+  const extraDirs: string[] = []
+  // Mirror the Python worker's augmented PATH (tools/tool_utils.py
+  // get_augmented_path) so Doctor sees a tool installed in the worker venv,
+  // project venv, ~/.local/bin, ~/go/bin or an operator-declared
+  // ARGUS_EXTRA_PATH directory — not only what the shell PATH happens to hold.
+  try {
+    extraDirs.push(join(homedir(), ".local", "bin"))
+    extraDirs.push(join(homedir(), "go", "bin"))
+    extraDirs.push(join(PROJECT_ROOT, "argus-workers", "venv", "bin"))
+    extraDirs.push(join(PROJECT_ROOT, "argus-workers", ".venv", "bin"))
+    const py = resolveDefaultPython()
+    if (py) extraDirs.push(join(py, ".."))
+  } catch {
+    // Resolution helpers are best-effort; fall back to PATH.
+  }
+  for (const part of (process.env.ARGUS_EXTRA_PATH ?? "").split(pathDelimiter)) {
+    if (part) extraDirs.push(part.replace(/^["']|["']$/g, ""))
+  }
   const dirs = [
     process.cwd(),
+    ...extraDirs,
     ...rawPath
       .split(pathDelimiter)
       .filter(Boolean)
       .map((d) => d.replace(/^["']|["']$/g, "")),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
   ]
   if (process.platform === "win32") {
     const exts = (process.env.PATHEXT ?? ".EXE;.BAT;.CMD").split(";").map((e) => e.toLowerCase())
@@ -901,8 +924,11 @@ async function toolchainCheck(): Promise<CheckResult> {
   // Build a map of tool → version check info from the canonical tool-definitions.yaml
   const versionCheckMap = loadToolVersionChecks()
 
-  // Tools considered "core" (expected to be installed, warn if missing)
-  const coreTools = new Set<string>(["nuclei", "nmap", "gitleaks", "semgrep", "trivy"])
+  // Tools considered "core" (expected to be installed, warn if missing).
+  // sqlmap is one of the worker's six critical tools and drives the SQLi
+  // verification contract; a missing binary used to surface only at worker
+  // startup/preflight, not in Doctor.
+  const coreTools = new Set<string>(["nuclei", "nmap", "gitleaks", "semgrep", "trivy", "sqlmap"])
 
   // ── Scan the authoritative tool definitions directory ──────────────
   // This is the same directory the Python MCP worker reads.

@@ -490,6 +490,10 @@ class WebScanner(AbstractTool):
         "/api/documents",
         "/api/v1/upload",
         "/upload",
+        # Vue/Flask banking labs mount profile upload at the root, and a
+        # URL-based import is the SSRF surface (VulnBank, 2026-12-17).
+        "/upload_profile_picture",
+        "/upload_profile_picture_url",
     ]
 
     # Rate limiting sensitive paths
@@ -3980,7 +3984,18 @@ class WebScanner(AbstractTool):
 
         for path in self.RACE_PATHS:
             url = urljoin(self.target_url, path)
-            payload = {"amount": 1, "from": "race_source", "to": "race_dest"}
+            # Send every alias the target's transfer handler might read. A
+            # VulnBank-style route expects ``to_account``; without it the
+            # request still returns 200 while crediting nobody, so the check
+            # would report a race on an operation that moved no money.
+            payload = {
+                "amount": 1,
+                "from": "race_source",
+                "from_account": "race_source",
+                "to": "race_dest",
+                "to_account": "race_dest",
+                "recipient": "race_dest",
+            }
 
             # Use a barrier to maximize simultaneity
             barrier = threading.Barrier(5, timeout=5)
@@ -4040,6 +4055,13 @@ class WebScanner(AbstractTool):
             "/api/billers",
             "/api/merchant/transactions",
             "/api/merchant/profile",
+            # Virtual-card collections expose PAN/CVV/limit and bill history
+            # can include card numbers; the banking lab uses these names.
+            "/api/virtual-cards",
+            "/api/v1/virtual-cards",
+            "/api/bill-payments",
+            "/api/bill-payments/history",
+            "/api/v1/payments",
         ]
 
         for path in api_paths:
@@ -4111,6 +4133,7 @@ class WebScanner(AbstractTool):
         token = self.session.headers.get("Authorization", "")
         token = token.replace("Bearer", "").strip()
         parts = token.split(".")
+        subject_ids: list[str] = []
         if len(parts) == 3:
             try:
                 import base64 as _b64
@@ -4120,8 +4143,36 @@ class WebScanner(AbstractTool):
                 for key in ("sub", "user_id", "userId", "id", "email", "username"):
                     if isinstance(claims.get(key), (str, int)):
                         identity.add(str(claims[key]).lower())
+                for key in ("sub", "user_id", "userId", "id"):
+                    if isinstance(claims.get(key), (str, int)):
+                        subject_ids.append(str(claims[key]))
             except Exception:
                 pass
+
+        # A JWT usually carries only the numeric subject. Some targets expose
+        # the session's account number / username on an id-addressed user
+        # endpoint (VulnBank's /api/v3/user/<id>), which is what the object
+        # templates actually address. Learn it before probing object URLs.
+        if subject_ids:
+            for template in (
+                "/api/users/{id}",
+                "/api/v1/users/{id}",
+                "/api/user/{id}",
+                "/api/v3/user/{id}",
+                "/api/profile/{id}",
+            ):
+                for subject in subject_ids[:2]:
+                    url = urljoin(self.target_url, template.format(id=subject).lstrip("/"))
+                    resp = self._safe_request("GET", url)
+                    if not resp or resp.status_code != 200:
+                        continue
+                    try:
+                        data = resp.json()
+                    except (ValueError, json.JSONDecodeError):
+                        continue
+                    values = self._owner_values(data)
+                    if values:
+                        identity |= values
 
         for path in self.BOLA_IDENTITY_PATHS:
             url = urljoin(self.target_url, path.lstrip("/"))
@@ -4153,6 +4204,75 @@ class WebScanner(AbstractTool):
             return
 
         own = self._own_identity()
+
+        # An object that answers a request with no Authorization header is
+        # readable by anyone — the strongest object-level failure a session can
+        # show, and one many banking labs ship (VulnBank /check_balance and
+        # /transactions answer anonymously). Probe the session's own object
+        # URLs without credentials and compare the returned owner with us.
+        account_like = [
+            value
+            for value in sorted(own)
+            if re.fullmatch(r"\d{5,}", value)
+        ]
+        if account_like:
+            anonymous = requests.Session()
+            anonymous.headers["User-Agent"] = self.session.headers.get(
+                "User-Agent", "Argus-Scanner/1.0"
+            )
+            probed = 0
+            for template in self.BOLA_RESOURCE_TEMPLATES:
+                if "{id}" not in template or probed >= 12:
+                    continue
+                for identifier in account_like[:2]:
+                    if probed >= 12:
+                        break
+                    url = urljoin(
+                        self.target_url,
+                        template.format(id=identifier).lstrip("/"),
+                    )
+                    authed = self._safe_request("GET", url)
+                    if not authed or authed.status_code != 200:
+                        continue
+                    try:
+                        authed_data = authed.json()
+                    except (ValueError, json.JSONDecodeError):
+                        continue
+                    if not (self._owner_values(authed_data) & own):
+                        continue
+                    probed += 1
+                    try:
+                        resp = anonymous.get(
+                            url, timeout=self.timeout, verify=self.verify
+                        )
+                    except requests.RequestException:
+                        continue
+                    if resp.status_code != 200:
+                        continue
+                    try:
+                        data = resp.json()
+                    except (ValueError, json.JSONDecodeError):
+                        continue
+                    if not (self._owner_values(data) & own):
+                        continue
+                    self._add_finding(
+                        finding_type="BOLA",
+                        severity="HIGH",
+                        endpoint=url,
+                        evidence={
+                            "message": (
+                                "Object endpoint returned this session's object "
+                                "with no Authorization header — missing "
+                                "authentication and object-level authorization"
+                            ),
+                            "own_identity": sorted(own)[:5],
+                            "unauth_status": resp.status_code,
+                            "object_owner": sorted(self._owner_values(data))[:5],
+                        },
+                        confidence=0.9,
+                        response=resp,
+                    )
+                    return
 
         candidates: list[str] = []
         for url in self.discovered_urls:

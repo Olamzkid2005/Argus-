@@ -543,6 +543,8 @@ def _step_incremental_intelligence(
         result = service.accumulate_for_engagement(engagement_id)
         stale_marked: list[dict[str, Any]] = []
         if result.available and result.authorized:
+            opened_journal = journal
+            owned_journal = False
             try:
                 stale_marked = service.apply_staleness(engagement_id)
             except Exception:  # noqa: BLE001 - staleness sweep is non-fatal
@@ -550,9 +552,20 @@ def _step_incremental_intelligence(
             try:
                 from incremental_intelligence.memory import journal_accumulation
 
-                journal_accumulation(journal, engagement_id, result)
+                if opened_journal is None:
+                    from agent.continuity_repository import open_continuity_journal
+
+                    opened_journal = open_continuity_journal()
+                    owned_journal = True
+                journal_accumulation(opened_journal, engagement_id, result)
             except Exception:  # noqa: BLE001 - memory audit is non-fatal
                 pass
+            finally:
+                if owned_journal:
+                    try:
+                        opened_journal.close()
+                    except Exception:  # pragma: no cover - best-effort cleanup
+                        pass
     except Exception as exc:  # noqa: BLE001 - optional lifecycle hook
         return StepResult(
             "incremental_intelligence",

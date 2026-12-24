@@ -154,6 +154,20 @@ export class CredentialStore {
     this.data = { roles: {} }
   }
 
+  /**
+   * Replace the in-memory credential set without writing the on-disk file.
+   * Used by the run-scoped auto-provisioner so a target that offers
+   * registration gets authenticated checks without overwriting the operator's
+   * stored credentials.
+   */
+  setData(data: CredentialFile): void {
+    this.data = {
+      roles: { ...(data.roles ?? {}) },
+      ...(data.default_role ? { default_role: data.default_role } : {}),
+      ...(data.resource_pattern ? { resource_pattern: data.resource_pattern } : {}),
+    }
+  }
+
   save(data: CredentialFile, filePath?: string): void {
     const resolved = filePath ?? this.path ?? DEFAULT_CREDS_PATH
     const dir = join(resolved, "..")

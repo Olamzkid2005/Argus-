@@ -854,3 +854,180 @@ def test_memory_helpers_are_non_fatal_on_bad_journal(db_path, spec, contract):
         conflicted=0, stale=0, invalidated=0, skipped=0, records=[],
     )
     assert journal_accumulation(BadJournal(), "eng", refused) is False
+
+
+def test_attach_spec_attaches_incremental_intelligence_when_spec_flag_is_off(
+    monkeypatch,
+):
+    import spec.service as spec_service
+    from incremental_intelligence import service as intelligence_service
+
+    sentinel = object()
+    monkeypatch.setattr(spec_service, "spec_enabled", lambda: False)
+    monkeypatch.setattr(
+        intelligence_service, "incremental_intelligence_enabled", lambda: True
+    )
+    monkeypatch.setattr(
+        intelligence_service, "get_incremental_service", lambda: sentinel
+    )
+    agent = SimpleNamespace(spec_service=None, incremental_intelligence=None)
+
+    result = spec_service.attach_spec(agent)
+
+    assert result is agent
+    assert agent.spec_service is None
+    assert agent.incremental_intelligence is sentinel
+
+
+def test_attach_spec_attaches_incremental_intelligence_when_spec_service_is_set(
+    monkeypatch,
+):
+    import spec.service as spec_service
+    from incremental_intelligence import service as intelligence_service
+
+    sentinel = object()
+    existing = object()
+    monkeypatch.setattr(
+        intelligence_service, "incremental_intelligence_enabled", lambda: True
+    )
+    monkeypatch.setattr(
+        intelligence_service, "get_incremental_service", lambda: sentinel
+    )
+    agent = SimpleNamespace(spec_service=existing, incremental_intelligence=None)
+
+    spec_service.attach_spec(agent)
+
+    assert agent.spec_service is existing
+    assert agent.incremental_intelligence is sentinel
+
+
+def test_create_for_phase_attaches_services(monkeypatch):
+    import spec.service as spec_service
+
+    attached: list[object] = []
+
+    def _record(agent):
+        attached.append(agent)
+        return agent
+
+    monkeypatch.setattr(spec_service, "attach_spec", _record)
+
+    agent = ReActAgent.create_for_phase("scan")
+
+    assert attached == [agent]
+
+
+def test_step_incremental_intelligence_opens_default_journal(monkeypatch):
+    from agent import continuity_repository
+    from incremental_intelligence import memory as intelligence_memory
+    from incremental_intelligence import service as intelligence_service
+    from runtime import closeout
+
+    class _Journal:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    journal = _Journal()
+    recorded: list[tuple] = []
+    accumulation = SimpleNamespace(
+        available=True,
+        authorized=True,
+        created=1,
+        updated=0,
+        duplicate=0,
+        conflicted=0,
+        stale=0,
+        invalidated=0,
+        skipped=0,
+        reason="",
+        to_dict=lambda: {"errors": []},
+    )
+    service = SimpleNamespace(
+        accumulate_for_engagement=lambda engagement_id: accumulation
+    )
+    monkeypatch.setattr(
+        intelligence_service, "incremental_intelligence_enabled", lambda: True
+    )
+    monkeypatch.setattr(
+        intelligence_service, "get_incremental_service", lambda: service
+    )
+    monkeypatch.setattr(
+        continuity_repository, "open_continuity_journal", lambda: journal
+    )
+    monkeypatch.setattr(
+        intelligence_memory,
+        "journal_accumulation",
+        lambda passed_journal, engagement_id, result: recorded.append(
+            (passed_journal, engagement_id, result)
+        )
+        or True,
+    )
+
+    step = closeout._step_incremental_intelligence("eng-1")
+
+    assert step.status == STEP_COMPLETED
+    assert recorded == [(journal, "eng-1", accumulation)]
+    assert journal.closed is True
+
+
+def test_step_incremental_intelligence_keeps_supplied_journal_open(monkeypatch):
+    from agent import continuity_repository
+    from incremental_intelligence import memory as intelligence_memory
+    from incremental_intelligence import service as intelligence_service
+    from runtime import closeout
+
+    class _Journal:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    journal = _Journal()
+    recorded: list[tuple] = []
+    accumulation = SimpleNamespace(
+        available=True,
+        authorized=True,
+        created=0,
+        updated=0,
+        duplicate=1,
+        conflicted=0,
+        stale=0,
+        invalidated=0,
+        skipped=0,
+        reason="",
+        to_dict=lambda: {"errors": []},
+    )
+    service = SimpleNamespace(
+        accumulate_for_engagement=lambda engagement_id: accumulation
+    )
+
+    def _fail_open():
+        raise AssertionError("supplied journal must be used")
+
+    monkeypatch.setattr(
+        intelligence_service, "incremental_intelligence_enabled", lambda: True
+    )
+    monkeypatch.setattr(
+        intelligence_service, "get_incremental_service", lambda: service
+    )
+    monkeypatch.setattr(
+        continuity_repository, "open_continuity_journal", _fail_open
+    )
+    monkeypatch.setattr(
+        intelligence_memory,
+        "journal_accumulation",
+        lambda passed_journal, engagement_id, result: recorded.append(
+            (passed_journal, engagement_id, result)
+        )
+        or True,
+    )
+
+    step = closeout._step_incremental_intelligence("eng-1", journal=journal)
+
+    assert step.status == STEP_COMPLETED
+    assert recorded == [(journal, "eng-1", accumulation)]
+    assert journal.closed is False
