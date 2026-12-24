@@ -191,8 +191,17 @@ def test_generate_subtasks_endpoint_validates_and_orders_a_plan():
         {
             "task_id": "task-1",
             "subtasks": [
-                {"title": "Second", "description": "depends", "depends_on": [2]},
-                {"title": "First", "description": "root"},
+                {
+                    "title": "Second",
+                    "description": "depends",
+                    "depends_on": [2],
+                    "objective_id": "obj-1",
+                },
+                {
+                    "title": "First",
+                    "description": "root",
+                    "objective_id": "obj-1",
+                },
             ],
         },
     )

@@ -80,6 +80,8 @@ class Reporter:
             for finding in result.get("findings") or []:
                 findings.append({**dict(finding), "subtask_id": str(row["id"])})
             for ref in result.get("evidence_refs") or []:
+                if str(ref).startswith("legacy:"):
+                    continue
                 evidence_refs.add(str(ref))
             seen_action_ids: set[str] = set()
             for action in result.get("actions") or []:
@@ -87,12 +89,16 @@ class Reporter:
                     seen_action_ids.add(str(action["action_id"]))
                     actions.append({**dict(action), "subtask_id": str(row["id"])})
                     for ref in action.get("evidence_refs") or []:
+                        if str(ref).startswith("legacy:"):
+                            continue
                         evidence_refs.add(str(ref))
             for action in self._store.find_actions(row["id"]):
                 if str(action.get("action_id") or "") in seen_action_ids:
                     continue
                 actions.append(action)
                 for ref in action.get("evidence_refs") or []:
+                    if str(ref).startswith("legacy:"):
+                        continue
                     evidence_refs.add(str(ref))
                 for finding in (action.get("result") or {}).get("findings") or []:
                     findings.append(

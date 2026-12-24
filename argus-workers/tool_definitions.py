@@ -536,23 +536,7 @@ _register(
     )
 )
 
-_register(
-    ToolDefinition(
-        name="ffuf",
-        description="Web fuzzing tool for directory/parameter discovery",
-        phases=["recon", "scan", "deep_scan"],
-        default_args=["-json"],
-        parameters=[
-            ToolParameter(
-                "target", "Target URL with FUZZ keyword", flag="-u", required=True
-            ),
-            ToolParameter("wordlist", "Path to wordlist", flag="-w", required=True),
-            ToolParameter("threads", "Thread count", flag="-t", default=40),
-        ],
-        timeout=300,
-        signal_quality=SignalQuality.CANDIDATE,
-    )
-)
+# ffuf is registered from tools/definitions/ffuf.yaml via _generated_tools.py.
 
 # NOTE: amass is registered from tools/definitions/amass.yaml via
 # _generated_tools.py above. The hand-written _register() that used to live

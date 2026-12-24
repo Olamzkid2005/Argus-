@@ -466,7 +466,7 @@ domains:
               directory.
             status: supported
             applies_to: [web]
-            required_capabilities: [finding_verification]
+            required_capabilities: [finding_verification, vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -895,7 +895,6 @@ domains:
               registration and password change.
             status: planned
             applies_to: [web, api]
-            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -922,7 +921,6 @@ domains:
               exist.
             status: planned
             applies_to: [web, api]
-            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -1273,7 +1271,6 @@ domains:
               or sensitive fields.
             status: planned
             applies_to: [web, api]
-            required_capabilities: [api_probing]
             evidence:
               - kind: execution
                 required: true

@@ -1185,6 +1185,11 @@ class SwarmOrchestrator:
                 objective_id = str((canonical or {}).get("id") or "").strip()
             except Exception:  # noqa: BLE001 - no canonical objective fails closed
                 objective_id = ""
+            if not objective_id:
+                # Swarm phases run per-domain work items even before a canonical
+                # objective row exists; use the same stable id the replanning
+                # path records so the contract validator can attribute results.
+                objective_id = f"{engagement_id}:swarm:{domain}"
         else:
             objective_id = str(getattr(self, "objective_id", "")).strip()
         work_item_id = f"swarm:{domain}"

@@ -695,7 +695,7 @@ class TestPersistenceBackends:
             Path(__file__).resolve().parent.parent
             / "database"
             / "migrations"
-            / "065_investigation_intelligence.sql"
+            / "065b_investigation_intelligence.sql"
         ).read_text()
         tables_repo = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA_SQL))
         tables_migration = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", migration))

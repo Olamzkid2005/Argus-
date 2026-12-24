@@ -92,8 +92,36 @@ def _create_engagement(org_id: str | None = None) -> str:
     return engagement_id
 
 
+def _create_objective(engagement_id: str) -> str:
+    objective_id = f"obj-{uuid.uuid4().hex[:8]}"
+    conn = psycopg2.connect(os.environ["DATABASE_URL"])
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO investigation_objectives
+                    (objective_id, engagement_id, plan_id, title, description,
+                     objective_type, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, NOW()::text, NOW()::text)
+                """,
+                (
+                    objective_id,
+                    engagement_id,
+                    f"plan-{engagement_id}",
+                    "delegation acceptance objective",
+                    "verify delegated work",
+                    "web",
+                ),
+            )
+    finally:
+        conn.close()
+    return objective_id
+
+
 def _task(store: PostgresDelegationStore, engagement_id: str, objective: str = "assess"):
-    return store.create_task(engagement_id, objective)
+    return store.create_task(
+        engagement_id, objective, objective_id=_create_objective(engagement_id)
+    )
 
 
 def _plan(store: PostgresDelegationStore, task_id: str, titles: list[str]):
@@ -122,7 +150,24 @@ class RecordingExecutor:
     def execute(self, request: dict):
         self.requests.append(request)
         title = request["subtask"]["title"]
-        return self.outputs.get(title, {"summary": f"done {title}"})
+        result = dict(self.outputs.get(title, {"summary": f"done {title}"}))
+        if "status" not in result:
+            result["status"] = "completed"
+        if "conclusion" not in result:
+            result["conclusion"] = (
+                "finding" if result.get("findings") else "no_finding"
+            )
+        if not result.get("actions"):
+            refs = list(result.get("evidence_refs") or []) or ["legacy:summary"]
+            result["actions"] = [
+                {
+                    "action_id": "executor-action",
+                    "tool": "httpx",
+                    "outcome": "completed",
+                    "evidence_refs": refs,
+                }
+            ]
+        return result
 
 
 class ScriptedRefiner:
@@ -178,11 +223,17 @@ class TestP01Hierarchy:
         # A task cannot point at another engagement's intent.
         with pytest.raises(DelegationError):
             store.create_task(
-                other_engagement, "cross-engagement", intent_id=intent["id"]
+                other_engagement,
+                "cross-engagement",
+                intent_id=intent["id"],
+                objective_id=_create_objective(other_engagement),
             )
 
         task = store.create_task(
-            engagement_id, "test the login flow", intent_id=intent["id"]
+            engagement_id,
+            "test the login flow",
+            intent_id=intent["id"],
+            objective_id=_create_objective(engagement_id),
         )
         rows = _plan(store, task["id"], ["Enumerate", "Probe", "Confirm"])
         action = store.record_action(
@@ -232,11 +283,16 @@ class TestP02GeneratorCap:
         ]
 
         with pytest.raises(PlanValidationError):
-            validate_generated_plan(raw)
+            validate_generated_plan(raw, objective_id="obj-test", engagement_id="eng-test")
 
         engagement_id = _create_engagement()
         task = _task(store, engagement_id)
-        plan = validate_generated_plan(raw, over_limit="clamp")
+        plan = validate_generated_plan(
+            raw,
+            over_limit="clamp",
+            objective_id=task["objective_id"],
+            engagement_id=engagement_id,
+        )
         assert len(plan.drafts) == MAX_ACTIVE_SUBTASKS
         assert plan.clamped is True
         rows = store.insert_plan(task["id"], plan.drafts)
@@ -246,7 +302,7 @@ class TestP02GeneratorCap:
         # The rejected path persisted nothing.
         rejected_task = _task(store, engagement_id)
         with pytest.raises(PlanValidationError):
-            validate_generated_plan(raw[:16])
+            validate_generated_plan(raw[:16], objective_id="obj-test", engagement_id="eng-test")
         assert store.find_subtasks(rejected_task["id"]) == []
 
 
@@ -262,8 +318,14 @@ class TestP03DependencyOrder:
             {"title": "second", "description": "b", "depends_on": ["first"]},
             {"title": "first", "description": "a"},
         ]
-        first_plan = validate_generated_plan(raw)
-        second_plan = validate_generated_plan(raw)
+        engagement_id = _create_engagement()
+        task = _task(store, engagement_id)
+        first_plan = validate_generated_plan(
+            raw, objective_id=task["objective_id"], engagement_id=engagement_id
+        )
+        second_plan = validate_generated_plan(
+            raw, objective_id=task["objective_id"], engagement_id=engagement_id
+        )
         assert [draft.title for draft in first_plan.drafts] == [
             "first",
             "second",
@@ -272,9 +334,6 @@ class TestP03DependencyOrder:
         assert [draft.title for draft in first_plan.drafts] == [
             draft.title for draft in second_plan.drafts
         ]
-
-        engagement_id = _create_engagement()
-        task = _task(store, engagement_id)
         rows = store.insert_plan(task["id"], first_plan.drafts)
         by_title = {row["title"]: row for row in rows}
         assert rows[0]["depends_on"] == []
@@ -286,14 +345,18 @@ class TestP03DependencyOrder:
             validate_generated_plan(
                 [
                     {"title": "a", "description": "a", "depends_on": ["missing"]},
-                ]
+                ],
+                objective_id="obj-test",
+                engagement_id="eng-test",
             )
         with pytest.raises(PlanValidationError):
             validate_generated_plan(
                 [
                     {"title": "a", "description": "a", "depends_on": ["b"]},
                     {"title": "b", "description": "b", "depends_on": ["a"]},
-                ]
+                ],
+                objective_id="obj-test",
+                engagement_id="eng-test",
             )
 
 
@@ -574,12 +637,21 @@ class TestP11SpecialistDelegation:
         registry = SpecialistRegistry()
         pentester = EchoSpecialist(
             {
-                "status": "ok",
+                "status": "completed",
+                "conclusion": "finding",
                 "summary": "found an exposed admin panel",
                 "findings": [
                     {"asset": "admin", "type": "auth_bypass", "severity": "high"}
                 ],
                 "evidence_refs": ["evidence-11"],
+                "actions": [
+                    {
+                        "action_id": "act-11",
+                        "tool": "httpx",
+                        "outcome": "completed",
+                        "evidence_refs": ["evidence-11"],
+                    }
+                ],
             }
         )
         registry.register("pentester", {"http", "exploit"}, pentester)
@@ -592,6 +664,7 @@ class TestP11SpecialistDelegation:
             authorized_targets=[f"target-{index}" for index in range(10)],
             allowed_tools=["httpx", "nuclei", "sqlmap"],
             engagement_id=engagement_id,
+            owner_agent_id="worker-11",
         )
 
         payload = pentester.requests[0]
@@ -614,9 +687,19 @@ class TestP11SpecialistDelegation:
             {"http"},
             EchoSpecialist(
                 {
+                    "status": "completed",
+                    "conclusion": "finding",
                     "summary": "exploitable",
                     "findings": [
                         {"asset": "api", "type": "sqli", "severity": "high"}
+                    ],
+                    "actions": [
+                        {
+                            "action_id": "act-a",
+                            "tool": "httpx",
+                            "outcome": "completed",
+                            "evidence_refs": ["evidence-a"],
+                        }
                     ],
                 }
             ),
@@ -626,15 +709,33 @@ class TestP11SpecialistDelegation:
             {"http"},
             EchoSpecialist(
                 {
+                    "status": "completed",
+                    "conclusion": "finding",
                     "summary": "not exploitable",
                     "findings": [
                         {"asset": "api", "type": "sqli", "severity": "low"}
+                    ],
+                    "actions": [
+                        {
+                            "action_id": "act-b",
+                            "tool": "httpx",
+                            "outcome": "completed",
+                            "evidence_refs": ["evidence-b"],
+                        }
                     ],
                 }
             ),
         )
         outcome = PrimaryAgent(registry).handle(
-            {"id": "s", "title": "probe", "description": "probe"},
+            {
+                "id": "s",
+                "title": "probe",
+                "description": "probe",
+                "objective_id": "obj-1",
+                "engagement_id": "eng-1",
+                "owner_agent_id": "worker-1",
+                "acceptance_conditions": [{"type": "contract_result_valid"}],
+            },
             capabilities={"http"},
         )
         assert outcome.conflicts
@@ -1042,7 +1143,7 @@ class TestReviewHardening:
         raw.append({"title": "prereq", "description": "prerequisite"})
 
         with pytest.raises(PlanValidationError):
-            validate_generated_plan(raw, over_limit="clamp")
+            validate_generated_plan(raw, over_limit="clamp", objective_id="obj-test", engagement_id="eng-test")
 
     def test_patch_rejects_removing_a_prerequisite(self, store):
         engagement_id = _create_engagement()

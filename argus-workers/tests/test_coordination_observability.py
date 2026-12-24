@@ -86,6 +86,20 @@ def _seed_state(harness):
         root["task_id"],
         root_claim["claim_token"],
         deliverable_summary="authentication flow mapped",
+        structured_output={
+            "status": "completed",
+            "conclusion": "no_finding",
+            "summary": "authentication flow mapped",
+            "actions": [
+                {
+                    "action_id": "root-assessment-1",
+                    "tool": "recon",
+                    "outcome": "completed",
+                    "evidence_refs": [finding_id],
+                }
+            ],
+            "findings": [],
+        },
         evidence_refs=[finding_id],
     )
     assert root_submit["accepted"] is True

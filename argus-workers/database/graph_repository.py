@@ -4734,18 +4734,6 @@ class ExplorationGraphRepository(BaseRepository):
                         (engagement_id, fact_id, node["id"]),
                     )
 
-                if proposal.goal_node_id:
-                    cursor.execute(
-                        """
-                        INSERT INTO graph_node_edges
-                            (engagement_id, source_node_id, target_node_id, edge_type)
-                        VALUES (%s, %s, %s, 'derives')
-                        ON CONFLICT (source_node_id, target_node_id, edge_type)
-                        DO NOTHING
-                        """,
-                        (engagement_id, proposal.goal_node_id, node["id"]),
-                    )
-
                 # Dependency ordering between investigations.
                 for dep_id in proposal.depends_on_intent_ids:
                     cursor.execute(

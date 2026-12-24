@@ -938,7 +938,6 @@ class PhaseSupervisor:
             "failed",
             "timeout",
             "cancelled",
-            "blocked",
             "rejected",
             "error",
             "inconclusive",

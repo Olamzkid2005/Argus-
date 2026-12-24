@@ -431,6 +431,13 @@ class TestFullLifecycle:
                 )
             ]
         )
+        # A graph change staged for the next turn: the model is asked to
+        # plan against the now-explored state and must not repeat the intent.
+        d.enqueue_outbox(
+            event_type="graph_changed",
+            scope_id=engagement_id,
+            payload={"reason": "lifecycle retest"},
+        )
         turn3 = run_planner_turn(
             engagement_id,
             dispatcher=d,
