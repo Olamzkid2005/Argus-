@@ -1071,6 +1071,75 @@ class Orchestrator:
         )
         return svc.save(findings)
 
+    def _engagement_metadata_dict(self) -> dict:
+        """Read this engagement's metadata mapping; ``{}`` when unavailable."""
+        repo = getattr(self, "engagement_repo", None)
+        if repo is None:
+            return {}
+        try:
+            row = repo.find_by_id(self.engagement_id)
+        except Exception as exc:  # noqa: BLE001 - config lookup is optional
+            logger.debug("Engagement metadata lookup skipped: %s", exc)
+            return {}
+        if not isinstance(row, dict):
+            return {}
+        metadata = row.get("metadata")
+        if isinstance(metadata, dict):
+            return dict(metadata)
+        if isinstance(metadata, str) and metadata.strip():
+            import json
+
+            try:
+                parsed = json.loads(metadata)
+            except (TypeError, ValueError):
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
+
+    def assessment_identity_headers(self) -> dict:
+        """Authorized identities available to coverage strategies.
+
+        Explicit ``_assessment_identities`` (CLI or tests) wins, then the
+        engagement's stored ``assessment_identities`` config, then identities
+        with an authenticated session in this engagement. An expired session
+        is left out so the strategy blocks instead of using stale credentials.
+        Values stay in memory and are never logged.
+        """
+        resolved: dict = {}
+        explicit = getattr(self, "_assessment_identities", None)
+        if isinstance(explicit, dict):
+            for key, value in explicit.items():
+                if str(key):
+                    resolved[str(key)] = value
+
+        configured = self._engagement_metadata_dict().get("assessment_identities")
+        if isinstance(configured, dict):
+            for key, value in configured.items():
+                if str(key):
+                    resolved.setdefault(str(key), value)
+
+        if self.engagement_id:
+            try:
+                from agent.auth_sessions import (
+                    AuthExpiredError,
+                    get_engagement_sessions,
+                )
+
+                store = get_engagement_sessions(self.engagement_id)
+                for identity in store.identities(self.engagement_id):
+                    name = str(identity)
+                    if not name or name in resolved:
+                        continue
+                    try:
+                        headers = store.headers_for(self.engagement_id, name)
+                    except AuthExpiredError:
+                        continue
+                    if headers:
+                        resolved[name] = {"headers": headers}
+            except Exception as exc:  # noqa: BLE001 - session lookup is optional
+                logger.debug("Assessment identity session lookup skipped: %s", exc)
+        return resolved
+
     def _execution_scope_validator(self, authorized_scope=None):
         """One scope authority for every AEE-managed execution in this run.
 
@@ -2411,7 +2480,7 @@ class Orchestrator:
                 guard=guard,
                 telemetry=telemetry,
                 operator=getattr(self, "_lab_operator", None),
-                identity_headers=getattr(self, "_assessment_identities", None) or {},
+                identity_headers=self.assessment_identity_headers(),
                 source_repo=getattr(self, "_coverage_source_repo", None),
                 source_allowed_roots=getattr(self, "_coverage_source_roots", None),
                 max_strategies=int(coverage_max) if coverage_max else 3,
@@ -4010,7 +4079,7 @@ class Orchestrator:
             for f_result in verify_results:
                 if isinstance(f_result, dict) and f_result.get("verification", {}).get("verified"):
                     verified_count += 1
-                    f_id = f_result.get("id", "")
+                    f_id = f_result.get("id") or f_result.get("_saved_id") or ""
                     if f_id:
                         verified_ids.append(f_id)
                     verification_details.append({
@@ -4038,22 +4107,7 @@ class Orchestrator:
                 )
                 _payload = {
                     "findings": [
-                        {
-                            key: finding[key]
-                            for key in (
-                                "id",
-                                "type",
-                                "severity",
-                                "endpoint",
-                                "url",
-                                "confidence",
-                                "evidence",
-                                "goal_node_id",
-                                "proves_goal_ids",
-                                "source_tool",
-                            )
-                            if finding.get(key)
-                        }
+                        self._verification_payload_finding(finding)
                         for finding in to_verify
                     ]
                 }
@@ -4294,6 +4348,35 @@ class Orchestrator:
         return []
 
     @staticmethod
+    def _verification_payload_finding(finding: dict) -> dict:
+        """The trusted finding fields handed to the verification agent.
+
+        The persisted row id travels as ``id`` whether the caller's finding has
+        it as ``id`` or only as the repository's ``_saved_id``. A verification
+        row without a finding id cannot be linked back by the report gate.
+        """
+        item = {
+            key: finding[key]
+            for key in (
+                "id",
+                "type",
+                "severity",
+                "endpoint",
+                "url",
+                "confidence",
+                "evidence",
+                "goal_node_id",
+                "proves_goal_ids",
+                "source_tool",
+            )
+            if finding.get(key)
+        }
+        persisted_id = finding.get("id") or finding.get("_saved_id")
+        if persisted_id:
+            item["id"] = str(persisted_id)
+        return item
+
+    @staticmethod
     def _merge_promoted_findings(
         findings: list[dict], promoted: list[dict]
     ) -> list[dict]:
@@ -4304,14 +4387,24 @@ class Orchestrator:
         verdict keys are what the persistence save hook reads, so they must land
         on the dict that is still in the caller's list.
         """
-        by_id = {str(f.get("id")): f for f in findings if f.get("id")}
+        by_id = {
+            str(f.get("id") or f.get("_saved_id")): f
+            for f in findings
+            if f.get("id") or f.get("_saved_id")
+        }
         by_key = {
             (str(f.get("type", "")).lower(), str(f.get("endpoint", "")).lower()): f
             for f in findings
         }
         updated: list[dict] = []
         for promoted_finding in promoted:
-            target = by_id.get(str(promoted_finding.get("id") or ""))
+            target = by_id.get(
+                str(
+                    promoted_finding.get("id")
+                    or promoted_finding.get("_saved_id")
+                    or ""
+                )
+            )
             if target is None:
                 target = by_key.get(
                     (

@@ -66,6 +66,7 @@ from .agent_prompts import (
 from .agent_result import AgentResult
 from .auth_sessions import (
     AuthExpiredError,
+    AuthSessionError,
     EngagementAuthSessions,
     get_engagement_sessions,
     persist_auth_context,
@@ -927,9 +928,10 @@ class ReActAgent:
     def auth_context_for(self, identity: str | None = None) -> AuthContext | None:
         """The AuthContext of exactly this identity (Stage 5.2 item 4).
 
-        Falls back to the single legacy context only when no identity-scoped
-        session applies, so an action tagged with one user never borrows
-        another user's session.
+        A named identity with no scoped session fails closed with
+        ``AuthSessionError``: it never borrows the last authenticated
+        identity's session. The legacy single context is returned only when
+        no identity applies (no engagement-scoped identity was named).
         """
         identity = identity or getattr(self, "_active_identity", "") or self._current_identity
         if self.engagement_id and identity:
@@ -942,6 +944,11 @@ class ReActAgent:
                         "session is marked expired",
                     )
                 return session.context
+            raise AuthSessionError(
+                "unknown-identity",
+                f"no authentication session for {identity or 'unknown identity'} "
+                f"in engagement {self.engagement_id}",
+            )
         return self._auth_context
 
     @staticmethod
@@ -1699,6 +1706,12 @@ class ReActAgent:
                 auth_ctx = self.auth_context_for()
                 session = getattr(auth_ctx, "session", None)
             except AuthExpiredError as exc:
+                return AgentResult(
+                    tool="web_scanner",
+                    success=False,
+                    error=str(exc),
+                )
+            except AuthSessionError as exc:
                 return AgentResult(
                     tool="web_scanner",
                     success=False,

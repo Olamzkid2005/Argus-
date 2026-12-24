@@ -721,6 +721,22 @@ class TestStage5AuthSessions:
         with pytest.raises(AuthSessionError):
             agent.auth_headers_for("mallory@example.com")
 
+    def test_named_identity_without_a_session_fails_closed(self):
+        from agent.auth_sessions import AuthSessionError
+
+        agent = self._agent()
+        agent.set_auth_context(self._context("alice@example.com", "sid=alice"))
+        # It must not return alice's legacy context for a different identity.
+        with pytest.raises(AuthSessionError, match="no authentication session"):
+            agent.auth_context_for("mallory@example.com")
+        agent._active_identity = agent._identity_for_action(
+            {"identity": "mallory@example.com"}
+        )
+        with pytest.raises(AuthSessionError, match="no authentication session"):
+            agent.auth_context_for()
+        # The valid identity still resolves to its own scoped session.
+        assert agent.auth_context_for("alice@example.com").cookie_string == "sid=alice"
+
     def test_expired_session_is_refreshed_once_then_pauses(self):
         from agent.auth_sessions import AuthExpiredError, AuthSessionError
 

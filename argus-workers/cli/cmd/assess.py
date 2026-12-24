@@ -66,12 +66,19 @@ def cmd_assess(args: argparse.Namespace) -> int:
 
     # Step 1: Create engagement record
     eng_repo, finding_repo = local_mode._setup_local_mode(db_path)
+    identities = _load_identities(getattr(args, "identities_json", None))
     engagement = eng_repo.create({
         "target_url": target,
         "org_id": "local",
         "status": "created",
         "scan_type": "url",
         "created_by": "cli",
+        # Lab identity configuration belongs to the engagement, so the
+        # orchestrator and the resume path resolve the same identities without
+        # needing the CLI flag again. The values are never logged or reported.
+        "metadata": (
+            {"assessment_identities": identities} if identities else {}
+        ),
     })
     logger.info("Created engagement %s", engagement.get("id", engagement_id)[:8])
 
@@ -93,9 +100,7 @@ def cmd_assess(args: argparse.Namespace) -> int:
     # Optional lab investigation context for the normal assessment path.
     # Nothing here bypasses scope, approvals, the target governor or budgets.
     orch._lab_operator = getattr(args, "operator", None) or None
-    orch._assessment_identities = _load_identities(
-        getattr(args, "identities_json", None)
-    )
+    orch._assessment_identities = identities
     source_repo = getattr(args, "source_repo", None)
     orch._coverage_source_repo = os.path.abspath(source_repo) if source_repo else None
     allowed_roots = getattr(args, "source_allowed_root", None)

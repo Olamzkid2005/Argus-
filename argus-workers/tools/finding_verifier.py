@@ -523,7 +523,9 @@ def _persist_http_verification(
     except Exception as exc:  # noqa: BLE001 - persistence is an optimisation
         logger.debug("HTTP verification evidence collection failed: %s", exc)
         evidence = {
-            "finding_id": str(finding.get("id") or "unknown"),
+            "finding_id": str(
+                finding.get("id") or finding.get("_saved_id") or "unknown"
+            ),
             "artifacts": [],
         }
 
@@ -564,7 +566,12 @@ def _persist_http_verification(
 
         result_id = VerificationRepository().record(
             engagement_id=engagement_id,
-            finding_id=str(finding.get("id") or ""),
+            finding_id=str(
+                finding.get("id")
+                or finding.get("_saved_id")
+                or finding.get("finding_id")
+                or ""
+            ),
             target=endpoint,
             asset_id=str(finding.get("asset_id") or ""),
             contract=contract,

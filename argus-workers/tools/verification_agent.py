@@ -157,7 +157,12 @@ class VerificationAgent(AbstractTool):
 
             promoted_status = canonical_finding_status(promoted.get("status"))
             normalized = {
-                "id": promoted.get("id") or finding.get("id"),
+                "id": (
+                    promoted.get("id")
+                    or finding.get("id")
+                    or finding.get("_saved_id")
+                    or finding.get("finding_id")
+                ),
                 "type": promoted.get("type", finding.get("type", "UNKNOWN")),
                 "severity": promoted.get("severity", finding.get("severity", "INFO")),
                 "endpoint": promoted.get(
@@ -269,7 +274,12 @@ class VerificationAgent(AbstractTool):
         try:
             result_id = repo.record(
                 engagement_id=ctx.engagement_id,
-                finding_id=str(finding.get("id") or ""),
+                finding_id=str(
+                    finding.get("id")
+                    or finding.get("_saved_id")
+                    or finding.get("finding_id")
+                    or ""
+                ),
                 target=ctx.target,
                 asset_id=str(finding.get("asset_id") or ""),
                 contract=contract,
@@ -296,7 +306,7 @@ class VerificationAgent(AbstractTool):
         except Exception as exc:  # never fail a verification over persistence
             logger.warning(
                 "Verification result was not persisted for finding %s: %s",
-                finding.get("id", "unknown"),
+                finding.get("id") or finding.get("_saved_id") or "unknown",
                 exc,
             )
             return ""

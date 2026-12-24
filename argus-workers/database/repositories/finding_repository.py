@@ -928,7 +928,11 @@ class FindingRepository(BaseRepository):
                             inserted_count += 1
                         else:
                             updated_count += 1
-                        f["_saved_id"] = str(row[0])
+                        saved_id = str(row[0])
+                        f["_saved_id"] = saved_id
+                        # Verification and the report gate link by finding id;
+                        # keep it equal to the persisted row id.
+                        f["id"] = saved_id
                     else:
                         logger.warning(
                             "batch_create_or_update: no row returned for type=%s endpoint=%s",
@@ -966,7 +970,9 @@ class FindingRepository(BaseRepository):
                         )
                         row = cursor.fetchone()
                         if row:
-                            f["_saved_id"] = str(row[0])
+                            saved_id = str(row[0])
+                            f["_saved_id"] = saved_id
+                            f["id"] = saved_id
                             updated_count += 1
                     except Exception as fb_err:
                         logger.debug("Fallback query failed: %s", fb_err)

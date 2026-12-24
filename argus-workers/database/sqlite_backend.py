@@ -570,6 +570,18 @@ class SQLiteFindingRepo:
                         f_authoritative, f_authoritative,
                     ),
                 )
+                saved = self._conn.execute(
+                    "SELECT id FROM findings "
+                    "WHERE engagement_id = ? AND endpoint = ? AND type = ? AND source_tool = ?",
+                    (engagement_id, f_endpoint, f_type, f_tool),
+                ).fetchone()
+                if saved is not None:
+                    saved_id = str(saved["id"])
+                    f["_saved_id"] = saved_id
+                    # Verification and the report gate link by finding id;
+                    # keep it equal to the persisted row id (on conflict, the
+                    # existing row's id, not the freshly generated one).
+                    f["id"] = saved_id
             self._conn.commit()
         # Return (0, len(findings)) — exact counts aren't critical for
         # callers (they only check if failures == total for abort decision)
