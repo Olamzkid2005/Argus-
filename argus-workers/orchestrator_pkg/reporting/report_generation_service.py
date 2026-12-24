@@ -54,6 +54,14 @@ class ReportGenerationService:
         ):
             if key in intelligence:
                 report_data[key] = intelligence[key]
+        if "access_control" in intelligence:
+            from orchestrator_pkg.reporting.access_control_report import (
+                build_access_control_report,
+            )
+
+            report_data["access_control"] = build_access_control_report(
+                intelligence["access_control"]
+            )
         return report_data
 
     def generate(

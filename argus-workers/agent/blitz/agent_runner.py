@@ -114,6 +114,17 @@ your narration.
   - Report an empty findings list when the evidence does not support a finding.
   - A tested hypothesis that the evidence rules out is useful progress; report \
 it as ruled_out with the execution evidence instead of retrying the same test.
+  - When access is denied, treat the access-control boundary as an \
+investigation object: distinguish what the evidence says about identity \
+recognition, authentication, enrolment and authorization. Never treat an HTTP \
+status code alone as proof of a server-side state.
+  - Do not repeat equivalent requests (same method, URL, headers and body after \
+case, encoding or serialization changes). Use the evidence in the \
+"Access-control investigation state" block to choose the next investigation, or \
+state what new evidence the request would produce.
+  - State-changing enrolment, registration or configuration requests require \
+recorded operator approval. If an action is blocked, report the blocker and \
+choose an in-scope read-only alternative.
 """
 
 
@@ -161,6 +172,9 @@ class BlitzSubAgent:
     rate_limiter: Any = None
     #: Shared hypothesis state across specialists (dedup + reconsideration).
     hypotheses: Any = None
+    #: Shared access-control boundary investigator (created locally when none
+    #: is supplied by the supervisor).
+    access_control: Any = None
 
     _executions: list[BlitzToolExecution] = field(default_factory=list)
     _findings: list[dict[str, Any]] = field(default_factory=list)
@@ -192,6 +206,19 @@ class BlitzSubAgent:
                 clock=self.clock,
             )
         return self.governor
+
+    def _boundary_investigator(self):
+        if self.access_control is None:
+            from agent.access_control import AccessControlLimits, BoundaryInvestigator
+
+            self.access_control = BoundaryInvestigator(
+                self.engagement_id,
+                target=self.target,
+                limits=AccessControlLimits.from_blitz_limits(self.limits),
+                hypothesis_store=self.hypotheses,
+                clock=self.clock,
+            )
+        return self.access_control
 
     def _emit(self, event: str, **fields: Any) -> None:
         if self.telemetry is None:
@@ -276,6 +303,21 @@ class BlitzSubAgent:
             )
         return lines
 
+    def _access_control_block(self) -> list[str]:
+        investigator = self._boundary_investigator()
+        try:
+            summary = investigator.prompt_summary(limit=1800)
+        except Exception:  # noqa: BLE001 - prompt support is advisory
+            summary = ""
+        if not summary:
+            return []
+        return [
+            "",
+            "Access-control investigation state (evidence-backed; investigate the "
+            "boundary instead of guessing identifiers):",
+            summary,
+        ]
+
     def _user_prompt(self) -> str:
         context = "\n".join(f"  - {item}" for item in self.spec.context) or "  (none supplied)"
         deliverables = "\n".join(f"  - {item}" for item in self.spec.deliverables) or "  - evidence-backed findings"
@@ -299,6 +341,7 @@ class BlitzSubAgent:
                 "Your tool executions so far:",
                 self._render_observations(),
                 *self._rejected_hypotheses_block(),
+                *self._access_control_block(),
                 "",
                 "Findings you have proposed so far: "
                 + str(len(self._findings)),
@@ -506,6 +549,175 @@ class BlitzSubAgent:
             fingerprint=fingerprint,
         )
         self._executions.append(record)
+
+        # Access-control boundary observation: parse any HTTP response the tool
+        # produced, keep the structured evidence and update the shared model.
+        # This never alters execution authority; it only records what happened.
+        try:
+            ref_ok = bool(aee_execution_id) and not aee_execution_id.startswith(
+                "unattributed-"
+            )
+            investigator = self._boundary_investigator()
+            observation = investigator.observe_tool_result(
+                tool=tool,
+                arguments=arguments,
+                output=output,
+                findings=findings,
+                target=record.target,
+                execution_ref=aee_execution_id if ref_ok else "",
+                policy_decision=(
+                    str(getattr(result, "policy_decision", "") or "")
+                    or "allowed by governed execution engine"
+                ),
+            )
+            if observation is not None:
+                boundary = investigator.boundary_for(observation.resource)
+                boundary_id = boundary.boundary_id if boundary is not None else ""
+                self._emit(
+                    "access_control_observation",
+                    tool=tool,
+                    resource=observation.resource[:300],
+                    status=observation.status,
+                    classification=observation.classification,
+                    classification_confidence=observation.classification_confidence,
+                    basis=observation.classification_basis[:200],
+                    boundary_id=boundary_id,
+                    evidence_ref=observation.observation_id,
+                    execution_id=aee_execution_id if ref_ok else "",
+                    evidence_refs=[aee_execution_id] if ref_ok else [],
+                )
+                if observation.denied and boundary is not None:
+                    if not boundary.hypothesis_ids:
+                        generated = investigator.generate_hypotheses(
+                            boundary.boundary_id,
+                            tools=list(self._permitted_tools()),
+                        )
+                        for hypothesis in generated:
+                            self._emit(
+                                "access_control_hypothesis_generated",
+                                boundary_id=boundary.boundary_id,
+                                hypothesis_id=hypothesis.hypothesis_id,
+                                category=hypothesis.category,
+                                description=hypothesis.description[:300],
+                                risk=hypothesis.risk_classification,
+                                required_tools=hypothesis.required_tools[:8],
+                                evidence_refs=hypothesis.evidence_refs[:8],
+                                execution_id=aee_execution_id if ref_ok else "",
+                            )
+                    decision = investigator.replan_decision(
+                        boundary.boundary_id,
+                        reason=f"observed {observation.classification} on {observation.resource}",
+                    )
+                    self._emit(
+                        "access_control_replan_decision",
+                        boundary_id=boundary.boundary_id,
+                        action=decision.get("action", ""),
+                        objective=str(decision.get("objective") or "")[:300],
+                        reason=str(decision.get("reason") or "")[:300],
+                        hypothesis_id=decision.get("hypothesis_id", ""),
+                    )
+                if boundary is not None:
+                    open_hypothesis = next(
+                        (
+                            item
+                            for item in investigator.hypotheses_for(boundary.boundary_id)
+                            if item.status in ("introduced", "testing")
+                        ),
+                        None,
+                    )
+                    recorded_test = investigator.record_test(
+                        resource=observation.resource,
+                        tool=tool,
+                        method=observation.method,
+                        url=observation.resource,
+                        request_headers=observation.request_headers,
+                        request_body=observation.request_body,
+                        response_headers=observation.response_headers,
+                        response_body=observation.response_body,
+                        status=observation.status,
+                        policy_decision=observation.policy_decision,
+                        hypothesis_id=(
+                            open_hypothesis.hypothesis_id
+                            if open_hypothesis is not None
+                            else ""
+                        ),
+                        execution_ref=observation.execution_ref,
+                        evidence_refs=observation.supporting_evidence_refs,
+                        state_changing=observation.method
+                        not in ("GET", "HEAD", "OPTIONS", "TRACE"),
+                        existing_observation=observation,
+                    )
+                    self._emit(
+                        "access_control_test_recorded",
+                        test_id=recorded_test.get("test_id", ""),
+                        boundary_id=boundary.boundary_id,
+                        hypothesis_id=recorded_test.get("hypothesis_id", ""),
+                        outcome=recorded_test.get("verification_outcome", ""),
+                        execution_id=aee_execution_id if ref_ok else "",
+                        evidence_refs=[aee_execution_id] if ref_ok else [],
+                    )
+            elif not success:
+                policy_note = (
+                    "blocked_by_scope_or_policy"
+                    if _is_blocked_error(error or status)
+                    else "executed by governed runner"
+                )
+                failure = investigator.record_tool_failure(
+                    resource=str(
+                        arguments.get("url")
+                        or arguments.get("target")
+                        or self.target
+                    ),
+                    tool=tool,
+                    error=error or f"tool status {status}",
+                    execution_ref=aee_execution_id if ref_ok else "",
+                    policy_decision=policy_note,
+                )
+                self._emit(
+                    "tool_failure_recorded",
+                    tool=tool,
+                    error=str(failure.get("error") or "")[:300],
+                    boundary_id=failure.get("boundary_id", ""),
+                    policy_decision=policy_note,
+                    evidence_refs=[aee_execution_id] if ref_ok else [],
+                )
+                if policy_note == "blocked_by_scope_or_policy":
+                    failure_resource = str(
+                        arguments.get("url")
+                        or arguments.get("target")
+                        or self.target
+                    )
+                    method = str(arguments.get("method") or "GET").upper()
+                    investigator.record_blocked_action(
+                        resource=failure_resource,
+                        tool=tool,
+                        method=method,
+                        reason=error or str(status or "blocked by scope or policy"),
+                    )
+                    self._unresolved.append(
+                        "Blocked by engagement policy or scope: "
+                        + str(error or f"tool status {status}")[:200]
+                    )
+                    self._emit(
+                        "policy_decision_recorded",
+                        tool=tool,
+                        decision="blocked",
+                        reason=str(error or status)[:300],
+                    )
+                decision = failure.get("adaptive_decision")
+                if isinstance(decision, dict) and decision.get("action"):
+                    self._unresolved.append(
+                        "Tool failure: "
+                        + str(failure.get("error") or tool)[:160]
+                        + ". Next: "
+                        + str(
+                            decision.get("objective") or decision.get("action") or ""
+                        )
+                    )
+        except Exception as exc:  # noqa: BLE001 - investigation support is non-fatal
+            self._emit(
+                "access_control_observation_error", tool=tool, error=str(exc)[:200]
+            )
 
         # Extract factual discoveries from the tool result for progress and
         # endpoint telemetry. Never treat the mere existence of a new execution
@@ -932,6 +1144,37 @@ class BlitzSubAgent:
                     evidence_refs=grounded,
                     execution_id=grounded[0] if grounded else "",
                 )
+                try:
+                    investigator = self._boundary_investigator()
+                    matched = investigator.match_hypothesis(claim)
+                    if matched is not None:
+                        decision = investigator.record_hypothesis_rejection(
+                            matched.hypothesis_id,
+                            reason=f"agent reported the hypothesis {status} with execution evidence",
+                            evidence_refs=grounded,
+                            resource=str(entry.get("resource") or ""),
+                        )
+                        self._emit(
+                            "access_control_hypothesis_rejected",
+                            hypothesis_id=matched.hypothesis_id,
+                            claim=claim[:200],
+                            action=decision.get("action", ""),
+                            objective=str(decision.get("objective") or "")[:300],
+                            evidence_refs=grounded,
+                            execution_id=grounded[0] if grounded else "",
+                        )
+                        self._unresolved.append(
+                            "Rejected hypothesis "
+                            + matched.hypothesis_id
+                            + ". Next: "
+                            + str(
+                                decision.get("objective")
+                                or decision.get("action")
+                                or ""
+                            )
+                        )
+                except Exception:  # noqa: BLE001 - investigation state is advisory
+                    pass
                 if attributable:
                     signal = self._governor().record_fact(
                         self.spec.id,
@@ -1154,6 +1397,114 @@ class BlitzSubAgent:
                 if not tool:
                     self._errors.append("agent requested an action with no tool name")
                     break
+                # Access-control stagnation guard: once a boundary has been
+                # observed, equivalent requests are refused and the agent stops
+                # at a safe boundary so the supervisor can replan from evidence.
+                from agent.access_control import normalize_request_arguments
+
+                request_arguments = normalize_request_arguments(arguments)
+                target_url = str(
+                    request_arguments.get("url")
+                    or request_arguments.get("target")
+                    or self.target
+                )
+                proposed_method = str(
+                    request_arguments.get("method") or "GET"
+                ).strip().upper()
+                investigator = self._boundary_investigator()
+                existing_boundary = investigator.boundary_for(target_url)
+                observation_boundary = existing_boundary is not None and any(
+                    item.denied for item in existing_boundary.observations[-20:]
+                )
+                if tool == "http_request" and proposed_method not in (
+                    "GET",
+                    "HEAD",
+                    "OPTIONS",
+                    "TRACE",
+                ):
+                    gate = investigator.state_change_decision(
+                        boundary_id=(
+                            existing_boundary.boundary_id
+                            if existing_boundary is not None
+                            else "unobserved"
+                        ),
+                        tool=tool,
+                        method=proposed_method,
+                        url=target_url,
+                    )
+                    if not gate.get("allowed"):
+                        investigator.record_blocked_action(
+                            resource=target_url,
+                            tool=tool,
+                            method=proposed_method,
+                            reason=str(gate.get("reason") or "approval required"),
+                        )
+                        message = (
+                            "blocked state-changing request: "
+                            + str(gate.get("reason") or "approval required")
+                        )
+                        self._errors.append(message)
+                        self._unresolved.append(message)
+                        self._emit(
+                            "state_change_blocked",
+                            tool=tool,
+                            target=target_url[:300],
+                            method=proposed_method,
+                            reason=str(gate.get("reason") or "")[:300],
+                            decision="blocked",
+                        )
+                        continue
+                if observation_boundary:
+                    stalled_decision = investigator.request_decision(
+                        method=proposed_method,
+                        url=target_url,
+                        headers=(
+                            request_arguments.get("headers")
+                            if isinstance(request_arguments.get("headers"), dict)
+                            else None
+                        ),
+                        body=request_arguments.get("body"),
+                        tool=tool,
+                    )
+                    if not stalled_decision.get("allowed"):
+                        next_step = investigator.next_investigation(target_url)
+                        reason = str(
+                            stalled_decision.get("reason") or "redundant attempt"
+                        )
+                        self._stalled = True
+                        self._interrupted = True
+                        status = "stalled"
+                        stop_reason = "access_control_stagnation"
+                        self._errors.append("stopped redundant attempt: " + reason)
+                        self._unresolved.append(
+                            "Access-control stagnation: "
+                            + reason
+                            + ". Next investigation: "
+                            + str(
+                                next_step.get("objective")
+                                or next_step.get("action")
+                                or ""
+                            )
+                        )
+                        self._emit(
+                            "redundant_attempt_blocked",
+                            tool=tool,
+                            target=target_url[:300],
+                            reason=reason[:300],
+                            action=stalled_decision.get("action", ""),
+                            fingerprint=stalled_decision.get("fingerprint", ""),
+                            boundary_id=stalled_decision.get("boundary_id", ""),
+                            next_action=next_step.get("action", ""),
+                            next_objective=str(next_step.get("objective") or "")[:300],
+                        )
+                        self._emit(
+                            "adaptive_replan",
+                            reason=reason[:300],
+                            action=next_step.get("action", ""),
+                            objective=str(next_step.get("objective") or "")[:300],
+                            tools=list(next_step.get("tools") or [])[:10],
+                        )
+                        break
                 record = self._execute(tool, arguments)
                 if record is None:
                     continue
@@ -1244,6 +1595,7 @@ class BlitzSubAgent:
                 "eligible_tools": sorted(self._permitted_tools()),
                 "tool_fingerprints": list(self._tool_fingerprints),
                 "progress_state": progress_state,
+                "access_control": self._boundary_investigator().agent_coverage(),
             },
             unresolved=list(self._unresolved),
             errors=list(self._errors),

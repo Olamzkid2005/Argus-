@@ -63,7 +63,30 @@ DISCOVERY_CAPABILITY_TRIGGERS: dict[str, tuple[str, ...]] = {
     "new_service": ("port_scanning", "technology_detection"),
     "secret": ("secret_detection", "finding_verification"),
     "upload": ("finding_verification",),
+    # An observed access-control barrier activates the existing tools that
+    # inspect identity, HTTP, API description, TLS and verification evidence.
+    "access_control_boundary": (
+        "api_probing",
+        "api_docs_analysis",
+        "auth_detection",
+        "jwt_analysis",
+        "session_hijack_attempt",
+        "technology_detection",
+        "vulnerability_scanning",
+        "browser_verification",
+        "finding_verification",
+        "security_analysis",
+    ),
 }
+
+_ACCESS_CONTROL_OBJECTIVE_PATTERN = re.compile(
+    r"\b(?:access[-_ ]control|access boundary|authorization boundary|"
+    r"authorisation boundary|identity lifecycle|security model|"
+    r"enrol(?:l)?ment|enrol(?:l)?ed|peer identity|peer header|"
+    r"permission check|trust boundary|unrecognised identity|unrecognized identity)"
+    r"|\b(?:enrol|enroll)\b",
+    re.IGNORECASE,
+)
 
 #: Objective text markers mapped to discovery kinds. Objective-specific
 #: eligibility narrows the phase capability set; it never widens it beyond the
@@ -115,6 +138,7 @@ _OBJECTIVE_KIND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    ("access_control_boundary", _ACCESS_CONTROL_OBJECTIVE_PATTERN),
 )
 _VERIFICATION_OBJECTIVE_PATTERN = re.compile(
     r"\b(?:verify|verification|confirm|reproduce|reproduc\w*|exploit|validate)\b",
@@ -133,6 +157,25 @@ _AUTH_MARKERS = (
     "authorization",
     "bearer",
     "jwt",
+)
+_ACCESS_CONTROL_MARKERS = (
+    "access_control",
+    "access-control",
+    "access control",
+    "peer_not_identified",
+    "peer_not_enrolled",
+    "enrolment",
+    "enrollment",
+    "enrolled",
+    "peer identity",
+    "peer-identity",
+    "x-estate-peer",
+    "trust boundary",
+    "identity boundary",
+    "permission_denied",
+    "access_denied",
+    "authentication_required",
+    "x-peer",
 )
 _API_MARKERS = ("/api/", "/api", "/graphql", "/v1/", "/v2/", "swagger", "openapi")
 _SECRET_MARKERS = ("api_key", "apikey", "secret", "password", "token=", "aws_")
@@ -279,9 +322,18 @@ class ToolSelector:
         phase_relevant = self._relevant_capabilities()
         strict_phase = set(self.capabilities) | set(self.extra_capabilities)
         inferred = self._objective_capabilities(objective, role)
+        access_control_objective = bool(
+            _ACCESS_CONTROL_OBJECTIVE_PATTERN.search(f"{objective or ''} {role or ''}")
+        )
         if inferred:
             selected = set(BASE_HELPER_CAPABILITIES) | (inferred & strict_phase)
             basis = "objective_capability_intersection"
+            if access_control_objective:
+                # An access-control objective explicitly activates the existing
+                # capability families relevant to identity, TLS, API and
+                # verification tools, bounded by the phase tool catalogue.
+                selected |= inferred
+                basis = "access_control_objective_activation"
         else:
             selected = set(phase_relevant)
             basis = "capability_intersection"
@@ -412,6 +464,8 @@ class ToolSelector:
             kinds.add("upload")
         if "eyj" in text:
             kinds.add("jwt_token")
+        if any(marker in text for marker in _ACCESS_CONTROL_MARKERS):
+            kinds.add("access_control_boundary")
         return kinds
 
 
@@ -435,6 +489,7 @@ def discoverable_facts(reports: list[Any]) -> dict[str, list[str]]:
         "graphql": [],
         "secret": [],
         "upload": [],
+        "access_control_boundary": [],
     }
     for report in reports or ():
         findings = getattr(report, "findings", None) or []
@@ -466,4 +521,27 @@ def discoverable_facts(reports: list[Any]) -> dict[str, list[str]]:
             for kind in ToolSelector._classify(str(question)):
                 if kind in facts and not facts[kind]:
                     facts[kind].append(str(question)[:120])
+        coverage = getattr(report, "coverage", None)
+        if isinstance(coverage, dict):
+            ac = coverage.get("access_control")
+            boundaries = []
+            if isinstance(ac, dict):
+                boundaries = list(ac.get("boundaries") or [])[:10]
+            for boundary in boundaries:
+                if not isinstance(boundary, dict):
+                    continue
+                marker = " ".join(
+                    str(boundary.get(key) or "")
+                    for key in ("boundary_id", "service", "resource", "mechanism")
+                )
+                if not marker.strip():
+                    continue
+                marker = f"access_control boundary {marker}"
+                if marker not in facts["access_control_boundary"]:
+                    facts["access_control_boundary"].append(marker[:200])
+                service = str(boundary.get("service") or "").strip()
+                if service and not service.startswith("http"):
+                    service = f"http://{service}"
+                if service and service not in facts["endpoints"]:
+                    facts["endpoints"].append(service[:200])
     return {kind: values[:20] for kind, values in facts.items() if values}

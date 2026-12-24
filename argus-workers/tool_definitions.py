@@ -1477,6 +1477,7 @@ _TOOL_CLASSIFICATION: dict[str, str] = {
     "attack_surface_mapper": "agent",
     "evidence_intelligence_engine": "agent",
     "executive_report_generator": "agent",
+    "http_request": "agent",
     "threat_intelligence_aggregator": "agent",
     "vulnerability_knowledge_engine": "agent",
     "secure_code_intelligence_engine": "agent",

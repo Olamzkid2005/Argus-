@@ -38,6 +38,11 @@ DEFAULT_EXECUTION_DEADLINE_SECONDS = 14400.0
 DEFAULT_STAGNATION_REVIEW_SECONDS = 300.0
 DEFAULT_STAGNATION_INTERVENTION_SECONDS = 600.0
 DEFAULT_REPEATED_ERROR_REVIEW_COUNT = 3
+DEFAULT_MAX_EQUIVALENT_REQUESTS = 2
+DEFAULT_MAX_HYPOTHESIS_ATTEMPTS = 3
+DEFAULT_MAX_BOUNDARY_ATTEMPTS = 24
+DEFAULT_MAX_STATE_CHANGING_ATTEMPTS = 1
+DEFAULT_BOUNDARY_STAGNATION_SECONDS = 300.0
 
 
 class BlitzPlanError(ValueError):
@@ -91,6 +96,13 @@ class BlitzLimits:
     stagnation_review_seconds: float = DEFAULT_STAGNATION_REVIEW_SECONDS
     stagnation_intervention_seconds: float = DEFAULT_STAGNATION_INTERVENTION_SECONDS
     repeated_error_review_count: int = DEFAULT_REPEATED_ERROR_REVIEW_COUNT
+    #: Bounded access-control investigation limits. They complement the phase
+    #: and engagement budgets; they never replace them.
+    max_equivalent_requests: int = DEFAULT_MAX_EQUIVALENT_REQUESTS
+    max_attempts_per_hypothesis: int = DEFAULT_MAX_HYPOTHESIS_ATTEMPTS
+    max_attempts_per_boundary: int = DEFAULT_MAX_BOUNDARY_ATTEMPTS
+    max_state_changing_attempts: int = DEFAULT_MAX_STATE_CHANGING_ATTEMPTS
+    boundary_stagnation_seconds: float = DEFAULT_BOUNDARY_STAGNATION_SECONDS
 
     @classmethod
     def from_env(cls) -> BlitzLimits:
@@ -142,6 +154,31 @@ class BlitzLimits:
                 DEFAULT_REPEATED_ERROR_REVIEW_COUNT,
                 minimum=1,
             ),
+            max_equivalent_requests=_env_int(
+                "ARGUS_ACCESS_CONTROL_MAX_EQUIVALENT",
+                DEFAULT_MAX_EQUIVALENT_REQUESTS,
+                minimum=1,
+            ),
+            max_attempts_per_hypothesis=_env_int(
+                "ARGUS_ACCESS_CONTROL_MAX_HYPOTHESIS_ATTEMPTS",
+                DEFAULT_MAX_HYPOTHESIS_ATTEMPTS,
+                minimum=1,
+            ),
+            max_attempts_per_boundary=_env_int(
+                "ARGUS_ACCESS_CONTROL_MAX_BOUNDARY_ATTEMPTS",
+                DEFAULT_MAX_BOUNDARY_ATTEMPTS,
+                minimum=1,
+            ),
+            max_state_changing_attempts=_env_int(
+                "ARGUS_ACCESS_CONTROL_MAX_STATE_CHANGING",
+                DEFAULT_MAX_STATE_CHANGING_ATTEMPTS,
+                minimum=1,
+            ),
+            boundary_stagnation_seconds=_env_float(
+                "ARGUS_ACCESS_CONTROL_STAGNATION_SECONDS",
+                DEFAULT_BOUNDARY_STAGNATION_SECONDS,
+                minimum=0.0,
+            ),
         )
 
     @property
@@ -163,6 +200,11 @@ class BlitzLimits:
             "stagnation_review_seconds": self.stagnation_review_seconds,
             "stagnation_intervention_seconds": self.stagnation_intervention_seconds,
             "repeated_error_review_count": self.repeated_error_review_count,
+            "max_equivalent_requests": self.max_equivalent_requests,
+            "max_attempts_per_hypothesis": self.max_attempts_per_hypothesis,
+            "max_attempts_per_boundary": self.max_attempts_per_boundary,
+            "max_state_changing_attempts": self.max_state_changing_attempts,
+            "boundary_stagnation_seconds": self.boundary_stagnation_seconds,
         }
 
 
@@ -614,6 +656,10 @@ class BlitzPhaseResult:
     governor: dict[str, Any] = field(default_factory=dict)
     telemetry: dict[str, Any] = field(default_factory=dict)
     artifacts: dict[str, str] = field(default_factory=dict)
+    #: Structured access-control boundary investigation snapshot (empty when
+    #: no boundary was observed). Includes boundaries, security models,
+    #: hypotheses, tests, adaptive decisions and blocked attempts.
+    access_control: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -641,4 +687,5 @@ class BlitzPhaseResult:
             "governor": dict(self.governor),
             "telemetry": dict(self.telemetry),
             "artifacts": dict(self.artifacts),
+            "access_control": dict(self.access_control),
         }

@@ -2655,6 +2655,20 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001 - shared state falls back in-memory
             logger.debug("Shared hypothesis store unavailable: %s", exc)
 
+        graph_activator = None
+        spec_service = None
+        intel_runtime = getattr(self, "_intelligence_runtime", None)
+        if intel_runtime is not None:
+            graph_activator = getattr(intel_runtime, "activator", None)
+            try:
+                getter = getattr(intel_runtime, "get_spec_service", None)
+                spec_service = (
+                    getter()
+                    if callable(getter)
+                    else getattr(intel_runtime, "spec_service", None)
+                )
+            except Exception:  # noqa: BLE001 - integration is optional
+                spec_service = None
         supervisor = PhaseSupervisor(
             engagement_id=self.engagement_id,
             phase="scanning",
@@ -2675,8 +2689,13 @@ class Orchestrator:
             application_model=application_model,
             finding_verifier=_verify_blitz_finding,
             hypotheses=hypotheses,
+            graph_activator=graph_activator,
+            spec_service=spec_service,
+            tenant_id=str(getattr(self, "org_id", "") or ""),
         )
         result = supervisor.run()
+        if getattr(result, "access_control", None):
+            self._access_control_snapshot = result.access_control
         artifacts = getattr(result, "artifacts", None)
         if artifacts:
             logger.info(
@@ -3394,6 +3413,11 @@ class Orchestrator:
                     "Intelligence report snapshot failed (non-fatal): %s",
                     intel_err,
                 )
+        access_control_snapshot = getattr(self, "_access_control_snapshot", None)
+        if access_control_snapshot:
+            if intelligence_snapshot is None:
+                intelligence_snapshot = {}
+            intelligence_snapshot["access_control"] = access_control_snapshot
         feedback = getattr(self, "metrics_feedback", None)
         if feedback is not None:
             try:

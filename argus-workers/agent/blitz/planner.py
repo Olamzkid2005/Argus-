@@ -149,6 +149,10 @@ class PhaseContext:
     #: Evidence-backed application behaviour model summary (bounded). Presence
     #: is not a fact claim: inferred entries are labelled as inferred.
     application_model: dict[str, Any] = field(default_factory=dict)
+    #: Compact evidence-backed access-control investigation state (boundary,
+    #: security model, open hypotheses, next investigation). Never execution
+    #: authority and never a confirmed finding.
+    access_control: dict[str, Any] = field(default_factory=dict)
     phase_index: int = 0
     phase_total: int = 0
 
@@ -206,6 +210,18 @@ class PhaseContext:
         if self.notes:
             lines += ["", "Operator notes:"]
             lines += [f"  - {note[:400]}" for note in self.notes[:MAX_CONTEXT_ITEMS]]
+        if self.access_control:
+            summary = self.access_control.get("summary") if isinstance(
+                self.access_control, dict
+            ) else ""
+            if not summary:
+                summary = json.dumps(self.access_control, default=str)
+            lines += [
+                "",
+                "Access-control investigation state (evidence-backed; investigate "
+                "the boundary and its unmet prerequisites):",
+                str(summary)[:MAX_CONTEXT_CHARS],
+            ]
         return "\n".join(lines)
 
 
