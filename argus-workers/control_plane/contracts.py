@@ -170,6 +170,8 @@ class ReasonDecision:
     hypotheses: tuple[dict[str, Any], ...] = ()
     truncated: bool = False
     received_intent_count: int = 0
+    no_new_work: bool = False
+    rationale: str = ""
     planner_status: dict[str, Any] = field(default_factory=dict)
 
 
@@ -689,7 +691,7 @@ def parse_reason_result(
         "trace": {str(item) for item in (valid_trace_ids or ())},
     }
     data = _accepted(payload, "reason")
-    allowed = ["complete", "intents", "hypotheses"] + (
+    allowed = ["complete", "intents", "hypotheses", "no_new_work", "rationale"] + (
         ["intent"] if allow_legacy_intent else []
     )
     _unknown(data, allowed, "reason.data")
@@ -698,6 +700,26 @@ def parse_reason_result(
     has_intents = "intents" in data or "intent" in data
     if has_complete and has_intents:
         raise ProtocolError("reason.data.complete and reason.data.intents cannot coexist")
+
+    if "no_new_work" in data and not isinstance(data["no_new_work"], bool):
+        raise ProtocolError("reason.data.no_new_work must be a boolean")
+    if "rationale" in data and not isinstance(data["rationale"], str):
+        raise ProtocolError("reason.data.rationale must be a string")
+    explicit_noop = bool(data.get("no_new_work"))
+    raw_hypotheses_any = data.get("hypotheses")
+    has_any_hypotheses = (
+        isinstance(raw_hypotheses_any, (list, tuple)) and len(raw_hypotheses_any) > 0
+    )
+    if explicit_noop and (has_complete or has_intents or has_any_hypotheses):
+        raise ProtocolError(
+            "reason.data.no_new_work cannot coexist with complete, intents or hypotheses"
+        )
+    if explicit_noop:
+        return ReasonDecision(
+            kind="noop",
+            no_new_work=True,
+            rationale=str(data.get("rationale") or "").strip(),
+        )
 
     if has_complete:
         complete = _mapping(data["complete"], "reason.data.complete")

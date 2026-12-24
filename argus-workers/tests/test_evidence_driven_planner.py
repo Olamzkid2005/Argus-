@@ -352,7 +352,9 @@ class TestEvidenceDrivenReasoning:
         )
         run_planner_turn(engagement_id, dispatcher=d, planning_engine=_engine(client2))
         updated = d.find_hypotheses(engagement_id)[0]
-        assert updated["status"] == "REJECTED"
+        # A model assessment never overwrites verifier-backed hypothesis state.
+        assert updated["status"] == "UNVERIFIED"
+        assert updated["planner_meta"]["model_assessed_status"] == "REJECTED"
         assert float(updated["confidence"]) == pytest.approx(0.2)
         assert updated["contradicting_fact_ids"] == [str(fact2["id"])]
 
@@ -865,3 +867,266 @@ class TestFallbackAndFlags:
         assert any("llm-only novel direction" in n.lower() for n in record["novel_directions"])
         assert record["latency_ms"] is not None
         assert record["input_tokens"] == 120
+
+
+class TestReviewFixes:
+    def test_trace_evidence_reference_is_exposed_and_validated(self):
+        engagement_id, d, assets, _goal = engagement_with_goal(assets=1)
+        trace_id = str(uuid.uuid4())
+        raw_query(
+            "INSERT INTO graph_traces (id, engagement_id, worker_id, tool, summary) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (trace_id, engagement_id, "worker-trace", "http_probe", "probe observed redirect"),
+        )
+        overview = d.planner_overview(engagement_id)
+        assert any(
+            str(row.get("id")) == trace_id for row in overview["worker_debriefs"]
+        )
+        client = ScriptedLLMClient(
+            [
+                decision(
+                    proposals=[
+                        _proposal_dict(
+                            "Follow up the redirect observed in the trace",
+                            str(assets[0]["id"]),
+                            [],
+                            evidence_refs=[{"kind": "trace", "id": trace_id}],
+                        )
+                    ]
+                )
+            ]
+        )
+        result = run_planner_turn(
+            engagement_id, dispatcher=d, planning_engine=_engine(client)
+        )
+        assert len(result["created"]) == 1
+        assert result["created"][0]["payload"]["evidence_refs"] == [
+            {"kind": "trace", "id": trace_id}
+        ]
+
+    def test_cancelled_prerequisite_does_not_satisfy_dependency(self):
+        engagement_id, d, assets, _goal = engagement_with_goal(assets=1)
+        fact = add_fact(d, engagement_id, "dependency fact")
+        prereq = d.create_node(
+            engagement_id,
+            GraphNodeKind.INTENT,
+            payload={"objective": "prerequisite investigation"},
+        )
+        d.apply_intent_proposals(
+            engagement_id,
+            [
+                IntentProposal(
+                    objective="dependent investigation",
+                    target_asset_ids=(str(assets[0]["id"]),),
+                    from_fact_ids=(str(fact["id"]),),
+                    depends_on_intent_ids=(str(prereq["id"]),),
+                )
+            ],
+        )
+        claimed = d.claim_intent_node(engagement_id, "worker-pre")
+        assert claimed is not None and str(claimed["id"]) == str(prereq["id"])
+        d.update_node_state(prereq["id"], "cancelled")
+        assert d.claim_intent_node(engagement_id, "worker-dependent") is None
+
+    def test_goal_specific_progress_rejects_unrelated_scheduled_work(self):
+        from orchestrator_pkg.planning.planner_progress import (
+            goal_coverage,
+            uncovered_goals,
+        )
+
+        engagement_id, d, _assets, goal_a = engagement_with_goal(assets=0)
+        goal_b = d.create_node(
+            engagement_id,
+            GraphNodeKind.GOAL,
+            payload={"objective": "prove tenant isolation boundary"},
+        )
+        d.create_todo(
+            engagement_id,
+            todo_type="plan",
+            payload={"objective": "update the weekly report formatting"},
+        )
+        overview = d.planner_overview(engagement_id)
+        coverage = goal_coverage(overview)
+        assert coverage[str(goal_a["id"])]["covered"] is False
+        assert coverage[str(goal_b["id"])]["covered"] is False
+        assert len(uncovered_goals(overview)) == 2
+
+        client = ScriptedLLMClient(
+            [decision(proposals=[], no_new_work=True, rationale="nothing")]
+        )
+        with pytest.raises(PlannerHardFloorError):
+            run_planner_turn(
+                engagement_id, dispatcher=d, planning_engine=_engine(client)
+            )
+
+    def test_related_scheduled_work_covers_only_its_goal(self):
+        from orchestrator_pkg.planning.planner_progress import uncovered_goals
+
+        engagement_id, d, _assets, goal_a = engagement_with_goal(assets=0)
+        goal_b = d.create_node(
+            engagement_id,
+            GraphNodeKind.GOAL,
+            payload={"objective": "prove tenant isolation boundary"},
+        )
+        # Create an intent for goal_a directly through the dispatcher.
+        d.create_node(
+            engagement_id,
+            GraphNodeKind.INTENT,
+            payload={
+                "objective": "establish engagement goal",
+                "goal_node_id": str(goal_a["id"]),
+            },
+        )
+        d.create_todo(
+            engagement_id,
+            todo_type="plan",
+            payload={
+                "objective": "map the tenant isolation boundary",
+                "goal_node_id": str(goal_b["id"]),
+            },
+        )
+        uncovered = uncovered_goals(d.planner_overview(engagement_id))
+        assert uncovered == []
+
+    def test_protocol_explicit_noop_is_valid_when_goal_work_is_covered(self):
+        from control_plane.contracts import parse_reason_result
+        from control_plane.store import PostgresControlPlaneStore
+
+        engagement_id, d, _assets, _goal = engagement_with_goal(assets=1)
+        d.create_node(
+            engagement_id,
+            GraphNodeKind.INTENT,
+            payload={"objective": "already running investigation"},
+        )
+        client = ScriptedLLMClient(
+            [decision(proposals=[], no_new_work=True, rationale="already covered")]
+        )
+        payload = _engine(client).reason_payload(
+            {
+                "engagement_id": engagement_id,
+                "max_intents": 5,
+                "overview": d.planner_overview(engagement_id),
+            }
+        )
+        assert payload["data"]["no_new_work"] is True
+        snapshot = PostgresControlPlaneStore(d).reason_snapshot(engagement_id)
+        parsed = parse_reason_result(
+            payload,
+            valid_fact_ids=snapshot["valid_fact_ids"],
+            goal_ids=snapshot["goal_ids"],
+            open_intent_count=len(snapshot["open_intents"]),
+            valid_asset_ids=snapshot["valid_asset_ids"],
+            valid_intent_ids=snapshot["valid_intent_ids"],
+            valid_todo_ids=snapshot["valid_todo_ids"],
+            valid_hypothesis_ids=snapshot["valid_hypothesis_ids"],
+            valid_finding_ids=snapshot["valid_finding_ids"],
+            valid_observation_ids=snapshot["valid_observation_ids"],
+            valid_trace_ids=snapshot["valid_trace_ids"],
+        )
+        assert parsed.kind == "noop" and parsed.no_new_work is True
+        store = PostgresControlPlaneStore(d)
+        task = store.start_task(
+            engagement_id, "reason", "test-worker", request={"trigger": "test"}
+        )
+        result = store.apply_reason(engagement_id, parsed, task_id=str(task["id"]))
+        assert result["kind"] == "noop"
+        assert result["no_new_work"] is True
+
+    def test_protocol_noop_rejected_when_goal_has_no_work(self):
+        from control_plane.contracts import ProtocolError, parse_reason_result
+        from control_plane.store import PostgresControlPlaneStore
+
+        engagement_id, d, _assets, _goal = engagement_with_goal(assets=1)
+        client = ScriptedLLMClient(
+            [decision(proposals=[], no_new_work=True, rationale="nothing to do")]
+        )
+        payload = _engine(client).reason_payload(
+            {
+                "engagement_id": engagement_id,
+                "max_intents": 5,
+                "overview": d.planner_overview(engagement_id),
+            }
+        )
+        snapshot = PostgresControlPlaneStore(d).reason_snapshot(engagement_id)
+        parsed = parse_reason_result(
+            payload,
+            valid_fact_ids=snapshot["valid_fact_ids"],
+            goal_ids=snapshot["goal_ids"],
+            open_intent_count=len(snapshot["open_intents"]),
+            valid_asset_ids=snapshot["valid_asset_ids"],
+            valid_intent_ids=snapshot["valid_intent_ids"],
+            valid_todo_ids=snapshot["valid_todo_ids"],
+            valid_hypothesis_ids=snapshot["valid_hypothesis_ids"],
+            valid_finding_ids=snapshot["valid_finding_ids"],
+            valid_observation_ids=snapshot["valid_observation_ids"],
+            valid_trace_ids=snapshot["valid_trace_ids"],
+        )
+        store = PostgresControlPlaneStore(d)
+        task = store.start_task(
+            engagement_id, "reason", "test-worker", request={"trigger": "test"}
+        )
+        with pytest.raises(ProtocolError, match="noop is invalid"):
+            store.apply_reason(engagement_id, parsed, task_id=str(task["id"]))
+
+    def test_model_confirmed_hypothesis_is_recorded_as_assessment_only(self):
+        engagement_id, d, assets, goal = engagement_with_goal(assets=1)
+        fact = add_fact(d, engagement_id, "strong evidence")
+        client = ScriptedLLMClient(
+            [
+                decision(
+                    hypotheses=[
+                        {
+                            "action": "create",
+                            "hypothesis_key": "confirmed-by-model",
+                            "description": "Model believes this hypothesis is confirmed",
+                            "confidence": 0.95,
+                            "status": "CONFIRMED",
+                            "supporting_fact_ids": [str(fact["id"])],
+                            "goal_node_id": str(goal["id"]),
+                        }
+                    ],
+                    proposals=[
+                        _proposal_dict(
+                            "Verify the model-confirmed hypothesis",
+                            str(assets[0]["id"]),
+                            [str(fact["id"])],
+                        )
+                    ],
+                )
+            ]
+        )
+        run_planner_turn(
+            engagement_id, dispatcher=d, planning_engine=_engine(client)
+        )
+        hypothesis = d.find_hypotheses(engagement_id)[0]
+        assert hypothesis["status"] == "UNVERIFIED"
+        assert hypothesis["planner_meta"]["model_assessed_status"] == "CONFIRMED"
+
+    def test_protocol_ownership_skips_redundant_inference_and_reports_deferred(
+        self, monkeypatch
+    ):
+        engagement_id, d, assets, _goal = engagement_with_goal(assets=1)
+        fact = add_fact(d, engagement_id, "fact")
+        monkeypatch.setenv("ARGUS_FACT_INTENT_PROTOCOL", "on")
+        client = ScriptedLLMClient(
+            [
+                decision(
+                    proposals=[
+                        _proposal_dict(
+                            "Should not be called in deferred graph turn",
+                            str(assets[0]["id"]),
+                            [str(fact["id"])],
+                        )
+                    ]
+                )
+            ]
+        )
+        result = run_planner_turn(
+            engagement_id,
+            dispatcher=d,
+            planning_engine=_engine(client),
+        )
+        assert result["planner_kind"] == "deferred"
+        assert result["deferred_to_reason"] is True
+        assert client.calls == []
+        assert planner_status(engagement_id, dispatcher=d)["state"] == "deferred_to_reason"

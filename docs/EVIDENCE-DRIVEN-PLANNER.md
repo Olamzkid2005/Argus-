@@ -54,6 +54,25 @@ strict reason contract (extended with targets, priority, expected yield,
 hypotheses, dependencies and evidence references). Both paths share duplicate
 suppression and lineage edges.
 
+## Review-fix policies
+
+- A valid no-op is explicit in the reason contract
+  (`data.no_new_work = true` with `rationale`). Both intent-creation paths apply
+  the same goal-specific progress guard: a no-op is rejected while any unmet goal
+  lacks relevant active or scheduled work.
+- The hard floor now evaluates each outstanding goal. Work explicitly linked to
+  another goal never covers it; unlinked work must either overlap the goal's
+  vocabulary or be engagement-level prerequisite work.
+- A cancelled prerequisite does not satisfy dependency ordering: dependent work
+  stays unclaimable until the prerequisite concludes or the planner re-plans it.
+- Model-assessed hypothesis status (`CONFIRMED`/`REJECTED`) is stored in
+  `planner_meta.model_assessed_status`; it never overwrites verifier-backed
+  `hypotheses.status`.
+- When the fact-intent protocol owns intent creation, the deferred graph planning
+  turn does not call the model again; the authoritative reason path invokes the
+  shared engine once.
+- Trace evidence references carry actual `graph_traces.id` values.
+
 ## Operational visibility
 
 `tasks.graph_planner.planner_status(engagement_id)` and `planner_turns` report the
@@ -70,3 +89,6 @@ latency, token usage, fallback reason and failure class.
   integration, and model -> intent -> worker -> evidence -> replanning lifecycle.
 - `tests/test_evidence_planner_benchmark.py` + `scripts/benchmark_evidence_planner.py`
   — frozen-snapshot deterministic vs LLM comparison.
+- `tests/test_evidence_planner_live_provider.py` — end-to-end run through the
+  real configured `LLMClient` against a local OpenAI-compatible HTTP provider
+  (no scripted engine or mocked client).

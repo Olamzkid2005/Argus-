@@ -325,6 +325,11 @@ class ContextBuilder:
                         if row.get("goal_node_id")
                         else None
                     ),
+                    "planner_meta": (
+                        dict(row.get("planner_meta") or {})
+                        if isinstance(row.get("planner_meta"), dict)
+                        else {}
+                    ),
                 }
             )
 
@@ -953,7 +958,11 @@ class EvidenceDrivenPlanningEngine:
             if outcome.hypotheses:
                 data["hypotheses"] = outcome.hypotheses
             if not data:
-                data = {}
+                data = {
+                    "no_new_work": True,
+                    "rationale": outcome.no_new_work_rationale
+                    or "no new investigation is warranted by the current evidence",
+                }
             return {
                 "accepted": True,
                 "data": data,
@@ -967,11 +976,16 @@ class EvidenceDrivenPlanningEngine:
 
         # Deterministic fallback, recorded with its reason.
         fallback = ExplorationPlanner(max_intents=self.max_intents).plan(source)
-        data = {}
+        data: dict[str, Any] = {}
         if fallback:
             data["intents"] = [
                 self._reason_intent_payload(proposal) for proposal in fallback
             ]
+        else:
+            data = {
+                "no_new_work": True,
+                "rationale": "deterministic fallback found no new work relevant to the goal",
+            }
         logger.warning(
             "Evidence-driven reason planner fell back to deterministic planner "
             "(failure_class=%s reason=%s)",

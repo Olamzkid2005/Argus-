@@ -215,7 +215,11 @@ class TestFactIntentProtocolIntegration:
         )
         assert graph_result["deferred_to_reason"] is True
         assert graph_result["created"] == []
-        assert graph_result["planner_kind"] == "llm"
+        # The protocol-owned reason path is the single authoritative caller of
+        # the shared engine, so the deferred graph turn does not spend a second
+        # model call on the same state.
+        assert graph_result["planner_kind"] == "deferred"
+        assert client.calls == []
         assert (
             raw_query(
                 "SELECT COUNT(*) FROM graph_nodes WHERE engagement_id=%s AND kind='intent'",

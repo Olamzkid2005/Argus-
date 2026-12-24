@@ -4442,7 +4442,7 @@ class ExplorationGraphRepository(BaseRepository):
 
             cursor.execute(
                 """
-                SELECT intent_node_id, worker_id, tool, summary, created_at
+                SELECT id, intent_node_id, worker_id, tool, summary, created_at
                 FROM graph_traces
                 WHERE engagement_id = %s
                 ORDER BY created_at DESC, id DESC
@@ -4803,8 +4803,8 @@ class ExplorationGraphRepository(BaseRepository):
                 )
                 if not description:
                     raise GraphMutationError("hypothesis description is required")
-                status = str(raw.get("status") or "UNVERIFIED").upper()
-                if status not in allowed_status:
+                requested_status = str(raw.get("status") or "UNVERIFIED").upper()
+                if requested_status not in allowed_status:
                     raise GraphMutationError(
                         f"hypothesis status must be one of {sorted(allowed_status)}"
                     )
@@ -4871,6 +4871,15 @@ class ExplorationGraphRepository(BaseRepository):
                             f"hypothesis {hypothesis_id} is not a hypothesis of "
                             f"engagement {engagement_id}"
                         )
+                    # Verifier-backed status is authoritative: a planner/model
+                    # assessment is recorded as metadata but never overwrites
+                    # the persisted verification state.
+                    persisted_status = str(
+                        existing.get("status") or "UNVERIFIED"
+                    ).upper()
+                    if requested_status != persisted_status:
+                        meta["model_assessed_status"] = requested_status
+                    meta["model_confidence"] = confidence
                     cursor.execute(
                         """
                         UPDATE hypotheses
@@ -4888,7 +4897,7 @@ class ExplorationGraphRepository(BaseRepository):
                         (
                             description,
                             confidence,
-                            status,
+                            persisted_status,
                             Json(supporting),
                             Json(contradicting),
                             str(goal_node_id) if goal_node_id else None,
@@ -4902,6 +4911,10 @@ class ExplorationGraphRepository(BaseRepository):
                     touched.append(row)
                     continue
 
+                persisted_status = "UNVERIFIED"
+                if requested_status != persisted_status:
+                    meta["model_assessed_status"] = requested_status
+                meta["model_confidence"] = confidence
                 key = str(
                     raw.get("hypothesis_key")
                     or raw.get("root_cause_key")
@@ -4934,7 +4947,7 @@ class ExplorationGraphRepository(BaseRepository):
                         description,
                         key,
                         confidence,
-                        status,
+                        persisted_status,
                         Json(supporting),
                         Json(contradicting),
                         str(goal_node_id) if goal_node_id else None,
@@ -5337,7 +5350,9 @@ class ExplorationGraphRepository(BaseRepository):
                       AND {claimable_sql(prefix='gn.')}
                       -- Dependency-aware scheduling: an investigation is not
                       -- claimable until its prerequisite intents concluded and
-                      -- its prerequisite todos are done.
+                      -- its prerequisite todos are done. A cancelled prerequisite
+                      -- is NOT satisfaction: dependent work stays blocked until
+                      -- the planner explicitly re-plans it.
                       AND NOT EXISTS (
                           SELECT 1
                           FROM jsonb_array_elements_text(
@@ -5347,7 +5362,7 @@ class ExplorationGraphRepository(BaseRepository):
                             ON dep.id::text = dep_id.value
                            AND dep.engagement_id = gn.engagement_id
                            AND dep.kind = 'intent'
-                          WHERE dep.state NOT IN ('concluded', 'cancelled')
+                          WHERE dep.state <> 'concluded'
                       )
                       AND NOT EXISTS (
                           SELECT 1

@@ -25,6 +25,7 @@ from database.dispatcher_graph import DispatcherGraph
 from database.graph_repository import ExplorationGraphRepository
 from orchestrator_pkg.planning.evidence_engine import EvidenceDrivenPlanningEngine
 from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
+from orchestrator_pkg.planning.planner_progress import uncovered_goals
 
 # Worker processes and CI have the full task stack; the planner's selection,
 # dispatch and completion helpers stay importable without it (e.g. a minimal
@@ -317,6 +318,8 @@ def planner_status(
         state = "idle"
     elif latest.get("status") == "failed":
         state = "planning_turn_failed"
+    elif latest.get("planner_kind") == "deferred":
+        state = "deferred_to_reason"
     elif latest.get("planner_kind") == "llm":
         state = "llm_planner_active"
     elif latest.get("planner_kind") == "fallback":
@@ -413,7 +416,7 @@ def run_planner_turn(
             if goal.get("state") != "concluded"
             and not goal.get("operational_complete")
         ]
-        scheduled = _has_scheduled_work(overview)
+        uncovered = uncovered_goals(overview)
 
         planner_kind = "deterministic"
         provider = None
@@ -429,7 +432,15 @@ def run_planner_turn(
         outcome = None
         deterministic_proposals: list[Any] | None = None
 
-        if planner is not None:
+        if defer_intent_creation and planner is None:
+            # The fact-and-intent reason path is the authoritative intent
+            # creator and invokes the shared evidence engine itself. Skipping
+            # inference here prevents two model calls (and two decisions) for
+            # the same engagement state.
+            proposals = []
+            planner_kind = "deferred"
+            decision_summary = {"deferred_to_reason": True}
+        elif planner is not None:
             proposals = planner.plan(overview)
             planner_kind = "deterministic"
         elif resolved_mode == "off":
@@ -495,7 +506,7 @@ def run_planner_turn(
             output_tokens = getattr(outcome, "output_tokens", None)
             cost_usd = getattr(outcome, "cost_usd", None)
             decision_summary = dict(getattr(outcome, "decision", {}) or {})
-            if outcome.ok and (outcome.proposals or not unmet_goals or scheduled):
+            if outcome.ok and (outcome.proposals or not unmet_goals or not uncovered):
                 proposals = outcome.proposals
                 hypotheses = outcome.hypotheses
                 planner_kind = "llm"
@@ -546,23 +557,17 @@ def run_planner_turn(
         after = dispatcher.planner_overview(engagement_id)
         # D5: a goal whose operational work is complete is not a planning
         # failure, even though only verifier proof may mark it concluded.
-        unmet_after = [
-            goal
-            for goal in after["goals"]
-            if goal.get("state") != "concluded"
-            and not goal.get("operational_complete")
-        ]
+        uncovered_after = uncovered_goals(after)
         if (
             not shadow
             and not defer_intent_creation
-            and unmet_after
-            and not _has_scheduled_work(after)
+            and uncovered_after
         ):
             raise PlannerHardFloorError(
                 "planner turn left unmet goal(s) "
-                f"{sorted(str(goal['id']) for goal in unmet_after)} with no open or "
-                "running intent and no scheduled todo; the planner must propose "
-                "applicable work or fail"
+                f"{sorted(str(goal['id']) for goal in uncovered_after)} with no "
+                "relevant open/running intent and no relevant scheduled work; "
+                "the planner must propose applicable work or fail"
             )
 
         completed = dispatcher.complete_planner_turn(

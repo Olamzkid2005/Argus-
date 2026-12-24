@@ -1092,7 +1092,24 @@ class PostgresControlPlaneStore:
     ) -> dict[str, Any]:
         self._require_live_task(task_id, engagement_id=engagement_id)
         if decision.kind == "noop":
-            return {"kind": "noop", "created": []}
+            # Both intent-creation paths share the goal-specific progress guard:
+            # an explicit no-op is only valid when every outstanding goal already
+            # has relevant active or scheduled work.
+            from orchestrator_pkg.planning.planner_progress import uncovered_goals
+
+            overview = self._graph.planner_overview(engagement_id)
+            uncovered = uncovered_goals(overview)
+            if uncovered:
+                raise ProtocolError(
+                    "reason noop is invalid: outstanding goal(s) with no relevant "
+                    f"active or scheduled work: {sorted(str(g.get('id')) for g in uncovered)}"
+                )
+            return {
+                "kind": "noop",
+                "created": [],
+                "no_new_work": bool(decision.no_new_work),
+                "rationale": decision.rationale,
+            }
         snapshot = self.reason_snapshot(engagement_id)
         valid = set(snapshot["valid_fact_ids"])
         if decision.from_fact_ids and not set(decision.from_fact_ids) <= valid:
