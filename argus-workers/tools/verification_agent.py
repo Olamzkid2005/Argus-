@@ -157,6 +157,7 @@ class VerificationAgent(AbstractTool):
 
             promoted_status = canonical_finding_status(promoted.get("status"))
             normalized = {
+                "record_kind": "finding",
                 "id": (
                     promoted.get("id")
                     or finding.get("id")
@@ -203,6 +204,9 @@ class VerificationAgent(AbstractTool):
                 ),
                 "status": promoted_status,
                 "verification_status": promoted_status,
+                # A verifier verdict is authoritative even when it is a
+                # failure: persistence may replace an older CONFIRMED state.
+                "status_authoritative": True,
                 "verification_reason": promoted.get("reason", ""),
                 "goal_node_id": attribution.get("goal_node_id", ""),
                 "proves_goal_ids": attribution.get("proves_goal_ids", []),
@@ -222,7 +226,7 @@ class VerificationAgent(AbstractTool):
         result.findings = verified_findings
         result.findings_count = len(verified_findings)
 
-        builder.info(
+        summary = builder.info(
             "VERIFICATION_SUMMARY",
             ctx.target,
             {
@@ -233,6 +237,10 @@ class VerificationAgent(AbstractTool):
                 "blocked": blocked,
             },
         )
+        # D3: the summary is an execution record, not a vulnerability. The
+        # explicit kind keeps it in the tool result and evidence artifact while
+        # every finding persistence path refuses to insert it.
+        summary["record_kind"] = "verification_summary"
         result.findings.extend(builder.findings)
 
         result.status = ToolStatus.SUCCESS

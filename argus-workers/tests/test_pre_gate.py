@@ -678,12 +678,55 @@ def test_local_mode_routes_findings_to_sqlite(tmp_path, monkeypatch):
     assert [row["id"] for row in rows] == ["f-1"]
 
 
-def test_local_mode_verification_history_is_explicitly_unavailable(monkeypatch):
+def test_local_mode_verification_history_is_explicitly_unavailable(
+    monkeypatch, tmp_path
+):
     import database.connection as connection
 
     monkeypatch.setattr(connection, "local_mode_active", lambda: True)
+    for name in ("ARGUS_SPEC_DB", "ARGUS_CONTINUITY_DB", "ARGUS_LOCAL_DB", "ARGUS_RUN_DB"):
+        monkeypatch.setenv(name, str(tmp_path / "missing.db"))
     with pytest.raises(pre_gate.StoreUnavailable) as excinfo:
         pre_gate.default_verifications_reader(ENGAGEMENT)
     message = str(excinfo.value)
     assert "no verification_results table" in message
     assert "unavailable, not empty" in message
+
+
+def test_local_mode_verification_history_is_read_from_sqlite(monkeypatch, tmp_path):
+    import database.connection as connection
+
+    path = tmp_path / "assessments.db"
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            """CREATE TABLE verification_results (
+                   engagement_id TEXT, finding_id TEXT, target TEXT,
+                   contract_id TEXT, verifier_id TEXT, proof_status TEXT,
+                   evidence_refs TEXT, completed INTEGER, created_at TEXT
+               )"""
+        )
+        conn.execute(
+            "INSERT INTO verification_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                ENGAGEMENT,
+                "f-1",
+                "https://example.com",
+                "sql-injection-differential-response",
+                "finding_verifier.sqli_differential",
+                "reproduced",
+                '["ev-1"]',
+                1,
+                "2026-12-01T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setattr(connection, "local_mode_active", lambda: True)
+    for name in ("ARGUS_SPEC_DB", "ARGUS_CONTINUITY_DB", "ARGUS_LOCAL_DB", "ARGUS_RUN_DB"):
+        monkeypatch.setenv(name, str(path))
+    rows = pre_gate.default_verifications_reader(ENGAGEMENT)
+    assert len(rows) == 1
+    assert rows[0]["finding_id"] == "f-1"
+    assert rows[0]["evidence_refs"] == ["ev-1"]

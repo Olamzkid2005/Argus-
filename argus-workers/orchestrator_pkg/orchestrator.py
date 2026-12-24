@@ -1103,7 +1103,9 @@ class Orchestrator:
         engagement's stored ``assessment_identities`` config, then identities
         with an authenticated session in this engagement. An expired session
         is left out so the strategy blocks instead of using stale credentials.
-        Values stay in memory and are never logged.
+        Stored metadata is read through the non-secret projection, so a
+        credential left in an older row is ignored. Values stay in memory and
+        are never logged.
         """
         resolved: dict = {}
         explicit = getattr(self, "_assessment_identities", None)
@@ -1114,7 +1116,9 @@ class Orchestrator:
 
         configured = self._engagement_metadata_dict().get("assessment_identities")
         if isinstance(configured, dict):
-            for key, value in configured.items():
+            from agent.identity_config import persistable_identities
+
+            for key, value in persistable_identities(configured).items():
                 if str(key):
                     resolved.setdefault(str(key), value)
 
@@ -2536,8 +2540,17 @@ class Orchestrator:
                     "objective_id",
                     "proof_status",
                     "verification_status",
+                    "status",
+                    "status_authoritative",
                     "verification_contract_id",
+                    "verification_contract_version",
                     "verifier_id",
+                    "verifier_version",
+                    "verification_timestamp",
+                    "real_http",
+                    "verification_result_id",
+                    "proof_evidence_refs",
+                    "proof_control_refs",
                     "source_agent",
                     "strategy_id",
                     "item_id",
@@ -4344,7 +4357,13 @@ class Orchestrator:
                 continue
             found = container.get("findings")
             if isinstance(found, list):
-                return [f for f in found if isinstance(f, dict)]
+                from tool_core.finding_records import is_vulnerability_finding
+
+                return [
+                    f
+                    for f in found
+                    if isinstance(f, dict) and is_vulnerability_finding(f)
+                ]
         return []
 
     @staticmethod
@@ -4418,6 +4437,7 @@ class Orchestrator:
                 continue
             for key in (
                 "status",
+                "status_authoritative",
                 "verification_status",
                 "verification_reason",
                 "confidence",

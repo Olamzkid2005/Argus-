@@ -8,11 +8,20 @@ stale credentials.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from orchestrator_pkg.orchestrator import Orchestrator
+
+IDENTITIES_FIXTURE = (
+    Path(__file__).resolve().parents[1]
+    / "test_fixtures"
+    / "banking-lab"
+    / "identities.json"
+)
 
 
 class _EngagementRepo:
@@ -147,3 +156,102 @@ def test_coverage_investigation_receives_engagement_identity_config(monkeypatch)
     assert result == []
     assert set(captured["identity_headers"]) == {"alice", "bob"}
     assert captured["identity_headers"]["alice"]["headers"]["X-User"] == "alice"
+
+
+def test_identity_metadata_drops_credentials_and_keeps_safe_fields():
+    from cli.cmd.assess import _identity_metadata, _load_identities
+
+    identities = _load_identities(str(IDENTITIES_FIXTURE))
+    # Runtime use keeps the lab credentials for this process.
+    assert identities["alice"]["headers"]["Authorization"] == "Bearer tok-alice"
+
+    metadata = _identity_metadata(identities)
+    stored = metadata["assessment_identities"]
+    assert stored["alice"]["role"] == "customer"
+    assert stored["alice"]["account_number"] == "1001"
+    assert stored["alice"]["headers"] == {"X-User": "alice"}
+    assert "password" not in stored["alice"]
+    assert "X-API-Key" not in stored["merchant-a"]["headers"]
+    assert stored["merchant-a"]["merchant_id"] == "1"
+
+    encoded = json.dumps(metadata)
+    for secret in (
+        "tok-alice",
+        "tok-bob",
+        "tok-admin",
+        "alice-lab-password",
+        "admin-lab-password",
+        "lab-merchant-a-key",
+        "Bearer ",
+    ):
+        assert secret not in encoded
+
+
+def test_sqlite_engagement_metadata_never_stores_credentials(tmp_path):
+    from cli.cmd.assess import _identity_metadata, _load_identities
+    from database.sqlite_backend import SQLiteEngagementRepo
+
+    db = tmp_path / "assessments.db"
+    repo = SQLiteEngagementRepo(str(db))
+    try:
+        row = repo.create(
+            {
+                "target_url": "http://127.0.0.1:5011",
+                "org_id": "local",
+                "metadata": _identity_metadata(
+                    _load_identities(str(IDENTITIES_FIXTURE))
+                ),
+            }
+        )
+    finally:
+        repo.close()
+
+    stored = row["metadata"]["assessment_identities"]
+    assert stored["alice"]["headers"] == {"X-User": "alice"}
+    raw = db.read_bytes()
+    for secret in (
+        b"tok-alice",
+        b"alice-lab-password",
+        b"lab-merchant-a-key",
+        b"Authorization",
+    ):
+        assert secret not in raw
+
+
+def test_orchestrator_ignores_credentials_left_in_stored_metadata():
+    orch = _orch()
+    orch.engagement_repo = _EngagementRepo(
+        {
+            "assessment_identities": {
+                "alice": {
+                    "role": "customer",
+                    "password": "real-password",
+                    "headers": {
+                        "X-User": "alice",
+                        "Authorization": "Bearer live-token",
+                        "Cookie": "sid=live",
+                        "X-API-Key": "real-key",
+                    },
+                }
+            }
+        }
+    )
+    resolved = orch.assessment_identity_headers()
+    assert resolved["alice"]["headers"] == {"X-User": "alice"}
+    assert "password" not in resolved["alice"]
+    assert "Authorization" not in resolved["alice"]["headers"]
+    assert "Cookie" not in resolved["alice"]["headers"]
+
+
+def test_explicit_runtime_identity_headers_stay_in_memory():
+    orch = _orch()
+    orch._assessment_identities = {
+        "alice": {
+            "headers": {
+                "Authorization": "Bearer tok-alice",
+                "X-User": "alice",
+            }
+        }
+    }
+    resolved = orch.assessment_identity_headers()
+    assert resolved["alice"]["headers"]["Authorization"] == "Bearer tok-alice"

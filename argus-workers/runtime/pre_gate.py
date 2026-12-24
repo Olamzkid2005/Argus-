@@ -848,16 +848,84 @@ def default_findings_reader(engagement_id: str) -> list[dict]:
         return [dict(zip(columns, row, strict=False)) for row in cursor.fetchall()]
 
 
-def default_verifications_reader(engagement_id: str) -> list[dict]:
-    from database.connection import db_cursor, local_mode_active
+def read_sqlite_verifications(
+    engagement_id: str, db_path: str | None = None
+) -> list[dict]:
+    """Read verification history from SQLite without writing to the store.
 
-    if local_mode_active():
-        # Accurate, not generic: local mode has no verification_results table at
-        # all, so "no previous verification exists" cannot be concluded.
+    A missing database or table is an explicit ``StoreUnavailable``: "I could
+    not read the history" is not "no verification happened". JSON columns are
+    decoded to the PostgreSQL shape so the pre-gate compares equal values.
+    """
+    path = db_path or _local_verification_db_path()
+    if not path or not Path(path).is_file():
         raise StoreUnavailable(
             "local mode has no verification_results table; verification history "
             "is unavailable, not empty"
         )
+    try:
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='verification_results'"
+            ).fetchone()
+            if exists is None:
+                raise StoreUnavailable(
+                    "local mode has no verification_results table; verification "
+                    "history is unavailable, not empty"
+                )
+            rows = conn.execute(
+                """SELECT finding_id, target, contract_id, verifier_id, proof_status,
+                          evidence_refs, completed, created_at
+                   FROM verification_results
+                   WHERE engagement_id = ?
+                   ORDER BY created_at DESC
+                   LIMIT 500""",
+                (engagement_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except StoreUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - unreadable is not empty
+        raise StoreUnavailable(f"verification history unreadable: {exc}") from exc
+    result: list[dict] = []
+    for row in rows:
+        record = dict(row)
+        refs = record.get("evidence_refs")
+        if isinstance(refs, str) and refs.strip():
+            try:
+                record["evidence_refs"] = json.loads(refs)
+            except (TypeError, ValueError):
+                record["evidence_refs"] = []
+        result.append(record)
+    return result
+
+
+def _local_verification_db_path() -> str:
+    """Configured local store path, or an empty string when none is set."""
+    for name in (
+        "ARGUS_SPEC_DB",
+        "ARGUS_CONTINUITY_DB",
+        "ARGUS_LOCAL_DB",
+        "ARGUS_RUN_DB",
+    ):
+        configured = (os.getenv(name) or "").strip()
+        if configured:
+            return configured
+    return ""
+
+
+def default_verifications_reader(engagement_id: str) -> list[dict]:
+    from database.connection import db_cursor, local_mode_active
+
+    if local_mode_active():
+        # Read the production-shaped local table when the run configured one.
+        # A missing table remains an explicit unavailable source, never an
+        # empty history.
+        return read_sqlite_verifications(engagement_id)
     with db_cursor(commit=False) as cursor:
         cursor.execute(
             """

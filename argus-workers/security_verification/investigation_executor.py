@@ -618,6 +618,255 @@ def _finding_rows(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def _strategy_source_tool(strategy: InvestigationStrategy) -> str:
+    """Stable source-tool identity for one coverage strategy's finding."""
+    return f"coverage:{strategy.strategy_id}"[:80]
+
+
+def _strategy_control_refs(
+    strategy: InvestigationStrategy,
+    contract: Any,
+    record: dict[str, Any],
+) -> list[str]:
+    """Turn observed control names into explicit logical control references.
+
+    Only controls the strategy actually observed are cited. Contract-required
+    controls are preferred because they are the catalogue's vocabulary; if none
+    matched, the observed control names are retained rather than dropped.
+    """
+    available = [str(item).strip() for item in record.get("controls") or [] if str(item).strip()]
+    names: list[str] = []
+    if contract is not None:
+        for required in contract.required_controls:
+            required_text = str(required).strip()
+            if any(
+                item.lower() == required_text.lower()
+                or item.lower().replace("_", "-") == required_text.lower().replace("_", "-")
+                for item in available
+            ):
+                if required_text not in names:
+                    names.append(required_text)
+    if not names:
+        names = available
+    refs: list[str] = []
+    for name in names:
+        text = str(name).strip()
+        if not text:
+            continue
+        ref = text if text.lower().startswith("control:") else f"control:{text}"
+        if ref not in refs:
+            refs.append(ref)
+    return refs
+
+
+def _persist_strategy_verification(
+    ctx: InvestigationContext,
+    strategy: InvestigationStrategy,
+    outcome: CheckOutcome | None,
+    record: dict[str, Any],
+    *,
+    attachment: dict[str, Any],
+    source_tool: str,
+    evidence_file: Path,
+) -> None:
+    """Persist the strategy's verification result and update its finding row.
+
+    A coverage result is promoted only when the strategy reproduced the issue,
+    the negative control did not fail, the contract exists and is the one the
+    strategy actually ran, real HTTP requests were made, and the verification
+    row was written first. The finding then references that row, so the report
+    gate can resolve the same proof the plan cites.
+    """
+    if outcome is None:
+        return
+    finding_ids = [str(item) for item in record.get("finding_refs") or [] if str(item)]
+    if not finding_ids:
+        return
+
+    from tools.verification.contracts import contract_by_id
+
+    contract = contract_by_id(strategy.verification_contract)
+    contract_ran = bool(contract) and (
+        contract.verifier_id == strategy.verifier_id
+        or contract.verifier_id in (outcome.tool_ids or [])
+    )
+    requests_made = int(record.get("requests_made") or 0)
+    verified = bool(
+        record.get("coverage_status") == "verified"
+        and outcome.verdict.reproduced is True
+        and contract is not None
+        and contract_ran
+        and requests_made > 0
+    )
+    proof_status = "reproduced" if verified else "inconclusive"
+    if not verified and str(record.get("verifier_result") or "") in {
+        "not_reproduced",
+        "blocked",
+        "unsupported",
+        "inconclusive",
+    }:
+        proof_status = str(record["verifier_result"])
+
+    evidence_refs: list[str] = []
+    attachments: list[dict[str, Any]] = []
+    for item in record.get("evidence_hashes") or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        if path and Path(path).is_file() and path not in evidence_refs:
+            evidence_refs.append(path)
+            attachments.append(
+                {
+                    "path": path,
+                    "type": "strategy_evidence",
+                    "hash": str(item.get("sha256") or ""),
+                }
+            )
+    attachment_file = str(attachment.get("evidence_file") or "")
+    if attachment_file and Path(attachment_file).is_file() and attachment_file not in evidence_refs:
+        evidence_refs.append(attachment_file)
+    if not evidence_refs:
+        return
+    control_refs = _strategy_control_refs(strategy, contract, record)
+    timestamp = datetime.now(UTC).isoformat()
+    package = {
+        "proof_status": proof_status,
+        "contract_id": contract.contract_id if contract else "",
+        "contract_version": contract.version if contract else "",
+        "verifier_id": contract.verifier_id if contract else "",
+        "verifier_version": contract.verifier_version if contract else "",
+        "verification_timestamp": timestamp,
+        "real_http": requests_made > 0,
+        "reproduced": outcome.verdict.reproduced,
+        "artifacts": attachments,
+        "strategy_id": strategy.strategy_id,
+        "item_id": strategy.item_id,
+        "negative_control_status": record.get("negative_control_status", ""),
+    }
+    try:
+        from database.repositories.verification_repository import (
+            VerificationRepository,
+        )
+
+        verification_result_id = VerificationRepository().record(
+            engagement_id=ctx.engagement_id,
+            finding_id=finding_ids[0],
+            target=str(record.get("endpoint") or ctx.target),
+            contract=contract if verified else contract,
+            proof_status=proof_status,
+            reproduced=outcome.verdict.reproduced,
+            supported=outcome.verdict.supported,
+            completed=outcome.verdict.completed,
+            evidence_refs=evidence_refs,
+            control_refs=control_refs,
+            evidence=package,
+            blocked_reason=str(record.get("reason") or "") if proof_status == "blocked" else "",
+            scope_context={
+                "engagement_id": ctx.engagement_id,
+                "allowed_targets": [ctx.target],
+                "mode": "coverage_strategy",
+            },
+            authorization_context={
+                "authorized": record.get("scope_decision") != "denied",
+                "reason": str(record.get("reason") or ""),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - recorded, never concealed
+        record["verification_persistence_error"] = f"{type(exc).__name__}: {exc}"
+        return
+    if not verification_result_id:
+        record["verification_persistence_error"] = (
+            "verification result was not written; the finding stays unverified"
+        )
+        return
+    record["verification_result_id"] = str(verification_result_id)
+    record["verification_status"] = "verified" if verified else "unverified"
+    if not verified:
+        return
+
+    proof = {
+        "proof_status": "reproduced",
+        "proof_evidence_refs": evidence_refs,
+        "proof_control_refs": control_refs,
+        "verification_contract_id": contract.contract_id,
+        "verification_contract_version": contract.version,
+        "verifier_id": contract.verifier_id,
+        "verifier_version": contract.verifier_version,
+        "verification_timestamp": timestamp,
+        "real_http": True,
+        "verification_result_id": str(verification_result_id),
+        "strategy_evidence_file": str(evidence_file),
+        "strategy_evidence_sha256": str(record.get("evidence_hashes", [{}])[0].get("sha256") or "")
+        if record.get("evidence_hashes")
+        else "",
+        "negative_control_status": record.get("negative_control_status", ""),
+    }
+    updates: list[dict[str, Any]] = []
+    for finding in outcome.verdict.findings:
+        if not isinstance(finding, dict):
+            continue
+        finding_id = str(finding.get("finding_id") or "")
+        if not finding_id:
+            continue
+        evidence = finding.get("evidence")
+        evidence = dict(evidence) if isinstance(evidence, dict) else {}
+        evidence.update(proof)
+        finding.update(
+            {
+                "record_kind": "finding",
+                "id": finding_id,
+                "source_tool": source_tool,
+                "status": "CONFIRMED",
+                "status_authoritative": True,
+                "verification_status": "CONFIRMED",
+                "verification_result": "reproduced",
+                "verification_contract_id": contract.contract_id,
+                "verification_contract_version": contract.version,
+                "verifier_id": contract.verifier_id,
+                "verifier_version": contract.verifier_version,
+                "verification_timestamp": timestamp,
+                "real_http": True,
+                "verification_result_id": str(verification_result_id),
+                "proof_status": "reproduced",
+                "proof_evidence_refs": evidence_refs,
+                "proof_control_refs": control_refs,
+                "evidence": evidence,
+            }
+        )
+        updates.append(
+            {
+                "type": str(finding.get("type") or "UNKNOWN"),
+                "title": str(finding.get("title") or ""),
+                "severity": str(finding.get("severity") or "HIGH"),
+                "endpoint": str(finding.get("endpoint") or record.get("endpoint") or ctx.target),
+                "confidence": finding.get("confidence", 0.8),
+                "source_tool": source_tool,
+                "status": "CONFIRMED",
+                "status_authoritative": True,
+                "evidence": evidence,
+            }
+        )
+    if not updates:
+        return
+    try:
+        from database.sqlite_backend import SQLiteFindingRepo
+        from tools import run_engagement
+
+        repo = SQLiteFindingRepo(str(run_engagement.default_db_path()))
+        try:
+            repo.batch_create_or_update_findings(ctx.engagement_id, updates)
+        finally:
+            repo.close()
+    except Exception as exc:  # noqa: BLE001 - recorded, never concealed
+        record["finding_update_error"] = f"{type(exc).__name__}: {exc}"
+        return
+    # Keep the plan's finding ids aligned with the rows just updated.
+    for finding, update in zip(outcome.verdict.findings, updates, strict=False):
+        if isinstance(finding, dict) and update.get("id"):
+            finding["finding_id"] = str(update["id"])
+            finding["id"] = str(update["id"])
+
+
 def _create_evidence_file(ctx: InvestigationContext, filename: str, payload: dict[str, Any]) -> tuple[Path, str]:
     target = ctx.evidence_root / filename
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -829,16 +1078,29 @@ class InvestigationExecutor:
             scope_decision=scope_decision,
             executed=executed,
         )
+        source_tool = _strategy_source_tool(strategy)
         if outcome is not None and executed:
-            # Persist findings through the existing attachment path.
-            rows = _finding_rows(list(outcome.verdict.findings or []))
+            # Persist findings through the existing attachment path. The
+            # source tool is the strategy identity on every path, so the
+            # later planner save updates this row instead of creating a
+            # second one.
+            # Only a reproduced issue becomes a finding row. A strategy
+            # outcome that merely produced observations is not a vulnerability.
+            attachable = (
+                list(outcome.verdict.findings or [])
+                if outcome.verdict.reproduced is True
+                else []
+            )
+            rows = _finding_rows(attachable)
+            for row in rows:
+                row["source_tool"] = source_tool
             if rows:
                 try:
                     from tools import run_engagement
 
                     attachment = run_engagement.attach_run(
                         ctx.engagement_id,
-                        f"coverage:{strategy.strategy_id}"[:80],
+                        source_tool,
                         ctx.target,
                         rows,
                     )
@@ -941,6 +1203,18 @@ class InvestigationExecutor:
             record["verifier_result"] = "reproduced"
             if not record.get("verification_contract"):
                 record["verification_contract"] = strategy.verification_contract
+        record["requests_made"] = requests_made
+        # D5: persist one verification result for the same finding rows the
+        # coverage plan points at, and promote only after that record exists.
+        _persist_strategy_verification(
+            ctx,
+            strategy,
+            outcome,
+            record,
+            attachment=attachment,
+            source_tool=source_tool,
+            evidence_file=evidence_file,
+        )
         record["duration_seconds"] = duration
         record["requests_made"] = requests_made
         record["strategy_id"] = strategy.strategy_id
@@ -966,6 +1240,7 @@ class InvestigationExecutor:
         _save_ledger(ctx, ledger)
         return {
             "item_id": strategy.item_id,
+            "source_tool": source_tool,
             "strategy": strategy.to_dict(),
             "record": record,
             "evidence_file": str(evidence_file),

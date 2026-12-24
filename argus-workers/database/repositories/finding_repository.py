@@ -84,6 +84,17 @@ def _merge_stored_threat_intel(
     return merged
 
 
+def _provenance_state(
+    status, evidence, *, source_tool: str = ""
+) -> tuple[str | None, bool]:
+    """Return the guarded status and the verified flag for one write."""
+    from database.verification_provenance import persistable_verification
+
+    return persistable_verification(
+        status, evidence, source_tool=source_tool or None
+    )
+
+
 def _provenance_guard(status, evidence, *, source_tool: str = "") -> str | None:
     """Refuse to persist a proof claim that no verifier can back (D1).
 
@@ -130,6 +141,7 @@ class FindingRepository(BaseRepository):
         tool_agreement_level: str | None = None,
         fp_likelihood: float | None = None,
         status: str | None = None,
+        status_authoritative: bool = False,
     ) -> str:
         """
         Create a new finding in the database.
@@ -156,7 +168,10 @@ class FindingRepository(BaseRepository):
             The ID of the created finding
         """
         finding_id = str(uuid.uuid4())
-        status = _provenance_guard(status, evidence, source_tool=source_tool or "")
+        status, _verified = _provenance_state(
+            status, evidence, source_tool=source_tool or ""
+        )
+        _authoritative = bool(status_authoritative)
 
         with self.db_operation(commit=True) as (conn, cursor):
             # Soft limit check to prevent unbounded storage growth.
@@ -199,8 +214,14 @@ class FindingRepository(BaseRepository):
                     tool_agreement_level = %s,
                     fp_likelihood = %s,
                     status = CASE
+                        WHEN %s THEN COALESCE(%s, findings.status)
                         WHEN findings.status IN ('CONFIRMED', 'VERIFIED') THEN findings.status
                         ELSE COALESCE(%s, findings.status)
+                    END,
+                    verified = CASE
+                        WHEN %s THEN %s
+                        WHEN findings.status IN ('CONFIRMED', 'VERIFIED') THEN findings.verified
+                        ELSE %s
                     END,
                     updated_at = NOW()
                 WHERE engagement_id = %s
@@ -220,7 +241,12 @@ class FindingRepository(BaseRepository):
                     evidence_strength,
                     tool_agreement_level,
                     fp_likelihood,
+                    _authoritative,
                     status,
+                    status,
+                    _authoritative,
+                    _verified,
+                    _verified,
                     engagement_id,
                     endpoint,
                     finding_type,
@@ -241,14 +267,22 @@ class FindingRepository(BaseRepository):
                         tool_agreement_level, fp_likelihood, verified, created_at,
                         status
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE, NOW(),
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(),
                         COALESCE(%s, 'PENDING')
                     )
                     ON CONFLICT (engagement_id, endpoint, type, source_tool)
                     DO UPDATE SET id = findings.id,
                         status = CASE
+                            WHEN %s THEN COALESCE(EXCLUDED.status, findings.status)
+                            WHEN EXCLUDED.status IN ('CONFIRMED', 'VERIFIED') THEN EXCLUDED.status
                             WHEN findings.status IN ('CONFIRMED', 'VERIFIED') THEN findings.status
-                            ELSE COALESCE(%s, findings.status)
+                            ELSE COALESCE(EXCLUDED.status, findings.status)
+                        END,
+                        verified = CASE
+                            WHEN %s THEN EXCLUDED.verified
+                            WHEN EXCLUDED.status IN ('CONFIRMED', 'VERIFIED') THEN EXCLUDED.verified
+                            WHEN findings.status IN ('CONFIRMED', 'VERIFIED') THEN findings.verified
+                            ELSE EXCLUDED.verified
                         END
                     RETURNING id
                     """,
@@ -267,8 +301,10 @@ class FindingRepository(BaseRepository):
                         evidence_strength,
                         tool_agreement_level,
                         fp_likelihood,
+                        _verified,
                         status,
-                        status,
+                        _authoritative,
+                        _authoritative,
                     ),
                 )
             except (
@@ -300,7 +336,7 @@ class FindingRepository(BaseRepository):
                             tool_agreement_level, fp_likelihood, verified, created_at,
                             status
                         ) VALUES (
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE, NOW(),
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(),
                             COALESCE(%s, 'PENDING')
                         )
                         RETURNING id
@@ -320,6 +356,7 @@ class FindingRepository(BaseRepository):
                             evidence_strength,
                             tool_agreement_level,
                             fp_likelihood,
+                            _verified,
                             status,
                         ),
                     )
@@ -853,9 +890,10 @@ class FindingRepository(BaseRepository):
                     source_tool=_source_tool,
                     evidence=_evidence,
                 )
-                _status = _provenance_guard(
+                _status, _verified = _provenance_state(
                     f.get("status"), _evidence, source_tool=_source_tool
                 )
+                _authoritative = bool(f.get("status_authoritative"))
                 try:
                     # Create a savepoint before each finding so individual
                     # failures can be rolled back without aborting the batch.
@@ -870,7 +908,7 @@ class FindingRepository(BaseRepository):
                             tool_agreement_level, fp_likelihood, verified, created_at,
                             status
                         ) VALUES (
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE, NOW(),
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(),
                             COALESCE(%s, 'PENDING')
                         )
                         ON CONFLICT (engagement_id, endpoint, type, source_tool)
@@ -897,9 +935,21 @@ class FindingRepository(BaseRepository):
                             tool_agreement_level = EXCLUDED.tool_agreement_level,
                             fp_likelihood = EXCLUDED.fp_likelihood,
                             -- A re-report must not erase a verifier's verdict.
+                            -- An authoritative verifier result may replace it,
+                            -- including a newer PENDING/REJECTED verdict, and
+                            -- both status and verified are computed by the
+                            -- same proof rule.
                             status = CASE
+                                WHEN %s THEN COALESCE(EXCLUDED.status, findings.status)
+                                WHEN EXCLUDED.status IN ('CONFIRMED', 'VERIFIED') THEN EXCLUDED.status
                                 WHEN findings.status IN ('CONFIRMED', 'VERIFIED') THEN findings.status
                                 ELSE COALESCE(EXCLUDED.status, findings.status)
+                            END,
+                            verified = CASE
+                                WHEN %s THEN EXCLUDED.verified
+                                WHEN EXCLUDED.status IN ('CONFIRMED', 'VERIFIED') THEN EXCLUDED.verified
+                                WHEN findings.status IN ('CONFIRMED', 'VERIFIED') THEN findings.verified
+                                ELSE EXCLUDED.verified
                             END,
                             updated_at = NOW()
                         RETURNING id, (xmax = 0) AS is_insert
@@ -919,7 +969,10 @@ class FindingRepository(BaseRepository):
                             _ev_strength,
                             _tool_agree,
                             _fp_like,
+                            _verified,
                             _status,
+                            _authoritative,
+                            _authoritative,
                         ),
                     )
                     row = cursor.fetchone()

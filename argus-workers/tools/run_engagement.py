@@ -512,6 +512,9 @@ def attach_run(
     ensure_engagement(engagement_id, target, db_path=path)
 
     evidence_file = evidence_path(engagement_id, tool)
+    from tool_core.finding_records import split_findings
+
+    findings, non_finding_records = split_findings(findings)
     rows = []
     response_provenance: list[dict] = []
     for entry in findings:
@@ -597,6 +600,7 @@ def attach_run(
                 "error": str(error or ""),
                 "response_provenance": response_provenance,
                 "finding_count": len(rows),
+                "non_finding_records": non_finding_records,
                 "hypotheses": list(hypotheses or []),
                 "recorded_at": datetime.now(UTC).isoformat(),
                 "findings": findings,

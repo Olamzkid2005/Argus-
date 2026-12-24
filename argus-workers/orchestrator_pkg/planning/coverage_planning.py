@@ -737,6 +737,9 @@ def investigate_coverage_strategies(
         if result.get("coverage_status") != "verified":
             continue
         evidence_file = str(result.get("evidence_file") or "")
+        source_tool = str(
+            result.get("source_tool") or f"coverage:{strategy.strategy_id}"[:80]
+        )
         for finding_id in result.get("finding_ids") or []:
             finding = next(
                 (
@@ -758,15 +761,39 @@ def investigate_coverage_strategies(
                         "finding_id": str(finding_id),
                         "engagement_id": engagement_id,
                         "source_agent": ENGINE_NAME,
-                        "source_tool": "coverage_strategy_engine",
+                        "source_tool": source_tool,
                         "strategy_id": strategy.strategy_id,
                         "item_id": strategy.item_id,
                         "objective_id": strategy.coverage_objective,
-                        "verification_contract_id": strategy.verification_contract,
-                        "verifier_id": strategy.verifier_id,
-                        "proof_status": "reproduced",
-                        "verification_status": "confirmed",
+                        "verification_contract_id": finding.get(
+                            "verification_contract_id"
+                        )
+                        or strategy.verification_contract,
+                        "verification_contract_version": finding.get(
+                            "verification_contract_version", ""
+                        ),
+                        "verifier_id": finding.get("verifier_id")
+                        or strategy.verifier_id,
+                        "verifier_version": finding.get("verifier_version", ""),
+                        "verification_timestamp": finding.get(
+                            "verification_timestamp", ""
+                        ),
+                        "real_http": finding.get("real_http") is True,
+                        "proof_status": finding.get("proof_status")
+                        or "reproduced",
+                        "proof_evidence_refs": list(
+                            finding.get("proof_evidence_refs") or []
+                        ),
+                        "proof_control_refs": list(
+                            finding.get("proof_control_refs") or []
+                        ),
+                        "verification_status": "CONFIRMED",
                         "verification_result": "reproduced",
+                        "status": "CONFIRMED",
+                        "status_authoritative": True,
+                        "verification_result_id": finding.get(
+                            "verification_result_id", ""
+                        ),
                         "negative_control_status": result.get("negative_control_status", ""),
                         "evidence_refs": list(
                             (result.get("record", {}).get("request_response_refs") or {}).get("evidence_refs")
@@ -776,9 +803,26 @@ def investigate_coverage_strategies(
                 )
                 evidence = finding.get("evidence")
                 evidence = dict(evidence) if isinstance(evidence, dict) else {}
-                evidence["evidence_file"] = evidence_file
-                evidence["evidence_sha256"] = result.get("evidence_sha256", "")
-                evidence["strategy_evidence_file"] = result.get("evidence_file", "")
+                evidence.setdefault("evidence_file", evidence_file)
+                evidence.setdefault("evidence_sha256", result.get("evidence_sha256", ""))
+                evidence.setdefault(
+                    "strategy_evidence_file", result.get("evidence_file", "")
+                )
+                for key in (
+                    "proof_status",
+                    "proof_evidence_refs",
+                    "proof_control_refs",
+                    "verification_contract_id",
+                    "verification_contract_version",
+                    "verifier_id",
+                    "verifier_version",
+                    "verification_timestamp",
+                    "real_http",
+                    "verification_result_id",
+                    "negative_control_status",
+                ):
+                    if finding.get(key) not in (None, "", []):
+                        evidence.setdefault(key, finding.get(key))
                 finding["evidence"] = evidence
             emitted_findings.append(finding)
 
@@ -883,7 +927,20 @@ def _finding_from_record(
     evidence_file: str,
 ) -> dict[str, Any]:
     record = result.get("record") or {}
+    source_tool = str(
+        result.get("source_tool") or f"coverage:{strategy.strategy_id}"[:80]
+    )
+    evidence = {
+        "item_id": strategy.item_id,
+        "strategy_id": strategy.strategy_id,
+        "evidence_file": evidence_file,
+        "evidence_sha256": result.get("evidence_sha256", ""),
+        "negative_control_status": result.get("negative_control_status", ""),
+        "source_refs": record.get("source_refs", []),
+        "verification_result_id": record.get("verification_result_id", ""),
+    }
     return {
+        "record_kind": "finding",
         "id": finding_id,
         "finding_id": finding_id,
         "engagement_id": engagement_id,
@@ -892,24 +949,24 @@ def _finding_from_record(
         "severity": "HIGH",
         "endpoint": record.get("endpoint") or "",
         "source_agent": ENGINE_NAME,
-        "source_tool": "coverage_strategy_engine",
+        "source_tool": source_tool,
         "strategy_id": strategy.strategy_id,
         "item_id": strategy.item_id,
         "objective_id": strategy.coverage_objective,
         "verification_contract_id": strategy.verification_contract,
+        "verification_contract_version": "",
         "verifier_id": strategy.verifier_id,
+        "verifier_version": "",
+        "verification_timestamp": "",
+        "real_http": False,
         "proof_status": "reproduced",
-        "verification_status": "confirmed",
+        "verification_status": "CONFIRMED",
         "verification_result": "reproduced",
+        "status": "CONFIRMED",
+        "status_authoritative": True,
+        "verification_result_id": record.get("verification_result_id", ""),
         "evidence_refs": list((record.get("request_response_refs") or {}).get("evidence_refs") or []),
-        "evidence": {
-            "item_id": strategy.item_id,
-            "strategy_id": strategy.strategy_id,
-            "evidence_file": evidence_file,
-            "evidence_sha256": result.get("evidence_sha256", ""),
-            "negative_control_status": result.get("negative_control_status", ""),
-            "source_refs": record.get("source_refs", []),
-        },
+        "evidence": evidence,
         "negative_control_status": result.get("negative_control_status", ""),
         "requests_made": result.get("requests_made", 0),
     }

@@ -75,8 +75,23 @@ class FindingPersistenceService:
         if not findings:
             return 0
 
-        # Phase 0 — normalise heterogeneous inputs to plain dicts
+        # Phase 0 — normalise heterogeneous inputs to plain dicts, then keep
+        # only vulnerability findings. Verification summaries, diagnostics and
+        # strategy bookkeeping stay in their tool evidence artifacts and must
+        # never inflate the findings table or a report.
         findings = self._normalise_inputs(findings)
+        if not findings:
+            return 0
+        from tool_core.finding_records import split_findings
+
+        findings, non_finding_records = split_findings(findings)
+        if non_finding_records:
+            logger.info(
+                "Skipped %d non-finding record(s) for engagement %s (they remain "
+                "in the producing run's evidence artifact)",
+                len(non_finding_records),
+                self.engagement_id,
+            )
         if not findings:
             return 0
 

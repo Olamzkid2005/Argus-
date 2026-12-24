@@ -22,7 +22,11 @@ def _set_status(eng_repo, engagement_id: str, status: str) -> bool:
 
 
 def _load_identities(path: str | None) -> dict:
-    """Load deterministic lab identities from JSON (synthetic values only)."""
+    """Load deterministic lab identities from JSON for in-memory use.
+
+    The file may carry runtime credentials for this run. They are never
+    written to engagement metadata; see :func:`_identity_metadata`.
+    """
     if not path:
         return {}
     import json
@@ -42,6 +46,19 @@ def _load_identities(path: str | None) -> dict:
         for role, entry in raw.items()
         if isinstance(entry, (dict, str))
     }
+
+
+def _identity_metadata(identities: dict) -> dict:
+    """Return non-secret identity metadata that is safe to persist.
+
+    Engagement metadata is plaintext JSON/JSONB. Credentials from the
+    identities file (passwords, Authorization/Cookie/API-key headers) stay in
+    memory for the current run and are dropped from what is stored.
+    """
+    from agent.identity_config import persistable_identities
+
+    stored = persistable_identities(identities)
+    return {"assessment_identities": stored} if stored else {}
 
 
 def cmd_assess(args: argparse.Namespace) -> int:
@@ -73,12 +90,11 @@ def cmd_assess(args: argparse.Namespace) -> int:
         "status": "created",
         "scan_type": "url",
         "created_by": "cli",
-        # Lab identity configuration belongs to the engagement, so the
-        # orchestrator and the resume path resolve the same identities without
-        # needing the CLI flag again. The values are never logged or reported.
-        "metadata": (
-            {"assessment_identities": identities} if identities else {}
-        ),
+        # Only the non-secret identity projection is stored; credentials stay
+        # in memory for this run. A resumed run re-supplies the identities file
+        # (or authenticates a session) when credentials are needed. Values are
+        # never logged or reported.
+        "metadata": _identity_metadata(identities),
     })
     logger.info("Created engagement %s", engagement.get("id", engagement_id)[:8])
 

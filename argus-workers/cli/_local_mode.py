@@ -1058,6 +1058,7 @@ def _auto_verify_findings(
                     confidence=min(new_confidence, 1.0),
                     source_tool=original.get("source_tool", "verification"),
                     status=promoted.get("status"),
+                    status_authoritative=True,
                 )
 
                 verified_count += 1
