@@ -465,11 +465,7 @@ class LLMExplorationPlanner:
             proposal.goal_node_id not in context["allowed_goal_ids"]
         ):
             return False
-        if proposal.hypothesis_id is not None and (
-            proposal.hypothesis_id not in context["allowed_hypothesis_ids"]
-        ):
-            return False
-        return True
+        return not (proposal.hypothesis_id is not None and proposal.hypothesis_id not in context["allowed_hypothesis_ids"])
 
     def _meta(
         self,

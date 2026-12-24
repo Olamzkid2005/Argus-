@@ -23,6 +23,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from supervision import contract as work_contract
+
 from . import events
 from .agent_runner import BlitzSubAgent
 from .governor import (
@@ -49,7 +51,6 @@ from .planner import BlitzPlanner, PhaseContext
 from .synthesis import synthesize
 from .telemetry import BlitzTelemetry
 from .tool_selection import ToolSelector, discoverable_facts
-from supervision import contract as work_contract
 
 
 @dataclass
@@ -1547,7 +1548,7 @@ class PhaseSupervisor:
                     )
                 for item in self._replan_requests:
                     if str(item.get("request_id")) == request_id:
-                        item.update((resolved_request.get("request") or {}))
+                        item.update(resolved_request.get("request") or {})
             entry = {
                 "previous_agent_id": agent_id,
                 "wave": wave,

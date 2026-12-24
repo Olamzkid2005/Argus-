@@ -9,7 +9,6 @@ for every accepted discovery or graph item change.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import math
 from typing import Any
@@ -156,7 +155,7 @@ def validate_discovery(
         )
         dedupe_key = hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
     discovery_id = "disc-" + hashlib.sha256(
-        f"{engagement_id}|{dedupe_key}".encode("utf-8")
+        f"{engagement_id}|{dedupe_key}".encode()
     ).hexdigest()[:32]
     return {
         "discovery_id": discovery_id,

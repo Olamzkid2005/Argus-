@@ -769,7 +769,7 @@ class TaskWorker:
         for _ in range(max_steps):
             outcome = self.step(task_id)
             if outcome["status"] == "failed":
-                replan = outcome.get("replan") or {}
+                outcome.get("replan") or {}
                 if outcome.get("alternative_work_item_id") and not outcome.get(
                     "limit_reached"
                 ):

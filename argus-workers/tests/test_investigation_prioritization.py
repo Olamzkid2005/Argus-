@@ -474,7 +474,10 @@ def test_policy_checker_errors_fail_closed():
 def test_prioritization_with_repository_linked_objectives(tmp_path):
     from database.investigation_repository import InvestigationRepository
     from investigation_intelligence.attack_paths import AttackPathAnalysisService
-    from investigation_intelligence.relationship_graph import NodeType, RelationshipGraph
+    from investigation_intelligence.relationship_graph import (
+        NodeType,
+        RelationshipGraph,
+    )
 
     repo = InvestigationRepository(db_path=str(tmp_path / "prio.db"))
     graph = RelationshipGraph("eng-1", repository=repo)

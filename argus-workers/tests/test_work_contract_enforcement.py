@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -18,7 +17,6 @@ from coordination.worker_loop import AutonomousAgent
 from supervision import contract as work_contract
 from supervision import objectives
 from tests.coordination_support import assign_standard_team, make_harness, standard_team
-from tools import run_engagement
 
 
 def _structured_result(**overrides) -> dict[str, Any]:
@@ -240,11 +238,11 @@ def test_new_engagement_without_objective_rejects_task_creation(tmp_path):
         os.environ["ARGUS_LOCAL_MODE"] = "1"
         for key in ("ARGUS_LOCAL_DB", "ARGUS_SPEC_DB", "ARGUS_CONTINUITY_DB"):
             os.environ[key] = str(db)
-        from tests.incremental_support import new_engagement
-        from coordination.store import CoordinationStore
         from coordination.api import CoordinationAPI
         from coordination.identity import register_runtime_agent
+        from coordination.store import CoordinationStore
         from tests.coordination_support import DEFAULT_ORG, DEFAULT_SCOPE, Clock
+        from tests.incremental_support import new_engagement
 
         engagement_id = new_engagement(
             str(db), org_id=DEFAULT_ORG, authorized_scope=DEFAULT_SCOPE

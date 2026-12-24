@@ -2,30 +2,24 @@
 
 from __future__ import annotations
 
-import uuid
-
 import pytest
 
+from control_plane.contracts import parse_reason_result
+from control_plane.store import PostgresControlPlaneStore
 from database.dispatcher_graph import DispatcherGraph
 from database.graph_repository import (
     ExplorationGraphRepository,
-    GraphNodeKind,
 )
-from control_plane.contracts import parse_reason_result
-from control_plane.store import PostgresControlPlaneStore
 from orchestrator_pkg.planning.evidence_engine import EvidenceDrivenPlanningEngine
 from tasks.graph_planner import (
     planner_status,
     run_planner_turn,
 )
-
 from tests.evidence_planner_support import (
     DB_AVAILABLE,
     ScriptedLLMClient,
     add_fact,
-    create_engagement,
     decision,
-    dispatcher,
     engagement_with_goal,
     raw_query,
 )
@@ -477,7 +471,7 @@ class TestFullLifecycle:
         assert d.claim_intent_node(engagement_id, "worker-mem-2") is None
 
 
-class TestFullLifecycle:
+class TestFullLifecycleRetained:
     def test_model_reasoning_to_evidence_to_automatic_replanning(self):
         engagement_id, d, assets, goal = engagement_with_goal(assets=2)
         seed = add_fact(d, engagement_id, "authentication endpoint discovered")

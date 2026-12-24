@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import threading
-import time
 
 import pytest
 
 from database.investigation_repository import ClaimLostError, InvestigationRepository
 from investigation_intelligence.contracts import (
-    InvalidStateTransition,
     ObjectiveContractError,
     ObjectiveStatus,
 )
 from investigation_intelligence.objective_service import ObjectiveContractService
 from investigation_intelligence.plan_service import InvestigationPlanService
-from investigation_intelligence.scheduler import ObjectiveScheduler, RateBudget
+from investigation_intelligence.scheduler import RateBudget
 from tests.investigation_support import (
     claim_ready,
     commit_plan,
@@ -430,7 +428,7 @@ class TestFencingRecoveryAndRestart:
             repo.heartbeat_objective(
                 "eng-1", "obj-fence", claim_token=token_a, now=now[0]
             )
-        service = ObjectiveContractService(repo, clock=lambda: now[0])
+        ObjectiveContractService(repo, clock=lambda: now[0])
         with pytest.raises(ClaimLostError):
             repo.update_claimed_objective(
                 "eng-1",

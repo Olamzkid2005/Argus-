@@ -14,7 +14,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from tasks.graph_planner import run_planner_turn
-
 from tests.evidence_planner_support import (
     DB_AVAILABLE,
     add_fact,

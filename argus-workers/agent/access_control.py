@@ -840,9 +840,8 @@ def _identity_headers_presented(headers: dict[str, Any] | None) -> list[str]:
             lowered in _IDENTITY_MARKERS
             or lowered.endswith(("-peer", "-identity", "-token", "-auth"))
             or lowered.startswith("x-client")
-        ):
-            if name not in present:
-                present.append(name)
+        ) and name not in present:
+            present.append(name)
     return present
 
 
@@ -1666,7 +1665,7 @@ def state_change_flow(
     method_upper = str(method or "POST").strip().upper()
     path = urlsplit(url).path or "/"
     digest = hashlib.sha256(
-        f"{engagement_id}|{boundary_id}|{method_upper}|{url}".encode("utf-8")
+        f"{engagement_id}|{boundary_id}|{method_upper}|{url}".encode()
     ).hexdigest()[:20]
     return {
         "id": f"ac-{digest}",
@@ -3297,9 +3296,11 @@ class BoundaryInvestigator:
                     )
                     if verdict["outcome"] == VERIFICATION_VULNERABILITY_VERIFIED:
                         hypothesis.status = "supported"
-                elif verdict["outcome"] == VERIFICATION_INCONCLUSIVE:
-                    if hypothesis.status == "introduced":
-                        hypothesis.status = "testing"
+                elif (
+                    verdict["outcome"] == VERIFICATION_INCONCLUSIVE
+                    and hypothesis.status == "introduced"
+                ):
+                    hypothesis.status = "testing"
                 if verdict["outcome"] == VERIFICATION_VULNERABILITY_REJECTED and self.hypothesis_store is not None:
                     try:
                         self.hypothesis_store.record_rejection(
@@ -3417,13 +3418,18 @@ class BoundaryInvestigator:
                 pass
             # 1. A rejected hypothesis must not be repeated; move to another
             #    branch or name the missing prerequisite.
-            if latest_outcome == VERIFICATION_VULNERABILITY_REJECTED or recent_rejections:
-                if not hypothesis_id or any(
+            if (
+                latest_outcome == VERIFICATION_VULNERABILITY_REJECTED
+                or recent_rejections
+            ) and (
+                not hypothesis_id
+                or any(
                     item.get("hypothesis_id") == hypothesis_id
                     for item in boundary.tests
                     if item.get("verification_outcome")
                     == VERIFICATION_VULNERABILITY_REJECTED
-                ):
+                )
+            ):
                     alternatives = [
                         item
                         for item in hypotheses

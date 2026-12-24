@@ -54,7 +54,8 @@ def make_fixture(
     )
     now_state = [1000.0]
     if clock is None:
-        clock = lambda: now_state[0]
+        def clock():
+            return now_state[0]
     commander = InvestigationCommander(
         repo,
         "eng-1",

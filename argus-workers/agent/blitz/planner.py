@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from supervision import contract as work_contract
+
 from .models import (
     BlitzAgentReport,
     BlitzLimits,

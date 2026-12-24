@@ -1301,7 +1301,7 @@ class SwarmOrchestrator:
     def _swarm_approach(
         agent: Any,
         objective_id: str,
-        engagement_id: str,
+        engagement_id: str,  # noqa: ARG004
         *,
         target: str = "",
     ) -> dict[str, Any]:
@@ -1779,7 +1779,7 @@ class SwarmOrchestrator:
                 completed.add(domain)
                 timed_out.add(domain)
                 agent_for_domain = next(
-                    (a for a in active if a.DOMAIN == domain), None
+                    (a for a in active if domain == a.DOMAIN), None
                 )
                 if agent_for_domain is not None:
                     try:
@@ -1819,7 +1819,7 @@ class SwarmOrchestrator:
                     try:
                         result = future.result()
                         agent = next(
-                            (a for a in active if a.DOMAIN == domain), None
+                            (a for a in active if domain == a.DOMAIN), None
                         )
                         validated = self._validate_specialist_result(
                             agent,
@@ -1967,7 +1967,7 @@ class SwarmOrchestrator:
                         agent_errors[domain] = agent_errors.get(domain, 0) + 1
                         completed.add(domain)
                         agent_for_domain = next(
-                            (a for a in active if a.DOMAIN == domain), None
+                            (a for a in active if domain == a.DOMAIN), None
                         )
                         if agent_for_domain is not None:
                             try:

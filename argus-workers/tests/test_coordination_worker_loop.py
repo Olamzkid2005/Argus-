@@ -5,10 +5,11 @@ from __future__ import annotations
 import pytest
 
 from coordination.models import ResourceLimits, TaskStatus
-from coordination.worker_loop import AutonomousAgent, ExecutorResult as _ExecutorResult
+from coordination.worker_loop import AutonomousAgent
+from coordination.worker_loop import ExecutorResult as _ExecutorResult
 
 
-def ExecutorResult(*args, **kwargs):
+def ExecutorResult(*args, **kwargs):  # noqa: N802
     """Test helper: attach a contract-valid structured result to submissions."""
     if (
         "structured_output" not in kwargs

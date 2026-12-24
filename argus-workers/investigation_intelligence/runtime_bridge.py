@@ -38,8 +38,8 @@ from investigation_intelligence.relationship_graph import (
 )
 from investigation_intelligence.scheduler import ObjectiveScheduler
 from orchestrator_pkg.planning.adaptive_executor import (
-    AdaptivePlanExecutor,
     AdaptiveExecutionResult,
+    AdaptivePlanExecutor,
 )
 from orchestrator_pkg.planning.adaptive_planner import (
     AdaptiveWorkflowPlanner,
@@ -144,7 +144,7 @@ class AdaptiveObjectiveExecutor:
     @staticmethod
     def _phase_name(objective_id: str) -> str:
         cleaned = "".join(char if char.isalnum() else "_" for char in objective_id)
-        return f"objective_{cleaned[:80]}" or "objective"
+        return f"objective_{cleaned[:80]}"
 
     def __call__(
         self,
@@ -297,9 +297,10 @@ class ObjectiveRuntime:
     ) -> None:
         if not engagement_id:
             raise ValueError("engagement_id is required")
-        if existing := getattr(scheduler, "engagement_id", engagement_id):
-            if existing != engagement_id:
-                raise ValueError("scheduler engagement does not match runtime engagement")
+        if (existing := getattr(scheduler, "engagement_id", engagement_id)) and (
+            existing != engagement_id
+        ):
+            raise ValueError("scheduler engagement does not match runtime engagement")
         self.repo = repository
         self.engagement_id = engagement_id
         self.scheduler = scheduler

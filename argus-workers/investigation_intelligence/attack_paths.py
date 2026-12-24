@@ -13,7 +13,7 @@ import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from database.investigation_repository import InvestigationRepository, to_iso
@@ -26,7 +26,7 @@ from investigation_intelligence.relationship_graph import (
 )
 
 
-class FeasibilityState(str, Enum):
+class FeasibilityState(StrEnum):
     CANDIDATE = "CANDIDATE"
     PARTIALLY_SUPPORTED = "PARTIALLY_SUPPORTED"
     FEASIBLE_FOR_VALIDATION = "FEASIBLE_FOR_VALIDATION"
@@ -36,7 +36,7 @@ class FeasibilityState(str, Enum):
     VERIFIED = "VERIFIED"
 
 
-class ConditionStatus(str, Enum):
+class ConditionStatus(StrEnum):
     CONFIRMED = "CONFIRMED"
     OBSERVED = "OBSERVED"
     UNKNOWN = "UNKNOWN"
@@ -158,8 +158,8 @@ class FeasibilityContext:
 
     @classmethod
     def from_mapping(
-        cls, context: "FeasibilityContext | Mapping[str, Any] | None"
-    ) -> "FeasibilityContext":
+        cls, context: FeasibilityContext | Mapping[str, Any] | None
+    ) -> FeasibilityContext:
         if isinstance(context, FeasibilityContext):
             return context
         if context is None:
@@ -351,7 +351,7 @@ def _make_condition(
         "required": True,
         "edge_id": edge_id,
         "node_id": node_id,
-        "evidence_refs": sorted(set(str(item) for item in evidence_refs if item)),
+        "evidence_refs": sorted({str(item) for item in evidence_refs if item}),
         "details": payload,
     }
 
@@ -594,7 +594,7 @@ def evaluate_path(
         elif cond_status == ConditionStatus.UNKNOWN.value:
             key = details.get("missing_fact_key") or condition["condition_id"]
             blocked_reasons.append(f"MISSING_EVIDENCE:{key}")
-    blocked_reasons = sorted(set(str(item) for item in blocked_reasons))
+    blocked_reasons = sorted({str(item) for item in blocked_reasons})
 
     proof = ctx.path_verifications.get(path_id)
     all_confirmed = bool(required) and len(confirmed_ids) == len(required)
@@ -754,12 +754,12 @@ class AttackPathAnalysisService:
             raise ValueError("max_paths and max_expansions must be positive")
         ctx = FeasibilityContext.from_mapping(context)
         source_ids = (
-            sorted(set(str(s) for s in sources))
+            sorted({str(s) for s in sources})
             if sources is not None
             else [node.node_id for node in graph.nodes_of_type("ENTRY_POINT")]
         )
         if targets is not None:
-            target_ids = sorted(set(str(t) for t in targets))
+            target_ids = sorted({str(t) for t in targets})
         else:
             objective_nodes = [node.node_id for node in graph.nodes_of_type("OBJECTIVE")]
             target_ids = (

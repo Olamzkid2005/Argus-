@@ -4940,7 +4940,7 @@ class ExplorationGraphRepository(BaseRepository):
                     raw.get("hypothesis_key")
                     or raw.get("root_cause_key")
                     or hashlib.sha256(
-                        f"{engagement_id}:{description.lower()}".encode("utf-8")
+                        f"{engagement_id}:{description.lower()}".encode()
                     ).hexdigest()[:32]
                 )
                 cursor.execute(

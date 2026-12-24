@@ -8,8 +8,6 @@ from database.investigation_repository import InvestigationRepository, to_iso
 from investigation_intelligence.attack_paths import (
     AttackPathAnalysisService,
     ConditionStatus,
-    FeasibilityContext,
-    FeasibilityState,
     candidate_path_id,
     missing_evidence_opportunities,
 )
@@ -821,8 +819,8 @@ class TestAttackPathFeasibility:
         fixture = two_route_graph(repo)
         graph = fixture["graph"]
         entry = fixture["entry"]
-        app_a = fixture["app_a"]
-        app_b = fixture["app_b"]
+        fixture["app_a"]
+        fixture["app_b"]
         target = fixture["target"]
         e_a = fixture["to_target_a"]
         service = AttackPathAnalysisService(repo, engagement_id="eng-1")
@@ -894,7 +892,8 @@ class TestAttackPathFeasibility:
 
 def test_path_persistence_resolves_clock_to_iso_timestamps(tmp_path):
     repo = open_repo(tmp_path)
-    clock = lambda: 1700000000.0
+    def clock():
+        return 1700000000.0
     graph = RelationshipGraph("eng-1", repository=repo, clock=clock)
     entry = graph.add_node("ENTRY_POINT", "entry:e")
     app = graph.add_node("APPLICATION", "app:a")

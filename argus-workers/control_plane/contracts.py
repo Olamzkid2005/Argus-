@@ -804,12 +804,13 @@ def parse_reason_result(
                         f"{where}.evidence_refs[{ref_index}].kind is invalid"
                     )
                 ref_id = str(ref_map.get("id") or "")
-                if valid_asset_ids is not None or valid_finding_ids is not None:
-                    if ref_id not in evidence_allowed[kind]:
-                        raise ProtocolError(
-                            f"{where}.evidence_refs[{ref_index}] references "
-                            f"unknown {kind} {ref_id}"
-                        )
+                if (
+                    valid_asset_ids is not None or valid_finding_ids is not None
+                ) and ref_id not in evidence_allowed[kind]:
+                    raise ProtocolError(
+                        f"{where}.evidence_refs[{ref_index}] references "
+                        f"unknown {kind} {ref_id}"
+                    )
                 evidence_refs.append({"kind": kind, "id": ref_id})
             intents.append(
                 ReasonIntent(

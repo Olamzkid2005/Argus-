@@ -1420,7 +1420,7 @@ def store_engagement_outcome(
     Recomputes every time; a new snapshot is written when the input digest
     changes (or ``force``). Returns the calculated outcome with ``snapshot_id``.
     """
-    from supervision.store import dump_json, new_id, now_iso, store_for
+    from supervision.store import dump_json, new_id, store_for
 
     engagement = str(engagement_id or "").strip()
     if not engagement:

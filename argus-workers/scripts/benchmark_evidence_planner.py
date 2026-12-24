@@ -123,7 +123,6 @@ def _base_overview(eng: str, assets, facts=(), findings=(), hypotheses=(),
         "committed_plan_items": [],
         "open_todo_count": open_todo_count if open_todo_count is not None else len(todos),
         "open_gap_keys": [],
-        "engagement_id": eng,
     }
 
 

@@ -140,9 +140,7 @@ def _is_prerequisite_work(item: Mapping[str, Any]) -> bool:
         return True
     if str(payload.get("scope") or "").lower() in ("engagement", "global"):
         return True
-    if str(item.get("todo_type") or "").lower() in ("expand", "recon"):
-        return True
-    return False
+    return str(item.get("todo_type") or "").lower() in ("expand", "recon")
 
 
 def _intent_text(intent: Mapping[str, Any]) -> str:

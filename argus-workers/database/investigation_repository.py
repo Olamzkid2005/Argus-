@@ -33,9 +33,7 @@ from typing import Any
 from investigation_intelligence.contracts import (
     ExecutionAttempt,
     ObjectiveContract,
-    ObjectiveContractError,
     ObjectiveStatus,
-    canonical_objective_key,
     stable_digest,
 )
 

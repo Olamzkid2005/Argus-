@@ -4733,7 +4733,6 @@ Based on these findings, what capabilities should the next phase use?
             return None
 
     def _effective_replan_db_path(self) -> Any:
-        from supervision import contract as work_contract
 
         path = getattr(self, "replan_db_path", None)
         if path is not None:
@@ -4747,7 +4746,7 @@ Based on these findings, what capabilities should the next phase use?
 
     @staticmethod
     def _free_form_objective_id(engagement_id: str, phase: str) -> str:
-        cleaned = str((engagement_id or "")).strip() or "engagement:free-form"
+        cleaned = str(engagement_id or "").strip() or "engagement:free-form"
         try:
             from supervision.objectives import primary_objective
 

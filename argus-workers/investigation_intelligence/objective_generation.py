@@ -220,7 +220,7 @@ class ObjectiveGenerationService:
 
     @staticmethod
     def _unique_id(
-        base_id: str, existing_ids: set[str], taken_ids: set[str], canonical_key: str, attempt: int = 0
+        base_id: str, existing_ids: set[str], taken_ids: set[str], canonical_key: str, attempt: int = 0  # noqa: ARG004
     ) -> str:
         candidate = base_id if attempt == 0 else f"{base_id}:r{attempt + 1}"
         if candidate not in existing_ids and candidate not in taken_ids:
@@ -283,11 +283,14 @@ class ObjectiveGenerationService:
 
     @staticmethod
     def _add_dependency(contract: ObjectiveContract, dependency_id: str) -> None:
-        if dependency_id and dependency_id != contract.objective_id:
-            if dependency_id not in contract.dependencies:
-                contract.dependencies = tuple(
-                    sorted(set(contract.dependencies) | {dependency_id})
-                )
+        if (
+            dependency_id
+            and dependency_id != contract.objective_id
+            and dependency_id not in contract.dependencies
+        ):
+            contract.dependencies = tuple(
+                sorted(set(contract.dependencies) | {dependency_id})
+            )
 
     def _priority_for_path(
         self,
@@ -331,7 +334,7 @@ class ObjectiveGenerationService:
         if not engagement_id:
             raise ValueError("engagement_id is required")
         ctx = dict(context or {})
-        covered_keys = set(str(item) for item in (ctx.get("covered_fact_keys") or ()))
+        covered_keys = {str(item) for item in (ctx.get("covered_fact_keys") or ())}
         retry_justification = bool(
             ctx.get("retry_justification") or ctx.get("new_evidence_refs")
         )

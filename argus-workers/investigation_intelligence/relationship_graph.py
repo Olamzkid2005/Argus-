@@ -14,13 +14,13 @@ import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from database.investigation_repository import InvestigationRepository, to_iso
 
 
-class NodeType(str, Enum):
+class NodeType(StrEnum):
     ASSET = "ASSET"
     SERVICE = "SERVICE"
     IDENTITY = "IDENTITY"
@@ -32,7 +32,7 @@ class NodeType(str, Enum):
     OBJECTIVE = "OBJECTIVE"
 
 
-class RelationshipType(str, Enum):
+class RelationshipType(StrEnum):
     EXPOSES = "EXPOSES"
     HOSTS = "HOSTS"
     RUNS_ON = "RUNS_ON"
@@ -49,7 +49,7 @@ class RelationshipType(str, Enum):
     REACHABLE_FROM = "REACHABLE_FROM"
 
 
-class RelationshipState(str, Enum):
+class RelationshipState(StrEnum):
     INFERRED = "INFERRED"
     OBSERVED = "OBSERVED"
     CONFIRMED = "CONFIRMED"
@@ -311,7 +311,7 @@ class RelationshipGraph:
         engagement_id: str,
         *,
         clock: Any = None,
-    ) -> "RelationshipGraph":
+    ) -> RelationshipGraph:
         graph = cls(engagement_id, repository=repository, clock=clock)
         for row in repository.list_nodes(engagement_id):
             node = InfrastructureNode(

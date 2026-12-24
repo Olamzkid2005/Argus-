@@ -17,7 +17,6 @@ from investigation_intelligence.relationship_graph import (
     NodeType,
     RelationshipGraph,
 )
-from investigation_intelligence.scheduler import ObjectiveScheduler
 from tests.investigation_support import make_scheduler, open_repo
 
 
@@ -344,7 +343,7 @@ def test_bridge04_dependencies_reflect_prerequisite_relationships(tmp_path):
     assert access.dependencies == (perm.objective_id,)
 
     plan_service = InvestigationPlanService(repo)
-    plan = plan_service.commit_plan(
+    plan_service.commit_plan(
         "eng-1", result["proposals"], plan_id="plan-bridge", reason="bridge chain"
     )
     dag = plan_service.plan_state("eng-1")["dag"]
@@ -549,7 +548,7 @@ def test_bridge06_failed_assumptions_supersede_obsolete_downstream_work(tmp_path
     assert repo.get_objective("eng-1", downstream["objective_id"])["status"] == "PROPOSED"
 
     graph.contradict(e_connect.relationship_id, reason="link does not exist")
-    recalc = analyzer.recalculate_for_relationship_change(
+    analyzer.recalculate_for_relationship_change(
         graph,
         [e_connect.relationship_id],
         sources=[entry.node_id],

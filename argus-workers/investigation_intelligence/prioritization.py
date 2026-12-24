@@ -441,7 +441,7 @@ class AttackPathPrioritizationService:
             policy_checker=policy_checker,
             engagement_id=engagement_id,
         )
-        by_id = {item.path_id: item for item in breakdowns}
+        {item.path_id: item for item in breakdowns}
         path_by_id = {str(item.get("path_id") or ""): item for item in path_list}
         eligible = [item for item in breakdowns if item.policy_eligible and item.score is not None]
         ineligible = [item for item in breakdowns if not item.policy_eligible]
@@ -600,9 +600,10 @@ class AttackPathPrioritizationService:
         if objective.get("policy_eligible") is False:
             return False, str(objective.get("policy_reason") or "objective policy ineligible")
         requirements = objective.get("policy_requirements") or {}
-        if isinstance(requirements, Mapping):
-            if requirements.get("denied") or requirements.get("policy_eligible") is False:
-                return False, str(requirements.get("reason") or "objective policy denied")
+        if isinstance(requirements, Mapping) and (
+            requirements.get("denied") or requirements.get("policy_eligible") is False
+        ):
+            return False, str(requirements.get("reason") or "objective policy denied")
         if checker is not None:
             try:
                 result = checker(objective)

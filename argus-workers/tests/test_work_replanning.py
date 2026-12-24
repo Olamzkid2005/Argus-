@@ -8,14 +8,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
-import time
 
 import pytest
 
 from supervision import contract as work_contract
-from supervision import objectives
-from supervision import replanning
+from supervision import objectives, replanning
 from supervision.objectives import update_objective_status
 from tests.incremental_support import new_engagement
 
@@ -67,24 +64,24 @@ def _approach(**overrides):
 
 
 def _record(db_path, engagement_id, *, attempt_limit=None, occurrence="occ-1", **overrides):
-    values = dict(
-        engagement_id=engagement_id,
-        objective_id="obj-1",
-        work_item_id="work-1",
-        agent_id="agent-1",
-        outcome="failed",
-        failure_class="tool_error",
-        reason="tool crashed with a connection reset",
-        observed_result="tool crashed with a connection reset",
-        hypothesis="SQL injection on /login",
-        expected_signal="SQL error or a clean negative",
-        technique_fingerprint=_approach(),
-        evidence_refs=["tool:sqlmap:exec-1"],
-        source="test",
-        occurrence_key=occurrence,
-        attempt_limit=attempt_limit,
-        db_path=db_path,
-    )
+    values = {
+        "engagement_id": engagement_id,
+        "objective_id": "obj-1",
+        "work_item_id": "work-1",
+        "agent_id": "agent-1",
+        "outcome": "failed",
+        "failure_class": "tool_error",
+        "reason": "tool crashed with a connection reset",
+        "observed_result": "tool crashed with a connection reset",
+        "hypothesis": "SQL injection on /login",
+        "expected_signal": "SQL error or a clean negative",
+        "technique_fingerprint": _approach(),
+        "evidence_refs": ["tool:sqlmap:exec-1"],
+        "source": "test",
+        "occurrence_key": occurrence,
+        "attempt_limit": attempt_limit,
+        "db_path": db_path,
+    }
     values.update(overrides)
     return replanning.record_failure_and_replan(**values)
 
@@ -506,7 +503,10 @@ def _blitz_fixture(tmp_path):
         BlitzPhaseResult,
         BlitzPlan,
     )
-    from tests.test_blitz_governor import FakeScope, FakeState, HandlerLLM, make_supervisor
+    from tests.test_blitz_governor import (
+        HandlerLLM,
+        make_supervisor,
+    )
 
     db = str(tmp_path / "blitz.db")
     supervisor = make_supervisor(

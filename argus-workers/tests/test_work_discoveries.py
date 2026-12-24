@@ -2,12 +2,7 @@
 
 from __future__ import annotations
 
-import sqlite3
-
-import pytest
-
-from supervision import discoveries
-from supervision import objectives
+from supervision import discoveries, objectives
 from tests.incremental_support import new_engagement
 
 

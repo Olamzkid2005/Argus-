@@ -20,12 +20,10 @@ from typing import Any
 from database.investigation_repository import InvestigationRepository
 from investigation_intelligence.attack_paths import AttackPathAnalysisService
 from investigation_intelligence.commander import InvestigationCommander
-from investigation_intelligence.objective_service import ObjectiveContractService
 from investigation_intelligence.relationship_graph import (
     NodeType,
     RelationshipGraph,
     RelationshipState,
-    relationship_id_for,
 )
 from investigation_intelligence.runtime_bridge import (
     AdaptiveObjectiveExecutor,
@@ -136,7 +134,8 @@ def run_multi_path_lab(
     workdir.mkdir(parents=True, exist_ok=True)
     repo = InvestigationRepository(db_path=str(workdir / "lab.db"))
     clock_state = [1000.0]
-    clock = lambda: clock_state[0]
+    def clock():
+        return clock_state[0]
     graph, nodes, edges, lab_context = build_lab_topology(repo, engagement_id)
     analyzer = AttackPathAnalysisService(repo, engagement_id=engagement_id, clock=clock)
     discovered = analyzer.discover_and_persist(
@@ -157,7 +156,7 @@ def run_multi_path_lab(
         engagement_id=engagement_id,
         capabilities_by_agent={agent: {"*"} for agent in agents},
         policy_gate=policy_gate,
-        scope_check=lambda target: True,
+        scope_check=lambda _target: True,
         clock=clock,
         lease_seconds=600,
     )
@@ -168,7 +167,7 @@ def run_multi_path_lab(
         clock=clock,
         capabilities_by_agent={agent: {"*"} for agent in agents},
         policy_gate=policy_gate,
-        scope_check=lambda target: True,
+        scope_check=lambda _target: True,
         scheduler=scheduler,
         max_replans=12,
     )
@@ -575,7 +574,7 @@ def run_multi_path_lab(
         row = objectives_by_key.get(key)
         if row is not None:
             explain_chains[key] = commander.explain_objective(row["objective_id"])
-    independent = repo.list_decisions(engagement_id)
+    repo.list_decisions(engagement_id)
     return {
         "engagement_id": engagement_id,
         "repo": repo,
@@ -622,7 +621,6 @@ def lab_summary(result: dict[str, Any]) -> dict[str, Any]:
     objectives = list(result["objectives_by_key"].values())
     keys = result["keys"]
     paths = result["paths"]
-    key_by_objective = {}
 
     def find_claim_round(objective_id: str) -> int | None:
         for record in result["rounds"]:

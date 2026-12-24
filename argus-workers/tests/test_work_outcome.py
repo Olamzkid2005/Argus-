@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import sqlite3
 
-import pytest
-
 from assessment_outcome import (
     BLOCKED_EXIT_CODE,
     PARTIALLY_COMPLETED_EXIT_CODE,

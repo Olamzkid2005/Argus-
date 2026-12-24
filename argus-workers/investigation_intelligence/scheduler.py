@@ -16,7 +16,6 @@ from typing import Any
 
 from database.investigation_repository import InvestigationRepository, to_iso
 from investigation_intelligence.contracts import (
-    ObjectiveContract,
     ObjectiveStatus,
     utc_now_iso,
 )
@@ -115,7 +114,7 @@ class ObjectiveScheduler:
         self.policy_gate = policy_gate
         self.scope_check = scope_check
         self.capabilities_by_agent: dict[str, set[str]] = {
-            str(agent): set(str(cap) for cap in caps)
+            str(agent): {str(cap) for cap in caps}
             for agent, caps in (capabilities_by_agent or {default_agent: ()}).items()
         }
         self.default_agent = default_agent

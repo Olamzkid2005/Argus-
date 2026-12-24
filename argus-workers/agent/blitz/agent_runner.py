@@ -30,6 +30,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from supervision import contract as work_contract
+
 from .events import (
     emit_agent_action,
     emit_agent_finished,
@@ -47,7 +49,6 @@ from .models import (
     BlitzToolExecution,
     UsageMeter,
 )
-from supervision import contract as work_contract
 
 #: Failures with these markers mean authorization/scope/policy or tool
 #: eligibility stopped the work: the result is blocked, not a clean negative.

@@ -1,3 +1,4 @@
+# ruff: noqa: N815
 """Deterministic local estate-style access-control mock and Blitz harness.
 
 The mock HTTP service exposes ``/configuration``, ``/configuration/index``,
@@ -13,7 +14,6 @@ from __future__ import annotations
 import copy
 import json
 import threading
-import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field

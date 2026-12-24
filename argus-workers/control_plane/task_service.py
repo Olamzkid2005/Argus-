@@ -275,10 +275,10 @@ def dispatch_task_request(method: str, params: Any) -> dict[str, Any]:
     if executor is None:
         if request.task_type == "reason":
             try:
-                from orchestrator_pkg.planning.flags import llm_graph_planner_mode
                 from orchestrator_pkg.planning.evidence_engine import (
                     EvidenceDrivenPlanningEngine,
                 )
+                from orchestrator_pkg.planning.flags import llm_graph_planner_mode
 
                 if llm_graph_planner_mode() != "off":
                     engine = EvidenceDrivenPlanningEngine(

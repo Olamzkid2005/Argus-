@@ -8,7 +8,6 @@ import uuid
 import pytest
 
 from database.investigation_repository import (
-    ClaimLostError,
     InvestigationRepository,
     NotFoundError,
     OptimisticConcurrencyError,
@@ -19,16 +18,14 @@ from investigation_intelligence.contracts import (
     InvalidStateTransition,
     ObjectiveContract,
     ObjectiveContractError,
-    ObjectiveStatus,
     evaluate_completion_contract,
-    evaluate_prerequisites,
     validate_transition,
 )
 from investigation_intelligence.objective_service import ObjectiveContractService
+from investigation_intelligence.plan_service import InvestigationPlanService
 from tests.investigation_support import (
     claim_ready,
     commit_plan,
-    complete_objective,
     make_contract,
     open_repo,
 )
@@ -597,7 +594,7 @@ class TestEvidenceAndHistory:
                 is expected_remaining
             )
             if expected_remaining:
-                ready = service.transition(
+                service.transition(
                     "eng-1",
                     "obj-retry-budget",
                     "READY",
@@ -689,8 +686,8 @@ class TestIsolation:
 
 class TestPersistenceBackends:
     def test_obj10_sqlite_and_postgres_migration_parity(self):
-        from pathlib import Path
         import re
+        from pathlib import Path
 
         from database.investigation_repository import SCHEMA_SQL
 
@@ -745,7 +742,6 @@ class TestPersistenceBackends:
             pytest.skip("PostgreSQL DSN not reachable in this environment")
         # The PostgreSQL test runs the same repository behaviour against the
         # migration-backed database when one is available in CI.
-        from pathlib import Path
 
         from database.migrations.runner import run_migrations
 

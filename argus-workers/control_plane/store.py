@@ -30,7 +30,6 @@ from control_plane.intelligence_submission import (
 from database.connection import get_db
 from database.dispatcher_graph import DispatcherGraph
 from database.graph_errors import GraphClaimLostError, GraphMutationError
-from database.graph_intents import IntentProposal
 from database.graph_repository import ExplorationGraphRepository
 
 logger = logging.getLogger(__name__)

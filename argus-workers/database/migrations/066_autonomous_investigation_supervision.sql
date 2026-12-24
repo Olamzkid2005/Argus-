@@ -187,6 +187,13 @@ CREATE TABLE IF NOT EXISTS investigation_objectives (
 );
 CREATE INDEX IF NOT EXISTS idx_investigation_objectives_engagement
     ON investigation_objectives(engagement_id, status);
+-- The canonical investigation_objectives table is owned by migration
+-- 065_investigation_intelligence.sql. Add the supervision-only flag column
+-- when absent so this migration remains additive and idempotent.
+ALTER TABLE investigation_objectives
+    ADD COLUMN IF NOT EXISTS flag_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE investigation_objectives
+    ADD COLUMN IF NOT EXISTS flag_value TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_investigation_objectives_flag
     ON investigation_objectives(engagement_id, flag_id) WHERE flag_id <> '';
 

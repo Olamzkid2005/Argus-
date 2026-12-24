@@ -273,7 +273,7 @@ class IntentProposal:
         }
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> "IntentProposal":
+    def from_mapping(cls, data: Mapping[str, Any]) -> IntentProposal:
         """Build a proposal from a parsed JSON mapping (LLM/reason output)."""
         if not isinstance(data, Mapping):
             raise IntentProposalError("proposal must be an object")

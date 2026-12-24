@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from typing import Any
 
 import pytest
 
@@ -15,13 +14,11 @@ from database.investigation_repository import (
 )
 from investigation_intelligence.attack_paths import AttackPathAnalysisService
 from investigation_intelligence.commander import InvestigationCommander
-from investigation_intelligence.events import make_event
 from investigation_intelligence.objective_service import ObjectiveContractService
 from investigation_intelligence.plan_service import InvestigationPlanService
 from investigation_intelligence.relationship_graph import (
     NodeType,
     RelationshipGraph,
-    relationship_id_for,
 )
 from investigation_intelligence.runtime_bridge import (
     AdaptiveObjectiveExecutor,
@@ -136,7 +133,8 @@ def build_fixture(
         graph, sources=[entry.node_id], targets=targets
     )
     now = [1000.0]
-    clock = lambda: now[0]
+    def clock():
+        return now[0]
     gate = {"allow": gate_allow, "reason": "allowed" if gate_allow else "policy denied", "calls": 0}
 
     def policy_gate(objective, targets_arg):
@@ -384,7 +382,8 @@ def test_dag11_restart_restores_plan_and_active_work(tmp_path):
     # Simulated process restart: new repository handle and new runtime components.
     reopened = InvestigationRepository(db_path=str(tmp_path / "investigation.db"))
     now2 = [1200.0]
-    clock2 = lambda: now2[0]
+    def clock2():
+        return now2[0]
     second_scheduler = ObjectiveScheduler(
         reopened,
         engagement_id="eng-1",

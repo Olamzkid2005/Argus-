@@ -19,9 +19,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from supervision.contract import (
     ContractViolation,
@@ -742,10 +743,13 @@ def objective_proof_missing(
                         break
                     except ProofError:
                         continue
-                if status == NEGATIVE_PROOF_STATUS and not proof_required:
-                    if row.get("completed") is True:
-                        verified_any = True
-                        break
+                if (
+                    status == NEGATIVE_PROOF_STATUS
+                    and not proof_required
+                    and row.get("completed") is True
+                ):
+                    verified_any = True
+                    break
         except Exception:
             # A malformed row must fail closed as unverified, never crash.
             continue

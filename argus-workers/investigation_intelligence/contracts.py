@@ -15,7 +15,7 @@ import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 CONTRACT_VERSION = 1
@@ -30,7 +30,7 @@ _VERIFIED_STATES = frozenset({"verified", "confirmed", "reproduced"})
 _AUTHORITATIVE_PROOF_STATUSES = frozenset({"reproduced", "verified", "confirmed"})
 
 
-class ObjectiveStatus(str, Enum):
+class ObjectiveStatus(StrEnum):
     """Lifecycle states for an investigation objective."""
 
     PROPOSED = "PROPOSED"
@@ -46,7 +46,7 @@ class ObjectiveStatus(str, Enum):
     SUPERSEDED = "SUPERSEDED"
 
 
-class ObjectiveType(str, Enum):
+class ObjectiveType(StrEnum):
     """Typed investigation categories."""
 
     ASSET_DISCOVERY = "asset_discovery"
@@ -990,7 +990,7 @@ class ObjectiveContract:
             errors.append("provenance must be an object")
         return errors
 
-    def validate_or_raise(self) -> "ObjectiveContract":
+    def validate_or_raise(self) -> ObjectiveContract:
         errors = self.validate()
         if errors:
             raise ObjectiveContractError(errors)
@@ -1044,7 +1044,7 @@ class ObjectiveContract:
         }
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> "ObjectiveContract":
+    def from_dict(cls, raw: Mapping[str, Any]) -> ObjectiveContract:
         def _json_field(name: str, default: Any) -> Any:
             value = raw.get(name, default)
             if isinstance(value, str):
@@ -1138,28 +1138,40 @@ def validate_transition(
             )
         raise InvalidStateTransition(current_value, target_value)
 
-    if current_status == ObjectiveStatus.BLOCKED and target_status == ObjectiveStatus.READY:
-        if not prerequisites_satisfied:
-            raise InvalidStateTransition(
-                current_value, target_value, "mandatory prerequisites are outstanding"
-            )
-    if current_status == ObjectiveStatus.AWAITING_VERIFICATION and target_status == ObjectiveStatus.COMPLETED:
-        if not completion_verified:
-            raise InvalidStateTransition(
-                current_value, target_value, "completion contract is not verified"
-            )
-    if current_status == ObjectiveStatus.STALLED and target_status == ObjectiveStatus.READY:
-        if not recovery_decision:
-            raise InvalidStateTransition(
-                current_value, target_value, "explicit recovery or replanning decision required"
-            )
-    if current_status == ObjectiveStatus.FAILED and target_status == ObjectiveStatus.READY:
-        if not (recovery_decision and retry_allowed):
-            raise InvalidStateTransition(
-                current_value,
-                target_value,
-                "retry requires a recovery decision and remaining retry budget",
-            )
+    if (
+        current_status == ObjectiveStatus.BLOCKED
+        and target_status == ObjectiveStatus.READY
+        and not prerequisites_satisfied
+    ):
+        raise InvalidStateTransition(
+            current_value, target_value, "mandatory prerequisites are outstanding"
+        )
+    if (
+        current_status == ObjectiveStatus.AWAITING_VERIFICATION
+        and target_status == ObjectiveStatus.COMPLETED
+        and not completion_verified
+    ):
+        raise InvalidStateTransition(
+            current_value, target_value, "completion contract is not verified"
+        )
+    if (
+        current_status == ObjectiveStatus.STALLED
+        and target_status == ObjectiveStatus.READY
+        and not recovery_decision
+    ):
+        raise InvalidStateTransition(
+            current_value, target_value, "explicit recovery or replanning decision required"
+        )
+    if (
+        current_status == ObjectiveStatus.FAILED
+        and target_status == ObjectiveStatus.READY
+        and not (recovery_decision and retry_allowed)
+    ):
+        raise InvalidStateTransition(
+            current_value,
+            target_value,
+            "retry requires a recovery decision and remaining retry budget",
+        )
 
 
 def transition_target_for_claim(current: str | ObjectiveStatus) -> ObjectiveStatus:
@@ -1181,7 +1193,7 @@ class DagValidationResult:
     ready_frontier: tuple[str, ...] = ()
     cycles: tuple[tuple[str, ...], ...] = ()
 
-    def raise_if_invalid(self) -> "DagValidationResult":
+    def raise_if_invalid(self) -> DagValidationResult:
         if not self.valid:
             raise ObjectiveContractError(self.errors)
         return self
@@ -1258,7 +1270,7 @@ def validate_objective_dag(
 
     # Dependency graph cycle detection (DFS, deterministic order).
     cycles: list[tuple[str, ...]] = []
-    state: dict[str, int] = {objective_id: 0 for objective_id in by_id}
+    state: dict[str, int] = dict.fromkeys(by_id, 0)
     stack: list[str] = []
 
     def visit(node: str) -> None:

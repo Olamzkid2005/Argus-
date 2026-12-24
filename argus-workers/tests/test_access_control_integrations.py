@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent.access_control import BoundaryInvestigator
-from agent.blitz.tool_selection import ToolSelector
 from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
 from spec.learner import OutcomeSubmission
 from spec.models import EnvironmentProfile
@@ -15,13 +14,11 @@ from spec.service import SpecService
 from spec.store import _SQLiteSpecStore, reset_spec_store
 from tests import spec_authority_support as support
 from tests.estate_fixture import (
-    CATALOGUE_NAMES,
     ENGAGEMENT_ID,
     InMemoryGraph,
     RoutingLLM,
     agent_decision,
     agent_payload,
-    make_catalogue,
     run_agent,
     run_supervisor,
     running_estate,

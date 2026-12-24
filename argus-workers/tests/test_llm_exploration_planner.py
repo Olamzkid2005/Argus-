@@ -12,7 +12,6 @@ import uuid
 import pytest
 
 from database.graph_intents import IntentProposal, IntentProposalError
-from orchestrator_pkg.planning import flags as planning_flags
 from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
 from orchestrator_pkg.planning.llm_exploration_planner import (
     LLMExplorationPlanner,

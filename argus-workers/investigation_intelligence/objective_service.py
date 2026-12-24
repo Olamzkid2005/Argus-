@@ -126,18 +126,17 @@ class ObjectiveContractService:
             retry_allowed=retry_allowed,
         )
         merged = dict(updates or {})
-        if reason:
-            if target in {
-                ObjectiveStatus.BLOCKED.value,
-                ObjectiveStatus.FAILED.value,
-                ObjectiveStatus.STALLED.value,
-                ObjectiveStatus.CANCELLED.value,
-                ObjectiveStatus.SUPERSEDED.value,
-            }:
-                reasons = list(current.get("blocking_reasons") or [])
-                if reason not in reasons:
-                    reasons.append(reason)
-                merged["blocking_reasons"] = reasons
+        if reason and target in {
+            ObjectiveStatus.BLOCKED.value,
+            ObjectiveStatus.FAILED.value,
+            ObjectiveStatus.STALLED.value,
+            ObjectiveStatus.CANCELLED.value,
+            ObjectiveStatus.SUPERSEDED.value,
+        }:
+            reasons = list(current.get("blocking_reasons") or [])
+            if reason not in reasons:
+                reasons.append(reason)
+            merged["blocking_reasons"] = reasons
         version = int(expected_version if expected_version is not None else current["version"])
         with self.repo.transaction():
             row = self.repo.transition_status(

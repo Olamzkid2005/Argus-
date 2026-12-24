@@ -6,8 +6,6 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import pytest
-
 from agent.access_control import BoundaryInvestigator, state_change_flow
 from security_verification.flows import approve_flow
 from tests.estate_fixture import ENGAGEMENT_ID, EstateService

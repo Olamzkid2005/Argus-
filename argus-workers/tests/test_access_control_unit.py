@@ -5,7 +5,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from agent.access_control import (
-    AUTHENTICATION_VERIFIED,
     AUTHORIZATION_VERIFIED,
     BOUNDARY_AMBIGUOUS,
     BOUNDARY_AUTHENTICATION_FAILURE,
@@ -17,7 +16,6 @@ from agent.access_control import (
     IDENTITY_APPARENTLY_RECOGNISED,
     IDENTITY_CONFLICTING,
     IDENTITY_PRESENTED,
-    IDENTITY_UNKNOWN,
     VERIFICATION_BEHAVIOUR_OBSERVED,
     VERIFICATION_HYPOTHESIS_GENERATED,
     VERIFICATION_INCONCLUSIVE,
@@ -246,7 +244,7 @@ def test_observation_captures_resource_headers_tls_redirects_and_prior_refs():
         policy_decision="allowed by governed execution engine",
         scope_context={"engagement_id": "ENG-UNIT", "authorized": True},
     )
-    second = inv.observe_response(
+    inv.observe_response(
         tool="http_request",
         resource=URL,
         method="POST",

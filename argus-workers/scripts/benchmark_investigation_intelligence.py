@@ -28,8 +28,7 @@ def main() -> int:
     baseline = report["baseline"]
     print(f"wrote {out}")
     print(
-        "baseline: probes=%s duplicates=%s blocked=%s verified=%s elapsed=%s"
-        % (
+        "baseline: probes={} duplicates={} blocked={} verified={} elapsed={}".format(
             baseline["probes_used"],
             baseline["duplicate_probes"],
             baseline["blocked_route_probes"],
@@ -38,8 +37,7 @@ def main() -> int:
         )
     )
     print(
-        "new: tool_calls=%s duplicates=%s blocked=%s verified=%s elapsed=%s paths=%s"
-        % (
+        "new: tool_calls={} duplicates={} blocked={} verified={} elapsed={} paths={}".format(
             new["tool_calls"],
             new["duplicate_investigations"],
             new["blocked_route_probes"],
