@@ -125,8 +125,6 @@ class IntentProposal:
             )
 
         targets = tuple(dict.fromkeys(str(value) for value in self.target_asset_ids))
-        if not targets:
-            raise IntentProposalError("at least one target_asset_id is required")
         if len(targets) > MAX_TARGET_ASSETS:
             raise IntentProposalError(
                 f"at most {MAX_TARGET_ASSETS} target assets are allowed"
@@ -190,6 +188,12 @@ class IntentProposal:
         if len(refs) > MAX_EVIDENCE_REFS:
             raise IntentProposalError(
                 f"at most {MAX_EVIDENCE_REFS} evidence references are allowed"
+            )
+
+        if not targets and not from_facts and self.hypothesis_id is None and not refs:
+            raise IntentProposalError(
+                "at least one target_asset_id, from_fact_id, hypothesis_id or "
+                "evidence_ref is required"
             )
 
         if isinstance(self.priority, bool) or not isinstance(self.priority, int):
@@ -266,9 +270,6 @@ class IntentProposal:
             "rationale": proposal.rationale,
             "hypothesis_id": proposal.hypothesis_id,
             "expected_yield": proposal.expected_yield,
-            "depends_on_intent_ids": list(proposal.depends_on_intent_ids),
-            "depends_on_todo_ids": list(proposal.depends_on_todo_ids),
-            "evidence_refs": [ref.to_dict() for ref in proposal.evidence_refs],
         }
 
     @classmethod
