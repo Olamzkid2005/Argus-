@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS investigation_plans (
 CREATE INDEX IF NOT EXISTS idx_inv_plans_engagement
     ON investigation_plans(engagement_id, revision);
 
-CREATE TABLE IF NOT EXISTS investigation_objectives (
+CREATE TABLE IF NOT EXISTS investigation_intel_objectives (
     objective_id TEXT PRIMARY KEY,
     engagement_id TEXT NOT NULL,
     plan_id TEXT NOT NULL,
@@ -69,13 +69,13 @@ CREATE TABLE IF NOT EXISTS investigation_objectives (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inv_objectives_engagement
-    ON investigation_objectives(engagement_id, status);
+    ON investigation_intel_objectives(engagement_id, status);
 CREATE INDEX IF NOT EXISTS idx_inv_objectives_plan
-    ON investigation_objectives(engagement_id, plan_id);
+    ON investigation_intel_objectives(engagement_id, plan_id);
 CREATE INDEX IF NOT EXISTS idx_inv_objectives_canonical
-    ON investigation_objectives(engagement_id, canonical_key);
+    ON investigation_intel_objectives(engagement_id, canonical_key);
 CREATE INDEX IF NOT EXISTS idx_inv_objectives_claim
-    ON investigation_objectives(engagement_id, claim_token);
+    ON investigation_intel_objectives(engagement_id, claim_token);
 
 CREATE TABLE IF NOT EXISTS objective_dependencies (
     engagement_id TEXT NOT NULL,
@@ -306,7 +306,7 @@ CREATE TABLE IF NOT EXISTS investigation_events (
 CREATE INDEX IF NOT EXISTS idx_inv_events_queue
     ON investigation_events(engagement_id, status, sequence);
 
-COMMENT ON TABLE investigation_objectives IS
+COMMENT ON TABLE investigation_intel_objectives IS
     'First-class investigation objectives with contracts, lifecycle and claim fencing.';
 COMMENT ON TABLE objective_attempts IS
     'Append-only execution attempt history; retries create new rows.';

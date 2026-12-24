@@ -247,8 +247,8 @@ class Store:
         if self.backend == "postgres":
             from database.connection import db_cursor
 
-            with db_cursor(commit=True) as (conn, cursor):
-                yield _Session("postgres", conn, cursor)
+            with db_cursor(commit=True) as cursor:
+                yield _Session("postgres", cursor.connection, cursor)
             return
         assert self.path is not None
         from database.sqlite_backend import _ensure_tables

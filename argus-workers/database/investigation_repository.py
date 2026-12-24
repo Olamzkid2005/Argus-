@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS investigation_plans (
 );
 CREATE INDEX IF NOT EXISTS idx_inv_plans_engagement ON investigation_plans(engagement_id, revision);
 
-CREATE TABLE IF NOT EXISTS investigation_objectives (
+CREATE TABLE IF NOT EXISTS investigation_intel_objectives (
     objective_id TEXT PRIMARY KEY,
     engagement_id TEXT NOT NULL,
     plan_id TEXT NOT NULL,
@@ -96,10 +96,10 @@ CREATE TABLE IF NOT EXISTS investigation_objectives (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_inv_objectives_engagement ON investigation_objectives(engagement_id, status);
-CREATE INDEX IF NOT EXISTS idx_inv_objectives_plan ON investigation_objectives(engagement_id, plan_id);
-CREATE INDEX IF NOT EXISTS idx_inv_objectives_canonical ON investigation_objectives(engagement_id, canonical_key);
-CREATE INDEX IF NOT EXISTS idx_inv_objectives_claim ON investigation_objectives(engagement_id, claim_token);
+CREATE INDEX IF NOT EXISTS idx_inv_objectives_engagement ON investigation_intel_objectives(engagement_id, status);
+CREATE INDEX IF NOT EXISTS idx_inv_objectives_plan ON investigation_intel_objectives(engagement_id, plan_id);
+CREATE INDEX IF NOT EXISTS idx_inv_objectives_canonical ON investigation_intel_objectives(engagement_id, canonical_key);
+CREATE INDEX IF NOT EXISTS idx_inv_objectives_claim ON investigation_intel_objectives(engagement_id, claim_token);
 
 CREATE TABLE IF NOT EXISTS objective_dependencies (
     engagement_id TEXT NOT NULL,
@@ -876,7 +876,7 @@ class InvestigationRepository:
 
     def _get_objective_row(self, engagement_id: str, objective_id: str) -> dict[str, Any] | None:
         row = self._fetchone(
-            "SELECT * FROM investigation_objectives WHERE engagement_id = ? AND objective_id = ?",
+            "SELECT * FROM investigation_intel_objectives WHERE engagement_id = ? AND objective_id = ?",
             (engagement_id, objective_id),
         )
         return self._objective_row(row)
@@ -898,7 +898,7 @@ class InvestigationRepository:
             values.append(value)
         placeholders = ", ".join("?" for _ in self._OBJECTIVE_COLUMNS)
         self._execute(
-            f"INSERT INTO investigation_objectives ({', '.join(self._OBJECTIVE_COLUMNS)}) "
+            f"INSERT INTO investigation_intel_objectives ({', '.join(self._OBJECTIVE_COLUMNS)}) "
             f"VALUES ({placeholders})",
             values,
         )
@@ -939,7 +939,7 @@ class InvestigationRepository:
         if reason and reason not in reasons:
             reasons.append(reason)
         self._execute(
-            "UPDATE investigation_objectives SET status = ?, superseded_by = ?, "
+            "UPDATE investigation_intel_objectives SET status = ?, superseded_by = ?, "
             "blocking_reasons = ?, claim_token = NULL, lease_expires_at = NULL, "
             "last_heartbeat_at = NULL, version = version + 1, updated_at = ? "
             "WHERE engagement_id = ? AND objective_id = ?",
@@ -990,7 +990,7 @@ class InvestigationRepository:
         status: str | Iterable[str] | None = None,
         plan_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM investigation_objectives WHERE engagement_id = ?"
+        sql = "SELECT * FROM investigation_intel_objectives WHERE engagement_id = ?"
         params: list[Any] = [engagement_id]
         if status is not None:
             statuses = [status] if isinstance(status, str) else list(status)
@@ -1011,7 +1011,7 @@ class InvestigationRepository:
         self, engagement_id: str, canonical_key: str
     ) -> list[dict[str, Any]]:
         rows = self._fetchall(
-            "SELECT * FROM investigation_objectives WHERE engagement_id = ? AND canonical_key = ? "
+            "SELECT * FROM investigation_intel_objectives WHERE engagement_id = ? AND canonical_key = ? "
             "ORDER BY created_at ASC, objective_id ASC",
             (engagement_id, canonical_key),
         )
@@ -1053,7 +1053,7 @@ class InvestigationRepository:
             set_parts.extend(["version = version + 1", "updated_at = ?"])
             params.extend([now_iso, engagement_id, objective_id, int(current["version"])])
             changed = self._execute(
-                f"UPDATE investigation_objectives SET {', '.join(set_parts)} "
+                f"UPDATE investigation_intel_objectives SET {', '.join(set_parts)} "
                 "WHERE engagement_id = ? AND objective_id = ? AND version = ?",
                 params,
             )
@@ -1103,7 +1103,7 @@ class InvestigationRepository:
                 or row.get("lease_expires_at") is not None
             ):
                 self._execute(
-                    "UPDATE investigation_objectives SET claim_token = NULL, "
+                    "UPDATE investigation_intel_objectives SET claim_token = NULL, "
                     "lease_expires_at = NULL, last_heartbeat_at = NULL "
                     "WHERE engagement_id = ? AND objective_id = ?",
                     (engagement_id, objective_id),
@@ -1147,7 +1147,7 @@ class InvestigationRepository:
                 return None
             token = uuid.uuid4().hex
             changed = self._execute(
-                "UPDATE investigation_objectives SET status = ?, assigned_agent_id = ?, "
+                "UPDATE investigation_intel_objectives SET status = ?, assigned_agent_id = ?, "
                 "claim_token = ?, lease_expires_at = ?, "
                 "last_heartbeat_at = ?, version = version + 1, updated_at = ? "
                 "WHERE engagement_id = ? AND objective_id = ? AND version = ? AND status = ?",
@@ -1188,7 +1188,7 @@ class InvestigationRepository:
                     f"objective {objective_id!r} not found in engagement {engagement_id!r}"
                 )
             changed = self._execute(
-                "UPDATE investigation_objectives SET lease_expires_at = ?, "
+                "UPDATE investigation_intel_objectives SET lease_expires_at = ?, "
                 "last_heartbeat_at = ?, version = version + 1, updated_at = ? "
                 "WHERE engagement_id = ? AND objective_id = ? AND claim_token = ? "
                 "AND status IN (?, ?) AND lease_expires_at IS NOT NULL AND lease_expires_at > ?",
@@ -1271,7 +1271,7 @@ class InvestigationRepository:
                 [engagement_id, objective_id, int(current["version"]), str(claim_token)]
             )
             changed = self._execute(
-                f"UPDATE investigation_objectives SET {', '.join(set_parts)} "
+                f"UPDATE investigation_intel_objectives SET {', '.join(set_parts)} "
                 "WHERE engagement_id = ? AND objective_id = ? AND version = ? AND claim_token = ?",
                 params,
             )
@@ -1402,7 +1402,7 @@ class InvestigationRepository:
                     ) from exc
                 raise
             self._execute(
-                "UPDATE investigation_objectives SET attempt_count = CASE "
+                "UPDATE investigation_intel_objectives SET attempt_count = CASE "
                 "WHEN attempt_count < ? THEN ? ELSE attempt_count END "
                 "WHERE engagement_id = ? AND objective_id = ?",
                 (attempt_number, attempt_number, engagement_id, objective_id),

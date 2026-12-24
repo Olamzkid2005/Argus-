@@ -129,7 +129,7 @@ class PostgresDelegationStore(BaseRepository):
                     )
             cursor.execute(
                 "SELECT 1 AS present FROM investigation_objectives "
-                "WHERE objective_id = %s AND engagement_id = %s",
+                "WHERE id = %s AND engagement_id = %s",
                 (objective_id, str(engagement_id)),
             )
             if cursor.fetchone() is None:

@@ -700,7 +700,7 @@ class TestPersistenceBackends:
         tables_repo = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA_SQL))
         tables_migration = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", migration))
         assert tables_repo == tables_migration
-        assert "investigation_objectives" in tables_repo
+        assert "investigation_intel_objectives" in tables_repo
         assert "objective_attempts" in tables_repo
         assert "attack_path_candidates" in tables_repo
         assert "investigation_events" in tables_repo

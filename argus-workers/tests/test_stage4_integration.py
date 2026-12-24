@@ -39,6 +39,30 @@ from database.migrations.runner import run_migrations
 DB_URL = os.getenv("DATABASE_URL") or os.getenv("TEST_DATABASE_URL")
 
 
+def _create_objective(engagement_id: str) -> str:
+    objective_id = f"obj-{uuid.uuid4().hex[:8]}"
+    conn = psycopg2.connect(os.environ["DATABASE_URL"])
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO investigation_objectives
+                    (id, engagement_id, kind, description, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, NOW()::text, NOW()::text)
+                """,
+                (
+                    objective_id,
+                    engagement_id,
+                    "web",
+                    "verify stage4 boundary",
+                ),
+            )
+    finally:
+        conn.close()
+    return objective_id
+
+
+
 def _available() -> bool:
     if not DB_URL:
         return False
@@ -147,6 +171,8 @@ class RecordingExecutor:
         subtask = request["subtask"]
         title = subtask["title"]
         output = {
+            "status": "completed",
+            "conclusion": "finding" if self.findings else "no_finding",
             "summary": self.outputs.get(title, f"completed {title}"),
             "actions": [
                 {
@@ -341,7 +367,10 @@ def test_scenario3_dependency_chain_survives_restart(delegation):
         PostgresControlPlaneStore(), engagement_id, "build the chain"
     )
     task = delegation.create_task(
-        engagement_id, "dependency chain", intent_id=intent["id"]
+        engagement_id,
+        "dependency chain",
+        intent_id=intent["id"],
+        objective_id=_create_objective(engagement_id),
     )
     delegation.insert_plan(
         task["id"],
@@ -412,7 +441,7 @@ def test_scenario4_expired_claim_rejects_the_old_worker(cp, delegation):
 
 def test_scenario5_refiner_patch_preserves_completed_evidence(delegation):
     engagement_id = _engage()
-    task = delegation.create_task(engagement_id, "refine this")
+    task = delegation.create_task(engagement_id, "refine this", objective_id=_create_objective(engagement_id))
     delegation.insert_plan(
         task["id"],
         [
@@ -461,7 +490,7 @@ def test_scenario5_refiner_patch_preserves_completed_evidence(delegation):
 
 def test_scenario5_restart_reconciles_and_reflection_stops_at_three(delegation):
     engagement_id = _engage()
-    task = delegation.create_task(engagement_id, "recover this")
+    task = delegation.create_task(engagement_id, "recover this", objective_id=_create_objective(engagement_id))
     delegation.insert_plan(
         task["id"],
         [
@@ -479,7 +508,7 @@ def test_scenario5_restart_reconciles_and_reflection_stops_at_three(delegation):
     assert reconciled["resumable"] == [str(interrupted["id"])]
     assert worker.run(task["id"])["status"] == "task_finished"
 
-    failed_task = delegation.create_task(engagement_id, "bad output")
+    failed_task = delegation.create_task(engagement_id, "bad output", objective_id=_create_objective(engagement_id))
     delegation.insert_plan(
         failed_task["id"], [SubtaskDraft(title="Bad", description="bad")]
     )
@@ -647,6 +676,7 @@ def test_scenario8_hostile_evidence_stays_bounded(cp, delegation):
         "task_id",
         "engagement_id",
         "objective",
+        "objective_id",
         "intent",
         "facts",
         "hints",

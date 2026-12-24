@@ -100,17 +100,14 @@ def _create_objective(engagement_id: str) -> str:
             cur.execute(
                 """
                 INSERT INTO investigation_objectives
-                    (objective_id, engagement_id, plan_id, title, description,
-                     objective_type, created_at, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s, NOW()::text, NOW()::text)
+                    (id, engagement_id, kind, description, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, NOW()::text, NOW()::text)
                 """,
                 (
                     objective_id,
                     engagement_id,
-                    f"plan-{engagement_id}",
-                    "delegation acceptance objective",
-                    "verify delegated work",
                     "web",
+                    "verify delegated work",
                 ),
             )
     finally:

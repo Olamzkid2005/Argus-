@@ -48,6 +48,30 @@ from tools.process_ownership import get_process_registry
 DB_URL = os.getenv("DATABASE_URL") or os.getenv("TEST_DATABASE_URL")
 
 
+def _create_objective(engagement_id: str) -> str:
+    objective_id = f"obj-{uuid.uuid4().hex[:8]}"
+    conn = psycopg2.connect(os.environ["DATABASE_URL"])
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO investigation_objectives
+                    (id, engagement_id, kind, description, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, NOW()::text, NOW()::text)
+                """,
+                (
+                    objective_id,
+                    engagement_id,
+                    "web",
+                    "verify stage4 boundary",
+                ),
+            )
+    finally:
+        conn.close()
+    return objective_id
+
+
+
 def _available() -> bool:
     if not DB_URL:
         return False
@@ -182,7 +206,7 @@ def _real_executor(**kwargs) -> RealToolExecutor:
 
 def _run_task(delegation, objective, plan, executor):
     engagement_id = _engage()
-    task = delegation.create_task(engagement_id, objective)
+    task = delegation.create_task(engagement_id, objective, objective_id=_create_objective(engagement_id))
     drafts = [
         SubtaskDraft(
             title=item["title"],
@@ -237,7 +261,7 @@ def test_real_executor_scope_refusal_is_recorded(delegation):
     engagement_id = _engage(
         authorized_scope={"domains": ["fixture.example"], "mode": "domains"}
     )
-    task = delegation.create_task(engagement_id, "probe outside scope")
+    task = delegation.create_task(engagement_id, "probe outside scope", objective_id=_create_objective(engagement_id))
     delegation.insert_plan(
         task["id"],
         [
@@ -317,7 +341,7 @@ def test_real_executor_budget_refusal(delegation):
 
 def test_real_executor_dangerous_payload_fails_closed(delegation):
     """A dangerous payload raises: no result is fabricated, subtask FAILED."""
-    task = delegation.create_task(_engage(), "dangerous")
+    task = delegation.create_task((eid := _engage()), "dangerous", objective_id=_create_objective(eid))
     delegation.insert_plan(
         task["id"],
         [
@@ -688,12 +712,24 @@ def test_crash_self_heals_without_manual_reconcile(cp, delegation):
 
     class CompletingExecutor:
         def execute(self, request):
-            return {"summary": f"did {request['subtask']['title']}", "actions": []}
+            return {
+                "status": "completed",
+                "conclusion": "no_finding",
+                "summary": f"did {request['subtask']['title']}",
+                "actions": [
+                    {
+                        "action_id": f"act-{request['subtask']['id']}",
+                        "tool": "httpx",
+                        "outcome": "completed",
+                        "evidence_refs": ["evidence:completed"],
+                    }
+                ],
+            }
 
     runner = IntentTaskRunner(
         delegation, generator=FakeGenerator([]), executor=CompletingExecutor()
     )
-    task = delegation.create_task(engagement_id, "crash", intent_id=intent["id"])
+    task = delegation.create_task(engagement_id, "crash", intent_id=intent["id"], objective_id=_create_objective(engagement_id))
     delegation.insert_plan(
         task["id"],
         [
@@ -726,14 +762,26 @@ def test_waiting_resumes_with_operator_answer(cp, delegation):
 
     class CompletingExecutor:
         def execute(self, request):
-            return {"summary": f"did {request['subtask']['title']}", "actions": []}
+            return {
+                "status": "completed",
+                "conclusion": "no_finding",
+                "summary": f"did {request['subtask']['title']}",
+                "actions": [
+                    {
+                        "action_id": f"act-{request['subtask']['id']}",
+                        "tool": "httpx",
+                        "outcome": "completed",
+                        "evidence_refs": ["evidence:completed"],
+                    }
+                ],
+            }
 
     runner = IntentTaskRunner(
         delegation, generator=FakeGenerator([]), executor=CompletingExecutor()
     )
     node = _node(cp, engagement_id, "intent", {"objective": "waiting"})
     intent_ref = {"id": str(node["id"]), "objective": "waiting"}
-    task = delegation.create_task(engagement_id, "waiting", intent_id=intent_ref["id"])
+    task = delegation.create_task(engagement_id, "waiting", intent_id=intent_ref["id"], objective_id=_create_objective(engagement_id))
     delegation.insert_plan(
         task["id"],
         [
@@ -977,14 +1025,26 @@ def test_executor_request_and_env_carry_no_credentials(cp, delegation):
     class ObservingExecutor:
         def execute(self, request):
             seen.append(dict(request))
-            return {"summary": "observed only", "actions": []}
+            return {
+                "status": "completed",
+                "conclusion": "no_finding",
+                "summary": "observed only",
+                "actions": [
+                    {
+                        "action_id": f"act-{request['subtask']['id']}",
+                        "tool": "httpx",
+                        "outcome": "completed",
+                        "evidence_refs": ["evidence:observed"],
+                    }
+                ],
+            }
 
     runner = IntentTaskRunner(
         delegation, generator=FakeGenerator([]), executor=ObservingExecutor()
     )
     engagement_id = _engage()
     node = _node(cp, engagement_id, "intent", {"objective": "observe"})
-    task = delegation.create_task(engagement_id, "observe", intent_id=str(node["id"]))
+    task = delegation.create_task(engagement_id, "observe", intent_id=str(node["id"]), objective_id=_create_objective(engagement_id))
     delegation.insert_plan(
         task["id"],
         [
