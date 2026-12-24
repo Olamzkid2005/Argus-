@@ -104,16 +104,35 @@ The effective grant is enforced at the actual execution boundaries:
   `verified`/`disproved` outcome updates the discovery status, appends
   evidence, and sends `VERIFICATION_RESULT` to the requester. An origin agent
   cannot verify its own claim.
+- Verification requests create a durable pending assignment in
+  `collab_verification_assignments`. `record_verification_result` accepts a
+  result only from the assigned verifier in the same engagement while the
+  verifier is active, requires at least one non-empty evidence reference, and
+  consumes the assignment (`pending` → `completed` with `consumed_at`) in the
+  same transaction as the discovery update. An unassigned same-engagement
+  verifier is refused with `verification_not_assigned` before the discovery
+  changes, and a consumed assignment cannot be reused.
 
 ## Lifecycle and recovery
 
 - `root_for_session` reuses an active root, or reopens the latest completed
   root for the same session, preserving hierarchy identity across runs.
-- Startup/re-entry reconciliation marks orphaned active descendants `failed`
-  (preserving their rows, messages and discoveries) when their execution is not
-  live in this process; completed and other terminal rows are untouched.
-- `resume_agent` reactivates terminal agents with a recorded event; orphan and
-  resume transitions are also written to the collaboration event table.
+- Worker liveness is persisted in `collab_agent_leases` (`owner_id`,
+  `expires_at`, `updated_at`). `CollaborativeRuntime` acquires a lease before
+  running a child and renews it with a heartbeat; the TTL is configurable with
+  `ARGUS_COLLAB_LEASE_TTL_SECONDS` (default 30 seconds).
+- Reconciliation marks active agents `failed` when they have no live persisted
+  lease (preserving their rows, messages and discoveries), and leaves rows with
+  a live lease untouched even when the reconciling process has no local handle
+  for them. Completed and other terminal rows are untouched.
+- Reconciliation is scoped: `root_agent_id` (or the roots of explicit
+  `keep_agent_ids`) limits it to the selected hierarchy. Other active roots in
+  the same engagement are protected. `root_for_session` reconciles only the
+  selected root hierarchy.
+- Recovery is bookkeeping only; interrupted execution contexts are not
+  resumed. `resume_agent` explicitly reactivates a terminal agent with a
+  recorded event when a session is reopened. Orphan and resume transitions are
+  written to the collaboration event table.
 - Blitz shared discoveries are refreshed into the planner context before each
   wave review and replan, so findings published during a wave influence the
   next decision.
@@ -124,11 +143,15 @@ The effective grant is enforced at the actual execution boundaries:
   else the local continuity DB path).
 - PostgreSQL: `PostgresCollaborationStore` and
   `create_collaboration_store()` select PostgreSQL from `DATABASE_URL` when
-  local mode is off. Schema is migration
-  `argus-workers/database/migrations/074_collaborative_agents.sql`; the store
-  also ensures tables exist and uses a transaction-scoped advisory lock per
-  engagement. Live tests are in `tests/test_collaboration_postgres.py`
-  (marked `requires_db` and skipped without PostgreSQL/pgserver).
+  local mode is off. Base schema is migration
+  `argus-workers/database/migrations/074_collaborative_agents.sql`. Forward
+  migration `075_collaborative_agents_recovery.sql` repairs older TIMESTAMPTZ
+  columns to ISO-8601 TEXT, makes optional lifecycle timestamps nullable, and
+  adds `collab_agent_leases` and `collab_verification_assignments`; fresh 074
+  installs already use TEXT. The store also ensures tables exist and uses a
+  transaction-scoped advisory lock per engagement. Live tests are in
+  `tests/test_collaboration_postgres.py` (marked `requires_db` and skipped
+  without PostgreSQL/pgserver).
 - `DelegationAuthority` wires the continuity journal by default
   (`get_continuity_journal()` when no journal is supplied). Significant
   collaboration events are appended as `observation_recorded` entries with an
@@ -140,16 +163,35 @@ The effective grant is enforced at the actual execution boundaries:
 In `ARGUS_MODE=1`, the TUI registers `argus-collaboration` (in addition to
 `argus-intelligence`). It calls
 `argus-workers/tools/collaboration_tool.py` and maps each TUI session to one
-collaboration agent (`tui:<session>`), with subagent sessions (detected via the
-session parent id) attached as children of their parent session. Allowed
-actions: `publish_discovery`, `query_discoveries`, `send_message`,
-`read_messages`, `acknowledge_messages`, `hierarchy`, `children`,
-`update_progress`, `request_verification`, `submit_verification_result`,
-`wait`, `cancel`. Execution actions (`delegate_agent`,
-`delegate_agents_parallel`, `challenge_discovery`) are refused because the
-TUI `task` tool owns subagent execution. All five security roles allow the
-coordination surface; the free-form prompt advertises it. Changes in the tool
-are coordination/planning data only and never widen scope or permissions.
+collaboration agent keyed by its native session id (`tui:<session>` metadata),
+with subagent sessions (detected via the session parent id) attached as
+children of their parent session. Allowed actions: `publish_discovery`,
+`query_discoveries`, `send_message`, `read_messages`, `acknowledge_messages`,
+`hierarchy`, `children`, `update_progress`, `request_verification`,
+`submit_verification_result`, `wait`, `cancel`. Execution actions
+(`delegate_agent`, `delegate_agents_parallel`, `challenge_discovery`) are
+refused because the TUI `task` tool owns subagent execution. All five security
+roles allow the coordination surface; the free-form prompt advertises it.
+Changes in the tool are coordination/planning data only and never widen scope
+or permissions.
+
+Native TUI task integration:
+
+- The `task` tool updates the same collaboration agent record through
+  `collaboration-lifecycle.ts` for creation (`register`), running, completion,
+  failure and cancellation (the bridge also supports progress updates).
+  Reopening a terminal task session resumes its existing record in `register`;
+  a late `running` event never resurrects a cancelled record.
+- Task creation and replacement enforce depth and direct-child limits
+  atomically through `DelegationAuthority`. A denied creation removes its
+  unused child session. A replacement checks admission before cancelling the
+  old task; denial removes the unused replacement session and leaves the old
+  task running.
+- `wait` uses the native `BackgroundJob` wait when a native task exists. An
+  active persisted collaboration row with no native job returns an explicit
+  error instead of implying a wait. `cancel` updates the collaboration subtree
+  and then cancels native background jobs, session run state and the prompt
+  operation for the cancelled ids.
 
 Example tool call (native JSON):
 
@@ -170,9 +212,14 @@ Example tool call (native JSON):
 - `tests/test_collaboration_integration.py`: Blitz planner context, free
   conversation runtime, MCP refusal semantics.
 - `tests/test_collaboration_corrective.py`: three-generation tool escalation,
-  ReAct wrapper result propagation, non-blocking delegation, orphan recovery,
-  challenge/verification workflow, journal wiring, PG backend selection, and
-  the TUI helper CLI.
+  ReAct wrapper result propagation, non-blocking delegation, scoped
+  lease-based recovery, verification assignment/evidence/one-time consumption,
+  challenge/verification workflow, journal wiring, PG backend selection, TUI
+  hierarchy mapping and lifecycle bridge idempotency.
+- `Argus-Tui/packages/opencode/test/tool/task-supervision.test.ts`: native TUI
+  task lifecycle records (including failure and cancellation), atomic depth and
+  child-limit enforcement for creation/replacement, and native
+  `argus-collaboration` wait/cancel behavior.
 - `tests/test_collaboration_postgres.py`: live PostgreSQL store workflow and
   concurrent child-limit race (skipped when no PostgreSQL is available).
 - `Argus-Tui/packages/opencode/test/argus/unit/argus-collaboration.test.ts`:

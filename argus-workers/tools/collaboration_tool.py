@@ -32,18 +32,34 @@ _EXECUTION_TOOLS = frozenset(
 
 
 def _find_session_agent(
-    authority: Any, engagement_id: str, session_key: str
+    authority: Any,
+    engagement_id: str,
+    session_key: str,
+    session_id: str = "",
 ) -> dict[str, Any] | None:
     rows = authority.store.list_agents(engagement_id=engagement_id)
-    matches = [
+
+    def latest(matches: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not matches:
+            return None
+        return sorted(matches, key=lambda row: str(row.get("created_at") or ""))[-1]
+
+    # Deterministic TUI agent ids are the native session id. Exact id and the
+    # per-session metadata key are authoritative: child rows may inherit the
+    # parent's session_id, so matching session_id first would select a sibling
+    # or descendant instead of the intended parent agent.
+    if session_id:
+        exact = [row for row in rows if row.get("id") == session_id]
+        if exact:
+            return latest(exact)
+    by_metadata = [
         row
         for row in rows
-        if row.get("session_id") == session_key
-        or (row.get("metadata") or {}).get("tui_session_key") == session_key
+        if (row.get("metadata") or {}).get("tui_session_key") == session_key
     ]
-    if not matches:
-        return None
-    return sorted(matches, key=lambda row: str(row.get("created_at") or ""))[-1]
+    if by_metadata:
+        return latest(by_metadata)
+    return latest([row for row in rows if row.get("session_id") == session_key])
 
 
 def resolve_handle(
@@ -51,23 +67,40 @@ def resolve_handle(
     engagement_id: str,
     session_id: str,
     parent_session_id: str = "",
+    *,
+    agent_id: str | None = None,
+    objective: str | None = None,
+    role: str | None = None,
+    reason: str | None = None,
+    execution_mode: str | None = None,
+    tool_authorization: Any = None,
+    agent_name: str = "",
+    task_type: str = "specialist",
+    resume_terminal: bool = True,
 ) -> Any:
     """Resolve (or create) the collaboration agent for one TUI session."""
     from agent.collaboration.models import ACTIVE_AGENT_STATUSES
 
-    session_key = f"tui:{session_id or 'main'}"
-    existing = _find_session_agent(runtime.authority, engagement_id, session_key)
+    sid = str(session_id or "main").strip() or "main"
+    session_key = f"tui:{sid}"
+    chosen_id = str(agent_id or sid)
+    existing = _find_session_agent(
+        runtime.authority, engagement_id, session_key, session_id=sid
+    )
     if existing is not None:
-        if existing.get("status") not in ACTIVE_AGENT_STATUSES:
+        if resume_terminal and existing.get("status") not in ACTIVE_AGENT_STATUSES:
             existing = runtime.authority.resume_agent(
                 existing["id"], reason="TUI session resumed"
             )
         return runtime.handle(existing)
 
     if parent_session_id:
-        parent_key = f"tui:{parent_session_id}"
-        parent_row = _find_session_agent(runtime.authority, engagement_id, parent_key)
-        if parent_row is None or parent_row.get("status") not in ACTIVE_AGENT_STATUSES:
+        parent_sid = str(parent_session_id).strip()
+        parent_key = f"tui:{parent_sid}"
+        parent_row = _find_session_agent(
+            runtime.authority, engagement_id, parent_key, session_id=parent_sid
+        )
+        if parent_row is None:
             parent_handle = runtime.root_for_session(
                 engagement_id,
                 session_key=parent_key,
@@ -75,33 +108,293 @@ def resolve_handle(
                 objective="TUI session coordination",
                 execution_mode="conversation",
                 tool_authorization=["*"],
+                agent_id=parent_sid,
             )
+        elif parent_row.get("status") not in ACTIVE_AGENT_STATUSES:
+            resumed_parent = runtime.authority.resume_agent(
+                parent_row["id"], reason="TUI parent session resumed"
+            )
+            parent_handle = runtime.handle(resumed_parent)
         else:
             parent_handle = runtime.handle(parent_row)
+        metadata: dict[str, Any] = {
+            "tui_session_key": session_key,
+            "tui_parent_session": parent_key,
+        }
+        if agent_name:
+            metadata["agent"] = agent_name
         child = runtime.authority.delegate(
             parent_handle.agent_id,
-            objective=f"TUI subagent session {session_id}",
-            role="TUI Agent",
-            task_type="specialist",
-            reason="TUI delegated session",
-            execution_mode="conversation",
-            dedupe_key=f"tui-session:{session_id}",
+            objective=objective or f"TUI subagent session {sid}",
+            role=role or "TUI Agent",
+            task_type=task_type or "specialist",
+            reason=reason or "TUI delegated session",
+            execution_mode=execution_mode or "conversation",
+            tool_authorization=tool_authorization or None,
+            dedupe_key=f"tui-session:{sid}",
             reuse_dedupe=True,
-            metadata={
-                "tui_session_key": session_key,
-                "tui_parent_session": parent_key,
-            },
+            agent_id=chosen_id,
+            metadata=metadata,
         )
         return runtime.handle(child)
 
     return runtime.root_for_session(
         engagement_id,
         session_key=session_key,
-        role="Authority Coordinator",
-        objective="TUI session coordination",
-        execution_mode="conversation",
-        tool_authorization=["*"],
+        role=role or "Authority Coordinator",
+        objective=objective or "TUI session coordination",
+        execution_mode=execution_mode or "conversation",
+        tool_authorization=tool_authorization or ["*"],
+        agent_id=chosen_id,
     )
+
+
+def _session_agent(
+    authority: Any, engagement_id: str, session_id: str
+) -> dict[str, Any] | None:
+    sid = str(session_id or "main").strip() or "main"
+    return _find_session_agent(
+        authority, engagement_id, f"tui:{sid}", session_id=sid
+    )
+
+
+def run_lifecycle_command(
+    *,
+    engagement_id: str,
+    command: str,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Update the collaboration record owned by a native TUI task lifecycle."""
+    from agent.collaboration.authority import CollaborationError
+    from agent.collaboration.models import (
+        ACTIVE_AGENT_STATUSES,
+        TERMINAL_AGENT_STATUSES,
+    )
+    from agent.collaboration.runtime import CollaborativeRuntime
+
+    engagement = str(engagement_id or "").strip()
+    data = dict(payload or {})
+    session_id = str(data.get("session_id") or "").strip()
+    if not engagement:
+        return {
+            "success": False,
+            "command": command,
+            "error": "collaboration lifecycle commands require an engagement_id",
+        }
+    if not session_id:
+        return {
+            "success": False,
+            "command": command,
+            "error": "collaboration lifecycle commands require a session_id",
+        }
+    try:
+        runtime = CollaborativeRuntime()
+        authority = runtime.authority
+        row = _session_agent(authority, engagement, session_id)
+        if command == "register":
+            if row is not None:
+                # A real task launch may resume a terminal session; reopen the
+                # record here, before any late lifecycle event can arrive.
+                if row.get("status") in TERMINAL_AGENT_STATUSES:
+                    row = authority.resume_agent(
+                        row["id"], reason="TUI task resumed"
+                    )
+                return {
+                    "success": True,
+                    "command": command,
+                    "created": False,
+                    "agent_id": row["id"],
+                    "status": row.get("status", ""),
+                    "agent": row,
+                }
+            handle = resolve_handle(
+                runtime,
+                engagement,
+                session_id,
+                str(data.get("parent_session_id") or "").strip(),
+                objective=str(data.get("objective") or ""),
+                role=str(data.get("role") or "TUI Agent"),
+                reason=str(data.get("reason") or "TUI task"),
+                execution_mode=str(data.get("execution_mode") or "tui"),
+                tool_authorization=data.get("tool_authorization"),
+                agent_name=str(data.get("agent") or ""),
+                task_type=str(data.get("task_type") or "tui_task"),
+                resume_terminal=False,
+            )
+            row = handle.refresh()
+            return {
+                "success": True,
+                "command": command,
+                "created": True,
+                "agent_id": handle.agent_id,
+                "status": row.get("status", ""),
+                "agent": row,
+            }
+        if row is None:
+            return {
+                "success": False,
+                "command": command,
+                "error": f"TUI session {session_id!r} has no collaboration agent record",
+            }
+        handle = runtime.handle(row)
+        if command == "lookup":
+            return {
+                "success": True,
+                "command": command,
+                "agent_id": row["id"],
+                "status": row.get("status", ""),
+                "agent": row,
+            }
+        if command == "running":
+            # A late running event (for example racing a cancellation) must not
+            # resurrect a terminal record. Reopening happens only in register
+            # when a task is actually launched.
+            if row.get("status") in TERMINAL_AGENT_STATUSES:
+                return {
+                    "success": True,
+                    "command": command,
+                    "ignored": True,
+                    "agent_id": row["id"],
+                    "status": row.get("status", ""),
+                    "agent": row,
+                }
+            progress = str(data.get("progress") or "").strip()
+            updated = handle.update_status(
+                "running", progress=progress[:4000] if progress else None
+            )
+            return {
+                "success": True,
+                "command": command,
+                "agent_id": updated["id"],
+                "status": updated["status"],
+                "agent": updated,
+            }
+        if command == "progress":
+            if row.get("status") not in ACTIVE_AGENT_STATUSES:
+                return {
+                    "success": True,
+                    "command": command,
+                    "ignored": True,
+                    "agent_id": row["id"],
+                    "status": row.get("status", ""),
+                    "agent": row,
+                }
+            progress = str(data.get("progress") or "")[:4000]
+            updated = handle.update_progress(
+                progress,
+                objective=str(data.get("objective") or "").strip() or None,
+            )
+            return {
+                "success": True,
+                "command": command,
+                "agent_id": updated["id"],
+                "status": updated["status"],
+                "agent": updated,
+            }
+        if command == "completed":
+            if row.get("status") == "completed":
+                return {
+                    "success": True,
+                    "command": command,
+                    "duplicate": True,
+                    "agent_id": row["id"],
+                    "status": row["status"],
+                    "agent": row,
+                }
+            if row.get("status") in TERMINAL_AGENT_STATUSES:
+                return {
+                    "success": False,
+                    "command": command,
+                    "agent_id": row["id"],
+                    "status": row.get("status", ""),
+                    "error": f"agent is already {row.get('status')}",
+                }
+            summary = str(data.get("summary") or "")[:4000]
+            result = data.get("result")
+            result_dict = dict(result) if isinstance(result, dict) else {}
+            result_dict.setdefault("summary", summary)
+            if isinstance(result_dict.get("output"), str):
+                result_dict["output"] = result_dict["output"][:20000]
+            updated = handle.complete(summary=summary, result=result_dict)
+            return {
+                "success": True,
+                "command": command,
+                "agent_id": updated["id"],
+                "status": updated["status"],
+                "agent": updated,
+            }
+        if command == "failed":
+            if row.get("status") == "failed":
+                return {
+                    "success": True,
+                    "command": command,
+                    "duplicate": True,
+                    "agent_id": row["id"],
+                    "status": row["status"],
+                    "agent": row,
+                }
+            if row.get("status") in TERMINAL_AGENT_STATUSES:
+                return {
+                    "success": False,
+                    "command": command,
+                    "agent_id": row["id"],
+                    "status": row.get("status", ""),
+                    "error": f"agent is already {row.get('status')}",
+                }
+            updated = handle.fail(
+                str(data.get("error") or "task failed")[:4000]
+            )
+            return {
+                "success": True,
+                "command": command,
+                "agent_id": updated["id"],
+                "status": updated["status"],
+                "agent": updated,
+            }
+        if command == "cancelled":
+            if row.get("status") == "cancelled":
+                return {
+                    "success": True,
+                    "command": command,
+                    "duplicate": True,
+                    "cancelled": [],
+                    "agent_id": row["id"],
+                    "status": row["status"],
+                    "agent": row,
+                }
+            if row.get("status") in TERMINAL_AGENT_STATUSES:
+                return {
+                    "success": False,
+                    "command": command,
+                    "agent_id": row["id"],
+                    "status": row.get("status", ""),
+                    "error": f"agent is already {row.get('status')}",
+                }
+            cancelled = handle.cancel(str(data.get("reason") or "cancelled"))
+            updated = handle.refresh()
+            return {
+                "success": True,
+                "command": command,
+                "cancelled": cancelled,
+                "agent_id": updated["id"],
+                "status": updated.get("status", ""),
+                "agent": updated,
+            }
+        return {
+            "success": False,
+            "command": command,
+            "error": f"Unknown collaboration lifecycle command: {command}",
+        }
+    except CollaborationError as exc:
+        reason = getattr(exc, "reason", "")
+        return {
+            "success": False,
+            "command": command,
+            "error": str(exc),
+            "reason": reason,
+        }
+    except Exception as exc:  # noqa: BLE001 - return a structured refusal
+        return {"success": False, "command": command, "error": str(exc)}
 
 
 def run_collaboration_tool(
@@ -169,7 +462,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engagement-id", required=True)
     parser.add_argument("--session-id", default="main")
     parser.add_argument("--parent-session-id", default="")
-    parser.add_argument("--tool", required=True)
+    parser.add_argument("--tool", default="")
+    parser.add_argument("--lifecycle-command", default="")
     parser.add_argument("--arguments", default="{}")
     args = parser.parse_args(argv)
     try:
@@ -178,6 +472,21 @@ def main(argv: list[str] | None = None) -> int:
         print(
             json.dumps(
                 {"success": False, "tool": args.tool, "error": f"Invalid arguments: {exc}"}
+            )
+        )
+        return 0
+    if args.lifecycle_command:
+        outcome = run_lifecycle_command(
+            engagement_id=args.engagement_id,
+            command=args.lifecycle_command,
+            payload=arguments,
+        )
+        print(json.dumps(outcome, default=str))
+        return 0
+    if not args.tool:
+        print(
+            json.dumps(
+                {"success": False, "error": "--tool or --lifecycle-command is required"}
             )
         )
         return 0

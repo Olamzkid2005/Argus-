@@ -12,6 +12,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 from .config import DelegationConfigError, get_delegation_config
@@ -153,6 +154,22 @@ def _json_size(value: Any) -> int:
         return len(json.dumps(value, default=str))
     except (TypeError, ValueError):
         return _MAX_RESULT_JSON + 1
+
+
+def _lease_is_live(lease: dict[str, Any] | None, now: datetime) -> bool:
+    """Whether a persisted worker lease has not expired yet."""
+    if not lease:
+        return False
+    raw = str(lease.get("expires_at") or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed > now
 
 
 class DelegationAuthority:
@@ -643,25 +660,58 @@ class DelegationAuthority:
         self,
         engagement_id: str,
         *,
+        root_agent_id: str | None = None,
         keep_agent_ids: Any = None,
         reason: str = "orphaned: no active worker after restart",
     ) -> list[dict[str, Any]]:
         """Fail active agents that have no live worker after a runtime restart.
 
-        Relationships, messages and discoveries are preserved. Marking orphans
-        failed prevents them from blocking duplicate-objective checks forever
-        and makes the interruption visible to the parent and operator.
+        Reconciliation is scoped to one hierarchy when ``root_agent_id`` is
+        supplied (or to the hierarchies of explicitly kept agents). Other
+        active roots in the same engagement are never touched. Liveness comes
+        from persisted worker leases, not from process-local memory, so a
+        worker owned by another live process is protected.
+
+        This is recovery bookkeeping only: interrupted execution contexts are
+        not restored. Relationships, messages and discoveries are preserved.
         """
         keep = {str(item) for item in (keep_agent_ids or ())}
+        scope_root = str(root_agent_id).strip() if root_agent_id else None
         stamp = now_iso()
         stale: list[dict[str, Any]] = []
+        now = datetime.now(UTC)
         with self.store.transaction() as conn:
             self.store.lock_engagement(conn, engagement_id)
             rows = self.store.list_agents(engagement_id=engagement_id, conn=conn)
+            if scope_root:
+                rows = [
+                    row
+                    for row in rows
+                    if str(row.get("root_agent_id") or row["id"]) == scope_root
+                ]
+            elif keep:
+                by_id = {row["id"]: row for row in rows}
+                scoped_roots = {
+                    str(by_id[agent_id].get("root_agent_id") or agent_id)
+                    for agent_id in keep
+                    if agent_id in by_id
+                }
+                if scoped_roots:
+                    rows = [
+                        row
+                        for row in rows
+                        if str(row.get("root_agent_id") or row["id"]) in scoped_roots
+                    ]
+            leases = {
+                row["agent_id"]: row
+                for row in self.store.list_leases(engagement_id, conn=conn)
+            }
             for row in rows:
                 if row["status"] not in ACTIVE_AGENT_STATUSES:
                     continue
                 if row["id"] in keep:
+                    continue
+                if _lease_is_live(leases.get(row["id"]), now):
                     continue
                 self.store.update_agent(
                     conn,
@@ -671,6 +721,7 @@ class DelegationAuthority:
                     updated_at=stamp,
                     completed_at=stamp,
                 )
+                self.store.delete_leases_for_agents(conn, [row["id"]])
                 stale.append(row)
         for row in stale:
             self._record_event(
@@ -740,6 +791,8 @@ class DelegationAuthority:
                     completed_at=stamp,
                 )
                 cancelled.append(aid)
+            if cancelled:
+                self.store.delete_leases_for_agents(conn, cancelled)
         for aid in cancelled:
             row = by_id[aid]
             self._record_event(
@@ -1348,6 +1401,21 @@ class DelegationAuthority:
             evidence_refs=evidence_refs or discovery.get("evidence_refs"),
             engagement_id=discovery["engagement_id"],
         )
+        assignment = {
+            "id": new_id("ver"),
+            "engagement_id": discovery["engagement_id"],
+            "discovery_id": discovery_id,
+            "requester_agent_id": requester_agent_id,
+            "verifier_agent_id": verifier_agent_id,
+            "status": "pending",
+            "request_message_id": message["id"],
+            "reason": str(reason or "").strip()[:2000],
+            "created_at": now_iso(),
+            "consumed_at": "",
+        }
+        with self.store.transaction() as conn:
+            self.store.lock_engagement(conn, discovery["engagement_id"])
+            self.store.insert_verification_assignment(conn, assignment)
         self._record_event(
             requester_agent_id,
             discovery["engagement_id"],
@@ -1356,11 +1424,14 @@ class DelegationAuthority:
                 "discovery_id": discovery_id,
                 "verifier_agent_id": verifier_agent_id,
                 "request_message_id": message["id"],
+                "assignment_id": assignment["id"],
             },
         )
         return {
             "request": message,
             "verifier_agent_id": verifier_agent_id,
+            "assignment_id": assignment["id"],
+            "assignment": assignment,
             "discovery": discovery,
         }
 
@@ -1397,55 +1468,87 @@ class DelegationAuthority:
                 f"unsupported verification outcome {outcome!r}",
                 reason="invalid_verification_outcome",
             )
-        discovery = self.store.get_discovery(discovery_id)
-        if discovery is None:
+        refs = _as_list(evidence_refs)
+        if not refs:
             raise DelegationDenied(
-                f"discovery {discovery_id!r} does not exist",
-                reason="unknown_discovery",
+                "a verification result requires at least one evidence reference",
+                reason="missing_evidence",
             )
-        verifier = self.store.get_agent(verifier_agent_id)
-        if verifier is None:
-            raise DelegationDenied(
-                f"verifier agent {verifier_agent_id!r} does not exist",
-                reason="unknown_agent",
+        stamp = now_iso()
+        with self.store.transaction() as conn:
+            lookup = conn.execute(
+                "SELECT engagement_id FROM collab_discoveries WHERE id = ?",
+                (discovery_id,),
+            ).fetchone()
+            if lookup is None:
+                raise DelegationDenied(
+                    f"discovery {discovery_id!r} does not exist",
+                    reason="unknown_discovery",
+                )
+            engagement_id = str(lookup["engagement_id"])
+            self.store.lock_engagement(conn, engagement_id)
+            discovery = self.store.get_discovery(discovery_id, conn)
+            if discovery is None:
+                raise DelegationDenied(
+                    f"discovery {discovery_id!r} does not exist",
+                    reason="unknown_discovery",
+                )
+            verifier = self.store.get_agent(verifier_agent_id, conn)
+            if verifier is None:
+                raise DelegationDenied(
+                    f"verifier agent {verifier_agent_id!r} does not exist",
+                    reason="unknown_agent",
+                )
+            if verifier["engagement_id"] != engagement_id:
+                raise DelegationDenied(
+                    "verifier is not authorized for this engagement",
+                    reason="engagement_mismatch",
+                )
+            if str(verifier_agent_id) == str(discovery.get("origin_agent_id") or ""):
+                raise DelegationDenied(
+                    "the discovery origin cannot verify its own claim",
+                    reason="self_verification",
+                )
+            if verifier["status"] not in ACTIVE_AGENT_STATUSES:
+                raise DelegationDenied(
+                    f"verifier {verifier_agent_id!r} is {verifier['status']} and cannot submit a verification result",
+                    reason="verifier_inactive",
+                )
+            assignment = self.store.find_pending_verification_assignment(
+                conn, engagement_id, discovery_id, verifier_agent_id
             )
-        if verifier["engagement_id"] != discovery["engagement_id"]:
-            raise DelegationDenied(
-                "verifier is not authorized for this engagement",
-                reason="engagement_mismatch",
+            if assignment is None:
+                raise DelegationDenied(
+                    f"verifier {verifier_agent_id!r} has no pending verification assignment for discovery {discovery_id!r}",
+                    reason="verification_not_assigned",
+                )
+            requester = self.store.get_agent(
+                str(assignment.get("requester_agent_id") or ""), conn
             )
-        if str(verifier_agent_id) == str(discovery.get("origin_agent_id") or ""):
-            raise DelegationDenied(
-                "the discovery origin cannot verify its own claim",
-                reason="self_verification",
+            if requester is None or requester["engagement_id"] != engagement_id:
+                raise DelegationDenied(
+                    "the verification assignment requester is no longer valid",
+                    reason="assignment_invalid",
+                )
+            if not self.store.consume_verification_assignment(
+                conn, assignment["id"], stamp
+            ):
+                raise DelegationDenied(
+                    "the verification assignment was already consumed",
+                    reason="verification_not_assigned",
+                )
+            existing_refs = list(discovery.get("evidence_refs") or [])
+            for ref in refs:
+                if ref not in existing_refs:
+                    existing_refs.append(ref)
+            updated = self.store.update_discovery(
+                discovery_id,
+                conn=conn,
+                status=status,
+                evidence_refs=existing_refs,
+                updated_at=stamp,
             )
-        updated = self.update_discovery_status(
-            discovery_id,
-            status,
-            actor_agent_id=verifier_agent_id,
-            evidence_refs=evidence_refs,
-        )
-        requests = self.store.read_messages(
-            discovery["engagement_id"],
-            recipient_id=verifier_agent_id,
-            unacknowledged=False,
-            message_types=["VERIFICATION_REQUEST"],
-            limit=200,
-            mark_delivered=False,
-        )
-        request = next(
-            (
-                row
-                for row in requests
-                if row.get("correlation_id") == discovery_id
-                and row.get("sender_id")
-            ),
-            None,
-        )
-        requester_id = (
-            (request or {}).get("sender_id")
-            or str(discovery.get("origin_agent_id") or "")
-        )
+            requester_id = str(requester["id"])
         result_message = self.send_message(
             verifier_agent_id,
             requester_id,
@@ -1454,27 +1557,28 @@ class DelegationAuthority:
                 "discovery_id": discovery_id,
                 "outcome": normalized,
                 "verification_status": status,
+                "assignment_id": assignment["id"],
                 "notes": str(notes or "")[:2000],
             },
             correlation_id=discovery_id,
-            evidence_refs=evidence_refs,
-            engagement_id=discovery["engagement_id"],
+            evidence_refs=refs,
+            engagement_id=engagement_id,
         )
-        if request is not None:
-            self.acknowledge_messages(verifier_agent_id, [request["id"]])
         self._record_event(
             verifier_agent_id,
-            discovery["engagement_id"],
+            engagement_id,
             "verification_result",
             {
                 "discovery_id": discovery_id,
                 "verification_status": status,
                 "outcome": normalized,
+                "assignment_id": assignment["id"],
             },
         )
         return {
-            "discovery": updated,
+            "discovery": updated or discovery,
             "message": result_message,
             "requester_id": requester_id,
+            "assignment_id": assignment["id"],
             "verification_status": status,
         }

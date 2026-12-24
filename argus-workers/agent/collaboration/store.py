@@ -17,7 +17,7 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +111,31 @@ CREATE TABLE IF NOT EXISTS collab_events (
 );
 CREATE INDEX IF NOT EXISTS idx_collab_events_engagement
     ON collab_events(engagement_id, created_at);
+
+CREATE TABLE IF NOT EXISTS collab_agent_leases (
+    agent_id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collab_agent_leases_engagement
+    ON collab_agent_leases(engagement_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS collab_verification_assignments (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    discovery_id TEXT NOT NULL,
+    requester_agent_id TEXT NOT NULL,
+    verifier_agent_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    request_message_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    consumed_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_collab_verification_assignments_pending
+    ON collab_verification_assignments(engagement_id, discovery_id, verifier_agent_id, status);
 """
 
 _JSON_COLUMNS = {
@@ -541,18 +566,22 @@ class CollaborationStore:
         with self.transaction() as conn:
             return [_decode_row(r) for r in conn.execute(sql, params).fetchall()]
 
-    def get_discovery(self, discovery_id: str) -> dict[str, Any] | None:
-        with self.transaction() as conn:
+    def get_discovery(
+        self, discovery_id: str, conn: Any = None
+    ) -> dict[str, Any] | None:
+        if conn is not None:
             row = conn.execute(
                 "SELECT * FROM collab_discoveries WHERE id = ?", (discovery_id,)
             ).fetchone()
             return _decode_row(row)
+        with self.transaction() as tx:
+            return self.get_discovery(discovery_id, tx)
 
     def update_discovery(
-        self, discovery_id: str, **fields: Any
+        self, discovery_id: str, *, conn: Any = None, **fields: Any
     ) -> dict[str, Any] | None:
         if not fields:
-            return self.get_discovery(discovery_id)
+            return self.get_discovery(discovery_id, conn)
         assignments = []
         values = []
         for key, value in fields.items():
@@ -561,15 +590,141 @@ class CollaborationStore:
                 value = json.dumps(value, sort_keys=True, default=str)
             values.append(value)
         values.append(discovery_id)
-        with self.transaction() as conn:
-            conn.execute(
-                f"UPDATE collab_discoveries SET {', '.join(assignments)} WHERE id = ?",
-                values,
-            )
+        sql = f"UPDATE collab_discoveries SET {', '.join(assignments)} WHERE id = ?"
+        if conn is not None:
+            conn.execute(sql, values)
             row = conn.execute(
                 "SELECT * FROM collab_discoveries WHERE id = ?", (discovery_id,)
             ).fetchone()
             return _decode_row(row)
+        with self.transaction() as tx:
+            return self.update_discovery(discovery_id, conn=tx, **fields)
+
+    # ── worker leases (cross-process recovery) ───────────────────────────
+    def set_lease(
+        self,
+        agent_id: str,
+        engagement_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+    ) -> str:
+        now = datetime.now(UTC)
+        expires_at = (now + timedelta(seconds=max(0.1, float(ttl_seconds)))).isoformat()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO collab_agent_leases "
+                "(agent_id, engagement_id, owner_id, expires_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(agent_id) DO UPDATE SET "
+                "engagement_id = excluded.engagement_id, "
+                "owner_id = excluded.owner_id, "
+                "expires_at = excluded.expires_at, "
+                "updated_at = excluded.updated_at",
+                (agent_id, engagement_id, owner_id, expires_at, now.isoformat()),
+            )
+        return expires_at
+
+    def renew_lease(self, agent_id: str, owner_id: str, ttl_seconds: float) -> bool:
+        now = datetime.now(UTC)
+        expires_at = (now + timedelta(seconds=max(0.1, float(ttl_seconds)))).isoformat()
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE collab_agent_leases SET expires_at = ?, updated_at = ? "
+                "WHERE agent_id = ? AND owner_id = ?",
+                (expires_at, now.isoformat(), agent_id, owner_id),
+            )
+            return bool(cursor.rowcount)
+
+    def release_lease(self, agent_id: str, owner_id: str | None = None) -> None:
+        with self.transaction() as conn:
+            if owner_id is None:
+                conn.execute(
+                    "DELETE FROM collab_agent_leases WHERE agent_id = ?",
+                    (agent_id,),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM collab_agent_leases WHERE agent_id = ? AND owner_id = ?",
+                    (agent_id, owner_id),
+                )
+
+    def get_lease(self, agent_id: str, conn: Any = None) -> dict[str, Any] | None:
+        if conn is not None:
+            row = conn.execute(
+                "SELECT * FROM collab_agent_leases WHERE agent_id = ?",
+                (agent_id,),
+            ).fetchone()
+            return _decode_row(row)
+        with self.transaction() as tx:
+            return self.get_lease(agent_id, tx)
+
+    def list_leases(
+        self, engagement_id: str, conn: Any = None
+    ) -> list[dict[str, Any]]:
+        if conn is not None:
+            rows = conn.execute(
+                "SELECT * FROM collab_agent_leases WHERE engagement_id = ?",
+                (engagement_id,),
+            ).fetchall()
+            return [_decode_row(row) for row in rows if row is not None]
+        with self.transaction() as tx:
+            return self.list_leases(engagement_id, tx)
+
+    def delete_leases_for_agents(self, conn: Any, agent_ids: list[str]) -> None:
+        for agent_id in agent_ids:
+            conn.execute(
+                "DELETE FROM collab_agent_leases WHERE agent_id = ?", (agent_id,)
+            )
+
+    # ── verification assignments ─────────────────────────────────────────
+    def insert_verification_assignment(
+        self, conn: Any, row: dict[str, Any]
+    ) -> None:
+        columns = list(row)
+        placeholders = ", ".join("?" for _ in columns)
+        conn.execute(
+            f"INSERT INTO collab_verification_assignments ({', '.join(columns)}) "
+            f"VALUES ({placeholders})",
+            [row[column] for column in columns],
+        )
+
+    def find_pending_verification_assignment(
+        self,
+        conn: Any,
+        engagement_id: str,
+        discovery_id: str,
+        verifier_agent_id: str,
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT * FROM collab_verification_assignments "
+            "WHERE engagement_id = ? AND discovery_id = ? "
+            "AND verifier_agent_id = ? AND status = 'pending' "
+            "ORDER BY created_at, id LIMIT 1",
+            (engagement_id, discovery_id, verifier_agent_id),
+        ).fetchone()
+        return _decode_row(row)
+
+    def consume_verification_assignment(
+        self, conn: Any, assignment_id: str, consumed_at: str
+    ) -> bool:
+        cursor = conn.execute(
+            "UPDATE collab_verification_assignments "
+            "SET status = 'completed', consumed_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (consumed_at, assignment_id),
+        )
+        return bool(cursor.rowcount)
+
+    def list_verification_assignments(
+        self, engagement_id: str
+    ) -> list[dict[str, Any]]:
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM collab_verification_assignments "
+                "WHERE engagement_id = ? ORDER BY created_at, id",
+                (engagement_id,),
+            ).fetchall()
+            return [_decode_row(row) for row in rows if row is not None]
 
     # ── events ───────────────────────────────────────────────────────────
     def append_event(
@@ -705,6 +860,31 @@ CREATE TABLE IF NOT EXISTS collab_events (
 );
 CREATE INDEX IF NOT EXISTS idx_collab_events_engagement
     ON collab_events(engagement_id, created_at);
+
+CREATE TABLE IF NOT EXISTS collab_agent_leases (
+    agent_id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collab_agent_leases_engagement
+    ON collab_agent_leases(engagement_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS collab_verification_assignments (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    discovery_id TEXT NOT NULL,
+    requester_agent_id TEXT NOT NULL,
+    verifier_agent_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    request_message_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    consumed_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_collab_verification_assignments_pending
+    ON collab_verification_assignments(engagement_id, discovery_id, verifier_agent_id, status);
 """
 
 _INSERT_COLUMNS_RE = re.compile(

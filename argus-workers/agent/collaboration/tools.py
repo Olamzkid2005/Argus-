@@ -162,9 +162,10 @@ _METADATA = {
     },
     "cancel_agent_subtree": {
         "name": "cancel_agent_subtree",
-        "description": "Cancel this agent and all active descendants.",
+        "description": "Cancel this agent or a descendant, and all active descendants.",
         "parameters": [
             {"name": "reason", "type": "string", "required": False},
+            {"name": "agent_id", "type": "string", "required": False},
         ],
     },
 }
@@ -564,9 +565,30 @@ def build_collaboration_tool_callables(handle: AgentHandle) -> dict[str, Any]:
             {"agent_id": updated["id"], "progress": updated.get("progress", "")},
         )
 
-    def cancel_agent_subtree(reason: str = "cancelled"):
-        cancelled = handle.cancel(reason or "cancelled")
-        return _result("cancel_agent_subtree", {"cancelled": cancelled})
+    def cancel_agent_subtree(reason: str = "cancelled", agent_id: str = ""):
+        target = handle
+        requested = str(agent_id or "").strip()
+        if requested and requested != handle.agent_id:
+            row = handle.authority.get_agent(requested)
+            allowed_ids = {handle.agent_id} | {
+                item["id"] for item in handle.authority.descendants(handle.agent_id)
+            }
+            if row is None or requested not in allowed_ids:
+                error = (
+                    f"agent {requested!r} is not this agent or one of its descendants"
+                )
+                return _result(
+                    "cancel_agent_subtree",
+                    {"error": error},
+                    success=False,
+                    error=error,
+                )
+            target = handle.runtime.handle(row)
+        cancelled = target.cancel(reason or "cancelled")
+        return _result(
+            "cancel_agent_subtree",
+            {"cancelled": cancelled, "root_agent_id": target.agent_id},
+        )
 
     return {
         "delegate_agent": delegate_agent,

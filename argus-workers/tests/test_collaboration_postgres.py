@@ -17,6 +17,8 @@ from agent.collaboration.store import PostgresCollaborationStore
 pytestmark = pytest.mark.requires_db
 
 _TABLES = (
+    "collab_verification_assignments",
+    "collab_agent_leases",
     "collab_events",
     "collab_discoveries",
     "collab_messages",
@@ -76,6 +78,46 @@ def test_postgres_collaboration_store_full_workflow(pg_dsn):
         rows = auth.query_discoveries(root["id"], query="pg")
         assert rows and rows[0]["id"] == discovery["id"]
         assert rows[0]["evidence_refs"] == ["ev-pg-1"]
+
+        peer = auth.delegate(root["id"], objective="pg verification peer", reason="verify")
+        requested = auth.request_verification(
+            child["id"],
+            discovery["id"],
+            verifier_agent_id=peer["id"],
+            reason="pg independent verification",
+        )
+        assert requested["assignment_id"]
+        verified = auth.record_verification_result(
+            peer["id"],
+            discovery["id"],
+            "verified",
+            evidence_refs=["ev-pg-verify"],
+            notes="pg reproduced",
+        )
+        assert verified["verification_status"] == "verified"
+        reloaded = auth.store.get_discovery(discovery["id"])
+        assert reloaded["status"] == "verified"
+        assert "ev-pg-verify" in reloaded["evidence_refs"]
+        assignments = auth.store.list_verification_assignments(engagement_id)
+        assert assignments[0]["status"] == "completed"
+        assert assignments[0]["consumed_at"]
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.record_verification_result(
+                peer["id"],
+                discovery["id"],
+                "disproved",
+                evidence_refs=["ev-pg-reuse"],
+            )
+        assert excinfo.value.reason == "verification_not_assigned"
+
+        # Worker leases persist across store instances for cross-process recovery.
+        lease_expires = auth.store.set_lease(child["id"], engagement_id, "pg-worker", 30.0)
+        reopened_lease = PostgresCollaborationStore(pg_dsn).get_lease(child["id"])
+        assert reopened_lease is not None
+        assert reopened_lease["owner_id"] == "pg-worker"
+        assert reopened_lease["expires_at"] == lease_expires
+        auth.store.release_lease(child["id"], "pg-worker")
+        assert auth.store.get_lease(child["id"]) is None
 
         message = auth.send_message(
             child["id"], root["id"], "STATUS_UPDATE", payload={"progress": 50}

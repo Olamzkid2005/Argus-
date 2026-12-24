@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -387,6 +388,95 @@ class TestLifecycleRecovery:
         assert again["id"] != orphan["id"]
         assert auth.get_agent(orphan["id"])["status"] == "failed"
 
+    def test_root_for_session_reconciles_only_selected_hierarchy(self, tmp_path):
+        auth = _authority(tmp_path)
+        runtime = CollaborativeRuntime(authority=auth)
+        root_a = runtime.root_for_session(
+            "ENG-SCOPED",
+            session_key="session-a",
+            objective="phase a",
+            tool_authorization=["*"],
+        )
+        root_b = runtime.root_for_session(
+            "ENG-SCOPED",
+            session_key="session-b",
+            objective="phase b",
+            tool_authorization=["*"],
+        )
+        child_a = auth.delegate(
+            root_a.agent_id, objective="child a", reason="worker a"
+        )
+        child_b = auth.delegate(
+            root_b.agent_id, objective="child b", reason="worker b"
+        )
+        auth.update_status(child_a["id"], "running")
+        auth.update_status(child_b["id"], "running")
+
+        restarted = CollaborativeRuntime(authority=auth)
+        resumed = restarted.root_for_session(
+            "ENG-SCOPED",
+            session_key="session-a",
+            objective="phase a",
+            tool_authorization=["*"],
+        )
+        assert resumed.agent_id == root_a.agent_id
+        # The selected hierarchy is reconciled, while another active root in
+        # the same engagement is left untouched.
+        assert auth.get_agent(child_a["id"])["status"] == "failed"
+        assert "orphaned" in auth.get_agent(child_a["id"])["error"]
+        assert auth.get_agent(root_b.agent_id)["status"] == "running"
+        assert auth.get_agent(child_b["id"])["status"] == "running"
+        assert auth.get_agent(child_b["id"]).get("error", "") == ""
+
+    def test_persisted_lease_protects_live_worker_and_expired_lease_fails(self, tmp_path):
+        auth = _authority(tmp_path)
+        runtime = CollaborativeRuntime(authority=auth)
+        root = runtime.create_root(
+            "ENG-LEASE",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        live = auth.delegate(root.agent_id, objective="live worker", reason="x")
+        dead = auth.delegate(root.agent_id, objective="dead worker", reason="x")
+        auth.update_status(live["id"], "running")
+        auth.update_status(dead["id"], "running")
+        auth.store.set_lease(live["id"], "ENG-LEASE", "other-live-worker", 60.0)
+        auth.store.set_lease(dead["id"], "ENG-LEASE", "dead-worker", 0.1)
+        expired = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
+        with auth.store.transaction() as conn:
+            conn.execute(
+                "UPDATE collab_agent_leases SET expires_at = ? WHERE agent_id = ?",
+                (expired, dead["id"]),
+            )
+
+        # A separate runtime must trust persisted leases, not process-local
+        # live-agent memory: only the expired lease is reconciled.
+        restarted = CollaborativeRuntime(authority=auth)
+        reconciled = restarted.reconcile(
+            "ENG-LEASE", root_agent_id=root.agent_id, keep_agent_ids={root.agent_id}
+        )
+        reconciled_ids = {row["id"] for row in reconciled}
+        assert live["id"] not in reconciled_ids
+        assert dead["id"] in reconciled_ids
+        assert auth.get_agent(live["id"])["status"] == "running"
+        assert auth.get_agent(dead["id"])["status"] == "failed"
+        assert auth.store.get_lease(live["id"]) is not None
+        assert auth.store.get_lease(dead["id"]) is None
+
+        # Once the live lease expires the same worker is stale and reconciled.
+        with auth.store.transaction() as conn:
+            conn.execute(
+                "UPDATE collab_agent_leases SET expires_at = ? WHERE agent_id = ?",
+                (expired, live["id"]),
+            )
+        reconciled_after = restarted.reconcile(
+            "ENG-LEASE", root_agent_id=root.agent_id, keep_agent_ids={root.agent_id}
+        )
+        assert live["id"] in {row["id"] for row in reconciled_after}
+        assert auth.get_agent(live["id"])["status"] == "failed"
+        assert auth.store.get_lease(live["id"]) is None
+
 
 # ── E. Challenge and independent verification workflow ──────────────────
 
@@ -572,6 +662,168 @@ class TestChallengeVerification:
         assert verified["verification_status"] == "verified"
         assert auth.store.get_discovery(discovery["id"])["status"] == "verified"
 
+    def test_unassigned_same_engagement_verifier_is_rejected_before_discovery_change(
+        self, tmp_path
+    ):
+        auth = _authority(tmp_path)
+        root = auth.create_root(
+            "ENG-VERIFY-AUTH",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        origin = auth.delegate(root["id"], objective="origin claim", reason="x")
+        assigned = auth.delegate(root["id"], objective="assigned peer", reason="x")
+        other_root = auth.create_root(
+            "ENG-VERIFY-AUTH",
+            role="Coordinator",
+            objective="other root",
+            tool_authorization=["*"],
+        )
+        unassigned = auth.delegate(
+            other_root["id"], objective="unassigned verifier", reason="x"
+        )
+        discovery = auth.publish_discovery(
+            origin["id"], "endpoint", "/claimed", evidence_refs=["ev-1"]
+        )
+
+        # Same engagement and active, but no pending assignment: rejected
+        # before any discovery status or evidence is changed.
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.record_verification_result(
+                unassigned["id"],
+                discovery["id"],
+                "verified",
+                evidence_refs=["forged-ev"],
+            )
+        assert excinfo.value.reason == "verification_not_assigned"
+        unchanged = auth.store.get_discovery(discovery["id"])
+        assert unchanged["status"] == "observed"
+        assert "forged-ev" not in unchanged["evidence_refs"]
+
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.record_verification_result(
+                assigned["id"],
+                discovery["id"],
+                "verified",
+                evidence_refs=["forged-ev"],
+            )
+        assert excinfo.value.reason == "verification_not_assigned"
+        unchanged = auth.store.get_discovery(discovery["id"])
+        assert unchanged["status"] == "observed"
+        assert "forged-ev" not in unchanged["evidence_refs"]
+
+    def test_verification_assignment_requires_evidence_and_is_consumed_once(
+        self, tmp_path
+    ):
+        auth = _authority(tmp_path)
+        root = auth.create_root(
+            "ENG-VERIFY-ONCE",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        origin = auth.delegate(root["id"], objective="origin claim", reason="x")
+        peer = auth.delegate(root["id"], objective="peer verifier", reason="x")
+        inactive = auth.delegate(
+            root["id"], objective="inactive verifier", reason="x"
+        )
+        discovery = auth.publish_discovery(
+            origin["id"], "endpoint", "/claimed", evidence_refs=["ev-origin"]
+        )
+        requested = auth.request_verification(
+            origin["id"],
+            discovery["id"],
+            verifier_agent_id=peer["id"],
+            reason="verify independently",
+        )
+        assert requested["verifier_agent_id"] == peer["id"]
+        assignments = auth.store.list_verification_assignments("ENG-VERIFY-ONCE")
+        assert len(assignments) == 1
+        assert assignments[0]["status"] == "pending"
+        assert assignments[0]["verifier_agent_id"] == peer["id"]
+
+        # Missing evidence is rejected and leaves the assignment pending.
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.record_verification_result(
+                peer["id"], discovery["id"], "verified", evidence_refs=[]
+            )
+        assert excinfo.value.reason == "missing_evidence"
+        assert (
+            auth.store.list_verification_assignments("ENG-VERIFY-ONCE")[0]["status"]
+            == "pending"
+        )
+        assert auth.store.get_discovery(discovery["id"])["status"] == "observed"
+
+        # An assignment for one discovery cannot be reused for another claim.
+        other_discovery = auth.publish_discovery(
+            origin["id"], "endpoint", "/other", evidence_refs=["ev-origin-2"]
+        )
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.record_verification_result(
+                peer["id"],
+                other_discovery["id"],
+                "verified",
+                evidence_refs=["ev-wrong-claim"],
+            )
+        assert excinfo.value.reason == "verification_not_assigned"
+        assert (
+            auth.store.get_discovery(other_discovery["id"])["status"]
+            == "observed"
+        )
+
+        result = auth.record_verification_result(
+            peer["id"],
+            discovery["id"],
+            "verified",
+            evidence_refs=["ev-peer-1"],
+            notes="reproduced",
+        )
+        assert result["verification_status"] == "verified"
+        updated = auth.store.get_discovery(discovery["id"])
+        assert updated["status"] == "verified"
+        assert "ev-peer-1" in updated["evidence_refs"]
+        consumed = auth.store.list_verification_assignments("ENG-VERIFY-ONCE")[0]
+        assert consumed["status"] == "completed"
+        assert consumed["consumed_at"]
+
+        # The consumed assignment cannot be reused by a second submission.
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.record_verification_result(
+                peer["id"],
+                discovery["id"],
+                "disproved",
+                evidence_refs=["ev-reuse"],
+            )
+        assert excinfo.value.reason == "verification_not_assigned"
+        assert auth.store.get_discovery(discovery["id"])["status"] == "verified"
+        assert "ev-reuse" not in auth.store.get_discovery(discovery["id"])["evidence_refs"]
+
+        # An inactive verifier cannot consume its assignment either.
+        inactive_request = auth.request_verification(
+            origin["id"],
+            other_discovery["id"],
+            verifier_agent_id=inactive["id"],
+            reason="verify other claim",
+        )
+        assert inactive_request["assignment_id"]
+        auth.update_status(inactive["id"], "cancelled")
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.record_verification_result(
+                inactive["id"],
+                other_discovery["id"],
+                "verified",
+                evidence_refs=["ev-inactive"],
+            )
+        assert excinfo.value.reason == "verifier_inactive"
+        pending = [
+            row
+            for row in auth.store.list_verification_assignments("ENG-VERIFY-ONCE")
+            if row["verifier_agent_id"] == inactive["id"]
+        ]
+        assert pending and pending[0]["status"] == "pending"
+        assert auth.store.get_discovery(other_discovery["id"])["status"] == "observed"
+
 
 # ── F. Continuity journal wiring ────────────────────────────────────────
 
@@ -738,6 +990,36 @@ def test_tui_collaboration_helper_publishes_and_queries(tmp_path):
     assert len(hierarchy["children"]) == 1
     assert hierarchy["children"][0]["depth"] == 1
 
+    # A second child session under the same parent stays a sibling; inherited
+    # session_id values must not nest it under the first child.
+    second_child = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--engagement-id",
+            "ENG-TUI",
+            "--session-id",
+            "session-child-2",
+            "--parent-session-id",
+            "session-main",
+            "--tool",
+            "collaboration_hierarchy",
+            "--arguments",
+            "{}",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(WORKERS_DIR),
+        timeout=30,
+    )
+    assert second_child.returncode == 0, second_child.stderr
+    hierarchy = json.loads(json.loads(second_child.stdout)["output"])["hierarchy"]
+    assert hierarchy["id"] == "session-main"
+    child_ids = {child["id"] for child in hierarchy["children"]}
+    assert child_ids == {"session-child", "session-child-2"}
+    assert all(child["depth"] == 1 for child in hierarchy["children"])
+
     # Execution-requiring collaboration tools are refused honestly: the TUI
     # helper has no executor, and the task tool owns subagent execution.
     refused = subprocess.run(
@@ -763,3 +1045,124 @@ def test_tui_collaboration_helper_publishes_and_queries(tmp_path):
     refused_payload = json.loads(refused.stdout)
     assert refused_payload["success"] is False
     assert "no agent executor" in refused_payload["error"]
+
+
+def test_tui_lifecycle_bridge_keeps_single_record_and_ignores_late_running(tmp_path):
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path / "home"),
+        "ARGUS_LOCAL_MODE": "1",
+        "ARGUS_COLLABORATION_DB": str(tmp_path / "tui-lifecycle.db"),
+        "ARGUS_CONTINUITY_DB": str(tmp_path / "tui-lifecycle-journal.db"),
+        "ARGUS_DELEGATION_CONFIG": str(tmp_path / "none.yaml"),
+    }
+    script = WORKERS_DIR / "tools" / "collaboration_tool.py"
+
+    def lifecycle(command: str, payload: dict) -> dict:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--engagement-id",
+                "ENG-TUI-LIFECYCLE",
+                "--lifecycle-command",
+                command,
+                "--arguments",
+                json.dumps(payload),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(WORKERS_DIR),
+            timeout=30,
+        )
+        assert completed.returncode == 0, completed.stderr
+        return json.loads(completed.stdout)
+
+    task_id = "session-task"
+    registered = lifecycle(
+        "register",
+        {
+            "engagement_id": "ENG-TUI-LIFECYCLE",
+            "session_id": task_id,
+            "parent_session_id": "session-main",
+            "objective": "Inspect the TUI lifecycle record",
+            "reason": "task launch",
+            "execution_mode": "tui",
+            "agent": "general",
+            "task_type": "tui_task",
+        },
+    )
+    assert registered["success"] is True
+    assert registered["created"] is True
+    assert registered["agent"]["id"] == task_id
+    assert registered["agent"]["parent_agent_id"] == "session-main"
+
+    running = lifecycle(
+        "running",
+        {
+            "engagement_id": "ENG-TUI-LIFECYCLE",
+            "session_id": task_id,
+            "progress": "working",
+        },
+    )
+    assert running["status"] == "running"
+    assert running["agent"]["progress"] == "working"
+
+    completed = lifecycle(
+        "completed",
+        {
+            "engagement_id": "ENG-TUI-LIFECYCLE",
+            "session_id": task_id,
+            "summary": "task finished",
+            "result": {"output": "done"},
+        },
+    )
+    assert completed["status"] == "completed"
+    assert completed["agent"]["result"]["summary"] == "task finished"
+
+    # Relaunching the same native session resumes the same record, not a new one.
+    resumed = lifecycle(
+        "register",
+        {
+            "engagement_id": "ENG-TUI-LIFECYCLE",
+            "session_id": task_id,
+            "parent_session_id": "session-main",
+            "objective": "Inspect the TUI lifecycle record",
+            "reason": "task resumed",
+            "execution_mode": "tui",
+            "agent": "general",
+            "task_type": "tui_task",
+        },
+    )
+    assert resumed["success"] is True
+    assert resumed["created"] is False
+    assert resumed["agent_id"] == task_id
+    assert resumed["status"] == "running"
+
+    cancelled = lifecycle(
+        "cancelled",
+        {
+            "engagement_id": "ENG-TUI-LIFECYCLE",
+            "session_id": task_id,
+            "reason": "operator stop",
+        },
+    )
+    assert cancelled["status"] == "cancelled"
+    # A late running event racing a cancellation must not resurrect the record.
+    late = lifecycle(
+        "running",
+        {
+            "engagement_id": "ENG-TUI-LIFECYCLE",
+            "session_id": task_id,
+            "progress": "late update",
+        },
+    )
+    assert late["ignored"] is True
+    assert late["status"] == "cancelled"
+    looked_up = lifecycle(
+        "lookup",
+        {"engagement_id": "ENG-TUI-LIFECYCLE", "session_id": task_id},
+    )
+    assert looked_up["agent_id"] == task_id
+    assert looked_up["status"] == "cancelled"

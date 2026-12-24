@@ -129,6 +129,10 @@ describe("argus-collaboration tool call mapping", () => {
       tool: "cancel_agent_subtree",
       args: { reason: "stop" },
     })
+    expect(toolCallFor({ action: "cancel", agent_id: "agent-3", reason: "stop" })).toEqual({
+      tool: "cancel_agent_subtree",
+      args: { reason: "stop", agent_id: "agent-3" },
+    })
   })
 
   test("rejects unsupported actions instead of silently succeeding", () => {

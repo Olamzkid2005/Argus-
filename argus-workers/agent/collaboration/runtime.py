@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
+import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
@@ -17,25 +19,13 @@ logger = logging.getLogger(__name__)
 Executor = Callable[[dict[str, Any], "AgentHandle"], dict[str, Any]]
 ExecutorFactory = Callable[[dict[str, Any], "AgentHandle"], Executor]
 
-#: Agents whose worker thread is alive in this process. Reconciliation keeps
-#: these while failing persisted active rows left behind by a dead process.
-_LIVE_AGENT_IDS: set[str] = set()
-_LIVE_LOCK = threading.Lock()
 
-
-def _mark_live(agent_id: str) -> None:
-    with _LIVE_LOCK:
-        _LIVE_AGENT_IDS.add(agent_id)
-
-
-def _mark_dead(agent_id: str) -> None:
-    with _LIVE_LOCK:
-        _LIVE_AGENT_IDS.discard(agent_id)
-
-
-def _live_agent_ids() -> set[str]:
-    with _LIVE_LOCK:
-        return set(_LIVE_AGENT_IDS)
+def _configured_lease_ttl() -> float:
+    raw = (os.getenv("ARGUS_COLLAB_LEASE_TTL_SECONDS") or "").strip()
+    try:
+        return max(0.5, float(raw)) if raw else 30.0
+    except ValueError:
+        return 30.0
 
 
 class CollaborativeRuntime:
@@ -48,6 +38,8 @@ class CollaborativeRuntime:
         memory: Any = None,
         executor_factory: ExecutorFactory | None = None,
         store: CollaborationStore | None = None,
+        owner_id: str | None = None,
+        lease_ttl_seconds: float | None = None,
     ) -> None:
         self.authority = authority or DelegationAuthority(store=store)
         self.memory = memory
@@ -56,6 +48,15 @@ class CollaborativeRuntime:
         self._futures: dict[str, Future] = {}
         self._lock = threading.RLock()
         self._pool: ThreadPoolExecutor | None = None
+        # Worker liveness is a persisted lease with a heartbeat, not process-
+        # local memory, so recovery in another process can protect live work.
+        self.owner_id = owner_id or f"runtime:{os.getpid()}:{uuid.uuid4().hex}"
+        self.lease_ttl_seconds = (
+            max(0.5, float(lease_ttl_seconds))
+            if lease_ttl_seconds is not None
+            else _configured_lease_ttl()
+        )
+        self._lease_heartbeats: dict[str, tuple[threading.Event, threading.Thread]] = {}
 
     # ── handles ──────────────────────────────────────────────────────────
     def handle(
@@ -100,6 +101,7 @@ class CollaborativeRuntime:
         resource_budget: dict[str, Any] | None = None,
         target: str = "",
         metadata: dict[str, Any] | None = None,
+        agent_id: str | None = None,
         executor: Executor | None = None,
         executor_factory: ExecutorFactory | None = None,
     ) -> "AgentHandle":
@@ -114,6 +116,7 @@ class CollaborativeRuntime:
             resource_budget=resource_budget,
             target=target,
             metadata=metadata,
+            agent_id=agent_id,
         )
         return self.handle(
             record, executor=executor, executor_factory=executor_factory
@@ -131,6 +134,7 @@ class CollaborativeRuntime:
         scope: Any = None,
         tool_authorization: Any = None,
         resource_budget: dict[str, Any] | None = None,
+        agent_id: str | None = None,
         executor: Executor | None = None,
         executor_factory: ExecutorFactory | None = None,
         resume: bool = True,
@@ -147,7 +151,9 @@ class CollaborativeRuntime:
         roots = [
             row
             for row in rows
-            if not row.get("parent_agent_id") and row.get("session_id") == session_key
+            if not row.get("parent_agent_id")
+            and row.get("session_id") == session_key
+            and (agent_id is None or row.get("id") == agent_id)
         ]
         chosen = None
         active = [row for row in roots if row.get("status") in ACTIVE_AGENT_STATUSES]
@@ -169,6 +175,7 @@ class CollaborativeRuntime:
                 scope=scope,
                 tool_authorization=tool_authorization,
                 resource_budget=resource_budget,
+                agent_id=agent_id,
                 executor=executor,
                 executor_factory=executor_factory,
             )
@@ -176,7 +183,11 @@ class CollaborativeRuntime:
             chosen, executor=executor, executor_factory=executor_factory
         )
         if reconcile:
-            self.reconcile(engagement_id, keep_agent_ids={chosen["id"]})
+            self.reconcile(
+                engagement_id,
+                root_agent_id=str(chosen.get("root_agent_id") or chosen["id"]),
+                keep_agent_ids={chosen["id"]},
+            )
         return handle
 
     def reconcile(
@@ -184,19 +195,61 @@ class CollaborativeRuntime:
         engagement_id: str,
         *,
         keep_agent_ids: Any = None,
+        root_agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Fail persisted active agents that have no live worker in this process."""
-        keep = set(_live_agent_ids())
-        keep.update(str(item) for item in (keep_agent_ids or ()))
-        with self._lock:
-            keep.update(
-                agent_id
-                for agent_id, future in self._futures.items()
-                if not future.done()
-            )
+        """Fail orphaned active agents in one hierarchy (or kept hierarchies).
+
+        Liveness is read from persisted leases only. Active agents in other
+        roots of the same engagement are outside the scope and stay untouched.
+        """
         return self.authority.reconcile_interrupted(
-            engagement_id, keep_agent_ids=keep
+            engagement_id,
+            root_agent_id=root_agent_id,
+            keep_agent_ids=keep_agent_ids,
         )
+
+    # ── worker leases ────────────────────────────────────────────────────
+    def _acquire_lease(self, handle: "AgentHandle") -> None:
+        handle.authority.store.set_lease(
+            handle.agent_id,
+            handle.engagement_id,
+            self.owner_id,
+            self.lease_ttl_seconds,
+        )
+        stop = threading.Event()
+        interval = max(0.2, min(self.lease_ttl_seconds / 3.0, 5.0))
+
+        def _heartbeat() -> None:
+            while not stop.wait(interval):
+                try:
+                    renewed = handle.authority.store.renew_lease(
+                        handle.agent_id, self.owner_id, self.lease_ttl_seconds
+                    )
+                    if not renewed:
+                        return
+                except Exception as exc:  # noqa: BLE001 - keep worker running
+                    logger.debug("lease renewal failed for %s: %s", handle.agent_id, exc)
+
+        thread = threading.Thread(
+            target=_heartbeat,
+            daemon=True,
+            name=f"argus-collab-lease-{handle.agent_id}",
+        )
+        thread.start()
+        with self._lock:
+            self._lease_heartbeats[handle.agent_id] = (stop, thread)
+
+    def _release_lease(self, agent_id: str) -> None:
+        with self._lock:
+            entry = self._lease_heartbeats.pop(agent_id, None)
+        if entry is not None:
+            stop, thread = entry
+            stop.set()
+            thread.join(timeout=0.2)
+        try:
+            self.authority.store.release_lease(agent_id, self.owner_id)
+        except Exception as exc:  # noqa: BLE001 - release is best effort
+            logger.debug("lease release failed for %s: %s", agent_id, exc)
 
     # ── execution ────────────────────────────────────────────────────────
     def _pool_instance(self) -> ThreadPoolExecutor:
@@ -240,7 +293,6 @@ class CollaborativeRuntime:
             return {**result, "future": future}
 
         def _run() -> dict[str, Any]:
-            _mark_live(child_handle.agent_id)
             try:
                 if child_handle.record.get("status") == "created":
                     child_handle.update_status("running")
@@ -321,10 +373,20 @@ class CollaborativeRuntime:
                         "error": str(exc),
                     }
             finally:
-                _mark_dead(child_handle.agent_id)
+                pass
 
+        self._acquire_lease(child_handle)
         if not wait:
-            future = self._pool_instance().submit(_run)
+            try:
+                future = self._pool_instance().submit(_run)
+            except Exception:
+                self._release_lease(child_handle.agent_id)
+                raise
+            future.add_done_callback(
+                lambda _future, agent_id=child_handle.agent_id: self._release_lease(
+                    agent_id
+                )
+            )
             with self._lock:
                 self._futures[child_handle.agent_id] = future
             return {
@@ -332,7 +394,10 @@ class CollaborativeRuntime:
                 "agent_id": child_handle.agent_id,
                 "future": future,
             }
-        result = _run()
+        try:
+            result = _run()
+        finally:
+            self._release_lease(child_handle.agent_id)
         future = Future()
         future.set_result(result)
         with self._lock:
@@ -473,6 +538,7 @@ class AgentHandle:
         execute: bool = True,
         wait: bool = True,
         reuse_dedupe: bool = False,
+        agent_id: str | None = None,
         executor: Executor | None = None,
     ) -> dict[str, Any]:
         child = self.authority.delegate(
@@ -492,6 +558,7 @@ class AgentHandle:
             dedupe_key=dedupe_key,
             metadata=metadata,
             reuse_dedupe=reuse_dedupe,
+            agent_id=agent_id,
         )
         child_handle = self.runtime.handle(
             child,

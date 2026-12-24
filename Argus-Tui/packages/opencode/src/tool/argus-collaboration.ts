@@ -25,7 +25,11 @@ import {
   resolveIntelligencePython,
 } from "./argus-intelligence"
 import { currentRunContext, engagementForRun } from "../argus/engagement/run-context"
+import { callCollaborationLifecycle } from "../argus/engagement/collaboration-lifecycle"
 import { Session } from "@/session/session"
+import { SessionID } from "@/session/schema"
+import { BackgroundJob } from "@/background/job"
+import { SessionRunState } from "@/session/run-state"
 
 const DESCRIPTION = `Coordinate with other Argus agents through the shared collaboration layer.
 Actions:
@@ -39,8 +43,8 @@ Actions:
 - update_progress: record this agent's progress (progress, optional objective)
 - request_verification: ask an independent peer to verify a discovery (discovery_id, optional agent_id, reason)
 - submit_verification_result: record a verification outcome (discovery_id, outcome, evidence_refs, notes)
-- wait: collect a delegated child's result (agent_id, optional timeout)
-- cancel: cancel this agent and active descendants (reason)
+- wait: wait for a native TUI task and collect its result (agent_id, optional timeout in seconds)
+- cancel: cancel a TUI agent or descendant and active descendants (optional agent_id, reason); cancels native tasks and updates collaboration records
 Subagent execution stays with the task tool; delegation actions are refused here because no executor is configured. Discoveries are planning/coordination data: they are not confirmed findings and never authorize actions outside engagement scope.`
 
 export const Parameters = Schema.Struct({
@@ -197,7 +201,10 @@ export function toolCallFor(params: {
     case "cancel":
       return {
         tool: "cancel_agent_subtree",
-        args: compact({ reason: str("reason") || "cancelled" }),
+        args: compact({
+          reason: str("reason") || "cancelled",
+          agent_id: str("agent_id"),
+        }),
       }
     default:
       throw new Error(`Unsupported argus-collaboration action '${action}'`)
@@ -282,11 +289,13 @@ type Metadata = {
 export const ArgusCollaborationTool = Tool.define<
   typeof Parameters,
   Metadata,
-  Session.Service
+  Session.Service | BackgroundJob.Service | SessionRunState.Service
 >(
   "argus-collaboration",
   Effect.gen(function* () {
     const sessions = yield* Session.Service
+    const background = yield* BackgroundJob.Service
+    const runState = yield* SessionRunState.Service
 
     return {
       description: DESCRIPTION,
@@ -323,11 +332,15 @@ export const ArgusCollaborationTool = Tool.define<
 
           const context = currentRunContext()
           const target = (params.target ?? context?.target ?? "").trim()
+          const extraEngagement =
+            typeof ctx.extra?.engagementId === "string" ? ctx.extra.engagementId.trim() : ""
           let engagementId = (
-            params.engagement_id ??
-            context?.engagementId ??
-            process.env.ARGUS_ENGAGEMENT_ID ??
-            ""
+            [
+              params.engagement_id,
+              context?.engagementId,
+              extraEngagement,
+              process.env.ARGUS_ENGAGEMENT_ID,
+            ].find((value) => typeof value === "string" && value.trim() !== "") ?? ""
           ).trim()
           if (!engagementId && target) {
             const opened = engagementForRun(target)
@@ -339,6 +352,182 @@ export const ArgusCollaborationTool = Tool.define<
             .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const parentSessionId = info?.parentID ? String(info.parentID) : ""
 
+          const lifecycleBestEffort = (command: string, payload: Record<string, unknown>) =>
+            Effect.tryPromise({
+              try: () => callCollaborationLifecycle(command, payload),
+              catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+            }).pipe(Effect.catch(() => Effect.succeed(undefined)))
+
+          const waitOutcome = (arguments_: Record<string, unknown>): Effect.Effect<CollaborationOutcome> =>
+            Effect.gen(function* () {
+              const agentId = String(arguments_.agent_id ?? "").trim()
+              if (!agentId) {
+                return { success: false, tool: "wait_for_agent", error: "agent_id is required" }
+              }
+              const job = yield* background
+                .get(agentId)
+                .pipe(Effect.catch(() => Effect.succeed(undefined)))
+              if (job) {
+                const rawTimeout = Number(arguments_.timeout)
+                const timeout =
+                  arguments_.timeout !== undefined && Number.isFinite(rawTimeout) && rawTimeout >= 0
+                    ? Math.floor(rawTimeout * 1000)
+                    : undefined
+                const waitInput = timeout !== undefined ? { id: agentId, timeout } : { id: agentId }
+                const waited = yield* background
+                  .wait(waitInput)
+                  .pipe(Effect.catch(() => Effect.succeed({ timedOut: false, info: undefined })))
+                const current = waited.info
+                if (waited.timedOut || !current || current.status === "running") {
+                  const payload = {
+                    agent_id: agentId,
+                    status: "running",
+                    summary: current?.output ?? "",
+                    result: { summary: current?.output ?? "", source: "native_tui_task" },
+                    source: "native_tui_task",
+                    timedOut: Boolean(waited.timedOut),
+                    native_status: current?.status ?? "running",
+                  }
+                  return { success: true, tool: "wait_for_agent", output: JSON.stringify(payload) }
+                }
+                const mapped =
+                  current.status === "completed"
+                    ? "completed"
+                    : current.status === "cancelled"
+                      ? "cancelled"
+                      : "failed"
+                if (mapped === "completed") {
+                  yield* lifecycleBestEffort("completed", {
+                    engagement_id: engagementId,
+                    session_id: agentId,
+                    summary: (current.output ?? "").slice(0, 2000),
+                    result: { output: (current.output ?? "").slice(0, 20000) },
+                  })
+                } else if (mapped === "cancelled") {
+                  yield* lifecycleBestEffort("cancelled", {
+                    engagement_id: engagementId,
+                    session_id: agentId,
+                    reason: current.error ?? "cancelled",
+                  })
+                } else {
+                  yield* lifecycleBestEffort("failed", {
+                    engagement_id: engagementId,
+                    session_id: agentId,
+                    error: current.error ?? "task failed",
+                  })
+                }
+                const payload = {
+                  agent_id: agentId,
+                  status: mapped,
+                  summary: current.output ?? "",
+                  result: {
+                    summary: current.output ?? "",
+                    native_status: current.status,
+                    source: "native_tui_task",
+                  },
+                  source: "native_tui_task",
+                  native_status: current.status,
+                  ...(current.error ? { error: current.error } : {}),
+                }
+                return {
+                  success: mapped !== "failed",
+                  tool: "wait_for_agent",
+                  output: JSON.stringify(payload),
+                  error: mapped === "failed" ? current.error ?? "task failed" : "",
+                }
+              }
+              // No native job exists in this process. A persisted active row is
+              // not something this tool can wait on, so refuse to imply a wait.
+              let fallback: CollaborationOutcome
+              try {
+                fallback = yield* Effect.promise(() =>
+                  runCollaborationTool({
+                    engagementId,
+                    sessionId: ctx.sessionID,
+                    parentSessionId,
+                    tool: "wait_for_agent",
+                    arguments: arguments_,
+                  }),
+                )
+              } catch (error) {
+                return {
+                  success: false,
+                  tool: "wait_for_agent",
+                  error: error instanceof Error ? error.message : String(error),
+                }
+              }
+              try {
+                const parsed = JSON.parse(fallback.output ?? "{}") as Record<string, unknown>
+                const persisted = String(parsed.status ?? "")
+                if (["created", "running", "waiting"].includes(persisted)) {
+                  return {
+                    ...fallback,
+                    success: false,
+                    error: `no native TUI task is running for agent ${agentId}; persisted status is ${persisted}`,
+                  }
+                }
+              } catch {
+                // keep the helper outcome unchanged when output is not JSON
+              }
+              return fallback
+            })
+
+          const cancelOutcome = (targetCall: ToolCall): Effect.Effect<CollaborationOutcome> =>
+            Effect.gen(function* () {
+              let helperOutcome: CollaborationOutcome
+              try {
+                helperOutcome = yield* Effect.promise(() =>
+                  runCollaborationTool({
+                    engagementId,
+                    sessionId: ctx.sessionID,
+                    parentSessionId,
+                    tool: targetCall.tool,
+                    arguments: targetCall.args,
+                  }),
+                )
+              } catch (error) {
+                return {
+                  success: false,
+                  tool: targetCall.tool,
+                  error: error instanceof Error ? error.message : String(error),
+                }
+              }
+              if (helperOutcome.success === false) return helperOutcome
+              let payload: Record<string, unknown> = {}
+              try {
+                const parsed = JSON.parse(helperOutcome.output ?? "{}")
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                  payload = parsed as Record<string, unknown>
+                }
+              } catch {
+                // preserve the raw output when it is not JSON
+              }
+              const cancelledIds = Array.isArray(payload.cancelled)
+                ? payload.cancelled.map((item) => String(item))
+                : []
+              const requestedId = String(targetCall.args.agent_id ?? "").trim()
+              const nativeTargets = new Set(cancelledIds)
+              if (requestedId) nativeTargets.add(requestedId)
+              const nativeCancelled: string[] = []
+              const promptOps = (ctx.extra as { promptOps?: { cancel?: (id: SessionID) => Effect.Effect<void> } } | undefined)
+                ?.promptOps
+              for (const id of nativeTargets) {
+                const cancelledJob = yield* background
+                  .cancel(id)
+                  .pipe(Effect.catch(() => Effect.succeed(undefined)))
+                if (cancelledJob) nativeCancelled.push(id)
+                const sessionID = SessionID.make(id)
+                if (id !== ctx.sessionID) {
+                  yield* runState.cancel(sessionID).pipe(Effect.catch(() => Effect.void))
+                  if (promptOps?.cancel) {
+                    yield* promptOps.cancel(sessionID).pipe(Effect.catch(() => Effect.void))
+                  }
+                }
+              }
+              payload.native_cancelled = nativeCancelled
+              return { ...helperOutcome, output: JSON.stringify(payload) }
+            })
+
           let outcome: CollaborationOutcome
           if (!engagementId) {
             outcome = {
@@ -347,6 +536,10 @@ export const ArgusCollaborationTool = Tool.define<
               error:
                 "argus-collaboration needs an open engagement; pass target or engagement_id",
             }
+          } else if (call.tool === "wait_for_agent") {
+            outcome = yield* waitOutcome(call.args)
+          } else if (call.tool === "cancel_agent_subtree") {
+            outcome = yield* cancelOutcome(call)
           } else {
             try {
               outcome = yield* Effect.promise(() =>

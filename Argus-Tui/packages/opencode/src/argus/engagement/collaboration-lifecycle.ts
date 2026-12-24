@@ -1,0 +1,82 @@
+/**
+ * Durable collaboration lifecycle bridge for native TUI task sessions.
+ *
+ * The TUI task tool creates and runs subagent sessions. This helper keeps one
+ * collaboration agent record (keyed to the session id) in sync with that
+ * native lifecycle: creation/admission, running, completion, failure and
+ * cancellation. Limits for creation are enforced atomically by the Python
+ * DelegationAuthority, not by separate TypeScript depth/child checks.
+ */
+import { execFile } from "node:child_process"
+import { join } from "node:path"
+import { PROJECT_ROOT } from "../shared/path"
+import { buildIntelligenceEnv, resolveIntelligencePython } from "../../tool/argus-intelligence"
+
+export interface CollaborationLifecycleResult {
+  success: boolean
+  command?: string
+  created?: boolean
+  duplicate?: boolean
+  ignored?: boolean
+  agent_id?: string
+  status?: string
+  error?: string
+  reason?: string
+  cancelled?: string[]
+  agent?: Record<string, unknown>
+  [key: string]: unknown
+}
+
+export function callCollaborationLifecycle(
+  command: string,
+  payload: Record<string, unknown>,
+  options?: { env?: Record<string, string>; timeoutMs?: number; workers?: string },
+): Promise<CollaborationLifecycleResult> {
+  const workers = options?.workers ?? join(PROJECT_ROOT, "argus-workers")
+  const env = options?.env ?? buildIntelligenceEnv(process.env, workers)
+  const engagementId = String(payload.engagement_id ?? env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+  if (engagementId) env.ARGUS_ENGAGEMENT_ID = engagementId
+  const script = join(workers, "tools", "collaboration_tool.py")
+  const argv = [
+    script,
+    "--engagement-id",
+    engagementId,
+    "--lifecycle-command",
+    command,
+    "--arguments",
+    JSON.stringify(payload),
+  ]
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      resolveIntelligencePython(env, workers),
+      argv,
+      {
+        cwd: workers,
+        env,
+        encoding: "utf-8",
+        timeout: options?.timeoutMs ?? 10_000,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+      (error, stdout, stderr) => {
+        const out = typeof stdout === "string" ? stdout : String(stdout ?? "")
+        try {
+          const parsed = JSON.parse(out.trim()) as CollaborationLifecycleResult
+          if (parsed && typeof parsed === "object") {
+            resolve(parsed)
+            return
+          }
+        } catch {
+          // fall through to the error below
+        }
+        const detail = [
+          error ? error.message : "collaboration lifecycle bridge produced no JSON",
+          typeof stderr === "string" && stderr.trim() ? stderr.trim().slice(0, 500) : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+        reject(new Error(detail))
+      },
+    )
+    child.stdin?.end()
+  })
+}
