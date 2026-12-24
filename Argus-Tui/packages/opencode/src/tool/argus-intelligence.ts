@@ -402,12 +402,14 @@ export function syncSuggestedTodos(
   sessionID: Parameters<Todo.Interface["get"]>[0],
   brief: IntelBrief,
   enabled: boolean,
-): Effect.Effect<{ added: number; total: number }> {
+): Effect.Effect<{ added: number; updated: number; total: number }> {
   return Effect.gen(function* () {
-    if (!enabled || brief.available === false) return { added: 0, total: 0 }
-    const suggested = Array.isArray(brief.suggested_todos) ? brief.suggested_todos : []
     const existing = yield* todo.get(sessionID)
-    if (suggested.length === 0) return { added: 0, total: existing.length }
+    if (!enabled || brief.available === false) {
+      return { added: 0, updated: 0, total: existing.length }
+    }
+    const suggested = Array.isArray(brief.suggested_todos) ? brief.suggested_todos : []
+    if (suggested.length === 0) return { added: 0, updated: 0, total: existing.length }
     const merged = mergeTodos(existing, suggested)
     // Reconcile previously seeded CTF work with ledger progress: when the
     // ledger now has a captured flag, complete its pending session todo. This
@@ -434,7 +436,7 @@ export function syncSuggestedTodos(
     if (merged.added > 0 || merged.updated > 0) {
       yield* todo.update({ sessionID, todos: merged.todos })
     }
-    return { added: merged.added, total: merged.todos.length }
+    return { added: merged.added, updated: merged.updated, total: merged.todos.length }
   })
 }
 
@@ -605,7 +607,12 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
 
           const payload = {
             ...briefWithKnowledge,
-            todos_synced: { added, total: synced.total, enabled: shouldSync },
+            todos_synced: {
+              added,
+              updated: synced.updated,
+              total: synced.total,
+              enabled: shouldSync,
+            },
           }
           return {
             title:
