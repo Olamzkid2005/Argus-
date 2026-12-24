@@ -170,17 +170,20 @@ def _load_engagement_record(engagement_id: str) -> dict[str, Any] | None:
             raise AccessAuthorityUnavailable(
                 f"engagement {engagement_id} could not be read: {exc}"
             ) from exc
-        if row is None:
-            return None
-        if isinstance(row, dict):
-            return dict(row)
-        return {
-            "id": row[0],
-            "org_id": row[1],
-            "metadata": row[2],
-            "authorized_scope": row[3],
-            "target_url": row[4] if len(row) > 4 else "",
-        }
+        if row is not None:
+            if isinstance(row, dict):
+                return dict(row)
+            return {
+                "id": row[0],
+                "org_id": row[1],
+                "metadata": row[2],
+                "authorized_scope": row[3],
+                "target_url": row[4] if len(row) > 4 else "",
+            }
+        # A free-form engagement may live only in the local assessment store
+        # while DATABASE_URL still points at a Postgres server without this
+        # row. Fall through to the local SQLite engagement store rather than
+        # reporting the engagement as nonexistent.
     try:
         from database.sqlite_backend import SQLiteEngagementRepo
         from spec.store import _local_db_path

@@ -23,6 +23,7 @@ from agent.delegation.models import (
     PlanValidationError,
     SubtaskDraft,
 )
+from supervision import contract as work_contract
 
 #: Over-limit policy: ``reject`` fails the generation, ``clamp`` keeps the first
 #: ``max_subtasks`` items. Both guarantee no more than 15 are persisted.
@@ -122,6 +123,127 @@ def _coerce_arguments(item: dict[str, Any], index: int) -> dict[str, Any]:
     return dict(arguments)
 
 
+def _coerce_acceptance_conditions(
+    item: dict[str, Any], index: int
+) -> tuple[list[dict[str, Any]], str | None]:
+    raw = item.get("acceptance_conditions")
+    if raw is not None:
+        if not isinstance(raw, (list, tuple)) or not raw:
+            raise PlanValidationError(
+                f"subtask {index} acceptance_conditions must be a non-empty list"
+            )
+        conditions: list[dict[str, Any]] = []
+        for condition in raw:
+            if isinstance(condition, dict):
+                if not condition:
+                    raise PlanValidationError(
+                        f"subtask {index} acceptance_conditions entries cannot be empty"
+                    )
+                conditions.append(dict(condition))
+            elif isinstance(condition, str) and condition.strip():
+                conditions.append(
+                    {"type": "completion_condition", "description": condition.strip()}
+                )
+            else:
+                raise PlanValidationError(
+                    f"subtask {index} acceptance conditions must be objects or text"
+                )
+        return conditions, item.get("completion_condition")
+    condition = item.get("completion_condition")
+    if condition is not None and (not isinstance(condition, str) or not condition.strip()):
+        raise PlanValidationError(
+            f"subtask {index} completion_condition must be a non-empty string"
+        )
+    if isinstance(condition, str) and condition.strip():
+        return (
+            [{"type": "completion_condition", "description": condition.strip()}],
+            condition.strip(),
+        )
+    return [{"type": "contract_result_valid"}], None
+
+
+def _coerce_required_outcomes(
+    item: dict[str, Any], index: int, *, engagement_id: str, objective_id: str
+) -> list[dict[str, Any]]:
+    raw = item.get("required_outcomes")
+    if raw in (None, [], ()):
+        return []
+    try:
+        return work_contract.validate_required_outcomes(
+            raw, engagement_id=engagement_id, objective_id=objective_id
+        )
+    except work_contract.ContractViolation as exc:
+        raise PlanValidationError(
+            f"subtask {index} required_outcomes violate the work contract: "
+            + "; ".join(exc.errors)
+        ) from exc
+
+
+def _coerce_contract_fields(
+    item: dict[str, Any],
+    index: int,
+    *,
+    title: str,
+    description: str,
+    objective_id: str,
+    engagement_id: str,
+    conditions: list[dict[str, Any]],
+    required_outcomes: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], str, str, str]:
+    resolved_objective = str(item.get("objective_id") or objective_id or "").strip()
+    if not resolved_objective or resolved_objective.lower() == "root":
+        raise PlanValidationError(
+            f"subtask {index} needs a real objective_id, not 'root' or empty"
+        )
+    contract_version = str(
+        item.get("contract_version") or work_contract.CONTRACT_VERSION
+    ).strip()
+    result_schema = str(
+        item.get("result_schema") or work_contract.SPECIALIST_RESULT_SCHEMA
+    ).strip()
+    work_kind = str(item.get("work_kind") or "specialist").strip() or "specialist"
+    if engagement_id:
+        try:
+            work_contract.validate_new_work_item(
+                {
+                    "engagement_id": engagement_id,
+                    "objective_id": resolved_objective,
+                    "role": "specialist",
+                    "task_type": work_kind,
+                    "required_capabilities": [],
+                    "targets": [],
+                    "status": "created",
+                    "contract_version": contract_version,
+                    "result_schema": result_schema,
+                    "acceptance_conditions": conditions,
+                    "question": title or description,
+                }
+            )
+        except work_contract.ContractViolation as exc:
+            raise PlanValidationError(
+                f"subtask {index} violates the work contract: "
+                + "; ".join(exc.errors)
+            ) from exc
+    else:
+        if contract_version != work_contract.CONTRACT_VERSION:
+            raise PlanValidationError(
+                f"subtask {index} contract_version must be {work_contract.CONTRACT_VERSION!r}"
+            )
+        if result_schema not in work_contract.RESULT_SCHEMAS:
+            raise PlanValidationError(
+                f"subtask {index} result_schema must be one of "
+                f"{', '.join(work_contract.RESULT_SCHEMAS)}"
+            )
+    return (
+        resolved_objective,
+        conditions,
+        required_outcomes,
+        contract_version,
+        result_schema,
+        work_kind,
+    )
+
+
 def _coerce_dependencies(item: dict[str, Any], index: int) -> list[str | int]:
     raw = item.get("depends_on", item.get("dependencies", []))
     if raw is None:
@@ -212,6 +334,8 @@ def validate_generated_plan(
     existing_titles: Iterable[str] = (),
     max_subtasks: int = MAX_ACTIVE_SUBTASKS,
     over_limit: str = "reject",
+    objective_id: str = "",
+    engagement_id: str = "",
 ) -> GeneratedPlan:
     """Validate one Generator response into an execution-ordered plan.
 
@@ -232,18 +356,54 @@ def validate_generated_plan(
 
     # 1. Parse every draft first so dependency indices always refer to the
     #    generator's original output, not to the deduplicated list.
-    parsed: list[tuple[str, str, str | None, list[str | int], str | None, dict]] = []
+    parsed: list[
+        tuple[
+            str,
+            str,
+            str | None,
+            list[str | int],
+            str | None,
+            dict[str, Any],
+            str,
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            str,
+            str,
+            str,
+        ]
+    ] = []
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise PlanValidationError(f"subtask {index} must be an object")
+        title = _coerce_text(item, "title")
+        description = _coerce_text(item, "description")
+        conditions, condition_text = _coerce_acceptance_conditions(item, index)
+        raw_objective = str(item.get("objective_id") or objective_id or "").strip()
+        outcomes = _coerce_required_outcomes(
+            item,
+            index,
+            engagement_id=engagement_id,
+            objective_id=raw_objective,
+        )
+        extra = _coerce_contract_fields(
+            item,
+            index,
+            title=title,
+            description=description,
+            objective_id=objective_id,
+            engagement_id=engagement_id,
+            conditions=conditions,
+            required_outcomes=outcomes,
+        )
         parsed.append(
             (
-                _coerce_text(item, "title"),
-                _coerce_text(item, "description"),
-                item.get("completion_condition"),
+                title,
+                description,
+                condition_text,
                 _coerce_dependencies(item, index),
                 _coerce_tool(item, index),
                 _coerce_arguments(item, index),
+                *extra,
             )
         )
 
@@ -251,7 +411,8 @@ def validate_generated_plan(
     dropped: list[str] = []
     seen_titles = list(existing_titles)
     kept_original_indices: list[int] = []
-    for index, (title, _description, _condition, _refs, _tool, _args) in enumerate(parsed):
+    for index, entry in enumerate(parsed):
+        title = entry[0]
         if is_duplicate(title, seen_titles):
             dropped.append(title)
             continue
@@ -309,6 +470,14 @@ def validate_generated_plan(
             completion_condition=parsed[kept_original_indices[position]][2],
             tool=parsed[kept_original_indices[position]][4],
             arguments=parsed[kept_original_indices[position]][5],
+            objective_id=parsed[kept_original_indices[position]][6],
+            acceptance_conditions=tuple(
+                parsed[kept_original_indices[position]][7]
+            ),
+            required_outcomes=tuple(parsed[kept_original_indices[position]][8]),
+            contract_version=parsed[kept_original_indices[position]][9],
+            result_schema=parsed[kept_original_indices[position]][10],
+            work_kind=parsed[kept_original_indices[position]][11],
         )
         for position in ordered_positions
     )

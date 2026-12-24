@@ -18,6 +18,7 @@ from coordination.models import (
     capabilities_match,
     normalise_capabilities,
 )
+from supervision import contract as work_contract
 
 
 @dataclass
@@ -98,6 +99,48 @@ class AutonomousAgent:
             "assistance": None,
             "blocker": None,
         }
+
+    def _dispatch_contract_errors(self, claimed: dict[str, Any]) -> list[str]:
+        """Validate the claimed work item again before the executor runs."""
+        errors: list[str] = []
+        owner = str(claimed.get("owner_agent_id") or "").strip()
+        claim_kind = str(claimed.get("claim_kind") or "owner")
+        if not owner:
+            errors.append("claimed task has no owner_agent_id")
+        elif owner != str(self.ctx.agent_id) and not (
+            bool(claimed.get("collaborative")) and claim_kind == "collaborator"
+        ):
+            errors.append("claimed task owner does not match this worker")
+        conditions = list(claimed.get("completion_conditions") or [])
+        try:
+            work_contract.validate_work_item(
+                {
+                    "work_item_id": str(claimed.get("task_id") or ""),
+                    "engagement_id": str(
+                        claimed.get("engagement_id")
+                        or getattr(self.ctx, "engagement_id", "")
+                        or ""
+                    ),
+                    "objective_id": str(claimed.get("objective_id") or ""),
+                    "owner_agent_id": owner,
+                    "role": str(claimed.get("task_type") or "investigation"),
+                    "task_type": str(claimed.get("task_type") or "investigation"),
+                    "required_capabilities": list(
+                        claimed.get("required_capabilities") or []
+                    ),
+                    "targets": list(claimed.get("targets") or []),
+                    "status": str(claimed.get("status") or "RUNNING"),
+                    "contract_version": str(claimed.get("contract_version") or ""),
+                    "result_schema": str(claimed.get("result_schema") or ""),
+                    "completion_conditions": conditions,
+                    "question": str(
+                        claimed.get("question") or claimed.get("title") or ""
+                    ),
+                }
+            )
+        except work_contract.ContractViolation as exc:
+            errors.extend(exc.errors)
+        return errors
 
     @staticmethod
     def _coerce_result(value: Any) -> ExecutorResult:
@@ -196,7 +239,101 @@ class AutonomousAgent:
 
     # ── execution ──────────────────────────────────────────────────────────
 
+    def _replan_db_path(self) -> str | None:
+        store = getattr(self.api, "store", None)
+        backend = getattr(getattr(store, "_database", None), "backend", None)
+        backend_path = getattr(backend, "path", None)
+        if backend_path and str(backend_path) != ":memory:":
+            return str(backend_path)
+        return None
+
+    def _record_failure_outcome(
+        self, outcome: dict[str, Any], task: dict[str, Any]
+    ) -> None:
+        """Persist WP2 attempt/request for failed or rejected worker results."""
+        kind = str(outcome.get("outcome") or "")
+        if kind not in {"rejected", "error", "contract_rejected"}:
+            return
+        task_id = str(outcome.get("task_id") or task.get("task_id") or "")
+        task_row = outcome.get("task")
+        if not isinstance(task_row, dict):
+            task_row = {}
+        objective_id = str(
+            task_row.get("objective_id")
+            or (task if isinstance(task, dict) else {}).get("objective_id")
+            or ""
+        ).strip()
+        if not task_id or not objective_id or objective_id.lower() == "root":
+            return
+        from supervision import contract as work_contract
+        from supervision.replanning import record_failure_and_replan
+
+        submission = outcome.get("submission")
+        submission_id = (
+            str(submission.get("submission_id") or "")
+            if isinstance(submission, dict)
+            else ""
+        )
+        if kind == "rejected" and submission_id:
+            occurrence = f"rejected:{submission_id}"
+        elif kind == "rejected":
+            reasons = ",".join(str(item) for item in outcome.get("reasons") or [])
+            occurrence = f"rejected:{task_id}:{reasons}"
+        elif kind == "contract_rejected":
+            reasons = ",".join(str(item) for item in outcome.get("reasons") or [])
+            occurrence = f"contract_rejected:{task_id}:{reasons}"
+        else:
+            occurrence = ""
+        reason = str(
+            outcome.get("error")
+            or ", ".join(str(item) for item in outcome.get("reasons") or [])
+            or kind
+        )
+        title = str(task_row.get("title") or task_id)
+        task_type = str(task_row.get("task_type") or "investigation")
+        targets = [str(item) for item in (task_row.get("targets") or []) if item]
+        approach = {
+            "hypothesis": title,
+            "objective": objective_id,
+            "tool": task_type,
+            "input_class": task_type,
+            "endpoint": targets[0] if targets else "",
+            "auth_context": "existing_session",
+            "target": targets[0] if targets else "",
+        }
+        approach["fingerprint"] = work_contract.approach_fingerprint(approach)
+        try:
+            record_failure_and_replan(
+                engagement_id=str(self.ctx.engagement_id),
+                objective_id=objective_id,
+                work_item_id=task_id,
+                agent_id=str(self.ctx.agent_id),
+                outcome="rejected" if kind == "rejected" else "failed",
+                failure_class=work_contract.classify_failure(
+                    "rejected" if kind == "rejected" else "failed",
+                    reason=reason,
+                ),
+                reason=reason,
+                observed_result=reason,
+                hypothesis=title,
+                technique_fingerprint=approach,
+                evidence_refs=[f"coord_task:{task_id}"],
+                source=f"coordination_worker:{kind}",
+                occurrence_key=occurrence,
+                org_id=str(self.ctx.org_id),
+                db_path=self._replan_db_path(),
+            )
+        except Exception:
+            # Persistence failure must not turn a recorded worker outcome into a
+            # different task outcome; the commander tick can still record it.
+            pass
+
     def execute_task(self, task: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+        outcome = self._execute_task(task, now=now)
+        self._record_failure_outcome(outcome, task)
+        return outcome
+
+    def _execute_task(self, task: dict[str, Any], now: float | None = None) -> dict[str, Any]:
         task_id = str(task.get("task_id") if isinstance(task, dict) else task)
         task_data = task if isinstance(task, dict) else {"task_id": task_id}
         try:
@@ -210,6 +347,21 @@ class AutonomousAgent:
                 return self._outcome(task_id, "claim_lost")
 
             token = str(claimed.get("claim_token") or "")
+            contract_errors = self._dispatch_contract_errors(claimed)
+            if contract_errors:
+                try:
+                    self.api.release_task(
+                        self.ctx,
+                        task_id,
+                        token,
+                        reason="contract_rejected",
+                        now=now,
+                    )
+                except CoordinationError:
+                    pass
+                rejected = self._outcome(task_id, "contract_rejected")
+                rejected["reasons"] = contract_errors
+                return rejected
             if self.heartbeat:
                 self.api.publish_agent_heartbeat(
                     self.ctx, current_task_id=task_id, now=now

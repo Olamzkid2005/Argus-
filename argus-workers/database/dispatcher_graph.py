@@ -883,6 +883,9 @@ class DispatcherGraph:
         proposals_received: int,
         intents_created: int,
         duplicates_suppressed: int,
+        planner_mode: str | None = None,
+        proposals: Any | None = None,
+        shadow_comparison: Any | None = None,
     ) -> dict[str, Any]:
         """Mark a planning turn completed with its counts."""
         if not turn_id:
@@ -893,6 +896,9 @@ class DispatcherGraph:
             proposals_received=proposals_received,
             intents_created=intents_created,
             duplicates_suppressed=duplicates_suppressed,
+            planner_mode=planner_mode,
+            proposals=proposals,
+            shadow_comparison=shadow_comparison,
         )
 
     @dispatcher_owned

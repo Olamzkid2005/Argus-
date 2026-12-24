@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 MAX_OBJECTIVE_LENGTH = 500
 MAX_RATIONALE_LENGTH = 2000
 MAX_TARGET_ASSETS = 25
 MAX_FROM_FACTS = 50
 MAX_PRIORITY = 100
+MAX_EXPECTED_YIELD_LENGTH = 500
 
 
 class IntentProposalError(ValueError):
@@ -42,6 +45,11 @@ class IntentProposal:
     goal_node_id: str | None = None
     priority: int = 0
     rationale: str = ""
+    # Lineage beyond prerequisites: the hypothesis this intent tests (if any)
+    # and the evidence it is expected to yield. Both are optional and default to
+    # empty so existing deterministic proposals keep the same payload/key.
+    hypothesis_id: str | None = None
+    expected_yield: str = ""
 
     def validated(self) -> IntentProposal:
         """Return a normalized copy or raise :class:`IntentProposalError`."""
@@ -62,8 +70,6 @@ class IntentProposal:
             )
 
         targets = tuple(dict.fromkeys(str(value) for value in self.target_asset_ids))
-        if not targets:
-            raise IntentProposalError("at least one target_asset_id is required")
         if len(targets) > MAX_TARGET_ASSETS:
             raise IntentProposalError(
                 f"at most {MAX_TARGET_ASSETS} target assets are allowed"
@@ -91,6 +97,29 @@ class IntentProposal:
                 f"priority must be between 0 and {MAX_PRIORITY}"
             )
 
+        hypothesis_id = None
+        if self.hypothesis_id is not None:
+            if not _is_uuid(str(self.hypothesis_id)):
+                raise IntentProposalError("hypothesis_id is not a UUID")
+            hypothesis_id = str(self.hypothesis_id)
+
+        if not isinstance(self.expected_yield, str):
+            raise IntentProposalError("expected_yield must be a string")
+        expected_yield = self.expected_yield.strip()
+        if len(expected_yield) > MAX_EXPECTED_YIELD_LENGTH:
+            raise IntentProposalError(
+                f"expected_yield exceeds {MAX_EXPECTED_YIELD_LENGTH} characters"
+            )
+
+        # Evidence-driven proposals do not have to map to one asset: an intent
+        # is grounded if it targets an asset, derives from facts, or tests a
+        # hypothesis. An ungrounded proposal is rejected before any mutation.
+        if not targets and not from_facts and hypothesis_id is None:
+            raise IntentProposalError(
+                "at least one target_asset_id, from_fact_id or hypothesis_id is "
+                "required"
+            )
+
         return IntentProposal(
             objective=objective,
             target_asset_ids=targets,
@@ -98,24 +127,31 @@ class IntentProposal:
             goal_node_id=str(self.goal_node_id) if self.goal_node_id else None,
             priority=self.priority,
             rationale=self.rationale,
+            hypothesis_id=hypothesis_id,
+            expected_yield=expected_yield,
         )
 
     def intent_key(self) -> str:
         """Stable identity for duplicate suppression (objective + targets + facts)."""
         proposal = self.validated()
-        material = "|".join(
-            [
-                proposal.objective.lower(),
-                ",".join(sorted(proposal.target_asset_ids)),
-                ",".join(sorted(proposal.from_fact_ids)),
-            ]
-        )
+        parts = [
+            proposal.objective.lower(),
+            ",".join(sorted(proposal.target_asset_ids)),
+            ",".join(sorted(proposal.from_fact_ids)),
+        ]
+        # Only append lineage identity when present so existing deterministic
+        # proposals keep byte-identical keys and duplicate suppression.
+        if proposal.hypothesis_id:
+            parts.append(f"hypothesis:{proposal.hypothesis_id}")
+        if proposal.expected_yield:
+            parts.append(f"yield:{proposal.expected_yield.lower()}")
+        material = "|".join(parts)
         return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
     def to_payload(self) -> dict:
         """JSON-serializable node payload for the persisted intent."""
         proposal = self.validated()
-        return {
+        payload = {
             "objective": proposal.objective,
             "intent_key": proposal.intent_key(),
             "target_asset_ids": list(proposal.target_asset_ids),
@@ -124,3 +160,76 @@ class IntentProposal:
             "rationale": proposal.rationale,
             "origin": "planner",
         }
+        if proposal.hypothesis_id:
+            payload["hypothesis_id"] = proposal.hypothesis_id
+        if proposal.expected_yield:
+            payload["expected_yield"] = proposal.expected_yield
+        return payload
+
+    def to_dict(self) -> dict[str, Any]:
+        """Full contract view for shadow retention/comparison (no DB id/key)."""
+        proposal = self.validated()
+        return {
+            "objective": proposal.objective,
+            "target_asset_ids": list(proposal.target_asset_ids),
+            "from_fact_ids": list(proposal.from_fact_ids),
+            "goal_node_id": proposal.goal_node_id,
+            "priority": proposal.priority,
+            "rationale": proposal.rationale,
+            "hypothesis_id": proposal.hypothesis_id,
+            "expected_yield": proposal.expected_yield,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "IntentProposal":
+        """Build a proposal from a parsed JSON mapping (LLM/reason output).
+
+        Tolerant on input shape; ``validated()`` remains the authority for
+        whether the proposal may be persisted.
+        """
+        if not isinstance(data, Mapping):
+            raise IntentProposalError("proposal must be an object")
+        raw_priority = data.get("priority", 0)
+        if isinstance(raw_priority, bool):
+            priority = 0
+        else:
+            try:
+                priority = int(raw_priority)
+            except (TypeError, ValueError):
+                priority = 0
+        raw_targets = data.get("target_asset_ids")
+        if raw_targets is None:
+            raw_targets = data.get("targets")
+        raw_facts = data.get("from_fact_ids")
+        if raw_facts is None:
+            raw_facts = data.get("from")
+        return cls(
+            objective=str(data.get("objective") or ""),
+            target_asset_ids=tuple(
+                str(item) for item in _iter_values(raw_targets)
+            ),
+            from_fact_ids=tuple(
+                str(item) for item in _iter_values(raw_facts)
+            ),
+            goal_node_id=(
+                str(data["goal_node_id"])
+                if data.get("goal_node_id") not in (None, "")
+                else None
+            ),
+            priority=priority,
+            rationale=str(data.get("rationale") or ""),
+            hypothesis_id=(
+                str(data["hypothesis_id"])
+                if data.get("hypothesis_id") not in (None, "")
+                else None
+            ),
+            expected_yield=str(data.get("expected_yield") or ""),
+        )
+
+
+def _iter_values(value: Any) -> list[Any]:
+    if value in (None, ""):
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    return [value]

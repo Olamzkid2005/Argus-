@@ -32,6 +32,10 @@ Returns a bounded JSON brief with:
 - CTF objective and per-flag ledger (declared, captured and remaining flags with values/evidence)
 - outstanding planner todos and suggested next items
 and, unless sync_todos is false, seeds todowrite with the suggested items.
+This tool seeds todos but does not replace the model's own todowrite updates:
+call todowrite as work advances so statuses move beyond pending. It also never
+writes SPEC — after a confirmed finding, persist it (verification_agent +
+submit_deterministic_outcome) so a later engagement can recall it.
 
 For a CTF, pass ctf_objective and flags_total on first use, then pass
 flag_updates to record each flag separately (flag_id, status, value or
@@ -313,24 +317,62 @@ export function loadBriefSkillGuidance(
   }
 }
 
+const TODO_STATUS_RANK: Record<string, number> = {
+  pending: 0,
+  in_progress: 1,
+  completed: 2,
+  cancelled: 2,
+}
+const TODO_PRIORITY_RANK: Record<string, number> = { low: 0, medium: 1, high: 2 }
+
 /** Merge suggested todos into the session list without overwriting user work. */
 export function mergeTodos(
   existing: Todo.Info[],
   suggested: SuggestedTodo[],
   maxTodos = 25,
-): { todos: Todo.Info[]; added: number } {
-  const seen = new Set(existing.map((todo) => todo.content.trim().toLowerCase()))
-  const todos: Todo.Info[] = [...existing]
+): { todos: Todo.Info[]; added: number; updated: number } {
+  const todos: Todo.Info[] = existing.map((todo) => ({ ...todo }))
+  const byContent = new Map<string, number>()
+  todos.forEach((todo, index) => byContent.set(todo.content.trim().toLowerCase(), index))
   let added = 0
+  let updated = 0
   for (const item of suggested) {
-    if (todos.length >= maxTodos) break
     const content = String(item?.content ?? "")
       .replace(/\s+/g, " ")
       .trim()
     if (!content) continue
     const key = content.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
+    const existingIndex = byContent.get(key)
+    if (existingIndex !== undefined) {
+      // A later round may report progress. Move the matched item forward
+      // (pending -> in_progress -> completed) without ever downgrading it, so
+      // an operator's in-progress/completed work is never reset.
+      const current = todos[existingIndex]
+      let next = current
+      let changed = false
+      const suggestedStatus = String(item?.status ?? "")
+      if (
+        suggestedStatus in TODO_STATUS_RANK &&
+        TODO_STATUS_RANK[suggestedStatus] > (TODO_STATUS_RANK[current.status] ?? 0)
+      ) {
+        next = { ...next, status: suggestedStatus }
+        changed = true
+        updated += 1
+      }
+      const suggestedPriority = String(item?.priority ?? "")
+      if (
+        suggestedPriority in TODO_PRIORITY_RANK &&
+        TODO_PRIORITY_RANK[suggestedPriority] > (TODO_PRIORITY_RANK[current.priority] ?? 0)
+      ) {
+        next = { ...next, priority: suggestedPriority }
+        changed = true
+        updated += 1
+      }
+      if (changed) todos[existingIndex] = next
+      continue
+    }
+    if (todos.length >= maxTodos) break
+    byContent.set(key, todos.length)
     todos.push({
       content: content.slice(0, 180),
       status: "pending",
@@ -340,7 +382,7 @@ export function mergeTodos(
     })
     added += 1
   }
-  return { todos, added }
+  return { todos, added, updated }
 }
 
 /** Sync suggested_todos into the session list; existing work is never overwritten. */
@@ -356,7 +398,29 @@ export function syncSuggestedTodos(
     const existing = yield* todo.get(sessionID)
     if (suggested.length === 0) return { added: 0, total: existing.length }
     const merged = mergeTodos(existing, suggested)
-    if (merged.added > 0) {
+    // Reconcile previously seeded CTF work with ledger progress: when the
+    // ledger now has a captured flag, complete its pending session todo. This
+    // is what keeps the list moving after the first seeding round.
+    const ctfFlags = (brief as { ctf?: { flags?: Array<Record<string, unknown>> } }).ctf?.flags
+    if (Array.isArray(ctfFlags)) {
+      for (const flag of ctfFlags) {
+        if (!flag || flag.status !== "captured") continue
+        const flagId = String(flag.flag_id ?? "").trim()
+        if (!flagId) continue
+        const prefix = "Find and capture CTF flag "
+        for (let index = 0; index < merged.todos.length; index += 1) {
+          const todoItem = merged.todos[index]
+          if (todoItem.status !== "pending") continue
+          if (!todoItem.content.startsWith(prefix)) continue
+          const remainder = todoItem.content.slice(prefix.length)
+          if (remainder === flagId || remainder.startsWith(`${flagId} (`)) {
+            merged.todos[index] = { ...todoItem, status: "completed" }
+            merged.updated += 1
+          }
+        }
+      }
+    }
+    if (merged.added > 0 || merged.updated > 0) {
       yield* todo.update({ sessionID, todos: merged.todos })
     }
     return { added: merged.added, total: merged.todos.length }

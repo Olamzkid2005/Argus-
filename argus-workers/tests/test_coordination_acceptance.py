@@ -27,11 +27,52 @@ from tests.coordination_support import (
 )
 
 
+def _with_contract_result(structured: Any, summary: str) -> dict[str, Any]:
+    """Test helper: keep old condition tests contract-valid."""
+    payload = dict(structured or {})
+    if not summary or payload.get("status"):
+        return payload
+    payload.update(
+        {
+            "status": "completed",
+            "conclusion": "no_finding",
+            "summary": summary,
+            "actions": [
+                {
+                    "action_id": "acceptance-action-1",
+                    "tool": "test-tool",
+                    "outcome": "completed",
+                    "evidence_refs": ["tool:test-tool:acceptance-action-1"],
+                }
+            ],
+            "findings": [],
+        }
+    )
+    return payload
+
+
 @pytest.fixture()
 def stack(tmp_path: Any):
     harness = make_harness(tmp_path, clock=Clock())
     team = standard_team(harness)
     assign_standard_team(harness, team)
+    original_api_submit = harness.api.submit_landed_work
+    original_store_submit = harness.store.submit_landed
+
+    def api_submit(*args, **kwargs):
+        kwargs["structured_output"] = _with_contract_result(
+            kwargs.get("structured_output"), str(kwargs.get("deliverable_summary") or "")
+        )
+        return original_api_submit(*args, **kwargs)
+
+    def store_submit(*args, **kwargs):
+        kwargs["structured_output"] = _with_contract_result(
+            kwargs.get("structured_output"), str(kwargs.get("deliverable_summary") or "")
+        )
+        return original_store_submit(*args, **kwargs)
+
+    harness.api.submit_landed_work = api_submit
+    harness.store.submit_landed = store_submit
     try:
         yield harness, team
     finally:
@@ -717,17 +758,18 @@ def test_acceptance_does_not_mark_findings_verified_or_add_verified_flag(
             evidence_refs=[finding_id],
             finding_ids=[finding_id],
         )
-        assert result["accepted"] is True
+        assert result["accepted"] is False
         after = _finding(repo, harness.engagement_id, finding_id)
         assert after["status"] == before["status"]
         assert after["verified"] == before["verified"] is False
 
         submission = result["submission"]
-        assert submission["acceptance_status"] == "ACCEPTED"
+        assert submission["acceptance_status"] == "REJECTED"
         assert "verified" not in submission
         assert "verified" not in result["task"]
         # Forged structured output remains inert submission data, not a verdict.
         assert submission["structured_output"]["status"] == "VERIFIED"
+        assert "result_contract" in submission["rejection_reason"]
 
         conn = sqlite3.connect(harness.db_path)
         try:

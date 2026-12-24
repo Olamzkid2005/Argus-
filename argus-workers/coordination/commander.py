@@ -48,6 +48,7 @@ from coordination.store import (
     EV_TASK_ASSISTANCE_REQUESTED,
     EV_TASK_CREATED,
     EV_TASK_FAILED,
+    EV_TASK_REJECTED,
     EV_TASK_UNBLOCKED,
 )
 
@@ -153,6 +154,7 @@ class CommanderService:
         cursor_consumer: str = "commander",
         stagnation_window_seconds: float = 600.0,
         repeated_failure_threshold: int = 3,
+        discovery_db_path: Any = None,
     ) -> None:
         self.api = api
         self.ctx = ctx
@@ -160,6 +162,7 @@ class CommanderService:
         self.cursor_consumer = str(cursor_consumer or "commander")
         self.stagnation_window_seconds = float(stagnation_window_seconds)
         self.repeated_failure_threshold = int(repeated_failure_threshold)
+        self.discovery_db_path = discovery_db_path
 
     # ── event/classification helpers ───────────────────────────────────────
 
@@ -255,6 +258,15 @@ class CommanderService:
             idempotency_key=_mission_key(ctx.engagement_id, "directive", title, directive),
         )
 
+        from supervision.objectives import create_objective
+
+        backend = getattr(getattr(self.store, "_database", None), "backend", None)
+        backend_path = getattr(backend, "path", None)
+        objective_db_path = (
+            backend_path
+            if backend_path and str(backend_path) != ":memory:"
+            else None
+        )
         objective_entries: list[dict[str, Any]] = []
         for index, raw_objective in enumerate(objective_list):
             objective = dict(raw_objective or {})
@@ -266,6 +278,20 @@ class CommanderService:
             )
             objective_description = str(objective.get("description") or "")
             priority = int(objective.get("priority", 0) or 0)
+            create_objective(
+                ctx.engagement_id,
+                objective_description or objective_title,
+                objective_id=objective_id,
+                kind=str(objective.get("kind") or "generic"),
+                required_outcome=str(
+                    objective.get("required_outcome")
+                    or objective_description
+                    or objective_title
+                ),
+                evidence_requirements=list(objective.get("evidence_requirements") or []),
+                assigned_agent=str(objective.get("assigned_agent") or ""),
+                db_path=objective_db_path,
+            )
 
             api.publish_announcement(
                 ctx,
@@ -776,6 +802,417 @@ class CommanderService:
             "announcement": announcement,
         }
 
+    # ── WP2 failure attempts and concrete alternatives ─────────────────────
+
+    def _replan_db_path(self) -> str | None:
+        backend = getattr(getattr(self.store, "_database", None), "backend", None)
+        backend_path = getattr(backend, "path", None)
+        if backend_path and str(backend_path) != ":memory:":
+            return str(backend_path)
+        return None
+
+    def _task_for_event(
+        self, event: dict[str, Any]
+    ) -> tuple[dict[str, Any], str]:
+        """Return the task and real objective id for a failure event."""
+        payload = self._payload(event)
+        task_id = str(event.get("task_id") or payload.get("task_id") or "")
+        task = None
+        if task_id:
+            try:
+                task = self.store.get_task(
+                    task_id, engagement_id=self.ctx.engagement_id
+                )
+            except Exception:
+                task = None
+        task = dict(task or {"task_id": task_id})
+        objective_id = str(
+            task.get("objective_id") or payload.get("objective_id") or ""
+        ).strip()
+        visited: set[str] = set()
+        parent_id = str(task.get("parent_task_id") or "")
+        while (not objective_id or objective_id.lower() == "root") and parent_id:
+            if parent_id in visited:
+                break
+            visited.add(parent_id)
+            parent = None
+            try:
+                parent = self.store.get_task(
+                    parent_id, engagement_id=self.ctx.engagement_id
+                )
+            except Exception:
+                parent = None
+            if not parent:
+                break
+            parent_objective = str(parent.get("objective_id") or "").strip()
+            if parent_objective and parent_objective.lower() != "root":
+                objective_id = parent_objective
+                break
+            parent_id = str(parent.get("parent_task_id") or "")
+        if objective_id.lower() == "root":
+            objective_id = ""
+        if not objective_id and task_id:
+            # A root failure event without an explicit objective still needs a
+            # concrete objective key; use the root work item only when it is real.
+            objective_id = task_id
+        return task, objective_id
+
+    @staticmethod
+    def _failure_events(
+        events: Sequence[dict[str, Any]],
+    ) -> list[tuple[dict[str, Any], str, str, str]]:
+        """Return unique (event, task_id, outcome, occurrence_key) failures."""
+        out: list[tuple[dict[str, Any], str, str, str]] = []
+        seen: set[str] = set()
+        for event in events:
+            event_type = str(event.get("event_type") or "")
+            payload = CommanderService._payload(event)
+            task_id = str(event.get("task_id") or payload.get("task_id") or "")
+            if event_type in (EV_TASK_REJECTED, EV_LANDED_REJECTED):
+                submission_id = str(payload.get("submission_id") or "")
+                occurrence = (
+                    f"rejected:{submission_id}"
+                    if submission_id
+                    else f"rejected:{task_id}:{payload.get('reason') or ''}"
+                )
+                outcome = "rejected"
+            elif event_type == EV_TASK_FAILED:
+                event_id = event.get("event_id") or event.get("id")
+                failure_reason = str(
+                    payload.get("failure_reason") or payload.get("reason") or ""
+                )
+                occurrence = (
+                    f"failed:{event_id}"
+                    if event_id
+                    else f"failed:{task_id}:{failure_reason}"
+                )
+                outcome = "failed"
+            else:
+                continue
+            if occurrence in seen:
+                continue
+            seen.add(occurrence)
+            out.append((event, task_id, outcome, occurrence))
+        return out
+
+    def _failure_approach(
+        self, task: dict[str, Any], objective_id: str
+    ) -> dict[str, Any]:
+        targets = [str(item) for item in (task.get("targets") or []) if str(item)]
+        title = str(task.get("title") or "").strip()
+        task_type = str(task.get("task_type") or "investigation")
+        return {
+            "hypothesis": title or f"Complete {objective_id}",
+            "objective": objective_id,
+            "tool": task_type,
+            "input_class": task_type,
+            "endpoint": targets[0] if targets else "",
+            "parameter": str(task.get("question") or task.get("description") or "")[:300],
+            "auth_context": "existing_session",
+            "target": targets[0] if targets else "",
+        }
+
+    @staticmethod
+    def _alternative_candidates(
+        *,
+        task: dict[str, Any],
+        objective_id: str,
+        failed_attempt_id: str,
+        outcome: str,
+    ) -> list[dict[str, Any]]:
+        targets = [str(item) for item in (task.get("targets") or []) if str(item)]
+        target = targets[0] if targets else ""
+        title = str(task.get("title") or objective_id).strip()[:120]
+        reason = str(task.get("failure_reason") or "").strip()
+        if outcome == "rejected" or str(task.get("task_type") or "") == "verification":
+            return [
+                {
+                    "hypothesis": (
+                        f"Independently re-verify '{title}' with a fresh replay "
+                        "and a negative control after attempt "
+                        f"{failed_attempt_id} was rejected; if the control differs, "
+                        "create a test-and-replan item"
+                    ),
+                    "objective": objective_id,
+                    "tool": "browser_replay",
+                    "input_class": "replay_steps_with_control",
+                    "endpoint": f"{target}#replay" if target else "/replay",
+                    "parameter": "control_flow",
+                    "auth_context": "fresh_verifier_session",
+                    "target": target,
+                },
+                {
+                    "hypothesis": (
+                        f"Test-and-replan verification for '{title}': run a minimal "
+                        "probe with a different parameter and record the observable "
+                        "control result before deciding the next verification"
+                    ),
+                    "objective": objective_id,
+                    "tool": "http_client",
+                    "input_class": "query_parameter_probe",
+                    "endpoint": f"{target}?probe=control" if target else "/probe",
+                    "parameter": "probe",
+                    "auth_context": "unauth_control",
+                    "target": target,
+                },
+            ]
+        return [
+            {
+                "hypothesis": (
+                    f"Use a different approach for '{title}' after attempt "
+                    f"{failed_attempt_id} failed"
+                    + (f" ({reason[:120]})" if reason else "")
+                    + ": browser-driven form input with a fresh auth context"
+                ),
+                "objective": objective_id,
+                "tool": "browser_navigation",
+                "input_class": "ui_form",
+                "endpoint": f"{target}#form" if target else "/form",
+                "parameter": "form_fields",
+                "auth_context": "fresh_session",
+                "target": target,
+            },
+            {
+                "hypothesis": (
+                    f"Use a different approach for '{title}' after attempt "
+                    f"{failed_attempt_id} failed: encoded form payload instead of "
+                    "the failed request format"
+                ),
+                "objective": objective_id,
+                "tool": "http_client",
+                "input_class": "form_encoded",
+                "endpoint": f"{target}/api/alternate" if target else "/api/alternate",
+                "parameter": "alternate_parameter",
+                "auth_context": "unauth_context",
+                "target": target,
+            },
+            {
+                "hypothesis": (
+                    f"Use a different approach for '{title}' after attempt "
+                    f"{failed_attempt_id} failed: test an alternate parameter with "
+                    "a separate auth context"
+                ),
+                "objective": objective_id,
+                "tool": "curl",
+                "input_class": "json_payload",
+                "endpoint": f"{target}#parameter" if target else "/parameter",
+                "parameter": "alternate_parameter",
+                "auth_context": "privileged_test_account",
+                "target": target,
+            },
+        ]
+
+    def _create_failure_alternative(
+        self,
+        *,
+        event: dict[str, Any],
+        task_id: str,
+        outcome: str,
+        occurrence_key: str,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Record one failure and create one concrete alternative work item."""
+        from supervision import contract as work_contract
+        from supervision.replanning import (
+            block_request_without_alternative,
+            list_attempts,
+            record_failure_and_replan,
+            resolve_replan_request,
+        )
+
+        task, objective_id = self._task_for_event(event)
+        if not objective_id or not task_id:
+            return {"skipped": True, "reason": "no real objective_id"}
+        payload = self._payload(event)
+        reason = str(
+            payload.get("reason")
+            or payload.get("failure_reason")
+            or task.get("failure_reason")
+            or outcome
+        )
+        failed_approach = self._failure_approach(task, objective_id)
+        failed_approach["fingerprint"] = work_contract.approach_fingerprint(
+            failed_approach
+        )
+        db_path = self._replan_db_path()
+        recorded = record_failure_and_replan(
+            engagement_id=self.ctx.engagement_id,
+            objective_id=objective_id,
+            work_item_id=task_id,
+            agent_id=str(task.get("owner_agent_id") or ""),
+            outcome=outcome,
+            failure_class=work_contract.classify_failure(outcome, reason=reason),
+            reason=reason,
+            observed_result=reason,
+            hypothesis=str(failed_approach.get("hypothesis") or ""),
+            technique_fingerprint=failed_approach,
+            evidence_refs=[f"coord_task:{task_id}"],
+            source="commander_tick",
+            occurrence_key=occurrence_key,
+            org_id=str(self.ctx.org_id),
+            db_path=db_path,
+        )
+        request = recorded.get("request") or {}
+        attempt = recorded.get("attempt") or {}
+        if recorded.get("limit_reached"):
+            return {
+                "attempt": attempt,
+                "request": request,
+                "objective": recorded.get("objective"),
+                "limit_reached": True,
+                "created": [],
+                "resolved": False,
+            }
+        if not recorded.get("created") and str(request.get("status") or "") != "open":
+            return {
+                "attempt": attempt,
+                "request": request,
+                "objective": recorded.get("objective"),
+                "limit_reached": False,
+                "created": [],
+                "resolved": False,
+                "existing": True,
+            }
+        request_id = str(request.get("request_id") or "")
+        previous_rows = list_attempts(
+            self.ctx.engagement_id,
+            objective_id=objective_id,
+            db_path=db_path,
+        )
+        previous = [
+            dict(row.get("technique_fingerprint") or {})
+            for row in previous_rows
+            if isinstance(row.get("technique_fingerprint"), dict)
+        ]
+        candidates = self._alternative_candidates(
+            task=task,
+            objective_id=objective_id,
+            failed_attempt_id=str(attempt.get("attempt_id") or request_id),
+            outcome=outcome,
+        )
+        chosen: dict[str, Any] | None = None
+        chosen_index = 0
+        for index, raw_candidate in enumerate(candidates):
+            candidate = dict(raw_candidate)
+            if index > 0:
+                candidate["parameter"] = (
+                    f"{candidate.get('parameter', 'parameter')}_{index + 1}"
+                )
+                candidate["hypothesis"] = (
+                    f"{candidate.get('hypothesis', '')} (variant {index + 1})"
+                )
+            candidate["fingerprint"] = work_contract.approach_fingerprint(candidate)
+            try:
+                work_contract.validate_alternative_approach(
+                    candidate,
+                    previous,
+                    failed_attempt={
+                        **failed_approach,
+                        **(attempt.get("technique_fingerprint") or {}),
+                    },
+                )
+            except work_contract.ContractViolation:
+                continue
+            chosen = candidate
+            chosen_index = index
+            break
+        if chosen is None:
+            blocked = block_request_without_alternative(
+                request_id,
+                reason="no viable distinct alternative candidate",
+                db_path=db_path,
+            )
+            return {
+                "attempt": attempt,
+                "request": (blocked.get("request") or request),
+                "objective": blocked.get("objective") or recorded.get("objective"),
+                "limit_reached": False,
+                "created": [],
+                "resolved": False,
+                "blocker_id": str(
+                    ((blocked.get("blocker") or {}).get("blocker_id")) or ""
+                ),
+                "reason": "no viable distinct alternative candidate",
+            }
+        if outcome == "rejected" or str(task.get("task_type") or "") == "verification":
+            title = f"Alternative verification: {str(task.get('title') or objective_id)[:150]}"
+            task_type = "verification"
+        else:
+            title = f"Alternative approach: {str(task.get('title') or objective_id)[:150]}"
+            task_type = "investigation"
+        description = (
+            f"Replan request {request_id}; failed attempt {attempt.get('attempt_id')}; "
+            f"different technique fingerprint {chosen.get('fingerprint')}. "
+            f"Approach: {chosen.get('hypothesis')}. "
+            f"Tool: {chosen.get('tool')}; input class: {chosen.get('input_class')}; "
+            f"endpoint: {chosen.get('endpoint')}; parameter: {chosen.get('parameter')}; "
+            f"auth context: {chosen.get('auth_context')}."
+        )
+        replan_result = self.replan(
+            reason=(
+                f"Failed {outcome} attempt {attempt.get('attempt_id')} needs a "
+                "distinct approach"
+            ),
+            create_tasks=[
+                {
+                    "title": title[:200],
+                    "description": description[:2000],
+                    "task_type": task_type,
+                    "objective_id": objective_id,
+                    "parent_task_id": task.get("parent_task_id") or None,
+                    "required_capabilities": list(
+                        task.get("required_capabilities") or []
+                    ),
+                    "priority": int(task.get("priority") or 0),
+                    "completion_conditions": [{"type": "always"}],
+                    "required_deliverables": list(
+                        task.get("required_deliverables") or []
+                    ),
+                    "required_evidence": int(task.get("required_evidence") or 0),
+                    "targets": list(task.get("targets") or []),
+                    "dedupe_key": f"replan:{request_id}:{chosen_index}",
+                    "question": str(chosen.get("hypothesis") or ""),
+                }
+            ],
+            summary=(
+                f"failure={outcome}; attempt={attempt.get('attempt_id')}; "
+                f"fingerprint={chosen.get('fingerprint')}"
+            ),
+            now=now,
+        )
+        created = list(replan_result.get("created") or [])
+        alternative_task_id = str(created[0].get("task_id") or "") if created else ""
+        resolved = None
+        if alternative_task_id:
+            resolved = resolve_replan_request(
+                request_id,
+                alternative_work_item_id=alternative_task_id,
+                alternative_approach=chosen,
+                resolution_note=(
+                    f"commander created {alternative_task_id} with tool "
+                    f"{chosen.get('tool')} and input class "
+                    f"{chosen.get('input_class')}; changes: "
+                    + ", ".join(
+                        work_contract.material_approach_change(
+                            failed_approach, chosen
+                        )[1]
+                    )
+                ),
+                db_path=db_path,
+            )
+        return {
+            "attempt": attempt,
+            "request": (resolved or {}).get("request") or request,
+            "becomes": (resolved or {}).get("request") or request,
+            "objective": recorded.get("objective"),
+            "limit_reached": False,
+            "created": created,
+            "alternative_work_item_id": alternative_task_id,
+            "alternative_approach": chosen,
+            "resolved": bool(resolved),
+            "replan_result": replan_result,
+        }
+
     # ── tick / triggers ────────────────────────────────────────────────────
 
     def _high_confidence_notes(
@@ -810,10 +1247,83 @@ class CommanderService:
             notes.append(entry)
         return notes
 
+    def _consume_discovery_decisions(self, *, now=None) -> dict[str, Any]:
+        """Turn recorded WP3 decisions into follow-up work (planner turn)."""
+        from supervision import discoveries as discovery_service
+
+        db_path = self.discovery_db_path
+        engagement_id = str(self.ctx.engagement_id)
+        pending = discovery_service.list_pending_plan_decisions(
+            engagement_id, db_path=db_path
+        )
+        created: list[dict[str, Any]] = []
+        consumed: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        action_work = {"create_work_item", "add_dependency", "add_chain_edge"}
+        for decision in pending:
+            decision_id = str(decision.get("decision_id") or "")
+            kind = str(decision.get("decision") or "no_change")
+            payload = decision.get("payload")
+            payload = payload if isinstance(payload, dict) else {}
+            try:
+                if kind in action_work:
+                    title = str(
+                        payload.get("title")
+                        or payload.get("question")
+                        or (
+                            "Verify auth dependency from discovery"
+                            if kind == "add_dependency"
+                            else "Test dependent hypothesis from confirmed finding"
+                        )
+                    )[:200]
+                    task, was_created = self.api.create_subtask(
+                        self.ctx,
+                        title=title,
+                        description=(
+                            f"Planned from discovery {decision_id}; "
+                            f"reason={decision.get('reason')}; "
+                            f"source work item={payload.get('source_work_item_id')}"
+                        )[:2000],
+                        task_type=str(payload.get("task_type") or "investigation"),
+                        objective_id=str(decision.get("objective_id") or ""),
+                        priority=int(payload.get("priority") or 0),
+                        targets=[
+                            str(item) for item in payload.get("targets") or [] if str(item)
+                        ],
+                        question=str(payload.get("question") or title),
+                        dedupe_key=f"discovery:{decision_id}",
+                        now=now,
+                    )
+                    task_id = str(task.get("task_id") or "")
+                    updated = discovery_service.consume_plan_decision(
+                        decision_id,
+                        consumed_by=f"commander:{self.ctx.agent_id}",
+                        work_item_id=task_id,
+                        db_path=db_path,
+                    )
+                    consumed.append(updated or decision)
+                    if was_created:
+                        created.append({"decision_id": decision_id, "task": task})
+                else:
+                    updated = discovery_service.consume_plan_decision(
+                        decision_id,
+                        consumed_by=f"commander:{self.ctx.agent_id}",
+                        db_path=db_path,
+                    )
+                    consumed.append(updated or decision)
+            except Exception as exc:  # noqa: BLE001 - leave decision pending
+                errors.append({"decision_id": decision_id, "error": str(exc)[:500]})
+        return {"pending": len(pending), "created": created, "consumed": consumed, "errors": errors}
+
     def tick(self, *, now=None, auto_replan: bool = True) -> dict:
         """Evaluate events, compute triggers and (optionally) replan."""
         evaluation = self.evaluate_events(now=now, advance=True)
         events = evaluation["events"]
+        discovery_plan = (
+            self._consume_discovery_decisions(now=now)
+            if auto_replan
+            else {"pending": 0, "created": [], "consumed": [], "errors": []}
+        )
         triggers: list[str] = []
 
         if evaluation["stagnant"]:
@@ -824,9 +1334,12 @@ class CommanderService:
         )
         if failed_events >= self.repeated_failure_threshold:
             triggers.append("repeated_task_failure")
+        if failed_events:
+            triggers.append("task_failure")
 
         if any(
-            event.get("event_type") == EV_LANDED_REJECTED for event in events
+            event.get("event_type") in (EV_LANDED_REJECTED, EV_TASK_REJECTED)
+            for event in events
         ):
             triggers.append("verification_rejection")
 
@@ -835,7 +1348,52 @@ class CommanderService:
             triggers.append("new_high_confidence_discovery")
 
         if not triggers or not auto_replan:
-            return {"triggers": triggers, "replanned": False, "result": None}
+            return {
+                "triggers": triggers,
+                "replanned": False,
+                "result": None,
+                "discovery_plan": discovery_plan,
+            }
+
+        failure_results: list[dict[str, Any]] = []
+        failure_events = self._failure_events(events)
+        for event, task_id, outcome, occurrence_key in failure_events:
+            try:
+                failure_results.append(
+                    self._create_failure_alternative(
+                        event=event,
+                        task_id=task_id,
+                        outcome=outcome,
+                        occurrence_key=occurrence_key,
+                        now=now,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - keep the tick responsive
+                failure_results.append(
+                    {
+                        "event": event.get("event_type"),
+                        "task_id": task_id,
+                        "error": str(exc),
+                    }
+                )
+        if failure_results:
+            replanned = any(
+                bool(item.get("created")) for item in failure_results
+            )
+            return {
+                "triggers": triggers,
+                "replanned": replanned,
+                "result": (
+                    failure_results[0].get("replan_result")
+                    if len(failure_results) == 1
+                    else None
+                ),
+                "failure_replans": failure_results,
+                "replan_requests": [
+                    item.get("request") for item in failure_results if item.get("request")
+                ],
+                "discovery_plan": discovery_plan,
+            }
 
         targets: list[str] = []
         seen: set[str] = set()
@@ -862,6 +1420,31 @@ class CommanderService:
                     targets.append(target)
 
         reprioritize, _snapshots = self._reprioritise_for_targets(targets)
+        # Reprioritising discovered targets is priority maintenance, not a
+        # replan. Do not publish INVESTIGATION_REPLANNED or emit
+        # commander.replanned for a discovery-only priority update.
+        if triggers == ["new_high_confidence_discovery"] or (
+            "new_high_confidence_discovery" in triggers
+            and "stagnation" not in triggers
+            and "repeated_task_failure" not in triggers
+        ):
+            updated: dict[str, dict[str, Any]] = {}
+            for task_id, priority in reprioritize.items():
+                updated[str(task_id)] = self.api.set_task_priority(
+                    self.ctx,
+                    str(task_id),
+                    int(priority),
+                    reason="discovered target priority update",
+                    now=now,
+                )
+            return {
+                "triggers": triggers,
+                "replanned": False,
+                "result": None,
+                "reprioritized": updated,
+                "replan_requests": [],
+                "discovery_plan": discovery_plan,
+            }
         reason = "Automatic replan triggered by " + ", ".join(triggers)
         summary = (
             f"triggers={triggers}; discovered_targets={targets[:5]}; "
@@ -873,7 +1456,12 @@ class CommanderService:
             summary=summary,
             now=now,
         )
-        return {"triggers": triggers, "replanned": True, "result": result}
+        return {
+            "triggers": triggers,
+            "replanned": True,
+            "result": result,
+            "discovery_plan": discovery_plan,
+        }
 
     # ── recovery / status ──────────────────────────────────────────────────
 
@@ -919,11 +1507,52 @@ class CommanderService:
             for task in tasks
             if str(task.get("status")) == TaskStatus.FAILED.value
         )
-        complete = bool(
+        execution_complete = bool(
             objectives_total > 0
             and objectives_accepted == objectives_total
             and open_tasks == 0
         )
+        outcome_label = "partially_completed"
+        outcome_exit_code = 6
+        try:
+            from assessment_outcome import (
+                calculate_engagement_outcome,
+                engagement_outcome_exit_code,
+            )
+
+            computed = calculate_engagement_outcome(
+                {
+                    "goal": {"original_objective": "commander investigation"},
+                    "required_outcomes": [
+                        {
+                            "id": "outcome:commander",
+                            "description": "commander objectives settled",
+                            "acceptance_mode": "coverage",
+                            "required": True,
+                            "settled": execution_complete,
+                        }
+                    ],
+                    "objectives": [
+                        {
+                            "id": "commander",
+                            "status": "verified" if execution_complete else "in_progress",
+                        }
+                    ],
+                    "work_items": [
+                        {
+                            "id": "open-work",
+                            "status": "ready",
+                            "required": True,
+                        }
+                    ]
+                    if open_tasks
+                    else [],
+                }
+            )
+            outcome_label = computed["outcome"]
+            outcome_exit_code = engagement_outcome_exit_code(outcome_label)
+        except Exception:
+            pass
         return {
             "objectives_total": objectives_total,
             "objectives_accepted": objectives_accepted,
@@ -931,7 +1560,13 @@ class CommanderService:
             "blocked_tasks": blocked_tasks,
             "ready_tasks": ready_tasks,
             "failed_tasks": failed_tasks,
-            "complete": complete,
+            # ``execution_complete`` is teardown/execution state; ``outcome`` is
+            # the calculator's truthful engagement label. ``complete`` is kept
+            # as a compatibility alias and must never read as goal completion.
+            "complete": execution_complete,
+            "execution_complete": execution_complete,
+            "outcome": outcome_label,
+            "outcome_exit_code": outcome_exit_code,
         }
 
 

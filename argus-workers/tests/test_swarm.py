@@ -135,7 +135,7 @@ class TestSwarmPerAgentTimeout:
                 self.findings = findings
                 self.wait_for_release = wait_for_release
                 self.tools_attempted = {f"{domain}_tool"}
-                self.tools_executed = set()
+                self.tools_executed = {f"{domain}_tool"}
 
             def should_activate(self):
                 return True
@@ -156,6 +156,7 @@ class TestSwarmPerAgentTimeout:
         orch.agents = [fast, slow]
         orch.auth_config = {}
         orch.bug_bounty_mode = False
+        orch.objective_id = "obj-1"
         orch.swarm_memory = None
 
         started = time.monotonic()

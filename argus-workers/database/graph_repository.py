@@ -4077,33 +4077,54 @@ class ExplorationGraphRepository(BaseRepository):
         proposals_received: int,
         intents_created: int,
         duplicates_suppressed: int,
+        planner_mode: str | None = None,
+        proposals: Any | None = None,
+        shadow_comparison: Any | None = None,
     ) -> dict[str, Any]:
-        """Mark a planning turn completed with its counts."""
+        """Mark a planning turn completed with its counts.
+
+        Optional ``planner_mode``/``proposals``/``shadow_comparison`` retain the
+        complete LLM and deterministic proposals for shadow evaluation. They are
+        only written when supplied so callers on an older schema keep working.
+        """
         require_graph_write_owner("complete_planner_turn")
         if not turn_id:
             raise GraphMutationError("turn_id is required")
+        sets = [
+            "status = 'completed'",
+            "events_consumed = %s",
+            "proposals_received = %s",
+            "intents_created = %s",
+            "duplicates_suppressed = %s",
+            "completed_at = NOW()",
+        ]
+        params: list[Any] = [
+            events_consumed,
+            proposals_received,
+            intents_created,
+            duplicates_suppressed,
+        ]
+        if planner_mode is not None:
+            sets.append("planner_mode = %s")
+            params.append(planner_mode)
+        if proposals is not None:
+            sets.append("proposals = %s")
+            params.append(Json(proposals))
+        if shadow_comparison is not None:
+            sets.append("shadow_comparison = %s")
+            params.append(Json(shadow_comparison))
+        params.append(turn_id)
         with self.db_operation(
             commit=True, cursor_factory=RealDictCursor
         ) as (conn, cursor):
             cursor.execute(
-                """
+                f"""
                 UPDATE planner_turns
-                SET status = 'completed',
-                    events_consumed = %s,
-                    proposals_received = %s,
-                    intents_created = %s,
-                    duplicates_suppressed = %s,
-                    completed_at = NOW()
+                SET {', '.join(sets)}
                 WHERE id = %s
                 RETURNING *
                 """,
-                (
-                    events_consumed,
-                    proposals_received,
-                    intents_created,
-                    duplicates_suppressed,
-                    turn_id,
-                ),
+                tuple(params),
             )
             row = cursor.fetchone()
             if row is None:
@@ -4219,6 +4240,71 @@ class ExplorationGraphRepository(BaseRepository):
                 (engagement_id,),
             )
             completion_facts = [dict(row) for row in cursor.fetchall()]
+
+            # Open hypotheses are an eligible derivation source for planner
+            # intents (lineage: from_fact_ids ties the intent to the evidence,
+            # hypothesis_id to the hypothesis it tests). Bounded like facts.
+            cursor.execute(
+                """
+                SELECT id::text AS id, description, root_cause_key, confidence,
+                       status, suggested_tools
+                FROM hypotheses
+                WHERE engagement_id = %s AND status != 'REJECTED'
+                ORDER BY created_at DESC
+                LIMIT 50
+                """,
+                (engagement_id,),
+            )
+            hypotheses = [dict(row) for row in cursor.fetchall()]
+
+            # Findings are what the engagement has already proven/observed.
+            # Bounded, newest-first: enough for an evidence-driven planner to
+            # reason about what remains unproven, not the full report.
+            cursor.execute(
+                """
+                SELECT id::text AS id, title, severity, status, type, endpoint,
+                       confidence, created_at
+                FROM findings
+                WHERE engagement_id = %s
+                ORDER BY created_at DESC
+                LIMIT 50
+                """,
+                (engagement_id,),
+            )
+            findings = [dict(row) for row in cursor.fetchall()]
+
+            # Intent history: not just open/running work, but what was already
+            # tried and how it ended (done/exhausted/blocked/cancelled), so the
+            # planner does not re-dispatch a settled direction.
+            cursor.execute(
+                """
+                SELECT id::text AS id, state, payload, created_at, updated_at
+                FROM graph_nodes
+                WHERE engagement_id = %s AND kind = 'intent'
+                  AND state NOT IN ('open', 'running')
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT 30
+                """,
+                (engagement_id,),
+            )
+            recent_intents = [dict(row) for row in cursor.fetchall()]
+
+            # Explicit lineage edges (derived_from, derives, yields, supports,
+            # ...) between exploration nodes; bounded to the most recent ones.
+            cursor.execute(
+                """
+                SELECT source_node_id::text AS source_node_id,
+                       target_node_id::text AS target_node_id,
+                       edge_type
+                FROM graph_node_edges
+                WHERE engagement_id = %s
+                ORDER BY created_at DESC
+                LIMIT 200
+                """,
+                (engagement_id,),
+            )
+            lineage_edges = [dict(row) for row in cursor.fetchall()]
+
             # D5: a goal carries its operational status next to its proof state,
             # so scheduling, reporting and recovery can tell "work finished"
             # from "objective proven" without inferring one from the other.
@@ -4316,6 +4402,10 @@ class ExplorationGraphRepository(BaseRepository):
             "goals": goals,
             "open_intents": open_intents,
             "facts": facts,
+            "hypotheses": hypotheses,
+            "findings": findings,
+            "recent_intents": recent_intents,
+            "lineage_edges": lineage_edges,
             "untested_assets": untested_assets,
             "open_todo_count": open_todos,
             "open_gap_keys": open_gap_keys,
@@ -4392,6 +4482,18 @@ class ExplorationGraphRepository(BaseRepository):
                         raise GraphMutationError(
                             "intent references facts that are not this "
                             f"engagement's facts: {sorted(unknown_facts)}"
+                        )
+
+                if proposal.hypothesis_id:
+                    cursor.execute(
+                        "SELECT id FROM hypotheses "
+                        "WHERE id::text = %s AND engagement_id = %s",
+                        (proposal.hypothesis_id, engagement_id),
+                    )
+                    if cursor.fetchone() is None:
+                        raise GraphMutationError(
+                            "intent hypothesis_id is not a hypothesis of "
+                            f"engagement {engagement_id}: {proposal.hypothesis_id}"
                         )
 
                 if proposal.goal_node_id:
@@ -4490,6 +4592,32 @@ class ExplorationGraphRepository(BaseRepository):
                             f"target asset {asset_id} left the engagement scope "
                             "while the intent was being written"
                         )
+
+                # Persist lineage as explicit edges, not only ids in the JSON
+                # payload: fact -> intent (derived_from) and goal -> intent
+                # (derives), mirroring the existing fact/goal edge conventions.
+                for fact_id in proposal.from_fact_ids:
+                    cursor.execute(
+                        """
+                        INSERT INTO graph_node_edges
+                            (engagement_id, source_node_id, target_node_id, edge_type)
+                        VALUES (%s, %s, %s, 'derived_from')
+                        ON CONFLICT (source_node_id, target_node_id, edge_type)
+                        DO NOTHING
+                        """,
+                        (engagement_id, fact_id, node["id"]),
+                    )
+                if proposal.goal_node_id:
+                    cursor.execute(
+                        """
+                        INSERT INTO graph_node_edges
+                            (engagement_id, source_node_id, target_node_id, edge_type)
+                        VALUES (%s, %s, %s, 'derives')
+                        ON CONFLICT (source_node_id, target_node_id, edge_type)
+                        DO NOTHING
+                        """,
+                        (engagement_id, proposal.goal_node_id, node["id"]),
+                    )
 
                 existing[key] = node
                 created.append(node)

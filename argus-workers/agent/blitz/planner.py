@@ -12,6 +12,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from supervision import contract as work_contract
 from .models import (
     BlitzAgentReport,
     BlitzLimits,
@@ -141,6 +142,8 @@ class PhaseContext:
 
     phase: str
     target: str
+    objective_id: str | None = None
+    acceptance_conditions: tuple[dict[str, Any], ...] | None = None
     capabilities: tuple[str, ...] = ()
     tools: tuple[dict[str, Any], ...] = ()
     findings: tuple[dict[str, Any], ...] = ()
@@ -269,14 +272,35 @@ class BlitzPlanner:
             ]
         )
         payload = self._chat(PLAN_SYSTEM_PROMPT, user)
-        return parse_plan(
+        plan = parse_plan(
             payload,
             phase=context.phase,
             allowed_tools=context.allowed_tool_names(),
             existing_ids=set(existing_ids or ()),
             limits=self.limits,
             wave=wave,
+            objective_id=context.objective_id,
+            acceptance_conditions=context.acceptance_conditions,
         )
+        return self._validate_plan_contract(plan)
+
+    @staticmethod
+    def _validate_plan_contract(plan: BlitzPlan) -> BlitzPlan:
+        """Re-check explicit outcomes on parsed specs through the shared contract."""
+        for spec in plan.agents:
+            if not spec.required_outcomes:
+                continue
+            try:
+                work_contract.validate_required_outcomes(
+                    list(spec.required_outcomes),
+                    objective_id=spec.objective_id or "",
+                )
+            except work_contract.ContractViolation as exc:
+                raise BlitzPlanError(
+                    f"agent {spec.id!r} required_outcomes violate the work contract: "
+                    + "; ".join(exc.errors)
+                ) from exc
+        return plan
 
     def review_wave(
         self,
@@ -332,14 +356,17 @@ class BlitzPlanner:
             ]
         )
         payload = self._chat(REVIEW_SYSTEM_PROMPT, user)
-        return parse_plan(
+        plan = parse_plan(
             payload,
             phase=context.phase,
             allowed_tools=context.allowed_tool_names(),
             existing_ids=set(existing_ids),
             limits=self.limits,
             wave=wave,
+            objective_id=context.objective_id,
+            acceptance_conditions=context.acceptance_conditions,
         )
+        return self._validate_plan_contract(plan)
 
     def replan_wave(
         self,
@@ -374,6 +401,8 @@ class BlitzPlanner:
                 f"Completed tool executions preserved: {len(report.tool_executions)}",
                 f"Accepted findings preserved: {len(report.findings)}",
                 f"Stall reason: {stall.get('reason') or '; '.join(report.errors[:3]) or 'no meaningful progress'}",
+                f"Failed attempt id: {stall.get('failed_attempt_id') or 'unknown'}",
+                f"Replan request id: {stall.get('replan_request_id') or 'unknown'}",
                 "Recent progress signals:",
                 json.dumps(stall.get("signals") or [], default=str)[:3000],
                 "",
@@ -382,16 +411,22 @@ class BlitzPlanner:
                 "",
                 "Do not reuse these agent ids: "
                 + ", ".join(sorted(existing_ids)),
-                "Produce a materially different bounded alternative plan, or "
-                "delegate=false if no useful alternative exists. JSON only.",
+                "Every replacement agent must name the failed attempt id in its "
+                "instructions and use a materially different tool, input class, "
+                "endpoint/parameter or auth context. Produce a materially different "
+                "bounded alternative plan, or delegate=false if no useful alternative "
+                "exists. JSON only.",
             ]
         )
         payload = self._chat(STAGNATION_REPLAN_SYSTEM_PROMPT, user)
-        return parse_plan(
+        plan = parse_plan(
             payload,
             phase=context.phase,
             allowed_tools=context.allowed_tool_names(),
             existing_ids=set(existing_ids),
             limits=self.limits,
             wave=wave,
+            objective_id=context.objective_id,
+            acceptance_conditions=context.acceptance_conditions,
         )
+        return self._validate_plan_contract(plan)

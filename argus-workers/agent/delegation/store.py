@@ -30,6 +30,7 @@ from agent.delegation.models import (
     validate_task_transition,
 )
 from database.repositories.base import BaseRepository
+from supervision import contract as work_contract
 
 
 def _dependency_satisfied(row: dict[str, Any] | None) -> bool:
@@ -59,11 +60,59 @@ class PostgresDelegationStore(BaseRepository):
         intent_id: str | None = None,
         generator_version: int = 1,
         task_context_ref: str | None = None,
+        objective_id: str = "",
+        acceptance_mode: str = "coverage",
+        result_schema: str = work_contract.WORK_RESULT_SCHEMA,
+        required_outcomes: Iterable[dict[str, Any]] | None = None,
+        owner_agent_id: str = "",
     ) -> dict[str, Any]:
         """Create one Task under an engagement, verifying intent ownership."""
         if not engagement_id or not objective or not str(objective).strip():
             raise DelegationError("engagement_id and a non-empty objective are required")
         objective = str(objective).strip()
+        objective_id = str(objective_id or "").strip()
+        if not objective_id or objective_id.lower() == "root":
+            raise DelegationError(
+                "a delegation task needs a real canonical objective_id, not 'root' or empty"
+            )
+        outcomes = list(required_outcomes or [])
+        if outcomes:
+            try:
+                outcomes = work_contract.validate_required_outcomes(
+                    outcomes, engagement_id=str(engagement_id), objective_id=objective_id
+                )
+            except work_contract.ContractViolation as exc:
+                raise DelegationError(
+                    "delegation task required_outcomes violate the work contract: "
+                    + "; ".join(exc.errors)
+                ) from exc
+        if str(acceptance_mode).strip().lower() not in work_contract.ACCEPTANCE_MODES:
+            raise DelegationError(
+                "acceptance_mode must be one of "
+                + ", ".join(work_contract.ACCEPTANCE_MODES)
+            )
+        try:
+            work_contract.validate_new_work_item(
+                {
+                    "engagement_id": str(engagement_id),
+                    "objective_id": objective_id,
+                    "role": "delegation-task",
+                    "task_type": "task",
+                    "required_capabilities": [],
+                    "targets": [],
+                    "status": "created",
+                    "owner_agent_id": str(owner_agent_id or ""),
+                    "contract_version": work_contract.CONTRACT_VERSION,
+                    "result_schema": str(result_schema),
+                    "acceptance_conditions": [{"type": "contract_result_valid"}],
+                    "question": objective,
+                }
+            )
+        except work_contract.ContractViolation as exc:
+            raise DelegationError(
+                "delegation task violates the work contract: "
+                + "; ".join(exc.errors)
+            ) from exc
         with self.db_operation(cursor_factory=RealDictCursor) as (_conn, cursor):
             if intent_id is not None:
                 cursor.execute(
@@ -79,11 +128,21 @@ class PostgresDelegationStore(BaseRepository):
                         f"{row['engagement_id']}, not {engagement_id}"
                     )
             cursor.execute(
+                "SELECT 1 AS present FROM investigation_objectives "
+                "WHERE id = %s AND engagement_id = %s",
+                (objective_id, str(engagement_id)),
+            )
+            if cursor.fetchone() is None:
+                raise DelegationError(
+                    f"objective {objective_id!r} does not exist in this engagement"
+                )
+            cursor.execute(
                 """
                 INSERT INTO delegation_tasks
                     (engagement_id, intent_id, objective, generator_version,
-                     task_context_ref)
-                VALUES (%s, %s, %s, %s, %s)
+                     task_context_ref, objective_id, contract_version, result_schema,
+                     acceptance_mode, required_outcomes, owner_agent_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -92,6 +151,12 @@ class PostgresDelegationStore(BaseRepository):
                     objective,
                     generator_version,
                     task_context_ref,
+                    objective_id,
+                    work_contract.CONTRACT_VERSION,
+                    str(result_schema),
+                    str(acceptance_mode).strip().lower(),
+                    Json(outcomes),
+                    str(owner_agent_id or ""),
                 ),
             )
             return dict(cursor.fetchone())
@@ -186,13 +251,106 @@ class PostgresDelegationStore(BaseRepository):
                 raise PatchValidationError(
                     "task already has a persisted plan; refine it instead of replacing it"
                 )
-            for ordinal, draft in enumerate(draft_list, start=1):
+            task = dict(task)
+            task_objective = str(task.get("objective_id") or "").strip()
+            if not task_objective or task_objective.lower() == "root":
+                raise PatchValidationError(
+                    "delegation task has no canonical objective_id; cannot dispatch subtasks"
+                )
+            if str(task.get("contract_version") or "") != work_contract.CONTRACT_VERSION:
+                raise PatchValidationError(
+                    "delegation task contract_version is not current; cannot dispatch subtasks"
+                )
+            task_schema = str(
+                task.get("result_schema") or work_contract.WORK_RESULT_SCHEMA
+            )
+            prepared: list[tuple[SubtaskDraft, str, list[dict[str, Any]], list[dict[str, Any]], str, str, str]] = []
+            for draft in draft_list:
+                draft_objective = str(draft.objective_id or "").strip()
+                if draft_objective and draft_objective != task_objective:
+                    raise PatchValidationError(
+                        "subtask objective must inherit its parent task objective"
+                    )
+                objective = draft_objective or task_objective
+                conditions = list(draft.acceptance_conditions or [])
+                if not conditions and draft.completion_condition:
+                    conditions = [
+                        {
+                            "type": "completion_condition",
+                            "description": str(draft.completion_condition),
+                        }
+                    ]
+                if not conditions:
+                    conditions = [{"type": "contract_result_valid"}]
+                outcomes = list(draft.required_outcomes or [])
+                if outcomes:
+                    try:
+                        outcomes = work_contract.validate_required_outcomes(
+                            outcomes,
+                            engagement_id=str(task.get("engagement_id") or ""),
+                            objective_id=objective,
+                        )
+                    except work_contract.ContractViolation as exc:
+                        raise PatchValidationError(
+                            f"subtask {draft.title!r} required_outcomes violate the work "
+                            "contract: " + "; ".join(exc.errors)
+                        ) from exc
+                contract_version = str(
+                    draft.contract_version or work_contract.CONTRACT_VERSION
+                )
+                result_schema = str(
+                    draft.result_schema or task_schema or work_contract.SPECIALIST_RESULT_SCHEMA
+                )
+                work_kind = str(draft.work_kind or "specialist")
+                try:
+                    work_contract.validate_new_work_item(
+                        {
+                            "engagement_id": str(task.get("engagement_id") or ""),
+                            "objective_id": objective,
+                            "role": "specialist",
+                            "task_type": work_kind,
+                            "required_capabilities": [],
+                            "targets": [],
+                            "status": "created",
+                            "contract_version": contract_version,
+                            "result_schema": result_schema,
+                            "acceptance_conditions": conditions,
+                            "question": draft.title or draft.description,
+                        }
+                    )
+                except work_contract.ContractViolation as exc:
+                    raise PatchValidationError(
+                        f"subtask {draft.title!r} violates the work contract: "
+                        + "; ".join(exc.errors)
+                    ) from exc
+                prepared.append(
+                    (
+                        draft,
+                        objective,
+                        conditions,
+                        outcomes,
+                        contract_version,
+                        result_schema,
+                        work_kind,
+                    )
+                )
+            for ordinal, (
+                draft,
+                objective,
+                conditions,
+                outcomes,
+                contract_version,
+                result_schema,
+                work_kind,
+            ) in enumerate(prepared, start=1):
                 cursor.execute(
                     """
                     INSERT INTO delegation_subtasks
                         (task_id, ordinal, title, description, depends_on, status,
-                         completion_condition, tool, arguments)
-                    VALUES (%s, %s, %s, %s, %s, 'created', %s, %s, %s)
+                         completion_condition, tool, arguments, objective_id,
+                         contract_version, result_schema, work_kind,
+                         acceptance_conditions, required_outcomes, owner_agent_id)
+                    VALUES (%s, %s, %s, %s, %s, 'created', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id
                     """,
                     (
@@ -204,6 +362,13 @@ class PostgresDelegationStore(BaseRepository):
                         draft.completion_condition,
                         draft.tool,
                         Json(dict(draft.arguments or {})),
+                        objective,
+                        contract_version,
+                        result_schema,
+                        work_kind,
+                        Json(conditions),
+                        Json(outcomes),
+                        "",
                     ),
                 )
                 cursor.fetchone()
@@ -277,7 +442,7 @@ class PostgresDelegationStore(BaseRepository):
     # ----- sequential execution -----
 
     def claim_next_subtask(
-        self, task_id: str
+        self, task_id: str, *, agent_id: str = ""
     ) -> tuple[dict[str, Any] | None, str]:
         """Start the next subtask if and only if the task order allows it.
 
@@ -287,12 +452,29 @@ class PostgresDelegationStore(BaseRepository):
         """
         with self.db_operation(cursor_factory=RealDictCursor) as (_conn, cursor):
             cursor.execute(
-                "SELECT status FROM delegation_tasks WHERE id = %s FOR UPDATE",
+                "SELECT * FROM delegation_tasks WHERE id = %s FOR UPDATE",
                 (task_id,),
             )
             task_row = cursor.fetchone()
             if task_row is None:
                 raise DelegationError(f"task {task_id} does not exist")
+            task_row = dict(task_row)
+            task_objective = str(task_row.get("objective_id") or "").strip()
+            if not task_objective or task_objective.lower() == "root":
+                raise DelegationError(
+                    "task has no canonical objective_id; work cannot be dispatched"
+                )
+            if str(task_row.get("contract_version") or "") != work_contract.CONTRACT_VERSION:
+                raise DelegationError(
+                    "task contract_version is not current; work cannot be dispatched"
+                )
+            task_schema = str(
+                task_row.get("result_schema") or work_contract.WORK_RESULT_SCHEMA
+            )
+            if task_schema not in work_contract.RESULT_SCHEMAS:
+                raise DelegationError(
+                    f"task result_schema {task_schema!r} is unknown"
+                )
             if task_row["status"] == TaskStatus.CREATED:
                 validate_task_transition(TaskStatus.CREATED, TaskStatus.RUNNING)
                 cursor.execute(
@@ -322,14 +504,65 @@ class PostgresDelegationStore(BaseRepository):
                     ]
                     if blocked:
                         return None, "dependency_blocked"
+                    owner = str(
+                        agent_id
+                        or row.get("owner_agent_id")
+                        or task_row.get("owner_agent_id")
+                        or "delegation-worker"
+                    ).strip() or "delegation-worker"
+                    subtask_objective = str(
+                        row.get("objective_id") or task_objective
+                    ).strip()
+                    conditions = list(
+                        row.get("acceptance_conditions")
+                        or row.get("completion_conditions")
+                        or []
+                    )
+                    if not conditions and row.get("completion_condition"):
+                        conditions = [
+                            {
+                                "type": "completion_condition",
+                                "description": str(row["completion_condition"]),
+                            }
+                        ]
+                    sub_schema = str(
+                        row.get("result_schema") or task_schema
+                    )
+                    sub_contract = str(
+                        row.get("contract_version") or work_contract.CONTRACT_VERSION
+                    )
+                    try:
+                        work_contract.validate_work_item(
+                            {
+                                "work_item_id": str(row["id"]),
+                                "engagement_id": str(task_row.get("engagement_id") or ""),
+                                "objective_id": subtask_objective,
+                                "owner_agent_id": owner,
+                                "role": "specialist",
+                                "task_type": str(row.get("work_kind") or "specialist"),
+                                "required_capabilities": [],
+                                "targets": [],
+                                "status": "running",
+                                "contract_version": sub_contract,
+                                "result_schema": sub_schema,
+                                "acceptance_conditions": conditions,
+                                "question": str(row.get("title") or ""),
+                            }
+                        )
+                    except work_contract.ContractViolation as exc:
+                        raise DelegationError(
+                            "subtask cannot be dispatched under the work contract: "
+                            + "; ".join(exc.errors)
+                        ) from exc
                     cursor.execute(
                         """
                         UPDATE delegation_subtasks
-                        SET status = 'running', started_at = NOW(), updated_at = NOW()
+                        SET status = 'running', owner_agent_id = %s,
+                            started_at = NOW(), updated_at = NOW()
                         WHERE id = %s AND status = 'created'
                         RETURNING *
                         """,
-                        (row["id"],),
+                        (owner, row["id"]),
                     )
                     started = cursor.fetchone()
                     if started is None:
@@ -364,6 +597,49 @@ class PostgresDelegationStore(BaseRepository):
                 raise DelegationError(
                     "finishing a subtask requires a persisted structured result"
                 )
+            row_dict = dict(row)
+            if status == SubtaskStatus.FINISHED and result is not None:
+                cursor.execute(
+                    "SELECT * FROM delegation_tasks WHERE id = %s", (row["task_id"],)
+                )
+                task_row = dict(cursor.fetchone() or {})
+                context = {
+                    "engagement_id": str(task_row.get("engagement_id") or ""),
+                    "objective_id": str(
+                        row_dict.get("objective_id")
+                        or task_row.get("objective_id")
+                        or ""
+                    ),
+                    "work_item_id": str(row_dict.get("id") or ""),
+                    "owner_agent_id": str(
+                        row_dict.get("owner_agent_id")
+                        or task_row.get("owner_agent_id")
+                        or ""
+                    ),
+                }
+                payload = dict(result)
+                for key, value in context.items():
+                    if not payload.get(key) and value:
+                        payload[key] = value
+                if not payload.get("contract_version"):
+                    payload["contract_version"] = str(
+                        row_dict.get("contract_version")
+                        or task_row.get("contract_version")
+                        or ""
+                    )
+                if not payload.get("result_schema"):
+                    payload["result_schema"] = str(
+                        row_dict.get("result_schema")
+                        or task_row.get("result_schema")
+                        or ""
+                    )
+                try:
+                    result = work_contract.validate_result(payload, context=context)
+                except work_contract.ContractViolation as exc:
+                    raise DelegationError(
+                        "subtask result violates the work contract: "
+                        + "; ".join(exc.errors)
+                    ) from exc
             if status in (
                 SubtaskStatus.FAILED,
                 SubtaskStatus.SKIPPED,
@@ -653,9 +929,15 @@ class PostgresDelegationStore(BaseRepository):
             task = cursor.fetchone()
             if task is None:
                 raise DelegationError(f"task {task_id} does not exist")
+            task = dict(task)
             if task["status"] in (TaskStatus.FINISHED, TaskStatus.FAILED):
                 raise PatchValidationError(
                     f"task {task_id} is {task['status']!r}; its plan is immutable"
+                )
+            task_objective = str(task.get("objective_id") or "").strip()
+            if not task_objective or task_objective.lower() == "root":
+                raise PatchValidationError(
+                    "delegation task has no canonical objective_id; plan cannot be edited"
                 )
             cursor.execute(
                 "SELECT * FROM delegation_subtasks WHERE task_id = %s FOR UPDATE",
@@ -746,12 +1028,24 @@ class PostgresDelegationStore(BaseRepository):
             for item in item_list:
                 if not item.is_new:
                     continue
+                conditions = (
+                    [
+                        {
+                            "type": "completion_condition",
+                            "description": str(item.completion_condition),
+                        }
+                    ]
+                    if item.completion_condition
+                    else [{"type": "contract_result_valid"}]
+                )
                 cursor.execute(
                     """
                     INSERT INTO delegation_subtasks
                         (task_id, ordinal, title, description, status, depends_on,
-                         completion_condition)
-                    VALUES (%s, %s, %s, %s, 'created', '[]'::jsonb, %s)
+                         completion_condition, tool, arguments, objective_id,
+                         contract_version, result_schema, work_kind,
+                         acceptance_conditions)
+                    VALUES (%s, %s, %s, %s, 'created', '[]'::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id
                     """,
                     (
@@ -760,6 +1054,13 @@ class PostgresDelegationStore(BaseRepository):
                         item.title,
                         item.description,
                         item.completion_condition,
+                        getattr(item, "tool", None),
+                        Json(dict(getattr(item, "arguments", {}) or {})),
+                        task_objective,
+                        work_contract.CONTRACT_VERSION,
+                        str(task.get("result_schema") or work_contract.SPECIALIST_RESULT_SCHEMA),
+                        str(getattr(item, "work_kind", None) or "specialist"),
+                        Json(conditions),
                     ),
                 )
                 new_ids[str(item.id)] = str(cursor.fetchone()["id"])

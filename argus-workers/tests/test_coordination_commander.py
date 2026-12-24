@@ -47,6 +47,24 @@ def _missions_by_objective(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {entry["objective_id"]: entry["task"] for entry in result["objectives"]}
 
 
+def _contract_output(summary: str, *, ref: str = "tool:test-tool:action-1") -> dict[str, Any]:
+    return {
+        "status": "completed",
+        "conclusion": "no_finding",
+        "summary": summary,
+        "actions": [
+            {
+                "action_id": "action-1",
+                "tool": "test-tool",
+                "outcome": "completed",
+                "evidence_refs": [ref],
+            }
+        ],
+        "findings": [],
+        "evidence_refs": [ref],
+    }
+
+
 def test_establish_mission_publishes_directive_objectives_assignments_and_is_idempotent(
     harness,
 ):
@@ -192,6 +210,7 @@ def test_observe_reflects_authoritative_state(harness):
         web_task_id,
         claimed["claim_token"],
         deliverable_summary="Web assessment complete",
+        structured_output=_contract_output("Web assessment complete"),
     )
     assert submission["accepted"] is True
 
@@ -311,6 +330,7 @@ def test_agents_continue_independent_work_without_commander(harness):
         task_id,
         claimed["claim_token"],
         deliverable_summary="Web assessment complete",
+        structured_output=_contract_output("Web assessment complete"),
     )
     assert submitted["accepted"] is True
     assert harness.store.get_task(task_id)["status"] == "ACCEPTED"
@@ -448,6 +468,7 @@ def test_new_note_and_accepted_task_are_meaningful_progress(harness):
         task_id,
         claimed["claim_token"],
         deliverable_summary="Web assessment complete",
+        structured_output=_contract_output("Web assessment complete"),
     )
     assert submitted["accepted"] is True
     accepted_eval = service.evaluate_events(advance=True)
@@ -568,6 +589,7 @@ def test_replan_reprioritizes_preserves_evidence_and_cancels_safely(harness):
         evidence_task_id,
         claimed["claim_token"],
         deliverable_summary="Proof captured",
+        structured_output=_contract_output("Proof captured", ref=finding_id),
         evidence_refs=[finding_id],
     )
     assert submitted["accepted"] is True

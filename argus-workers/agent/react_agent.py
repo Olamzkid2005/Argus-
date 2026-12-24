@@ -15,6 +15,7 @@ Key design decisions:
 """
 
 import hashlib
+import json
 import logging
 import re
 import time
@@ -27,6 +28,7 @@ from config.constants import (
     LLM_AGENT_CONTEXT_MAX_TOKENS,
     LLM_AGENT_MAX_COST_USD,
     LLM_AGENT_MAX_ITERATIONS,
+    LLM_AGENT_MAX_TOKENS_PLAN,
     LLM_AGENT_TEMPERATURE,
     LLM_AGENT_ZERO_FINDING_STOP,
 )
@@ -48,8 +50,13 @@ from .action_policy import ActionPolicy, CoveragePolicy
 from .agent_action import AgentAction
 from .agent_prompts import (
     BUGBOUNTY_TOOL_SELECTION_SYSTEM_PROMPT,
+    CANDIDATE_PROPOSAL_SYSTEM_PROMPT,
+    REPLAN_SYSTEM_PROMPT,
     REPO_TOOL_SELECTION_SYSTEM_PROMPT,
+    RESULT_REVIEW_SYSTEM_PROMPT,
+    SELF_CRITIQUE_SYSTEM_PROMPT,
     _append_reasoning_profile,
+    _build_hypotheses_section,
     _load_bugbounty_context,
     _sanitize_for_llm,
     build_observation_summary,
@@ -71,6 +78,7 @@ from .reasoning_profiles import (
     select_reasoning_profile,
 )
 from .tool_arguments import build_tool_argv
+from .tool_outcome_memory import get_tool_outcome_memory
 from .tool_registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -337,6 +345,50 @@ def parse_task_target(task: str) -> tuple[str, str]:
     return "", text
 
 
+class _DirectToolPayload(Exception):
+    """A model answered the Blitz plan prompt with a direct tool choice."""
+
+    def __init__(self, payload: dict):
+        super().__init__("direct tool decision")
+        self.payload = payload
+
+
+def _make_bridge_planner(llm_service: Any, extra_system: str = ""):
+    """Blitz planner variant wired into the single-agent loop.
+
+    It keeps the real ``BlitzPlanner.plan_wave`` / ``review_wave`` /
+    ``replan_wave`` pipeline, appends the advisory reasoning lens to the plan
+    system prompt, and lets a legacy direct-tool JSON response (from a small
+    model or a scripted test client) pass through as a tool decision instead
+    of being rejected as a malformed plan.
+    """
+    from .blitz.models import BlitzPlanError
+    from .blitz.planner import BlitzPlanner
+
+    class _BridgePlanner(BlitzPlanner):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._extra_system = extra_system
+            self.last_payload: Any = None
+
+        def _chat(self, system: str, user: str):
+            if self._extra_system:
+                system = f"{system.rstrip()}\n\n{self._extra_system}\n"
+            try:
+                payload = super()._chat(system, user)
+            except BlitzPlanError:
+                self.last_payload = {"_fallback": True}
+                raise
+            self.last_payload = payload
+            if isinstance(payload, dict) and "tool" in payload and not any(
+                key in payload for key in ("phase", "agents", "delegate")
+            ):
+                raise _DirectToolPayload(payload)
+            return payload
+
+    return _BridgePlanner(llm_service=llm_service)
+
+
 class ReActAgent:
     """
     ReAct (Reasoning + Acting) Agent Loop.
@@ -468,6 +520,7 @@ class ReActAgent:
         budget_ledger: Any = None,
         continuity_context: str = "",
         spec_service: Any = None,
+        replan_db_path: Any = None,
     ):
         self.registry = registry
         self.max_iterations = max_iterations
@@ -581,6 +634,42 @@ class ReActAgent:
                 self._degradation_awareness = DegradationAwareness(engagement_id)
             except Exception:
                 self._degradation_awareness = None
+        # Cross-engagement tool outcome memory: (tech signature, tool,
+        # outcome, noise) reorders candidates from real past results.
+        self.tool_outcome_memory = get_tool_outcome_memory()
+        # Hypotheses created inside the loop from new findings (active question).
+        self._in_loop_hypotheses: list[dict] = []
+        self._in_loop_hypothesis_ids: set[str] = set()
+        self._hypothesis_persisted_ids: set[str] = set()
+        self._hypothesis_store = None
+        self._hypothesis_store_loaded = False
+        # In-loop outcome tracking and loop controls.
+        self._tool_outcomes: dict[str, dict[str, Any]] = {}
+        self._selection_count = 0
+        self._fresh_finding_pending = False
+        self._outcome_hashes: dict[str, int] = {}
+        self._outcome_history: list[dict[str, Any]] = []
+        self._replan_required = False
+        self._replan_attempts: list[dict[str, Any]] = []
+        #: WP2 free-form inconclusive results create durable attempts/requests.
+        self.replan_db_path = replan_db_path
+        self._free_form_replans: list[dict[str, Any]] = []
+        self._free_form_replan_attempts: list[dict[str, Any]] = []
+        self._critiqued_signatures: set[str] = set()
+        self._last_review: dict[str, Any] | None = None
+        self._last_self_critique: dict[str, Any] | None = None
+        self._known_findings: list[dict[str, Any]] = []
+        # Blitz planner bridge state (single-agent path).
+        self._blitz_attempted = False
+        self._blitz_plan: Any = None
+        self._blitz_wave = 0
+        self._blitz_existing_ids: set[str] = set()
+        self._blitz_reports: list[Any] = []
+        self._blitz_reported_ids: set[str] = set()
+        self._blitz_spec_results: list[Any] = []
+        self._blitz_active_spec: Any = None
+        self._blitz_plan_summary = ""
+        self._blitz_last_report: Any = None
         # AEE tools are structured, engagement-keyed, and need no ToolRunner.
         # They never expose a host shell; scripts run through the restricted
         # subprocess backend and their results are persisted as artifacts.
@@ -1453,15 +1542,23 @@ class ReActAgent:
                 else:
                     tool_fn = make_runner(tool_name)
 
-                self.registry.register(
-                    tool_name,
-                    tool_fn,
-                    {
-                        "name": tool_name,
-                        "description": description,
-                        "parameters": parameters,
-                    },
-                )
+                metadata: dict[str, Any] = {
+                    "name": tool_name,
+                    "description": description,
+                    "parameters": parameters,
+                }
+                if tool_def is not None:
+                    risk = getattr(tool_def, "risk_level", None)
+                    if risk:
+                        metadata["risk_level"] = str(
+                            getattr(risk, "value", risk)
+                        ).lower()
+                    caps = getattr(tool_def, "capabilities", None)
+                    if caps:
+                        metadata["capabilities"] = [
+                            str(cap) for cap in caps if cap
+                        ]
+                self.registry.register(tool_name, tool_fn, metadata)
 
         # web_scanner is an in-process scanner, not an executable: the
         # ToolRunner binary path would resolve nothing and report
@@ -1544,6 +1641,364 @@ class ReActAgent:
             },
         )
 
+    # ── Reasoning upgrade helpers ─────────────────────────────────────
+
+    def _get_hypothesis_store(self):
+        """Shared Blitz hypothesis store for dedup and rejected claims."""
+        if not self._hypothesis_store_loaded:
+            self._hypothesis_store_loaded = True
+            try:
+                from .blitz.hypotheses import HypothesisStore
+
+                self._hypothesis_store = HypothesisStore(
+                    engagement_id=self.engagement_id or "",
+                    persist=bool(self.engagement_id),
+                )
+            except Exception as exc:
+                logger.debug("Hypothesis store unavailable: %s", exc)
+                self._hypothesis_store = None
+        return self._hypothesis_store
+
+    def _tech_stack(self, recon_context: Any = None) -> list[str]:
+        ctx = recon_context if recon_context is not None else self._recon_context
+        stack = getattr(ctx, "tech_stack", None) if ctx is not None else None
+        if not stack:
+            return []
+        if isinstance(stack, str):
+            return [stack] if stack.strip() else []
+        try:
+            return [str(item) for item in stack if str(item or "").strip()]
+        except TypeError:
+            return []
+
+    def _next_experiment_for(self, hypothesis: dict) -> str:
+        """The next verification tool for a hypothesis, skipping clean tools."""
+        if not isinstance(hypothesis, dict):
+            return ""
+        suggested: list[str] = []
+        for step in hypothesis.get("verification_steps") or []:
+            if isinstance(step, dict) and step.get("tool"):
+                name = str(step["tool"])
+                if name not in suggested:
+                    suggested.append(name)
+        if not suggested:
+            suggested = [
+                str(name)
+                for name in (hypothesis.get("suggested_tools") or [])
+                if name
+            ]
+        tried_clean = {
+            str(exp.get("tool"))
+            for exp in (hypothesis.get("experiments") or [])
+            if isinstance(exp, dict) and exp.get("outcome") == "CLEAN"
+        }
+        explicit = str(hypothesis.get("next_experiment") or "").strip()
+        if explicit and explicit not in tried_clean:
+            return explicit
+        remaining = [name for name in suggested if name not in tried_clean]
+        return remaining[0] if remaining else ""
+
+    def _resolve_hypotheses(
+        self, hypotheses: list[dict] | None
+    ) -> list[dict]:
+        """Active hypotheses for the next decision: state + in-loop, filtered.
+
+        Rejected claims recorded in the shared ``HypothesisStore`` are skipped
+        until materially new evidence exists. Sorted by confidence.
+        """
+        if not _ff_enabled("HYPOTHESIS_ENGINE", default=True):
+            return []
+        merged: list[dict] = []
+        seen_ids: set[str] = set()
+        seen_desc: set[str] = set()
+
+        def _add(item: Any) -> None:
+            if not isinstance(item, dict):
+                return
+            desc = str(item.get("description") or "").strip()
+            if not desc:
+                return
+            hid = str(item.get("id") or "")
+            key = desc.lower()
+            if (hid and hid in seen_ids) or key in seen_desc:
+                return
+            merged.append(item)
+            if hid:
+                seen_ids.add(hid)
+            seen_desc.add(key)
+
+        for item in hypotheses or []:
+            _add(item)
+        if (
+            hypotheses is None
+            and self.engagement_state is not None
+            and hasattr(self.engagement_state, "get_active_hypotheses")
+        ):
+            try:
+                for item in self.engagement_state.get_active_hypotheses(
+                    max_count=10
+                ) or []:
+                    _add(item)
+            except Exception as exc:
+                logger.debug("Failed to load hypotheses from state: %s", exc)
+        for item in self._in_loop_hypotheses:
+            _add(item)
+        store = self._get_hypothesis_store()
+        result: list[dict] = []
+        for item in merged:
+            h = dict(item)
+            desc = str(h.get("description") or "").strip()
+            status = str(h.get("status") or "UNVERIFIED").upper()
+            if status in (
+                "CONFIRMED",
+                "VERIFIED",
+                "REJECTED",
+                "FALSIFIED",
+                "RULED_OUT",
+            ):
+                continue
+            if store is not None:
+                try:
+                    refs = [str(x) for x in (h.get("finding_ids") or []) if x]
+                    skip, _record = store.should_skip(
+                        desc,
+                        evidence_refs=refs,
+                        endpoint=str(h.get("endpoint") or ""),
+                    )
+                    if skip:
+                        continue
+                except Exception:
+                    pass
+            h["next_experiment"] = self._next_experiment_for(h)
+            result.append(h)
+        result.sort(key=lambda x: x.get("confidence", 0) or 0, reverse=True)
+        return result[:10]
+
+    def _tool_fits_recon(self, tool_name: str) -> bool:
+        """True when the tool's SSOT gate is satisfied by current recon."""
+        recon = self._recon_context
+        if recon is None:
+            return True
+        try:
+            from tool_definitions import TOOLS, evaluate_gate
+
+            if tool_name not in TOOLS:
+                return True
+            return bool(evaluate_gate(tool_name, recon))
+        except Exception:
+            return True
+
+    def _build_compact_state_block(
+        self,
+        task: str,
+        tried_tools: set,
+        hypotheses: list[dict] | None,
+    ) -> str:
+        """Compact, ranked state block for tool selection prompts.
+
+        Covers assets, endpoints with parameters, tools tried with outcome,
+        open hypotheses and untested surface. Bounded so it survives the
+        prompt cap even when earlier sections are cut.
+        """
+        recon = self._recon_context
+        tech = self._tech_stack(recon)
+        assets: list[str] = []
+        if recon is not None:
+            target_url = str(getattr(recon, "target_url", "") or "")
+            if target_url:
+                assets.append(target_url)
+            try:
+                for endpoint in (getattr(recon, "live_endpoints", None) or [])[:6]:
+                    if endpoint:
+                        assets.append(str(endpoint))
+                for endpoint in (getattr(recon, "api_endpoints", None) or [])[:4]:
+                    if endpoint:
+                        assets.append(str(endpoint))
+            except Exception:
+                pass
+        endpoints: list[str] = []
+        params: list[str] = []
+        finding_titles: list[str] = []
+        failures: list[str] = []
+        try:
+            if self.engagement_id:
+                for record in self.observation_store.records(self.engagement_id):
+                    value = str(getattr(record, "value", "") or "")
+                    kind = str(getattr(record, "kind", "") or "")
+                    if not value:
+                        continue
+                    if kind == "endpoint":
+                        endpoints.append(value)
+                        if value not in assets:
+                            assets.append(value)
+                    elif kind == "parameter":
+                        params.append(value)
+                    elif kind == "finding":
+                        finding_titles.append(value)
+                    elif kind == "failure":
+                        failures.append(value)
+        except Exception:
+            pass
+        tool_lines: list[str] = []
+        for name, stats in sorted(
+            self._tool_outcomes.items(),
+            key=lambda kv: (-int(kv[1].get("runs", 0)), kv[0]),
+        ):
+            tool_lines.append(
+                f"{name} x{int(stats.get('runs', 0))}: "
+                f"findings={int(stats.get('findings', 0))}, "
+                f"last={stats.get('last_outcome', '?')}"
+            )
+        if not tool_lines and tried_tools:
+            tool_lines = [f"{name}: tried" for name in sorted(tried_tools)]
+        hyp_lines: list[str] = []
+        for h in sorted(
+            (hypotheses or []),
+            key=lambda item: item.get("confidence", 0) if isinstance(item, dict) else 0,
+            reverse=True,
+        ):
+            if not isinstance(h, dict):
+                continue
+            if str(h.get("status") or "UNVERIFIED").upper() != "UNVERIFIED":
+                continue
+            desc = str(h.get("description") or "")[:120]
+            nxt = self._next_experiment_for(h) or "none"
+            conf = float(h.get("confidence", 0) or 0)
+            hyp_lines.append(f"[{conf:.2f}] {desc} -> next={nxt}")
+        untested: list[str] = []
+        try:
+            registered = [
+                meta.get("name", "")
+                for meta in self.registry.list_tools()
+                if meta.get("name")
+            ]
+            phase_key = self._phase or parse_task_target(task)[0] or "scan"
+            planned = list(self.PHASE_TOOLS.get(phase_key, []))
+            pool = list(dict.fromkeys([*planned, *registered]))
+            tried = set(tried_tools or ())
+            untested = [
+                name
+                for name in pool
+                if name in registered
+                and name not in tried
+                and self._tool_fits_recon(name)
+            ]
+        except Exception:
+            untested = []
+        lines: list[str] = []
+        if tech:
+            lines.append("Tech: " + ", ".join(tech[:8]))
+        if assets:
+            lines.append("Assets: " + ", ".join(dict.fromkeys(assets))[:260])
+        if endpoints:
+            lines.append("Endpoints: " + ", ".join(dict.fromkeys(endpoints))[:220])
+        if params:
+            lines.append("Parameters: " + ", ".join(dict.fromkeys(params))[:160])
+        if finding_titles:
+            lines.append("Findings: " + "; ".join(finding_titles[:5])[:240])
+        if failures:
+            lines.append("Failures: " + "; ".join(failures[:3])[:180])
+        if tool_lines:
+            lines.append("Tools tried: " + "; ".join(tool_lines[:8])[:300])
+        if hyp_lines:
+            lines.append("Open hypotheses: " + "; ".join(hyp_lines[:4])[:320])
+        if untested:
+            lines.append("Untested: " + ", ".join(untested[:12])[:240])
+        return "\n".join(lines)[:1500]
+
+    def _is_risky_tool(self, tool_name: str) -> bool:
+        """True when the registry declares this tool high or critical risk."""
+        try:
+            for meta in self.registry.list_tools():
+                if meta.get("name") == tool_name:
+                    risk = str(meta.get("risk_level") or "").strip().lower()
+                    return risk in ("high", "critical")
+        except Exception:
+            return False
+        return False
+
+    def _action_from_decision(
+        self, decision: Any
+    ) -> "AgentAction | _DoneSentinel | None":
+        if not isinstance(decision, dict):
+            return None
+        if decision.get("_fallback"):
+            logger.warning("LLM fallback: %s", decision.get("_reason"))
+            return None
+        tool_name = decision.get("tool")
+        if tool_name is None:
+            return None
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise ValueError(f"Malformed tool name: {tool_name!r}")
+        tool_name = tool_name.strip()
+        if tool_name == "__done__":
+            return _DONE
+        if not self.registry.get_tool(tool_name):
+            logger.warning("LLM selected unknown tool '%s', falling back", tool_name)
+            raise ValueError(f"Unknown tool: {tool_name}")
+        arguments = decision.get("arguments", {})
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise ValueError(
+                f"Malformed arguments for tool '{tool_name}': "
+                f"expected object, got {type(arguments).__name__}"
+            )
+        reasoning = decision.get("reasoning", "")
+        if not isinstance(reasoning, str):
+            reasoning = "" if reasoning is None else str(reasoning)
+        hypothesis_tested = decision.get("hypothesis_tested", "")
+        if not isinstance(hypothesis_tested, str):
+            hypothesis_tested = (
+                "" if hypothesis_tested is None else str(hypothesis_tested)
+            )
+        expected_result = decision.get("expected_result", "")
+        if not isinstance(expected_result, str):
+            expected_result = (
+                "" if expected_result is None else str(expected_result)
+            )
+        return AgentAction(
+            tool=tool_name,
+            arguments=arguments,
+            reasoning=reasoning,
+            cost_usd=decision.get("cost_usd", 0.0),
+            # Provenance for the audit trail: this tool was chosen by the
+            # LLM, not the deterministic ordering below.
+            source="llm",
+            hypothesis_tested=hypothesis_tested.strip()[:400],
+            expected_result=expected_result.strip()[:400],
+        )
+
+    def _replan_context_text(self) -> str:
+        lines = [
+            "The last action produced the same result as an earlier action. "
+            "Do NOT repeat it: choose a materially different tool or different "
+            "arguments that add new evidence."
+        ]
+        for item in self._outcome_history[-5:]:
+            lines.append(
+                f"  - {item.get('tool')} ({item.get('outcome')}): "
+                f"{str(item.get('summary', ''))[:160]}"
+            )
+        tried = sorted(set(self.action_policy.executed_tools))
+        if tried:
+            lines.append("Tools already executed: " + ", ".join(tried[:30]))
+        try:
+            store = self._get_hypothesis_store()
+            if store is not None:
+                rejected = [
+                    str(record.get("claim", ""))[:160]
+                    for record in store.rejected()[-5:]
+                ]
+                if rejected:
+                    lines.append(
+                        "Rejected hypotheses (do not retry without new evidence):"
+                    )
+                    lines.extend(f"  - {claim}" for claim in rejected)
+        except Exception:
+            pass
+        return "\n".join(lines)[:1500]
+
     def _get_system_prompt(
         self, recon_context: Any = None, reasoning_profile: str = ""
     ) -> str:
@@ -1575,6 +2030,637 @@ class ReActAgent:
         return build_tech_aware_system_prompt(
             recon_context, reasoning_profile=reasoning_profile
         )
+
+    # ── Blitz planner bridge (single-agent path) ──────────────────────
+
+    def _blitz_plan_limits(self):
+        from .blitz.models import BlitzLimits
+
+        return BlitzLimits.from_env()
+
+    def _build_phase_context(
+        self,
+        task: str,
+        recon_context: Any,
+        hypotheses: list[dict] | None,
+        tried_tools: set,
+        context: str = "",
+    ):
+        """Bounded PhaseContext for the Blitz planner, with the active question."""
+        from .blitz.planner import MAX_TOOLS_IN_PROMPT, PhaseContext
+
+        recon_dict: dict[str, Any] = {}
+        if recon_context is not None:
+            structured = None
+            if hasattr(recon_context, "to_llm_structured"):
+                try:
+                    structured = recon_context.to_llm_structured()
+                except Exception:
+                    structured = None
+            if isinstance(structured, dict):
+                recon_dict = dict(structured)
+            elif hasattr(recon_context, "to_llm_summary"):
+                try:
+                    recon_dict = {"summary": str(recon_context.to_llm_summary() or "")}
+                except Exception:
+                    recon_dict = {}
+            target_url = str(getattr(recon_context, "target_url", "") or "")
+            if target_url:
+                recon_dict["target_url"] = target_url
+        tech = self._tech_stack(recon_context)
+        if tech:
+            recon_dict["tech_stack"] = tech
+        if self._reasoning_profile_text:
+            # Included in recon so the reasoning lens precedes the tool block.
+            recon_dict["reasoning_profile"] = self._reasoning_profile_text[:2000]
+        notes: list[str] = ["=== AVAILABLE TOOLS ==="]
+        if hypotheses:
+            rendered = _build_hypotheses_section(hypotheses)
+            if rendered:
+                for line in rendered.splitlines():
+                    notes.append(line[:390] + ("…" if len(line) > 390 else ""))
+        state_block = self._build_compact_state_block(task, tried_tools, hypotheses)
+        if state_block:
+            notes.append("=== COMPACT STATE ===")
+            notes.extend(line[:390] for line in state_block.splitlines())
+        if tried_tools:
+            notes.append("Already tried: " + ", ".join(sorted(tried_tools))[:390])
+        if context:
+            notes.append("Observations: " + " ".join(str(context).split())[:390])
+        target = (
+            str(getattr(recon_context, "target_url", "") or "")
+            if recon_context is not None
+            else ""
+        ) or parse_task_target(task)[1]
+        phase = self._phase or parse_task_target(task)[0] or "scan"
+        return PhaseContext(
+            phase=phase,
+            target=target,
+            capabilities=tuple(self._registry_capabilities()),
+            tools=tuple(self.registry.list_tools()[:MAX_TOOLS_IN_PROMPT]),
+            findings=tuple(self._known_findings[:40]),
+            recon=recon_dict,
+            notes=tuple(notes),
+            phase_index=0,
+            phase_total=1,
+        )
+
+    def _format_blitz_plan(self, plan: Any, active_spec: Any = None) -> str:
+        lines: list[str] = []
+        reasoning = str(getattr(plan, "reasoning", "") or "")[:500]
+        if reasoning:
+            lines.append(f"Supervisor reasoning: {reasoning}")
+        if getattr(plan, "delegate", False) and getattr(plan, "agents", ()):
+            lines.append(
+                f"Wave {getattr(plan, 'wave', 0)} objectives ({len(plan.agents)}):"
+            )
+            for agent in sorted(plan.agents, key=lambda a: a.priority):
+                marker = (
+                    "ACTIVE"
+                    if active_spec is not None and agent.id == active_spec.id
+                    else "pending"
+                )
+                lines.append(
+                    f"  - [{marker}] {agent.id} ({agent.role}): {agent.objective} | "
+                    f"tools={', '.join(agent.tools) or 'any'}"
+                )
+        else:
+            lines.append("No delegation: execute directly.")
+        return "\n".join(lines)
+
+    def _set_active_blitz_spec_from_plan(self, plan: Any) -> None:
+        self._blitz_active_spec = None
+        if getattr(plan, "delegate", False) and getattr(plan, "agents", ()):
+            pending = [
+                agent
+                for agent in plan.agents
+                if agent.id not in self._blitz_reported_ids
+            ]
+            pending.sort(key=lambda a: a.priority)
+            if pending:
+                self._blitz_active_spec = pending[0]
+        self._blitz_plan_summary = self._format_blitz_plan(
+            plan, self._blitz_active_spec
+        )
+
+    def _blitz_active_plan_text(self) -> str:
+        parts: list[str] = []
+        if self._blitz_plan_summary:
+            parts.append(self._blitz_plan_summary)
+        spec = self._blitz_active_spec
+        if spec is not None:
+            parts.append(
+                f"ACTIVE OBJECTIVE [{spec.id}] {spec.objective} | role={spec.role} | "
+                f"tools={', '.join(spec.tools) or 'any permitted tool'} | "
+                f"instructions={spec.instructions[:400]}"
+            )
+        return "\n".join(parts)[:1800]
+
+    def _blitz_plan_decision(
+        self,
+        task: str,
+        recon_context: Any,
+        hypotheses: list[dict] | None,
+        tried_tools: set,
+        llm_service: LLMService,
+        context: str = "",
+    ):
+        """Run ``plan_wave`` once; accept a direct tool reply for backcompat."""
+        from .blitz.models import BlitzPlanError
+
+        planner = None
+        try:
+            planner = _make_bridge_planner(
+                llm_service, extra_system=self._reasoning_profile_directive
+            )
+            phase_context = self._build_phase_context(
+                task, recon_context, hypotheses, tried_tools, context
+            )
+            try:
+                plan = planner.plan_wave(
+                    phase_context, wave=0, existing_ids=set(self._blitz_existing_ids)
+                )
+                if isinstance(planner.last_payload, dict):
+                    self._record_llm_outcome(planner.last_payload, llm_service)
+                self._blitz_plan = plan
+                self._blitz_wave = 0
+                self._blitz_reports = []
+                self._blitz_reported_ids = set()
+                self._blitz_spec_results = []
+                self._blitz_last_report = None
+                self._blitz_existing_ids.update(plan.agent_ids)
+                self._set_active_blitz_spec_from_plan(plan)
+                logger.info(
+                    "Blitz planner: wave 0 delegate=%s agents=%s",
+                    plan.delegate,
+                    plan.agent_ids,
+                )
+                return "plan", plan
+            except _DirectToolPayload as direct:
+                self._record_llm_outcome(direct.payload, llm_service)
+                return "direct", direct.payload
+            except BlitzPlanError as exc:
+                payload = planner.last_payload if planner is not None else None
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("tool")
+                    and not payload.get("_fallback")
+                ):
+                    self._record_llm_outcome(payload, llm_service)
+                    return "direct", payload
+                self._record_llm_outcome(
+                    payload if isinstance(payload, dict) else None, llm_service
+                )
+                logger.debug(
+                    "Blitz plan not usable (%s); continuing with single-agent selection",
+                    exc,
+                )
+                return None, None
+        except Exception as exc:
+            logger.debug("Blitz planning skipped: %s", exc)
+            return None, None
+
+    def _blitz_replan_decision(
+        self,
+        task: str,
+        recon_context: Any,
+        hypotheses: list[dict] | None,
+        tried_tools: set,
+        llm_service: LLMService,
+        context: str = "",
+    ):
+        """Run Blitz ``replan_wave`` when a repeat outcome follows a plan."""
+        from .blitz.models import BlitzAgentReport, BlitzPlanError
+
+        spec = self._blitz_active_spec
+        if self._blitz_plan is None or spec is None:
+            return None, None
+        planner = None
+        try:
+            report = self._blitz_last_report
+            if report is None:
+                report = BlitzAgentReport(
+                    agent_id=spec.id,
+                    role=spec.role,
+                    phase=self._phase or "scan",
+                    objective=spec.objective,
+                    status="stalled",
+                    summary="Repeated tool outcome detected in the single-agent loop.",
+                    errors=["stagnation: repeated result"],
+                )
+            planner = _make_bridge_planner(
+                llm_service, extra_system=self._reasoning_profile_directive
+            )
+            phase_context = self._build_phase_context(
+                task, recon_context, hypotheses, tried_tools, context
+            )
+            try:
+                plan = planner.replan_wave(
+                    phase_context,
+                    wave=self._blitz_wave + 1,
+                    report=report,
+                    previous_spec=spec,
+                    attempts=list(self._replan_attempts),
+                    existing_ids=set(self._blitz_existing_ids),
+                    stall={
+                        "reason": "repeated tool result",
+                        "signals": [
+                            item.get("summary", "")
+                            for item in self._outcome_history[-3:]
+                        ],
+                    },
+                )
+                if isinstance(planner.last_payload, dict):
+                    self._record_llm_outcome(planner.last_payload, llm_service)
+                self._blitz_wave += 1
+                self._blitz_plan = plan
+                self._blitz_existing_ids.update(plan.agent_ids)
+                self._blitz_reported_ids = set()
+                self._blitz_spec_results = []
+                self._set_active_blitz_spec_from_plan(plan)
+                logger.info("Blitz planner: replanned wave %d", self._blitz_wave)
+                return "plan", plan
+            except _DirectToolPayload as direct:
+                self._record_llm_outcome(direct.payload, llm_service)
+                return "direct", direct.payload
+            except BlitzPlanError as exc:
+                payload = planner.last_payload if planner is not None else None
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("tool")
+                    and not payload.get("_fallback")
+                ):
+                    self._record_llm_outcome(payload, llm_service)
+                    return "direct", payload
+                self._record_llm_outcome(
+                    payload if isinstance(payload, dict) else None, llm_service
+                )
+                logger.debug("Blitz replan not usable: %s", exc)
+                return None, None
+        except Exception as exc:
+            logger.debug("Blitz replan skipped: %s", exc)
+            return None, None
+
+    def _advance_blitz_plan(self, action: AgentAction, result: AgentResult) -> None:
+        """Execute step: track objective progress and review finished waves."""
+        spec = self._blitz_active_spec
+        if spec is None or self._blitz_plan is None:
+            return
+        permitted = tuple(getattr(spec, "tools", ()) or ())
+        if permitted and action.tool not in permitted:
+            return
+        self._blitz_spec_results.append((action, result))
+        try:
+            limits = self._blitz_plan_limits()
+            budget = max(1, int(getattr(limits, "tool_budget_per_agent", 5) or 5))
+        except Exception:
+            budget = 5
+        executed_tools = set(self.action_policy.executed_tools)
+        permitted_remaining = [t for t in permitted if t not in executed_tools]
+        done = len(self._blitz_spec_results) >= budget or (
+            permitted and not permitted_remaining
+        )
+        if not done:
+            return
+        try:
+            from .blitz.models import BlitzAgentReport, BlitzToolExecution
+        except Exception:
+            self._blitz_active_spec = None
+            return
+        findings: list[dict] = []
+        executions: list[Any] = []
+        for act, res in self._blitz_spec_results:
+            for finding in getattr(res, "findings", None) or []:
+                if isinstance(finding, dict):
+                    findings.append(dict(finding))
+            try:
+                args = getattr(act, "arguments", None) or {}
+                executions.append(
+                    BlitzToolExecution(
+                        execution_id=str(
+                            getattr(act, "action_id", "") or uuid.uuid4()
+                        ),
+                        tool=str(getattr(act, "tool", "")),
+                        args=tuple(str(v) for v in args.values()),
+                        target=str(args.get("target", "") or ""),
+                        success=bool(getattr(res, "success", False)),
+                        findings_count=len(getattr(res, "findings", None) or []),
+                        output_snippet=str(getattr(res, "output", "") or "")[:200],
+                        error=str(getattr(res, "error", "") or "")[:200],
+                    )
+                )
+            except Exception:
+                pass
+        report = BlitzAgentReport(
+            agent_id=spec.id,
+            role=spec.role,
+            phase=self._phase or "scan",
+            objective=spec.objective,
+            status="completed",
+            summary=(
+                f"Executed {len(executions)} tool(s); findings={len(findings)}; "
+                f"result={bool(getattr(result, 'success', False))}"
+            ),
+            findings=findings,
+            evidence_refs=[execution.execution_id for execution in executions],
+            tool_executions=executions,
+        )
+        self._blitz_reports.append(report)
+        self._blitz_reported_ids.add(spec.id)
+        self._blitz_last_report = report
+        self._blitz_spec_results = []
+        self._blitz_active_spec = None
+        pending = [
+            agent
+            for agent in (self._blitz_plan.agents or ())
+            if agent.id not in self._blitz_reported_ids
+        ]
+        if pending:
+            pending.sort(key=lambda agent: agent.priority)
+            self._blitz_active_spec = pending[0]
+            self._blitz_plan_summary = self._format_blitz_plan(
+                self._blitz_plan, self._blitz_active_spec
+            )
+            return
+        self._blitz_review_wave()
+
+    def _blitz_review_wave(self) -> None:
+        """Phase review: ask Blitz ``review_wave`` for a next wave or closure."""
+        plan = self._blitz_plan
+        if plan is None:
+            return
+        try:
+            limits = self._blitz_plan_limits()
+            max_waves = int(getattr(limits, "max_waves_per_phase", 2) or 2)
+            if self._blitz_wave + 1 >= max_waves:
+                self._blitz_plan_summary = (
+                    "Wave review skipped: max waves reached for this phase."
+                )
+                return
+            llm_client = self.llm_client
+            if (
+                not llm_client
+                or not hasattr(llm_client, "is_available")
+                or not llm_client.is_available()
+            ):
+                return
+            llm_service = LLMService(llm_client=llm_client)
+            planner = _make_bridge_planner(
+                llm_service, extra_system=self._reasoning_profile_directive
+            )
+            phase_context = self._build_phase_context(
+                self._task_objective or "",
+                self._recon_context,
+                self._resolve_hypotheses(None),
+                set(self.action_policy.executed_tools),
+                "",
+            )
+            next_plan = planner.review_wave(
+                phase_context,
+                wave=self._blitz_wave + 1,
+                reports=list(self._blitz_reports),
+                synthesis={
+                    "confirmed": 0,
+                    "suspected": len(self._blitz_reports),
+                    "gaps": [],
+                },
+                existing_ids=set(self._blitz_existing_ids),
+            )
+            if isinstance(planner.last_payload, dict):
+                self._record_llm_outcome(planner.last_payload, llm_service)
+            self._blitz_wave += 1
+            self._blitz_plan = next_plan
+            self._blitz_existing_ids.update(next_plan.agent_ids)
+            self._blitz_reported_ids = set()
+            self._blitz_spec_results = []
+            self._set_active_blitz_spec_from_plan(next_plan)
+            if next_plan.agents:
+                logger.info(
+                    "Blitz review requested a new wave: %s", next_plan.agent_ids
+                )
+            else:
+                self._blitz_plan_summary = (
+                    "Wave review complete: no further delegation "
+                    f"({str(next_plan.reasoning or '')[:300]})"
+                )
+        except _DirectToolPayload:
+            logger.debug("Blitz wave review returned a direct tool payload; ignored")
+        except Exception as exc:
+            logger.debug("Blitz wave review skipped: %s", exc)
+
+    # ── Two-pass decisions and self-critique ──────────────────────────
+
+    def _should_two_pass(self) -> bool:
+        """Hard choices use a proposal pass before the selection pass."""
+        return (
+            self._selection_count == 0
+            or self._fresh_finding_pending
+            or self._replan_required
+        )
+
+    def _two_pass_decision(
+        self,
+        task: str,
+        context: str,
+        tried_tools: set,
+        recon_context: Any,
+        hypotheses: list[dict] | None,
+        llm_service: LLMService,
+        system_prompt: str,
+        build_prompt,
+        active_plan_text: str,
+        replan_context: str,
+        chat,
+    ):
+        """Pass 1 proposes 2-3 candidates with questions; pass 2 picks the
+        cheapest decisive test. A legacy direct-tool JSON reply is accepted
+        as the decision so small models and scripted tests still work."""
+        try:
+            candidate_prompt = (
+                build_prompt(
+                    active_plan=active_plan_text,
+                    replan_context=replan_context,
+                )
+                + "\n\n=== DECISION TASK ===\n"
+                "Before selecting a tool, state the single question the next "
+                "test must answer and propose 2-3 candidate tools that could "
+                "answer it. Return ONLY JSON: {\"question\": \"...\", "
+                "\"candidates\": [{\"tool\": \"...\", \"question\": \"...\", "
+                "\"cost\": \"low|medium|high\"}]}"
+            )
+            proposal = chat(CANDIDATE_PROPOSAL_SYSTEM_PROMPT, candidate_prompt)
+            if not isinstance(proposal, dict) or proposal.get("_fallback"):
+                if isinstance(proposal, dict):
+                    logger.warning(
+                        "LLM candidate proposal fallback: %s",
+                        proposal.get("_reason"),
+                    )
+                return None, True
+            if "tool" in proposal:
+                # Legacy / direct selection JSON: accept it as the decision.
+                return proposal, False
+            raw_candidates = proposal.get("candidates")
+            if not isinstance(raw_candidates, list) or not raw_candidates:
+                return None, True
+            candidates: list[dict] = []
+            seen: set[str] = set()
+            tried = set(tried_tools or ())
+            for item in raw_candidates[:5]:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("tool") or "").strip()
+                if not name or name in seen or not self.registry.get_tool(name):
+                    continue
+                if name in tried:
+                    continue
+                seen.add(name)
+                candidates.append(
+                    {
+                        "tool": name,
+                        "question": str(
+                            item.get("question") or proposal.get("question") or ""
+                        )[:240],
+                        "cost": str(item.get("cost") or "")[:20],
+                    }
+                )
+                if len(candidates) >= 3:
+                    break
+            if not candidates:
+                return None, True
+            # Cross-engagement evidence orders the candidates; stable ties
+            # keep the model's proposal order.
+            ordered_names = self.tool_outcome_memory.rank_tools(
+                self._tech_stack(recon_context), [c["tool"] for c in candidates]
+            )
+            by_name = {c["tool"]: c for c in candidates}
+            candidates = [by_name[name] for name in ordered_names if name in by_name]
+            selection_prompt = build_prompt(
+                active_plan=active_plan_text,
+                replan_context=replan_context,
+                candidates=candidates,
+            )
+            selection_prompt += (
+                "\n\n=== QUESTION TO ANSWER ===\n"
+                + str(proposal.get("question") or "Choose the cheapest decisive test.")[:400]
+            )
+            decision = chat(system_prompt, selection_prompt)
+            if not isinstance(decision, dict) or decision.get("_fallback"):
+                return None, True
+            return decision, False
+        except Exception as exc:
+            logger.debug("Two-pass decision failed: %s", exc)
+            return None, True
+
+    def _maybe_self_critique(
+        self,
+        action: AgentAction,
+        task: str,
+        hypotheses: list[dict] | None,
+        llm_service: LLMService,
+        recon_context: Any,
+        tried_tools: set,
+        active_plan_text: str,
+        chat,
+    ) -> AgentAction:
+        """One cheap call before a risky tool: does this answer the question,
+        and is a cheaper test available? Fails open and runs once per action."""
+        try:
+            if not self._is_risky_tool(action.tool):
+                return action
+            signature = (
+                f"{action.tool}:"
+                f"{json.dumps(action.arguments or {}, sort_keys=True, default=str)}"
+            )
+            if signature in self._critiqued_signatures:
+                return action
+            self._critiqued_signatures.add(signature)
+            question = action.hypothesis_tested or ""
+            if not question and hypotheses:
+                top = max(
+                    (h for h in hypotheses if isinstance(h, dict)),
+                    key=lambda h: h.get("confidence", 0) or 0,
+                    default={},
+                )
+                question = str(top.get("description") or "")
+            if not question:
+                question = action.reasoning or (
+                    f"Does {action.tool} answer the current objective?"
+                )
+            tool_lines: list[str] = []
+            for meta in self.registry.list_tools()[:40]:
+                name = meta.get("name")
+                if name:
+                    tool_lines.append(
+                        f"  - {name}: {str(meta.get('description', ''))[:100]}"
+                    )
+            parts = [
+                f"Proposed action: {action.tool} "
+                f"{json.dumps(action.arguments or {}, default=str)[:400]}",
+                f"Stated question / hypothesis: {question[:400]}",
+                f"Expected result: {(action.expected_result or 'not stated')[:300]}",
+                f"Reasoning: {(action.reasoning or '')[:400]}",
+            ]
+            hyp_section = _build_hypotheses_section(hypotheses) if hypotheses else ""
+            if hyp_section:
+                parts.append(hyp_section)
+            parts.append("AVAILABLE TOOLS:\n" + "\n".join(tool_lines))
+            parts.append(
+                "Answer: does this action answer the stated question, and is a "
+                "cheaper test available? Return ONLY JSON with proceed, reason, "
+                "alternative_tool, alternative_arguments."
+            )
+            payload = chat(
+                SELF_CRITIQUE_SYSTEM_PROMPT,
+                "\n\n".join(parts),
+                max_tokens=min(600, LLM_AGENT_MAX_TOKENS_PLAN),
+            )
+            if not isinstance(payload, dict) or payload.get("_fallback"):
+                return action
+            reason = str(payload.get("reason") or "")[:240]
+            alternative = str(payload.get("alternative_tool") or "").strip()
+            proceed = payload.get("proceed", True)
+            self._last_self_critique = {
+                "tool": action.tool,
+                "proceed": bool(proceed) if isinstance(proceed, bool) else True,
+                "alternative_tool": alternative,
+                "reason": reason,
+            }
+            if (
+                alternative
+                and alternative != action.tool
+                and alternative != "__done__"
+                and self.registry.get_tool(alternative)
+                and alternative not in set(tried_tools or ())
+            ):
+                alt_args = payload.get("alternative_arguments")
+                if not isinstance(alt_args, dict) or not alt_args:
+                    alt_args = action.arguments
+                notice = f" [self-critique: {reason}]" if reason else ""
+                logger.info(
+                    "Self-critique replaced risky action %s with %s: %s",
+                    action.tool,
+                    alternative,
+                    reason,
+                )
+                return AgentAction(
+                    tool=alternative,
+                    arguments=alt_args,
+                    reasoning=(action.reasoning + notice).strip()[:1000],
+                    cost_usd=action.cost_usd,
+                    source="llm",
+                    hypothesis_tested=action.hypothesis_tested,
+                    expected_result=action.expected_result,
+                )
+            if proceed is False:
+                logger.info(
+                    "Self-critique flagged risky action %s: %s",
+                    action.tool,
+                    reason or "no alternative offered",
+                )
+            return action
+        except Exception as exc:
+            logger.debug("Self-critique skipped: %s", exc)
+            return action
 
     def _call_llm_for_action(
         self,
@@ -1676,101 +2762,172 @@ class ReActAgent:
                 f"{self.continuity_context}\n"
             )
 
-        # ── Load active hypotheses from EngagementState ──
-        _hypotheses = hypotheses
-        if (
-            _hypotheses is None
-            and _ff_enabled("ENGAGEMENT_STATE", default=False)
-            and self.engagement_state is not None
-            and hasattr(self.engagement_state, "get_active_hypotheses")
-        ):
-                try:
-                    _hypotheses = self.engagement_state.get_active_hypotheses(
-                        max_count=10
-                    )
-                except Exception as e:
-                    logger.debug("Failed to load hypotheses from state: %s", e)
+        # ── Active question: state + in-loop hypotheses (flag-gated only) ──
+        _hypotheses = self._resolve_hypotheses(hypotheses)
 
         # Resolve the domain reasoning profile for this selection. Advisory
         # lens only; it cannot add tools or alter scope/governance.
         self.refresh_reasoning_profile(task=_task, recon_context=recon_context)
 
-        user_prompt = build_tool_selection_prompt(
-            recon_section,
-            self.registry.list_tools(),
-            tried_tools,
-            context,  # observation history
-            target_profile=_target_profile,
-            bugbounty_context=bugbounty_context,
-            candidate_list=self._candidate_list,
-            memory_context=_memory_context,
-            hypotheses=_hypotheses,
-            adaptive_plan=self._adaptive_plan_text,
-            skill_guidance=self._skill_guidance,
-            spec_recall=self.spec_recall_text,
-            reasoning_profile=self._reasoning_profile_text,
-        )
+        state_block = ""
+        try:
+            state_block = self._build_compact_state_block(
+                _task, tried_tools, _hypotheses
+            )
+        except Exception:
+            logger.debug("Compact state block failed", exc_info=True)
+        outcome_guidance = ""
+        try:
+            outcome_guidance = self.tool_outcome_memory.guidance(
+                self._tech_stack(recon_context)
+            )
+        except Exception:
+            outcome_guidance = ""
+
+        def _build_prompt(*, active_plan="", replan_context="", candidates=None):
+            return build_tool_selection_prompt(
+                recon_section,
+                self.registry.list_tools(),
+                tried_tools,
+                context,  # observation history
+                target_profile=_target_profile,
+                bugbounty_context=bugbounty_context,
+                candidate_list=self._candidate_list,
+                memory_context=_memory_context,
+                hypotheses=_hypotheses,
+                adaptive_plan=self._adaptive_plan_text,
+                skill_guidance=self._skill_guidance,
+                spec_recall=self.spec_recall_text,
+                reasoning_profile=self._reasoning_profile_text,
+                state_block=state_block,
+                tool_outcome_guidance=outcome_guidance,
+                active_plan=active_plan,
+                replan_context=replan_context,
+                candidates=candidates,
+            )
 
         system_prompt = self._get_system_prompt(
             recon_context, reasoning_profile=self._reasoning_profile_directive
         )
 
-        try:
-            decision = llm_service.chat_json(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                max_tokens=400,  # slightly more room for reasoning
+        def _chat(sys_prompt, prompt, max_tokens=LLM_AGENT_MAX_TOKENS_PLAN):
+            payload = llm_service.chat_json(
+                system_prompt=sys_prompt,
+                user_prompt=prompt,
+                max_tokens=max_tokens,
                 temperature=LLM_AGENT_TEMPERATURE,
                 # No in-flight model call may outlive the engagement deadline.
                 timeout=self.budget.bounded_timeout(300) or 1,
             )
-            self._record_llm_outcome(decision, llm_service)
+            self._record_llm_outcome(payload, llm_service)
+            return payload
 
-            if not isinstance(decision, dict):
-                return None
-
-            if decision.get("_fallback"):
-                logger.warning("LLM fallback: %s", decision.get("_reason"))
-                return None
-
-            tool_name: str | None = decision.get("tool")
-
-            if tool_name is None:
-                return None
-            if not isinstance(tool_name, str) or not tool_name.strip():
-                raise ValueError(f"Malformed tool name: {tool_name!r}")
-            tool_name = tool_name.strip()
-
-            if tool_name == "__done__":
-                return _DONE
-
-            if not self.registry.get_tool(tool_name):
-                logger.warning(
-                    "LLM selected unknown tool '%s', falling back", tool_name
-                )
-                raise ValueError(f"Unknown tool: {tool_name}")
-
-            arguments = decision.get("arguments", {})
-            if arguments is None:
-                arguments = {}
-            if not isinstance(arguments, dict):
-                raise ValueError(
-                    f"Malformed arguments for tool '{tool_name}': "
-                    f"expected object, got {type(arguments).__name__}"
-                )
-            reasoning = decision.get("reasoning", "")
-            if not isinstance(reasoning, str):
-                reasoning = "" if reasoning is None else str(reasoning)
-
-            return AgentAction(
-                tool=tool_name,
-                arguments=arguments,
-                reasoning=reasoning,
-                cost_usd=decision.get("cost_usd", 0.0),
-                # Provenance for the audit trail: this tool was chosen by the
-                # LLM, not the deterministic ordering below.
-                source="llm",
+        try:
+            decision = None
+            active_plan_text = self._blitz_active_plan_text()
+            replan_context = (
+                self._replan_context_text() if self._replan_required else ""
             )
+
+            # ── Blitz planner in the single-agent path (plan_wave) ──
+            if (
+                recon_context is not None
+                and not self._blitz_attempted
+                and not self._replan_required
+            ):
+                self._blitz_attempted = True
+                kind, payload = self._blitz_plan_decision(
+                    _task,
+                    recon_context,
+                    _hypotheses,
+                    tried_tools,
+                    llm_service,
+                    context,
+                )
+                if kind == "direct":
+                    decision = payload
+                elif kind == "plan":
+                    active_plan_text = self._blitz_active_plan_text()
+
+            # ── Repeat outcome: Blitz replan_wave when a plan is active ──
+            if (
+                decision is None
+                and self._replan_required
+                and self._blitz_plan is not None
+                and recon_context is not None
+            ):
+                kind, payload = self._blitz_replan_decision(
+                    _task,
+                    recon_context,
+                    _hypotheses,
+                    tried_tools,
+                    llm_service,
+                    context,
+                )
+                if kind == "direct":
+                    decision = payload
+                elif kind == "plan":
+                    active_plan_text = self._blitz_active_plan_text()
+
+            # ── Two-pass decisions for hard choices ──
+            if (
+                decision is None
+                and not self._replan_required
+                and self._should_two_pass()
+            ):
+                decision, failed = self._two_pass_decision(
+                    _task,
+                    context,
+                    tried_tools,
+                    recon_context,
+                    _hypotheses,
+                    llm_service,
+                    system_prompt,
+                    _build_prompt,
+                    active_plan_text,
+                    replan_context,
+                    _chat,
+                )
+                if failed:
+                    return None
+
+            # ── Normal selection, or the replan prompt after a repeat ──
+            if decision is None:
+                user_prompt = _build_prompt(
+                    active_plan=active_plan_text,
+                    replan_context=replan_context,
+                )
+                if self._replan_required:
+                    replan_system = REPLAN_SYSTEM_PROMPT
+                    if self._reasoning_profile_directive:
+                        replan_system = (
+                            replan_system.rstrip()
+                            + "\n\n"
+                            + self._reasoning_profile_directive
+                            + "\n"
+                        )
+                    decision = _chat(replan_system, user_prompt)
+                else:
+                    decision = _chat(system_prompt, user_prompt)
+
+            action_or_done = self._action_from_decision(decision)
+            if action_or_done is None or isinstance(action_or_done, _DoneSentinel):
+                return action_or_done
+
+            # ── Cheap self-critique before risky tools ──
+            action = self._maybe_self_critique(
+                action_or_done,
+                _task,
+                _hypotheses,
+                llm_service,
+                recon_context,
+                tried_tools,
+                active_plan_text,
+                _chat,
+            )
+            self._selection_count += 1
+            self._fresh_finding_pending = False
+            return action
 
         except Exception as e:
             self.budget.record_llm_call(success=False, reason=str(e)[:200])
@@ -1833,13 +2990,21 @@ class ReActAgent:
         return getattr(action, "source", "") not in ("llm", "replay")
 
     def _deterministic_plan(
-        self, task: str, tried_tools: set, target: str | None = None
+        self,
+        task: str,
+        tried_tools: set,
+        target: str | None = None,
+        hypotheses: list[dict] | None = None,
     ) -> AgentAction | None:
-        """Fallback: deterministic phase-based tool planning when LLM is unavailable.
+        """Fallback: deterministic, evidence-based planning without an LLM.
 
         ``task`` identifies the phase and is preserved for reasoning; the tool
         receives ``target`` — the canonical parsed target — never the
-        phase-prefixed task string (D3).
+        phase-prefixed task string (D3). Order of preference:
+        1. the NEXT_EXPERIMENT of the highest-confidence open hypothesis;
+        2. phase tools whose SSOT recon gate fits the tech stack, ranked by
+           cross-engagement outcome memory (ties keep phase order);
+        3. remaining registered tools, gated and ranked the same way.
         """
         self._ensure_phase_tools()
         phase_tools = None
@@ -1859,25 +3024,73 @@ class ReActAgent:
             )
             return None
 
+        tried = set(tried_tools or ())
+
+        # 1. Hypothesis-driven: put the open question's NEXT_EXPERIMENT first.
+        try:
+            active = self._resolve_hypotheses(hypotheses)
+        except Exception:
+            active = list(hypotheses or [])
+        for hypothesis in sorted(
+            active,
+            key=lambda h: h.get("confidence", 0) if isinstance(h, dict) else 0,
+            reverse=True,
+        ):
+            if not isinstance(hypothesis, dict):
+                continue
+            if str(hypothesis.get("status") or "UNVERIFIED").upper() != "UNVERIFIED":
+                continue
+            next_tool = self._next_experiment_for(hypothesis)
+            if not next_tool or next_tool in tried:
+                continue
+            if not self.registry.get_tool(next_tool):
+                continue
+            if not self._tool_fits_recon(next_tool):
+                continue
+            return AgentAction(
+                next_tool,
+                {"target": plan_target},
+                f"Hypothesis next experiment: {str(hypothesis.get('description') or '')[:120]}",
+                hypothesis_tested=str(hypothesis.get("description") or "")[:400],
+                expected_result="confirm or refute the hypothesis",
+            )
+
+        def _ordered(names: list[str]) -> list[str]:
+            try:
+                ranked = self.tool_outcome_memory.rank_tools(
+                    self._tech_stack(), names
+                )
+            except Exception:
+                ranked = list(names)
+            return [
+                name
+                for name in ranked
+                if name
+                and name not in tried
+                and self.registry.get_tool(name)
+                and self._tool_fits_recon(name)
+            ]
+
         if not phase_tools:
             available = [t["name"] for t in self.registry.list_tools()]
-            for tool in available:
-                if tool not in tried_tools:
-                    return AgentAction(tool, {"target": plan_target}, f"Trying {tool}")
+            for tool in _ordered(available):
+                return AgentAction(tool, {"target": plan_target}, f"Trying {tool}")
             return None
 
-        for tool_name in phase_tools:
-            if tool_name not in tried_tools and self.registry.get_tool(tool_name):
-                return AgentAction(
-                    tool_name, {"target": plan_target}, f"Phase tool: {tool_name}"
-                )
+        for tool_name in _ordered(list(phase_tools)):
+            return AgentAction(
+                tool_name, {"target": plan_target}, f"Phase tool: {tool_name}"
+            )
 
-        for tool_meta in self.registry.list_tools():
-            tool_name = tool_meta.get("name", "")
-            if tool_name not in tried_tools and tool_name not in phase_tools:
-                return AgentAction(
-                    tool_name, {"target": plan_target}, f"Registered tool: {tool_name}"
-                )
+        remaining = [
+            tool_meta.get("name", "")
+            for tool_meta in self.registry.list_tools()
+            if tool_meta.get("name") and tool_meta.get("name") not in phase_tools
+        ]
+        for tool_name in _ordered(remaining):
+            return AgentAction(
+                tool_name, {"target": plan_target}, f"Registered tool: {tool_name}"
+            )
 
         return None
 
@@ -3003,6 +4216,9 @@ Based on these findings, what capabilities should the next phase use?
                     if hasattr(llm_service, "last_output_tokens"):
                         action.output_tokens = llm_service.last_output_tokens
                     assert isinstance(action, AgentAction)
+                    # A new action clears the repeat flag: the replan request
+                    # was answered.
+                    self._replan_required = False
                     return action
             else:
                 # LLM was attempted but returned None — record failure
@@ -3051,22 +4267,32 @@ Based on these findings, what capabilities should the next phase use?
             except Exception:
                 logger.debug("Failed to emit fallback error hint", exc_info=True)
 
-        fallback = self._deterministic_plan(task, tried_tools, target=target)
+        fallback = self._deterministic_plan(
+            task,
+            tried_tools,
+            target=target,
+            hypotheses=self._resolve_hypotheses(hypotheses),
+        )
         if fallback is None:
             return None
         fallback_decision = self.action_policy.check(
             fallback.tool, fallback.arguments
         )
         if fallback_decision.allowed:
+            self._replan_required = False
             return fallback
         # The next-best deterministic tool may still be fresh; otherwise stop
         # rather than replay a refused action.
         alternate = self._deterministic_plan(
-            task, tried_tools | {fallback.tool}, target=target
+            task,
+            tried_tools | {fallback.tool},
+            target=target,
+            hypotheses=self._resolve_hypotheses(hypotheses),
         )
         if alternate is not None and self.action_policy.check(
             alternate.tool, alternate.arguments
         ).allowed:
+            self._replan_required = False
             return alternate
         logger.info(
             "Action policy refused the deterministic fallback: %s",
@@ -3074,8 +4300,1095 @@ Based on these findings, what capabilities should the next phase use?
         )
         return None
 
+    def _persist_hypothesis_update(self, hyp_id: str, updates: dict) -> None:
+        """Persist one hypothesis update; skip IDs that never reached the DB."""
+        from exceptions import HypothesisPersistenceError
+
+        if not hyp_id:
+            return
+        if (
+            hyp_id in self._in_loop_hypothesis_ids
+            and hyp_id not in self._hypothesis_persisted_ids
+        ):
+            return
+        try:
+            from database.repositories.hypothesis_repository import (
+                HypothesisRepository,
+            )
+
+            HypothesisRepository().update(hyp_id, updates)
+        except Exception as e:
+            raise HypothesisPersistenceError(
+                f"Postgres update failed for {hyp_id}",
+            ) from e
+
+    def _sync_in_loop_hypothesis(
+        self, hyp_id: Any, description: Any, updates: dict
+    ) -> None:
+        desc_key = str(description or "").strip().lower()
+        for local in self._in_loop_hypotheses:
+            if not isinstance(local, dict):
+                continue
+            if (hyp_id and str(local.get("id")) == str(hyp_id)) or (
+                desc_key
+                and str(local.get("description") or "").strip().lower()
+                == desc_key
+            ):
+                local.update(dict(updates))
+
+    def _generate_hypotheses_from_new_findings(
+        self, action: AgentAction, result: AgentResult
+    ) -> list[dict]:
+        """Create 1-3 in-loop hypotheses from new findings (cheap, rule-based).
+
+        Uses the deterministic HypothesisEngine first and adds a rule-based
+        fallback for HIGH/CRITICAL mapped findings with a runnable next test.
+        Rejected claims in the shared store are not re-created. Persistence is
+        best effort; failure never breaks the loop.
+        """
+        if not _ff_enabled("HYPOTHESIS_ENGINE", default=True):
+            return []
+        raw_findings = [
+            finding
+            for finding in (getattr(result, "findings", None) or [])
+            if isinstance(finding, dict)
+        ]
+        if not raw_findings:
+            return []
+        action_args = getattr(action, "arguments", None)
+        target = ""
+        if isinstance(action_args, dict):
+            target = str(
+                action_args.get("target") or action_args.get("url") or ""
+            )
+        normalized: list[dict] = []
+        for index, finding in enumerate(raw_findings[:12]):
+            item = dict(finding)
+            fid = str(item.get("id") or "").strip()
+            if not fid:
+                fid = f"finding-{action.tool}-{uuid.uuid4().hex[:8]}-{index}"
+                item["id"] = fid
+            if not item.get("endpoint") and item.get("url"):
+                item["endpoint"] = item["url"]
+            if not item.get("endpoint") and target:
+                item["endpoint"] = target
+            ftype = str(
+                item.get("type")
+                or item.get("subtype")
+                or item.get("category")
+                or ""
+            ).strip()
+            if ftype:
+                item["type"] = ftype
+            title = str(
+                item.get("title")
+                or item.get("name")
+                or item.get("description")
+                or ""
+            ).strip()
+            if title and not item.get("title"):
+                item["title"] = title
+            if not item.get("description"):
+                item["description"] = title or ftype or "finding"
+            # A finding with no severity does not open a new question by itself.
+            if not item.get("severity"):
+                continue
+            normalized.append(item)
+        if not normalized:
+            return []
+        generated: list[dict] = []
+        try:
+            from tools.hypothesis_engine import HypothesisEngine
+
+            generated = list(
+                HypothesisEngine().generate(
+                    normalized, self.engagement_id or "local"
+                )
+                or []
+            )
+        except Exception:
+            generated = []
+        # Rule-based fallback for mapped HIGH/CRITICAL findings the engine did
+        # not cover (e.g. one finding with no engine verification tool yet).
+        try:
+            from models.finding_types import (
+                VERIFICATION_TOOL_MAP,
+                normalize_finding_type,
+            )
+
+            registered = {
+                meta.get("name") for meta in self.registry.list_tools()
+            }
+            if len(generated) < 3:
+                for item in normalized:
+                    if len(generated) >= 3:
+                        break
+                    severity = str(item.get("severity", "")).upper()
+                    ftype = str(item.get("type") or "")
+                    if not ftype:
+                        continue
+                    family = normalize_finding_type(ftype)
+                    tools = [
+                        tool
+                        for tool in (VERIFICATION_TOOL_MAP.get(family) or [])
+                        if tool in registered
+                    ]
+                    if not tools:
+                        continue
+                    endpoint = str(item.get("endpoint") or target or "target")
+                    desc = f"{family} indicated by {action.tool} at {endpoint}"
+                    if any(
+                        str(h.get("description", "")).strip().lower()
+                        == desc.lower()
+                        for h in generated
+                        if isinstance(h, dict)
+                    ):
+                        continue
+                    fid_list = [str(item["id"])] if item.get("id") else []
+                    source_id = fid_list[0] if fid_list else action.tool
+                    generated.append(
+                        {
+                            "id": str(uuid.uuid4()),
+                            "engagement_id": self.engagement_id or "",
+                            "description": desc,
+                            "root_cause_key": f"type:{family}:source:{source_id}",
+                            "source_finding_id": fid_list[0] if fid_list else None,
+                            "confidence": (
+                                0.65
+                                if severity == "CRITICAL"
+                                else 0.55
+                                if severity == "HIGH"
+                                else 0.45
+                            ),
+                            "status": "UNVERIFIED",
+                            "verification_steps": [
+                                {
+                                    "description": f"Run {tools[0]} to verify {family}",
+                                    "tool": tools[0],
+                                    "arguments": {"target": endpoint},
+                                    "expected": "findings support the hypothesis",
+                                }
+                            ],
+                            "finding_ids": fid_list,
+                            "supporting_finding_ids": [],
+                            "refuting_finding_ids": [],
+                            "suggested_tools": tools,
+                        }
+                    )
+        except Exception:
+            logger.debug("Rule-based hypothesis fallback failed", exc_info=True)
+        created: list[dict] = []
+        store = self._get_hypothesis_store()
+        registered_names = {
+            meta.get("name") for meta in self.registry.list_tools()
+        }
+        existing_descs = {
+            str(h.get("description") or "").strip().lower()
+            for h in (self._in_loop_hypotheses or [])
+            if isinstance(h, dict)
+        }
+        if self.engagement_state is not None:
+            try:
+                for h in self.engagement_state.hypotheses:
+                    if isinstance(h, dict):
+                        existing_descs.add(
+                            str(h.get("description") or "").strip().lower()
+                        )
+            except Exception:
+                pass
+        existing_finding_ids = {
+            str(f)
+            for h in self._in_loop_hypotheses
+            if isinstance(h, dict)
+            for f in (h.get("finding_ids") or [])
+        }
+        for raw in generated:
+            if len(created) >= 3:
+                break
+            if not isinstance(raw, dict):
+                continue
+            desc = str(raw.get("description") or "").strip()
+            if not desc:
+                continue
+            hypothesis = dict(raw)
+            hypothesis.setdefault("id", str(uuid.uuid4()))
+            hypothesis.setdefault("engagement_id", self.engagement_id or "")
+            hypothesis.setdefault("confidence", 0.5)
+            hypothesis.setdefault("status", "UNVERIFIED")
+            hypothesis.setdefault("finding_ids", [])
+            hypothesis.setdefault("supporting_finding_ids", [])
+            hypothesis.setdefault("refuting_finding_ids", [])
+            steps = hypothesis.get("verification_steps") or []
+            suggested = [
+                str(tool)
+                for tool in (hypothesis.get("suggested_tools") or [])
+                if tool
+            ]
+            if not suggested:
+                suggested = [
+                    str(step.get("tool"))
+                    for step in steps
+                    if isinstance(step, dict) and step.get("tool")
+                ]
+            runnable = [tool for tool in suggested if tool in registered_names]
+            if not runnable:
+                continue  # no runnable next test -> no active question
+            if action.tool in runnable and len(runnable) > 1:
+                runnable = [tool for tool in runnable if tool != action.tool] + [
+                    action.tool
+                ]
+            hypothesis["suggested_tools"] = runnable
+            if not steps:
+                endpoint = str(
+                    (hypothesis.get("finding_ids") or [""])[0] or target or ""
+                )
+                hypothesis["verification_steps"] = [
+                    {
+                        "description": f"Run {runnable[0]} to test: {desc}",
+                        "tool": runnable[0],
+                        "arguments": {"target": endpoint or target},
+                        "expected": "findings support the hypothesis",
+                    }
+                ]
+            key = desc.lower()
+            if key in existing_descs:
+                continue
+            finding_keys = {
+                str(fid)
+                for fid in (hypothesis.get("finding_ids") or [])
+                if fid
+            }
+            if finding_keys and finding_keys & existing_finding_ids:
+                continue
+            if store is not None:
+                try:
+                    refs = sorted(finding_keys)
+                    skip, _record = store.should_skip(
+                        desc,
+                        evidence_refs=refs,
+                        endpoint=str(hypothesis.get("endpoint") or ""),
+                    )
+                    if skip:
+                        continue
+                except Exception:
+                    pass
+                try:
+                    store.register(
+                        desc,
+                        status="introduced",
+                        evidence_refs=sorted(finding_keys),
+                        endpoint=str(hypothesis.get("endpoint") or ""),
+                        reason=f"generated from {action.tool} finding",
+                    )
+                except Exception:
+                    pass
+            hypothesis["source"] = "in_loop"
+            hyp_id = str(hypothesis.get("id"))
+            persisted = False
+            if self.engagement_id:
+                try:
+                    from database.repositories.hypothesis_repository import (
+                        HypothesisRepository,
+                    )
+
+                    HypothesisRepository().create(hypothesis)
+                    persisted = True
+                except Exception as exc:
+                    logger.debug("In-loop hypothesis not persisted: %s", exc)
+            if persisted:
+                self._hypothesis_persisted_ids.add(hyp_id)
+            self._in_loop_hypothesis_ids.add(hyp_id)
+            self._in_loop_hypotheses.append(hypothesis)
+            if (
+                self.engagement_state is not None
+                and hasattr(self.engagement_state, "add_hypothesis")
+            ):
+                try:
+                    self.engagement_state.add_hypothesis(dict(hypothesis))
+                except Exception:
+                    pass
+            existing_descs.add(key)
+            existing_finding_ids.update(finding_keys)
+            created.append(hypothesis)
+        if created:
+            logger.info(
+                "In-loop hypothesis generation created %d hypothesis(es) from %s findings",
+                len(created),
+                len(normalized),
+            )
+        return created
+
+    def _review_result_against_expectation(
+        self,
+        action: AgentAction,
+        result: AgentResult,
+        hypotheses: list[dict] | None,
+    ) -> dict | None:
+        """Short LLM review: did the result match, contradict or stay inconclusive?
+
+        Runs only when the action stated a hypothesis or expected result, so
+        legacy/scripted tool selections do not add a model call.
+        """
+        expectation = str(getattr(action, "expected_result", "") or "").strip()
+        tested = str(getattr(action, "hypothesis_tested", "") or "").strip()
+        if not expectation and not tested:
+            return None
+        llm_client = self.llm_client
+        if (
+            not llm_client
+            or not hasattr(llm_client, "is_available")
+            or not llm_client.is_available()
+        ):
+            return None
+        try:
+            llm_service = LLMService(llm_client=llm_client)
+            output = str(getattr(result, "output", "") or "")
+            error = str(getattr(result, "error", "") or "")
+            findings = getattr(result, "findings", None) or []
+            finding_titles: list[str] = []
+            for finding in findings[:8]:
+                if isinstance(finding, dict):
+                    title = (
+                        finding.get("title")
+                        or finding.get("type")
+                        or finding.get("name")
+                        or "finding"
+                    )
+                    finding_titles.append(str(title))
+            parts = [
+                f"Tool: {action.tool}",
+                "Arguments: "
+                + _sanitize_for_llm(
+                    json.dumps(action.arguments or {}, default=str)
+                )[:500],
+                "Hypothesis tested: "
+                + (_sanitize_for_llm(tested) if tested else "(not stated)"),
+                "Expected result: "
+                + (_sanitize_for_llm(expectation) if expectation else "(not stated)"),
+                f"Execution success: {bool(getattr(result, 'success', False))}",
+                f"Outcome class: {classify_experiment(result)}",
+                f"Findings count: {len(findings)}",
+            ]
+            if finding_titles:
+                parts.append("Findings: " + "; ".join(finding_titles)[:500])
+            if error:
+                parts.append("Error: " + _sanitize_for_llm(error)[:400])
+            if output:
+                parts.append(
+                    "Output summary:\n" + _sanitize_for_llm(output[:1500])
+                )
+            if hypotheses:
+                section = _build_hypotheses_section(hypotheses)
+                if section:
+                    parts.append(section)
+            parts.append(
+                "Decide whether the result matched, contradicted or is "
+                "inconclusive for the hypothesis. Return ONLY JSON with "
+                "verdict, reason, confidence_delta."
+            )
+            payload = llm_service.chat_json(
+                system_prompt=RESULT_REVIEW_SYSTEM_PROMPT,
+                user_prompt="\n\n".join(parts),
+                max_tokens=LLM_AGENT_MAX_TOKENS_PLAN,
+                temperature=LLM_AGENT_TEMPERATURE,
+                timeout=self.budget.bounded_timeout(300) or 1,
+            )
+            self._record_llm_outcome(payload, llm_service)
+            if not isinstance(payload, dict) or payload.get("_fallback"):
+                return None
+            verdict = str(payload.get("verdict") or "").strip().lower()
+            if verdict not in ("match", "contradict", "inconclusive"):
+                return None
+            try:
+                delta = float(payload.get("confidence_delta", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                delta = 0.0
+            delta = max(-0.30, min(0.30, delta))
+            review = {
+                "verdict": verdict,
+                "reason": str(payload.get("reason") or "")[:300],
+                "confidence_delta": delta,
+                "tool": action.tool,
+                "hypothesis_tested": tested,
+            }
+            self._last_review = review
+            if verdict == "inconclusive":
+                try:
+                    self._record_inconclusive_replan(action, result, review)
+                except Exception as exc:  # noqa: BLE001 - planning memory is non-fatal
+                    logger.debug("Inconclusive replan record failed: %s", exc)
+            return review
+        except Exception as exc:
+            logger.debug("Result review skipped: %s", exc)
+            return None
+
+    def _effective_replan_db_path(self) -> Any:
+        from supervision import contract as work_contract
+
+        path = getattr(self, "replan_db_path", None)
+        if path is not None:
+            value = str(path)
+            return value or None
+        for name in ("ARGUS_REPLAN_DB_PATH", "ARGUS_LOCAL_DB", "ARGUS_RUN_DB"):
+            value = str(__import__("os").getenv(name) or "").strip()
+            if value:
+                return value
+        return None
+
+    @staticmethod
+    def _free_form_objective_id(engagement_id: str, phase: str) -> str:
+        cleaned = str((engagement_id or "")).strip() or "engagement:free-form"
+        try:
+            from supervision.objectives import primary_objective
+
+            canonical = primary_objective(cleaned)
+            found = str((canonical or {}).get("id") or "").strip()
+            if found and found.lower() != "root":
+                return found
+        except Exception:  # noqa: BLE001
+            pass
+        return f"{cleaned}:free-form:{phase or 'scan'}"
+
+    @staticmethod
+    def _free_form_approach(
+        action: AgentAction,
+        objective_id: str,
+        task: str,
+        *,
+        target: str = "",
+    ) -> dict[str, Any]:
+        from supervision import contract as work_contract
+
+        args = dict(getattr(action, "arguments", None) or {})
+        tool = str(getattr(action, "tool", None) or "unknown")
+        endpoint = str(
+            args.get("endpoint") or args.get("url") or args.get("target") or target
+        )
+        parameter = str(
+            args.get("parameter") or args.get("query") or args.get("path") or ""
+        )
+        if "json" in args or "body" in args or "payload" in args:
+            input_class = "json_body"
+        elif "data" in args or "form" in args:
+            input_class = "form_payload"
+        else:
+            input_class = "query_parameters" if parameter else "tool_arguments"
+        auth_context = str(
+            args.get("auth_context")
+            or args.get("auth")
+            or args.get("session")
+            or ("authenticated" if args.get("token") else "default")
+        )
+        approach = {
+            "hypothesis": str(
+                getattr(action, "hypothesis_tested", "")
+                or task
+                or f"Investigate with {tool}"
+            ),
+            "objective": objective_id,
+            "tool": tool,
+            "tools": [tool],
+            "input_class": input_class,
+            "endpoint": endpoint,
+            "parameter": parameter,
+            "auth_context": auth_context,
+            "target": str(args.get("target") or target),
+            "work_item_id": f"free_form:{tool}",
+        }
+        approach["fingerprint"] = work_contract.approach_fingerprint(approach)
+        return approach
+
+    def _record_inconclusive_replan(
+        self,
+        action: AgentAction,
+        result: AgentResult,
+        review: dict[str, Any] | None = None,
+        *,
+        outcome_kind: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Record a free-form failed/inconclusive result and resolve a replan."""
+        from supervision import contract as work_contract
+
+        engagement_id = str(getattr(self, "engagement_id", "") or "").strip()
+        if not engagement_id:
+            return None
+        if getattr(self, "_blitz_active_spec", None) is not None:
+            # A Blitz wave owns report-level replanning for its subagent.
+            return None
+        outcome = str(outcome_kind or classify_experiment(result) or "inconclusive").lower()
+        if outcome not in {"failed", "inconclusive", "timeout", "rejected"}:
+            outcome = "inconclusive"
+        phase = str(getattr(self, "_phase", "") or "scan")
+        objective_id = self._free_form_objective_id(engagement_id, phase)
+        task = str(getattr(self, "_task_objective", "") or "")
+        args = dict(getattr(action, "arguments", None) or {})
+        first_target = ""
+        for key in ("target", "url", "endpoint"):
+            if args.get(key):
+                first_target = str(args[key])
+                break
+        approach = self._free_form_approach(
+            action, objective_id, task, target=first_target
+        )
+        reason = str(
+            (review or {}).get("reason")
+            or getattr(result, "error", None)
+            or getattr(result, "output", "")
+            or "inconclusive result"
+        )[:1000]
+        tool = str(getattr(action, "tool", None) or "unknown")
+        signature = "|".join(
+            [
+                str(getattr(action, "action_id", "") or ""),
+                tool,
+                json.dumps(args, sort_keys=True, default=str),
+                phase,
+                str(getattr(self, "_selection_count", 0)),
+            ]
+        )
+        if getattr(self, "_last_free_form_signature", "") == signature:
+            replans = getattr(self, "_free_form_replans", []) or []
+            return dict(replans[-1]) if replans else None
+        self._last_free_form_signature = signature
+        try:
+            import json as _json
+
+            digest_material = _json.dumps(
+                {
+                    "tool": tool,
+                    "arguments": args,
+                    "reason": reason,
+                    "iteration": getattr(self, "_selection_count", 0),
+                },
+                sort_keys=True,
+                default=str,
+            )
+        except Exception:
+            digest_material = f"{tool}|{reason}"
+        digest = hashlib.sha256(digest_material.encode("utf-8", "ignore")).hexdigest()[:24]
+        occurrence = f"free_form:{engagement_id}:{phase}:{tool}:{digest}"
+        path = self._effective_replan_db_path()
+        if path is not None:
+            from supervision import replanning as replan_service
+
+            recorded = replan_service.record_failure_and_replan(
+                engagement_id=engagement_id,
+                objective_id=objective_id,
+                work_item_id=f"free_form:{phase}:{tool}",
+                agent_id=str(getattr(self, "agent_id", "") or "react-agent"),
+                outcome=outcome,
+                failure_class=work_contract.classify_failure(outcome, reason=reason),
+                reason=reason,
+                observed_result=str(getattr(result, "output", "") or reason)[:2000],
+                hypothesis=str(approach.get("hypothesis") or ""),
+                expected_signal=str(
+                    getattr(action, "expected_result", "")
+                    or getattr(action, "hypothesis_tested", "")
+                    or task
+                    or "Discriminating evidence for the active hypothesis"
+                )[:2000],
+                technique_fingerprint=approach,
+                evidence_refs=[
+                    f"free_form:{phase}:{tool}:{digest}",
+                    *[
+                        str(ref)
+                        for ref in (getattr(result, "evidence_refs", None) or [])[:3]
+                        if str(ref).strip()
+                    ],
+                ],
+                source="free_form",
+                occurrence_key=occurrence,
+                db_path=path,
+            )
+        else:
+            attempt_id = f"attempt-{digest}"
+            request_id = f"replan-{digest}"
+            recorded = {
+                "attempt": {
+                    "attempt_id": attempt_id,
+                    "engagement_id": engagement_id,
+                    "objective_id": objective_id,
+                    "work_item_id": f"free_form:{phase}:{tool}",
+                    "outcome": outcome,
+                    "failure_class": work_contract.classify_failure(outcome, reason=reason),
+                    "technique_fingerprint": approach,
+                    "hypothesis": str(approach.get("hypothesis") or ""),
+                    "observed_result": reason,
+                    "replan_request_id": request_id,
+                },
+                "request": {
+                    "request_id": request_id,
+                    "engagement_id": engagement_id,
+                    "objective_id": objective_id,
+                    "work_item_id": f"free_form:{phase}:{tool}",
+                    "attempt_id": attempt_id,
+                    "failure_class": "inconclusive",
+                    "source": "free_form",
+                    "failed_fingerprint": str(approach.get("fingerprint") or ""),
+                    "reason": reason,
+                    "status": "open",
+                    "decision": "",
+                },
+                "limit_reached": False,
+            }
+        journal = {
+            "attempt": recorded.get("attempt") or {},
+            "request": recorded.get("request") or {},
+            "limit_reached": bool(recorded.get("limit_reached")),
+            "attempt_id": str((recorded.get("attempt") or {}).get("attempt_id") or ""),
+            "request_id": str((recorded.get("request") or {}).get("request_id") or ""),
+            "objective_id": objective_id,
+            "approach": approach,
+            "path": path,
+        }
+        if not hasattr(self, "_free_form_replan_attempts"):
+            self._free_form_replan_attempts = []
+        if not hasattr(self, "_free_form_replans"):
+            self._free_form_replans = []
+        self._free_form_replan_attempts.append(dict(journal["attempt"]))
+        if journal["limit_reached"]:
+            journal["resolved"] = False
+            journal["alternative_work_item_id"] = ""
+            self._free_form_replans.append(dict(journal))
+            return journal
+        # Propose a distinct next tool/input/auth approach from the registry.
+        candidate_tools: list[str] = []
+        try:
+            for tool_meta in self.registry.list_tools():
+                name = str((tool_meta or {}).get("name") or "")
+                if name and name != tool and name not in candidate_tools:
+                    candidate_tools.append(name)
+        except Exception:
+            candidate_tools = []
+        candidate_tools = candidate_tools[:4] or ["alternate_tool"]
+        failed_tools = [tool]
+        prior = [
+            {
+                "hypothesis": str(approach.get("hypothesis") or ""),
+                "objective": objective_id,
+                "tool": tool,
+                "input_class": str(approach.get("input_class") or ""),
+                "endpoint": str(approach.get("endpoint") or ""),
+                "parameter": str(approach.get("parameter") or ""),
+                "auth_context": str(approach.get("auth_context") or ""),
+                "target": str(approach.get("target") or ""),
+                "fingerprint": str(approach.get("fingerprint") or ""),
+            }
+        ]
+        chosen: dict[str, Any] | None = None
+        for index, next_tool in enumerate(candidate_tools):
+            alt = {
+                "hypothesis": (
+                    f"Different approach after inconclusive attempt "
+                    f"{journal['attempt_id']}: use {next_tool} with a different "
+                    "input class or auth context"
+                ),
+                "objective": objective_id,
+                "tool": next_tool,
+                "tools": [next_tool],
+                "input_class": (
+                    "alternate_json_body" if index % 2 == 0 else "alternate_form_payload"
+                ),
+                "endpoint": f"{first_target}#alternate-{index + 1}" if first_target else f"alternate-endpoint-{index + 1}",
+                "parameter": f"alternate_parameter_{index + 1}",
+                "auth_context": "fresh_session" if index % 2 == 0 else "unauth_control",
+                "target": first_target,
+                "work_item_id": f"free_form:{phase}:{next_tool}:alternative-{index + 1}",
+            }
+            if alt["tool"] in failed_tools and alt["input_class"] == approach.get("input_class"):
+                continue
+            alt["fingerprint"] = work_contract.approach_fingerprint(alt)
+            try:
+                work_contract.validate_alternative_approach(
+                    alt, prior, failed_attempt=approach
+                )
+            except work_contract.ContractViolation:
+                continue
+            chosen = alt
+            break
+        if chosen is None:
+            journal["resolved"] = False
+            journal["alternative_work_item_id"] = ""
+            journal["blocker_id"] = ""
+            if journal["request_id"] and path is not None:
+                from supervision import replanning as replan_service
+
+                try:
+                    blocked = replan_service.block_request_without_alternative(
+                        journal["request_id"],
+                        reason="no distinct free-form alternative candidate",
+                        db_path=path,
+                    )
+                    journal["request"] = blocked.get("request") or journal["request"]
+                    journal["blocker_id"] = str(
+                        ((blocked.get("blocker") or {}).get("blocker_id")) or ""
+                    )
+                except Exception as exc:  # noqa: BLE001 - request stays visible
+                    logger.debug("Free-form exhausted blocker failed: %s", exc)
+            self._free_form_replans.append(dict(journal))
+            return journal
+        request = dict(journal["request"])
+        resolved: dict[str, Any] = {}
+        if journal["request_id"] and path is not None:
+            from supervision import replanning as replan_service
+
+            try:
+                resolved = replan_service.resolve_replan_request(
+                    journal["request_id"],
+                    alternative_work_item_id=str(chosen.get("work_item_id") or ""),
+                    alternative_approach=chosen,
+                    resolution_note=(
+                        f"free-form agent proposed {chosen.get('work_item_id')} "
+                        f"naming inconclusive attempt {journal['attempt_id']} with "
+                        f"tool {chosen.get('tool')} and input class "
+                        f"{chosen.get('input_class')}"
+                    ),
+                    db_path=path,
+                )
+                request = dict(resolved.get("request") or request)
+            except Exception as exc:  # noqa: BLE001 - leave request open
+                logger.debug("Free-form replan resolution failed: %s", exc)
+        else:
+            request.update(
+                {
+                    "status": "resolved",
+                    "decision": "alternative",
+                    "next_work_item_id": chosen.get("work_item_id"),
+                    "alternative_fingerprint": chosen.get("fingerprint"),
+                    "resolution_note": (
+                        f"alternative {chosen.get('work_item_id')} names "
+                        f"inconclusive attempt {journal['attempt_id']}"
+                    ),
+                }
+            )
+        record = {
+            "request_id": journal["request_id"],
+            "attempt_id": journal["attempt_id"],
+            "objective_id": objective_id,
+            "request": request,
+            "alternative_work_item_id": chosen.get("work_item_id"),
+            "alternative_approach": chosen,
+            "resolution_note": request.get("resolution_note"),
+            "blocker_id": "",
+            "resolved": str(request.get("status") or "") == "resolved",
+        }
+        self._free_form_replans.append(record)
+        self._replan_required = True
+        self._replan_attempts.append(
+            {
+                "objective": str(getattr(self, "_task_objective", ""))[:300],
+                "tools": [tool],
+                "fingerprint": str(approach.get("fingerprint") or ""),
+                "outcome": "inconclusive",
+                "alternative_work_item_id": chosen.get("work_item_id"),
+                "alternative_tool": chosen.get("tool"),
+                "replan_request_id": journal["request_id"],
+                "attempt_id": journal["attempt_id"],
+            }
+        )
+        self._replan_attempts = self._replan_attempts[-8:]
+        return record
+
+    def _record_outcome_and_stagnation(
+        self, action: AgentAction, result: AgentResult, observation: str
+    ) -> None:
+        """Hash (tool, arguments, result summary) and flag repeats for replan.
+
+        Also records the tool's outcome in the in-run map and in the
+        cross-engagement (tech signature, tool, outcome, noise) memory.
+        """
+        args = getattr(action, "arguments", None) or {}
+        summary = str(observation or "")[:500]
+        try:
+            material = json.dumps(
+                {"tool": action.tool, "arguments": args, "summary": summary},
+                sort_keys=True,
+                default=str,
+                separators=(",", ":"),
+            )
+        except Exception:
+            material = f"{action.tool}|{summary}"
+        digest = hashlib.sha256(
+            material.encode("utf-8", "ignore")
+        ).hexdigest()
+        count = int(self._outcome_hashes.get(digest, 0)) + 1
+        self._outcome_hashes[digest] = count
+        outcome_label = classify_experiment(result)
+        self._outcome_history.append(
+            {
+                "tool": action.tool,
+                "arguments": dict(args) if isinstance(args, dict) else {},
+                "summary": summary[:200],
+                "hash": digest,
+                "outcome": outcome_label,
+                "iteration": len(self._outcome_history),
+            }
+        )
+        self._outcome_history = self._outcome_history[-20:]
+        if count > 1:
+            self._replan_required = True
+            self._replan_attempts.append(
+                {
+                    "objective": str(getattr(self, "_task_objective", ""))[:300],
+                    "tools": [action.tool],
+                    "fingerprint": digest,
+                    "outcome": summary[:200],
+                }
+            )
+            self._replan_attempts = self._replan_attempts[-8:]
+            logger.info(
+                "Repeat result detected for %s (x%d) — replan required",
+                action.tool,
+                count,
+            )
+        entry = self._tool_outcomes.setdefault(
+            action.tool, {"runs": 0, "findings": 0, "outcomes": {}}
+        )
+        finding_count = self._extract_finding_count(result)
+        entry["runs"] = int(entry.get("runs", 0)) + 1
+        entry["findings"] = int(entry.get("findings", 0)) + finding_count
+        entry.setdefault("outcomes", {})[outcome_label] = (
+            int(entry.get("outcomes", {}).get(outcome_label, 0)) + 1
+        )
+        entry["last_outcome"] = outcome_label
+        try:
+            memory_outcome = {
+                "HIT": "HIT",
+                "CLEAN": "CLEAN",
+                "FAILED": "FAILED",
+            }.get(outcome_label, "INCONCLUSIVE")
+            self.tool_outcome_memory.record(
+                self._tech_stack(),
+                action.tool,
+                memory_outcome,
+                findings_count=finding_count,
+                noise=bool(outcome_label == "CLEAN" and finding_count == 0),
+            )
+        except Exception:
+            logger.debug("Tool outcome memory record failed", exc_info=True)
+        if (
+            outcome_label in {"INCONCLUSIVE", "FAILED"}
+            and str(getattr(self, "engagement_id", "") or "").strip()
+            and getattr(self, "_blitz_active_spec", None) is None
+        ):
+            failure_text = (
+                f"{getattr(result, 'error', '') or ''} "
+                f"{getattr(result, 'output', '') or ''}"
+            ).lower()
+            derived_outcome = (
+                "timeout"
+                if "timeout" in failure_text or "timed out" in failure_text
+                else "failed"
+                if outcome_label == "FAILED"
+                else "inconclusive"
+            )
+            try:
+                self._record_inconclusive_replan(
+                    action,
+                    result,
+                    {"reason": summary or outcome_label.lower()},
+                    outcome_kind=derived_outcome,
+                )
+            except Exception:
+                logger.debug("Free-form failure replan record failed", exc_info=True)
+
+    def _review_targets_hypothesis(
+        self, hypothesis: dict, tool_name: str, action: AgentAction | None
+    ) -> bool:
+        tested = (
+            str(getattr(action, "hypothesis_tested", "") or "").strip().lower()
+            if action is not None
+            else ""
+        )
+        desc = str(hypothesis.get("description") or "").strip().lower()
+        hid = str(hypothesis.get("id") or "").strip().lower()
+        if tested:
+            if hid and (tested == hid or hid in tested):
+                return True
+            if desc and (tested in desc or desc in tested):
+                return True
+            tested_words = set(re.findall(r"[a-z0-9_]{4,}", tested))
+            desc_words = set(re.findall(r"[a-z0-9_]{4,}", desc))
+            return bool(
+                tested_words
+                and desc_words
+                and len(tested_words & desc_words) >= 2
+            )
+        return tool_name in [
+            str(tool) for tool in (hypothesis.get("suggested_tools") or []) if tool
+        ]
+
+    def _updates_from_review(
+        self,
+        hypothesis: dict,
+        tool_name: str,
+        result: AgentResult,
+        review: dict,
+    ) -> dict | None:
+        """Confidence/status update driven by the review verdict."""
+        prior = [
+            exp
+            for exp in (hypothesis.get("experiments") or [])
+            if isinstance(exp, dict)
+        ][-20:]
+        suggested = [
+            str(tool)
+            for tool in (hypothesis.get("suggested_tools") or [])
+            if tool
+        ]
+        verdict = str(review.get("verdict") or "").strip().lower()
+        reason = str(review.get("reason") or "")[:300]
+        try:
+            delta = float(review.get("confidence_delta", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            delta = 0.0
+        delta = max(-0.30, min(0.30, delta))
+        prior_conf = float(hypothesis.get("confidence", 0.5) or 0.5)
+        review_tag = {"verdict": verdict, "reason": reason, "tool": tool_name}
+        if verdict == "match":
+            if delta <= 0:
+                delta = 0.1
+            supporting = list(hypothesis.get("supporting_finding_ids") or [])
+            for finding in getattr(result, "findings", None) or []:
+                if (
+                    isinstance(finding, dict)
+                    and finding.get("id")
+                    and _finding_supports_hypothesis(finding, hypothesis)
+                ):
+                    fid = str(finding["id"])
+                    if fid not in supporting:
+                        supporting.append(fid)
+            new_conf = max(0.0, min(1.0, prior_conf + delta))
+            updates: dict[str, Any] = {
+                "confidence": new_conf,
+                "supporting_finding_ids": supporting,
+                "experiments": prior
+                + [
+                    {
+                        "tool": tool_name,
+                        "outcome": "HIT",
+                        "verdict": "match",
+                        "reason": reason,
+                    }
+                ],
+                "last_review": review_tag,
+            }
+            if new_conf >= 0.85:
+                updates["status"] = "CONFIRMED"
+            return updates
+        if verdict == "contradict":
+            delta = abs(delta) if delta else 0.15
+            new_conf = max(0.0, min(1.0, prior_conf - delta))
+            clean_tools = {
+                str(exp.get("tool"))
+                for exp in prior
+                if exp.get("outcome") == "CLEAN"
+            } | {tool_name}
+            refuting = list(hypothesis.get("refuting_finding_ids") or [])
+            if tool_name not in refuting:
+                refuting.append(tool_name)
+            updates = {
+                "confidence": new_conf,
+                "refuting_finding_ids": refuting,
+                "experiments": prior
+                + [
+                    {
+                        "tool": tool_name,
+                        "outcome": "CLEAN",
+                        "verdict": "contradict",
+                        "reason": reason,
+                    }
+                ],
+                "last_review": review_tag,
+            }
+            suggested_set = set(suggested) or {tool_name}
+            if clean_tools >= suggested_set or new_conf <= 0.2:
+                updates["status"] = "REJECTED"
+            return updates
+        if verdict == "inconclusive":
+            return {
+                "experiments": prior
+                + [
+                    {
+                        "tool": tool_name,
+                        "outcome": "INCONCLUSIVE",
+                        "verdict": "inconclusive",
+                        "reason": reason,
+                    }
+                ],
+                "last_review": review_tag,
+            }
+        return None
+
+    def _apply_hypothesis_update(
+        self,
+        hypothesis: dict,
+        hyp_id: Any,
+        in_state: bool,
+        updates: dict,
+        *,
+        persist: bool = True,
+    ) -> None:
+        """Apply one update to state/DB (when applicable) and in-loop copies."""
+        from copy import deepcopy
+
+        if persist and in_state:
+            self._persist_hypothesis_update(str(hyp_id), updates)
+        if self.engagement_state is not None and in_state and hyp_id:
+            self.engagement_state.update_hypothesis(hyp_id, updates)
+        else:
+            hypothesis.update(deepcopy(updates))
+        self._sync_in_loop_hypothesis(
+            hyp_id, hypothesis.get("description"), updates
+        )
+
+    def _record_hypothesis_status_in_store(
+        self, hypothesis: dict, updates: dict
+    ) -> None:
+        status = str((updates or {}).get("status") or "").upper()
+        if status not in ("CONFIRMED", "REJECTED"):
+            return
+        store = self._get_hypothesis_store()
+        if store is None:
+            return
+        desc = str(hypothesis.get("description") or "").strip()
+        if not desc:
+            return
+        try:
+            refs = [
+                str(fid)
+                for fid in (hypothesis.get("finding_ids") or [])
+                if fid
+            ]
+            if status == "REJECTED":
+                reason = str(
+                    (updates.get("last_review") or {}).get("reason")
+                    or "all suggested tools returned clean results"
+                )
+                store.record_rejection(
+                    desc,
+                    reason=reason,
+                    evidence_refs=refs,
+                    endpoint=str(hypothesis.get("endpoint") or ""),
+                )
+            else:
+                store.register(
+                    desc,
+                    status="supported",
+                    evidence_refs=refs,
+                    endpoint=str(hypothesis.get("endpoint") or ""),
+                )
+        except Exception:
+            logger.debug(
+                "Hypothesis store status update failed", exc_info=True
+            )
+
     def _update_hypotheses_from_result(
-        self, tool_name: str, result: AgentResult
+        self,
+        tool_name: str,
+        result: AgentResult,
+        review: dict | None = None,
+        action: AgentAction | None = None,
     ) -> None:
         """Update hypothesis state after a tool result.
 
@@ -3090,27 +5403,90 @@ Based on these findings, what capabilities should the next phase use?
 
         from exceptions import HypothesisPersistenceError
 
-        if not self.engagement_state:
-            return
-
-        hypotheses = getattr(self.engagement_state, "hypotheses", [])
+        state = self.engagement_state
+        state_hypotheses = (
+            list(getattr(state, "hypotheses", []) or []) if state is not None else []
+        )
+        hypotheses = list(state_hypotheses)
+        in_loop = list(getattr(self, "_in_loop_hypotheses", []) or [])
+        if in_loop:
+            known_ids = {
+                str(h.get("id"))
+                for h in hypotheses
+                if isinstance(h, dict) and h.get("id")
+            }
+            known_desc = {
+                str(h.get("description") or "").strip().lower()
+                for h in hypotheses
+                if isinstance(h, dict)
+            }
+            for local in in_loop:
+                if not isinstance(local, dict):
+                    continue
+                lid = str(local.get("id") or "")
+                ldesc = str(local.get("description") or "").strip().lower()
+                if (lid and lid in known_ids) or (ldesc and ldesc in known_desc):
+                    continue
+                hypotheses.append(local)
         if not hypotheses:
             return
-
-        snapshot = deepcopy(hypotheses)
+        state_ids = {
+            str(h.get("id"))
+            for h in state_hypotheses
+            if isinstance(h, dict) and h.get("id")
+        }
+        snapshot = deepcopy(state_hypotheses) if state is not None else None
         try:
             for h in hypotheses:
+                if not isinstance(h, dict):
+                    continue
                 if h.get("status") != "UNVERIFIED":
                     continue
                 suggested = h.get("suggested_tools", [])
-                if tool_name not in suggested:
+                if review is None:
+                    if tool_name not in suggested:
+                        continue
+                elif not self._review_targets_hypothesis(h, tool_name, action):
                     continue
                 hyp_id = h.get("id")
                 if not hyp_id:
                     continue
+                in_state = str(hyp_id) in state_ids
 
                 prior_experiments = [e for e in (h.get("experiments") or [])
                                      if isinstance(e, dict)][-20:]
+                if review is not None:
+                    # Expectation-driven update: the review verdict, not a
+                    # fixed +/- rule, moves confidence and status.
+                    review_updates = self._updates_from_review(
+                        h, tool_name, result, review
+                    )
+                    if review_updates is None:
+                        continue
+                    self._apply_hypothesis_update(
+                        h, hyp_id, in_state, review_updates
+                    )
+                    self._record_hypothesis_status_in_store(h, review_updates)
+                    try:
+                        from metrics import increment_counter
+
+                        if review_updates.get("status") == "CONFIRMED":
+                            increment_counter("hypothesis.confirmed")
+                        elif review_updates.get("status") == "REJECTED":
+                            increment_counter("hypothesis.rejected")
+                    except Exception:
+                        logger.debug(
+                            "Failed to emit hypothesis metrics", exc_info=True
+                        )
+                    logger.debug(
+                        "Hypothesis %s: reviewed %s -> verdict=%s confidence=%s status=%s",
+                        hyp_id,
+                        tool_name,
+                        review.get("verdict"),
+                        review_updates.get("confidence", h.get("confidence")),
+                        review_updates.get("status", h.get("status")),
+                    )
+                    continue
                 if result.success and getattr(result, "findings", None):
                     # Relevance gate: only findings actually about THIS
                     # hypothesis boost it. An unrelated HIT elsewhere is not
@@ -3153,17 +5529,8 @@ Based on these findings, what capabilities should the next phase use?
                             "tool": tool_name, "outcome": outcome,
                         }],
                     }
-                    try:
-                        from database.repositories.hypothesis_repository import (
-                            HypothesisRepository,
-                        )
-
-                        HypothesisRepository().update(hyp_id, updates)
-                    except Exception as e:
-                        raise HypothesisPersistenceError(
-                            f"Postgres update failed for {hyp_id}",
-                        ) from e
-                    self.engagement_state.update_hypothesis(hyp_id, updates)
+                    self._apply_hypothesis_update(h, hyp_id, in_state, updates)
+                    self._record_hypothesis_status_in_store(h, updates)
                     logger.debug(
                         "Hypothesis %s: %s %s result (%s) — confidence unchanged",
                         hyp_id,
@@ -3184,11 +5551,14 @@ Based on these findings, what capabilities should the next phase use?
                         # successful process), INCONCLUSIVE or an unrelated
                         # HIT: record the attempt, change no belief.
                         if outcome in ("FAILED", "INCONCLUSIVE"):
-                            self.engagement_state.update_hypothesis(
+                            self._apply_hypothesis_update(
+                                h,
                                 hyp_id,
+                                in_state,
                                 {"experiments": prior_experiments + [{
                                     "tool": tool_name, "outcome": outcome,
                                 }]},
+                                persist=False,
                             )
                         continue
                     clean_tools = {e["tool"] for e in prior_experiments
@@ -3214,18 +5584,8 @@ Based on these findings, what capabilities should the next phase use?
                     elif updates["confidence"] <= 0.2:
                         updates["status"] = "REJECTED"
 
-                try:
-                    from database.repositories.hypothesis_repository import (
-                        HypothesisRepository,
-                    )
-
-                    HypothesisRepository().update(hyp_id, updates)
-                except Exception as e:
-                    raise HypothesisPersistenceError(
-                        f"Postgres update failed for {hyp_id}",
-                    ) from e
-
-                self.engagement_state.update_hypothesis(hyp_id, updates)
+                self._apply_hypothesis_update(h, hyp_id, in_state, updates)
+                self._record_hypothesis_status_in_store(h, updates)
 
                 # Emit metrics
                 try:
@@ -3240,16 +5600,18 @@ Based on these findings, what capabilities should the next phase use?
 
         except HypothesisPersistenceError:
             # Revert in-memory cache on Postgres write failure
-            self.engagement_state.hypotheses = snapshot
-            self.engagement_state._hypothesis_write_failures += 1
+            if state is not None and snapshot is not None:
+                state.hypotheses = snapshot
+                state._hypothesis_write_failures += 1
             logger.warning(
                 "Hypothesis update failed — reverted to last-known-good state",
                 extra={"tool": tool_name},
                 exc_info=True,
             )
         except Exception as e:
-            self.engagement_state.hypotheses = snapshot
-            self.engagement_state._hypothesis_write_failures += 1
+            if state is not None and snapshot is not None:
+                state.hypotheses = snapshot
+                state._hypothesis_write_failures += 1
             logger.exception(
                 "Unexpected error in _update_hypotheses_from_result — reverted: %s",
                 e,
@@ -3592,6 +5954,32 @@ Based on these findings, what capabilities should the next phase use?
         if _reset_history:
             self.history = []
         self._task_objective = str(task or "")
+        # ── Per-run reasoning state ──
+        self._tool_outcomes = {}
+        self._selection_count = 0
+        self._fresh_finding_pending = False
+        self._outcome_hashes = {}
+        self._outcome_history = []
+        self._replan_required = False
+        self._replan_attempts = []
+        self._critiqued_signatures = set()
+        self._last_review = None
+        self._last_self_critique = None
+        self._known_findings = []
+        self._blitz_attempted = False
+        self._blitz_plan = None
+        self._blitz_wave = 0
+        self._blitz_reports = []
+        self._blitz_reported_ids = set()
+        self._blitz_spec_results = []
+        self._blitz_active_spec = None
+        self._blitz_plan_summary = ""
+        self._blitz_last_report = None
+        self._blitz_existing_ids = set()
+        if _reset_history:
+            self._in_loop_hypotheses = []
+            self._in_loop_hypothesis_ids = set()
+            self._hypothesis_persisted_ids = set()
         # Extract and store adaptive plan text from initial context
         if initial_context:
             self._adaptive_plan_text = initial_context.get("adaptive_plan", "")
@@ -3734,20 +6122,9 @@ Based on these findings, what capabilities should the next phase use?
             if self.llm_client is not None:
                 plan_kwargs["llm_client"] = self.llm_client
 
-            # Load active hypotheses from EngagementState for tool selection
-            _active_hypotheses = None
-            if (
-                _ff_enabled("ENGAGEMENT_STATE", default=False)
-                and self.engagement_state is not None
-                and hasattr(self.engagement_state, "get_active_hypotheses")
-            ):
-                try:
-                    _active_hypotheses = (
-                        self.engagement_state.get_active_hypotheses(max_count=10)
-                    )
-                except Exception as e:
-                    logger.debug("Failed to load hypotheses: %s", e)
-
+            # Active question: state + in-loop hypotheses, controlled by
+            # HYPOTHESIS_ENGINE (on by default), filtered by rejected claims.
+            _active_hypotheses = self._resolve_hypotheses(None)
             plan_kwargs["hypotheses"] = _active_hypotheses
 
             # ── SPEC recall (before planning) ──
@@ -4170,9 +6547,51 @@ Based on these findings, what capabilities should the next phase use?
                 )
                 self.observation_store.record_many(records)
 
+            # ── Reasoning hooks after tool result ──
+            if getattr(result, "findings", None):
+                self._fresh_finding_pending = True
+                for finding in result.findings:
+                    if isinstance(finding, dict) and len(self._known_findings) < 40:
+                        self._known_findings.append(dict(finding))
+            try:
+                self._record_outcome_and_stagnation(action, result, observation)
+            except Exception:
+                logger.debug("Outcome/stagnation tracking failed", exc_info=True)
+            try:
+                self._advance_blitz_plan(action, result)
+            except Exception:
+                logger.debug("Blitz plan progress failed", exc_info=True)
+
+            review = None
+            if _ff_enabled("HYPOTHESIS_ENGINE", default=True) and (
+                getattr(action, "hypothesis_tested", "")
+                or getattr(action, "expected_result", "")
+            ):
+                try:
+                    review = self._review_result_against_expectation(
+                        action, result, self._resolve_hypotheses(None)
+                    )
+                except Exception:
+                    review = None
             # ── Update hypothesis state after tool result ──
             if _ff_enabled("HYPOTHESIS_ENGINE", default=True):
-                self._update_hypotheses_from_result(action.tool, result)
+                try:
+                    self._update_hypotheses_from_result(
+                        action.tool, result, review=review, action=action
+                    )
+                except Exception:
+                    logger.debug("Hypothesis update failed", exc_info=True)
+                # ── Active question: 1-3 in-loop hypotheses from new findings ──
+                try:
+                    new_hypotheses = self._generate_hypotheses_from_new_findings(
+                        action, result
+                    )
+                    if new_hypotheses:
+                        self._fresh_finding_pending = True
+                except Exception:
+                    logger.debug(
+                        "In-loop hypothesis generation failed", exc_info=True
+                    )
 
             # Track execution iteration in EngagementState
             if (

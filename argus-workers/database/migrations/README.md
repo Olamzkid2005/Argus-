@@ -20,6 +20,10 @@
 - `066_autonomous_investigation_supervision.sql` — additive live supervision,
   objective ledger, replan/strategy, skill/tool receipts and negative-result
   provenance tables (also created on SQLite by `supervision.schema`)
+- `068_wp2_replanning.sql` — durable attempts, one replan request per failure,
+  and blocker records (also created on SQLite by `supervision.schema`)
+- `069_wp3_discoveries.sql` — one planner decision per accepted discovery with
+  source work item and evidence lineage (also created on SQLite)
 
 ## How to Apply
 

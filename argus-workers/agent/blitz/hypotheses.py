@@ -195,36 +195,11 @@ def _context_values(
 
 
 def _material_change(record: dict[str, Any], incoming: dict[str, Any]) -> bool:
-    """True when the incoming context is genuinely new for a rejected claim.
+    """Delegate the common material-change rule to the shared contract."""
+    from supervision import contract as work_contract
 
-    Any context value already tried (in any earlier context for this claim) is
-    not new, so repeating the same objective with the same actor, resource,
-    endpoint, state, assumptions or evidence cannot reopen it.
-    """
-    seen = [dict(item) for item in (record.get("seen_contexts") or ()) if isinstance(item, dict)]
-    if not seen:
-        seen = [
-            {
-                "evidence_refs": list(record.get("evidence_refs") or ()),
-                "actor": record.get("actor", ""),
-                "resource": record.get("resource", ""),
-                "endpoint": record.get("endpoint", ""),
-                "state": record.get("state", ""),
-                "assumptions": record.get("assumptions", ""),
-            }
-        ]
-    known_refs = {str(ref) for item in seen for ref in (item.get("evidence_refs") or ())}
-    new_refs = [ref for ref in incoming.get("evidence_refs") or () if ref not in known_refs]
-    if new_refs:
-        return True
-    for key in ("actor", "resource", "endpoint", "state", "assumptions"):
-        value = str(incoming.get(key) or "")
-        if not value:
-            continue
-        known_values = {str(item.get(key) or "") for item in seen}
-        if value not in known_values:
-            return True
-    return False
+    changed, _fields = work_contract.material_approach_change(record, incoming)
+    return changed
 
 
 def material_context_hash(

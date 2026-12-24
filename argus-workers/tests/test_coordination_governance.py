@@ -78,6 +78,23 @@ def _team(harness):
     return team
 
 
+def _contract_output(summary: str) -> dict:
+    return {
+        "status": "completed",
+        "conclusion": "no_finding",
+        "summary": summary,
+        "actions": [
+            {
+                "action_id": "governance-action-1",
+                "tool": "test-tool",
+                "outcome": "completed",
+                "evidence_refs": ["tool:test-tool:governance-action-1"],
+            }
+        ],
+        "findings": [],
+    }
+
+
 def _security_events(harness):
     return harness.store.read_events(
         harness.engagement_id,
@@ -504,6 +521,7 @@ def test_stale_worker_cannot_publish_after_ownership_transfer(harness):
         task["task_id"],
         new_token,
         deliverable_summary="new owner completed the work",
+        structured_output=_contract_output("new owner completed the work"),
     )
     assert accepted["accepted"] is True
     assert accepted["task"]["status"] == TaskStatus.ACCEPTED.value
@@ -544,7 +562,8 @@ def test_landed_submission_cannot_forge_finding_verification(harness):
         },
         evidence_refs=[finding_id],
     )
-    assert result["accepted"] is True
+    assert result["accepted"] is False
+    assert result["submission"]["acceptance_status"] == "REJECTED"
 
     after = next(
         row
@@ -977,6 +996,7 @@ def test_every_mutation_is_auditable_in_event_log(harness):
         task["task_id"],
         claim["claim_token"],
         deliverable_summary="audited work complete",
+        structured_output=_contract_output("audited work complete"),
     )
     assert submitted["accepted"] is True
 

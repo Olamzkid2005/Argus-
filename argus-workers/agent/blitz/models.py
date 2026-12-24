@@ -17,6 +17,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
+from supervision import contract as work_contract
+
 #: Bound on free-text fields carried into a subagent prompt.
 MAX_TEXT = 4000
 #: Bound on how many catalogue tools one agent assignment may name.
@@ -293,6 +295,16 @@ class BlitzAgentSpec:
     tools: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = ()
     priority: int = 3
+    #: WP0/WP1 work contract. ``None`` means the dispatcher supplies the
+    #: default objective/acceptance; an explicit empty or ``root`` value is
+    #: rejected at dispatch.
+    objective_id: str | None = None
+    acceptance_conditions: tuple[dict[str, Any], ...] | None = None
+    required_outcomes: tuple[dict[str, Any], ...] = ()
+    contract_version: str = work_contract.CONTRACT_VERSION
+    result_schema: str = work_contract.SPECIALIST_RESULT_SCHEMA
+    work_kind: str = "specialist"
+    owner_agent_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -305,6 +317,17 @@ class BlitzAgentSpec:
             "tools": list(self.tools),
             "depends_on": list(self.depends_on),
             "priority": self.priority,
+            "objective_id": self.objective_id,
+            "acceptance_conditions": (
+                [dict(item) for item in self.acceptance_conditions]
+                if self.acceptance_conditions is not None
+                else None
+            ),
+            "required_outcomes": [dict(item) for item in self.required_outcomes],
+            "contract_version": self.contract_version,
+            "result_schema": self.result_schema,
+            "work_kind": self.work_kind,
+            "owner_agent_id": self.owner_agent_id,
         }
 
 
@@ -339,6 +362,8 @@ def _agent_from_payload(
     phase: str,
     allowed_tools: frozenset[str] | None,
     seen_ids: set[str],
+    default_objective_id: str | None = None,
+    default_acceptance_conditions: tuple[dict[str, Any], ...] | None = None,
 ) -> BlitzAgentSpec:
     if not isinstance(raw, dict):
         raise BlitzPlanError(f"agents[{index}] must be an object")
@@ -376,16 +401,90 @@ def _agent_from_payload(
     dependencies = _clean_list(raw.get("depends_on"), limit=MAX_AGENT_TOOLS, item_limit=120)
     if agent_id in dependencies:
         raise BlitzPlanError(f"agents[{index}] ({agent_id}) depends on itself")
+    deliverables = _clean_list(raw.get("deliverables"), limit=20)
+    if "objective_id" in raw and raw.get("objective_id") is not None:
+        objective_id = str(raw.get("objective_id") or "").strip()
+        if not objective_id or objective_id.lower() == "root":
+            raise BlitzPlanError(
+                f"agents[{index}] ({agent_id}) objective_id must name a real objective"
+            )
+    else:
+        objective_id = (
+            str(default_objective_id).strip() if default_objective_id is not None else None
+        )
+    if "acceptance_conditions" in raw and raw.get("acceptance_conditions") is not None:
+        raw_conditions = raw.get("acceptance_conditions")
+        if not isinstance(raw_conditions, (list, tuple)) or not raw_conditions:
+            raise BlitzPlanError(
+                f"agents[{index}] ({agent_id}) acceptance_conditions must be a non-empty list"
+            )
+        conditions: tuple[dict[str, Any], ...] | None = tuple(
+            dict(item) if isinstance(item, dict) else {"type": str(item)}
+            for item in raw_conditions
+        )
+    elif default_acceptance_conditions is not None:
+        conditions = tuple(dict(item) for item in default_acceptance_conditions)
+    elif deliverables:
+        conditions = tuple(
+            {"type": "deliverable", "description": item} for item in deliverables
+        )
+    else:
+        conditions = ({"type": "contract_result_valid"},)
+    if conditions is not None and not conditions:
+        raise BlitzPlanError(
+            f"agents[{index}] ({agent_id}) needs at least one acceptance condition"
+        )
+    raw_outcomes = raw.get("required_outcomes") or []
+    if raw_outcomes and not isinstance(raw_outcomes, (list, tuple)):
+        raise BlitzPlanError(
+            f"agents[{index}] ({agent_id}) required_outcomes must be a list"
+        )
+    if raw_outcomes:
+        try:
+            outcomes = tuple(
+                work_contract.validate_required_outcomes(
+                    list(raw_outcomes), objective_id=objective_id or ""
+                )
+            )
+        except work_contract.ContractViolation as exc:
+            raise BlitzPlanError(
+                f"agents[{index}] ({agent_id}) required_outcomes violate the work "
+                "contract: " + "; ".join(exc.errors)
+            ) from exc
+    else:
+        outcomes = ()
+    contract_version = str(
+        raw.get("contract_version") or work_contract.CONTRACT_VERSION
+    ).strip()
+    result_schema = str(
+        raw.get("result_schema") or work_contract.SPECIALIST_RESULT_SCHEMA
+    ).strip()
+    if contract_version != work_contract.CONTRACT_VERSION:
+        raise BlitzPlanError(
+            f"agents[{index}] ({agent_id}) contract_version must be "
+            f"{work_contract.CONTRACT_VERSION!r}"
+        )
+    if result_schema not in work_contract.RESULT_SCHEMAS:
+        raise BlitzPlanError(
+            f"agents[{index}] ({agent_id}) result_schema {result_schema!r} is unknown"
+        )
     return BlitzAgentSpec(
         id=agent_id,
         role=role,
         objective=objective,
         instructions=instructions,
         context=_clean_list(raw.get("context"), limit=20),
-        deliverables=_clean_list(raw.get("deliverables"), limit=20),
+        deliverables=deliverables,
         tools=tools,
         depends_on=dependencies,
         priority=max(1, min(5, priority_value)),
+        objective_id=objective_id,
+        acceptance_conditions=conditions,
+        required_outcomes=outcomes,
+        contract_version=contract_version,
+        result_schema=result_schema,
+        work_kind=str(raw.get("work_kind") or "specialist").strip() or "specialist",
+        owner_agent_id=str(raw.get("owner_agent_id") or "").strip(),
     )
 
 
@@ -429,6 +528,8 @@ def parse_plan(
     existing_ids: set[str] | None = None,
     limits: BlitzLimits | None = None,
     wave: int = 0,
+    objective_id: str | None = None,
+    acceptance_conditions: tuple[dict[str, Any], ...] | None = None,
 ) -> BlitzPlan:
     """Validate an LLM delegation plan.
 
@@ -437,6 +538,16 @@ def parse_plan(
     configured safeguards. An invalid plan never reaches dispatch.
     """
     limits = limits or BlitzLimits.from_env()
+    if objective_id is not None:
+        cleaned_objective = str(objective_id).strip()
+        if not cleaned_objective or cleaned_objective.lower() == "root":
+            raise BlitzPlanError(
+                "delegation plan objective_id must name a real objective"
+            )
+    if acceptance_conditions is not None and not tuple(acceptance_conditions):
+        raise BlitzPlanError(
+            "delegation plan acceptance_conditions must be a non-empty list"
+        )
     if not isinstance(payload, dict):
         raise BlitzPlanError(
             f"delegation plan must be an object, got {type(payload).__name__}"
@@ -470,6 +581,8 @@ def parse_plan(
             phase=phase,
             allowed_tools=allowed_tools,
             seen_ids=seen,
+            default_objective_id=objective_id,
+            default_acceptance_conditions=acceptance_conditions,
         )
         for index, raw in enumerate(raw_agents)
     )
@@ -551,10 +664,21 @@ class BlitzAgentReport:
     interrupted: bool = False
     eligible_tools: list[str] = field(default_factory=list)
     tool_fingerprints: list[str] = field(default_factory=list)
+    #: WP0/WP1 result contract: identity, schema version, validation outcome
+    #: and the normalized contract result (validated or with explicit errors).
+    engagement_id: str = ""
+    objective_id: str = ""
+    work_item_id: str = ""
+    owner_agent_id: str = ""
+    contract_version: str = work_contract.CONTRACT_VERSION
+    result_schema: str = work_contract.SPECIALIST_RESULT_SCHEMA
+    contract_valid: bool = False
+    contract_errors: list[str] = field(default_factory=list)
+    contract_result: dict[str, Any] | None = None
 
     @property
     def succeeded(self) -> bool:
-        return self.status in ("completed", "partial")
+        return self.status in ("completed", "partial") and self.contract_valid
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -581,6 +705,17 @@ class BlitzAgentReport:
             "interrupted": self.interrupted,
             "eligible_tools": list(self.eligible_tools),
             "tool_fingerprints": list(self.tool_fingerprints),
+            "engagement_id": self.engagement_id,
+            "objective_id": self.objective_id,
+            "work_item_id": self.work_item_id,
+            "owner_agent_id": self.owner_agent_id,
+            "contract_version": self.contract_version,
+            "result_schema": self.result_schema,
+            "contract_valid": self.contract_valid,
+            "contract_errors": list(self.contract_errors),
+            "contract_result": (
+                dict(self.contract_result) if self.contract_result is not None else None
+            ),
         }
 
 

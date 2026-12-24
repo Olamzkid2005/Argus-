@@ -2727,7 +2727,7 @@ def reset_incremental_service() -> None:
     with _service_lock:
         if _service is not None:
             store = _service._store
-            if store is not None and getattr(store, "backend", "") == "sqlite":
+            if store is not None:
                 try:
                     store.close()
                 except Exception:  # pragma: no cover - best effort

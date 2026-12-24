@@ -206,6 +206,15 @@ def test_max_retries_and_retry_exhaustion(build):
             "max_attempts": 999,
             "backoff_seconds": 999999,
         },
+        objective_id=task["objective_id"],
+        contract_version="1.0",
+        result_schema="argus.work_result.v1",
+        work_kind="generic",
+        required_outcomes=[],
+        completion_conditions=[
+            {"type": "contract_result_valid"},
+            {"type": "field_required", "field": "deliverable_summary"},
+        ],
         now=harness.clock.now,
     )
     assert created

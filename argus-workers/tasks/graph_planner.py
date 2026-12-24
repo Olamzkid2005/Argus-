@@ -24,6 +24,13 @@ from typing import Any
 from database.dispatcher_graph import DispatcherGraph
 from database.graph_repository import ExplorationGraphRepository
 from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
+from orchestrator_pkg.planning.llm_exploration_planner import (
+    LLMExplorationPlanner,
+    compare_proposals,
+    llm_planner_shadow,
+    resolve_exploration_planner,
+    serialize_proposals,
+)
 
 # Worker processes and CI have the full task stack; the planner's selection,
 # dispatch and completion helpers stay importable without it (e.g. a minimal
@@ -266,7 +273,7 @@ def run_planner_turn(
     engagement_id: str,
     *,
     dispatcher: DispatcherGraph | None = None,
-    planner: ExplorationPlanner | None = None,
+    planner: Any | None = None,
     trigger: str = "outbox",
     consume_events: bool = True,
     shadow: bool = False,
@@ -282,7 +289,16 @@ def run_planner_turn(
     silent no-op.
     """
     dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
-    planner = planner or ExplorationPlanner()
+    explicit_planner = planner is not None
+    if planner is None:
+        planner = resolve_exploration_planner()
+    planner_mode = "deterministic"
+    if isinstance(planner, LLMExplorationPlanner):
+        planner_mode = "llm_shadow" if llm_planner_shadow() else "llm"
+        if not explicit_planner and llm_planner_shadow():
+            # ARGUS_LLM_PLANNER=shadow: evaluate the LLM planner without
+            # persisting intents or tripping the live hard floor.
+            shadow = True
     if defer_intent_creation is None:
         defer_intent_creation = protocol_owns_intent_creation()
     turn = dispatcher.begin_planner_turn(engagement_id, trigger=trigger)
@@ -312,10 +328,30 @@ def run_planner_turn(
                 "shadow": shadow,
                 "skipped": True,
                 "reason": "no_events",
+                "planner_mode": planner_mode,
             }
 
         overview = dispatcher.planner_overview(engagement_id)
         proposals = planner.plan(overview)
+        deterministic_proposals: list = []
+        shadow_comparison: dict[str, Any] | None = None
+        retained_proposals: dict[str, Any] | None = None
+        if planner_mode == "llm_shadow":
+            # Retain the complete LLM and deterministic proposal sets and
+            # compare them on planning-time metrics; enabling the LLM planner
+            # is a measured decision, not "it produced more intents".
+            deterministic_proposals = ExplorationPlanner().plan(overview)
+            meta = dict(getattr(planner, "last_meta", {}) or {})
+            shadow_comparison = compare_proposals(
+                deterministic_proposals,
+                proposals,
+                overview=overview,
+                meta=meta,
+            )
+            retained_proposals = {
+                "llm": serialize_proposals(proposals),
+                "deterministic": serialize_proposals(deterministic_proposals),
+            }
         if shadow or defer_intent_creation:
             # Shadow mode records what would have been proposed without creating
             # intents, dispatching work or tripping the live hard floor. The
@@ -354,18 +390,26 @@ def run_planner_turn(
                 "applicable work or fail"
             )
 
+        turn_extra: dict[str, Any] = {}
+        if planner_mode != "deterministic":
+            turn_extra["planner_mode"] = planner_mode
+        if retained_proposals is not None:
+            turn_extra["proposals"] = retained_proposals
+        if shadow_comparison is not None:
+            turn_extra["shadow_comparison"] = shadow_comparison
         completed = dispatcher.complete_planner_turn(
             turn["id"],
             events_consumed=len(consumed),
             proposals_received=applied["proposals_received"],
             intents_created=len(applied["created"]),
             duplicates_suppressed=len(applied["suppressed"]),
+            **turn_extra,
         )
     except Exception as exc:
         dispatcher.fail_planner_turn(turn["id"], str(exc))
         raise
 
-    return {
+    result: dict[str, Any] = {
         "turn": completed,
         "events_consumed": len(consumed),
         "event_ids": [str(event["id"]) for event in consumed],
@@ -374,7 +418,16 @@ def run_planner_turn(
         "shadow": shadow,
         "skipped": False,
         "deferred_to_reason": bool(applied.get("deferred_to_reason", False)),
+        "planner_mode": planner_mode,
     }
+    if shadow_comparison is not None:
+        result["shadow_comparison"] = shadow_comparison
+        if retained_proposals is not None:
+            result["llm_proposals"] = retained_proposals["llm"]
+            result["deterministic_proposals"] = retained_proposals[
+                "deterministic"
+            ]
+    return result
 
 
 def run_planner_loop(
@@ -382,7 +435,7 @@ def run_planner_loop(
     *,
     max_turns: int = 10,
     dispatcher: DispatcherGraph | None = None,
-    planner: ExplorationPlanner | None = None,
+    planner: Any | None = None,
     shadow: bool = False,
 ) -> dict[str, Any]:
     """
@@ -397,7 +450,7 @@ def run_planner_loop(
     if max_turns < 1:
         raise ValueError("max_turns must be at least 1")
     dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
-    planner = planner or ExplorationPlanner()
+    planner = planner if planner is not None else resolve_exploration_planner()
 
     turns = 0
     events_consumed = 0
@@ -464,7 +517,7 @@ dispatch_coverage_gap = (
 def drain_planner_outbox(
     *,
     dispatcher: DispatcherGraph | None = None,
-    planner: ExplorationPlanner | None = None,
+    planner: Any | None = None,
     max_engagement_turns: int = 10,
     mode: str | None = None,
 ) -> dict[str, Any]:
@@ -507,7 +560,7 @@ def drain_planner_outbox(
         }
 
     dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
-    planner = planner or ExplorationPlanner()
+    planner = planner if planner is not None else resolve_exploration_planner()
 
     results: list[dict[str, Any]] = []
     total_turns = 0

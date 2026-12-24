@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from supervision import contract as work_contract
 from supervision.store import (
     _Session,
     dump_json,
@@ -23,7 +24,15 @@ from supervision.store import (
     store_for,
 )
 
-OBJECTIVE_STATUSES = ("pending", "in_progress", "blocked", "satisfied", "verified")
+OBJECTIVE_STATUSES = (
+    "pending",
+    "in_progress",
+    "needs_replan",
+    "blocked",
+    "partially_completed",
+    "satisfied",
+    "verified",
+)
 _TERMINAL_OBJECTIVE_STATUSES = frozenset({"verified"})
 _FLAG_VALUE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}\{[^{}\n]{1,512}\}$")
 _VERIFIED_FINDING_STATUSES = frozenset(
@@ -45,9 +54,38 @@ def _objective_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
         ("verification_refs", []),
         ("evidence_refs", []),
         ("metadata", {}),
+        ("required_outcomes", []),
     ):
         result[key] = load_json(result.get(key), default)
     result["original"] = bool(result.get("original"))
+    metadata = result.get("metadata")
+    if isinstance(metadata, dict):
+        if not result.get("acceptance_mode"):
+            result["acceptance_mode"] = str(metadata.get("acceptance_mode") or "").strip()
+        if result.get("contract_version") in (None, ""):
+            result["contract_version"] = str(
+                metadata.get("contract_version") or work_contract.LEGACY_CONTRACT_VERSION
+            )
+    result["acceptance_mode"] = str(
+        result.get("acceptance_mode")
+        or work_contract.infer_acceptance_mode(
+            result.get("description"), kind=str(result.get("kind") or "")
+        )
+    )
+    if str(result.get("contract_version") or "") != work_contract.CONTRACT_VERSION:
+        result["legacy"] = True
+        result["verification_state"] = "unverified"
+        result["authoritative"] = False
+        outcomes = result.get("required_outcomes")
+        if isinstance(outcomes, list):
+            result["required_outcomes"] = [
+                {
+                    **(dict(item) if isinstance(item, dict) else {"description": str(item)}),
+                    "legacy": True,
+                    "verification_state": "unverified",
+                }
+                for item in outcomes
+            ]
     return result
 
 
@@ -61,6 +99,18 @@ def _goal_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
         ("required_outcomes", []),
     ):
         result[key] = load_json(result.get(key), default)
+    if not result.get("schema_version") or result.get("contract_version") in (
+        None,
+        "",
+        work_contract.LEGACY_CONTRACT_VERSION,
+    ):
+        # Old rows are readable but never treated as current proof contracts.
+        legacy = work_contract.adapt_legacy_goal(result) or result
+        legacy["legacy"] = True
+        if "engagement_id" not in legacy:
+            legacy["engagement_id"] = ""
+        return legacy
+    result["legacy"] = False
     return result
 
 
@@ -124,6 +174,18 @@ def set_original_goal(
     objective = " ".join(str(objective or "").split())[:2000]
     if not engagement_id or not objective:
         return {"stored": False, "changed": False, "reason": "engagement_id and objective are required"}
+    strict_outcomes: list[dict[str, Any]] | None = None
+    if required_outcomes is not None:
+        try:
+            strict_outcomes = work_contract.validate_required_outcomes(
+                required_outcomes,
+                engagement_id=engagement_id,
+                objective_id=_original_id(engagement_id),
+            )
+        except work_contract.ContractViolation as exc:
+            raise ObjectiveError(
+                "goal required_outcomes violate the work contract: " + "; ".join(exc.errors)
+            ) from exc
     store = store_for(db_path, create=True)
     with store.tx() as db:
         existing = _load_goal(db, engagement_id)
@@ -131,6 +193,17 @@ def set_original_goal(
         if existing is None:
             resolved_target = str(target or "").strip() or _engagement_target(db, engagement_id)
             resolved_scope = list_of_strings(scope if scope is not None else ([resolved_target] if resolved_target else []))
+            try:
+                goal_outcomes = strict_outcomes or work_contract.build_default_goal_outcomes(
+                    objective,
+                    engagement_id,
+                    objective_id=_original_id(engagement_id),
+                    kind="ctf" if _looks_like_ctf(objective) else "engagement",
+                )
+            except work_contract.ContractViolation as exc:
+                raise ObjectiveError(
+                    "original objective violates the work contract: " + "; ".join(exc.errors)
+                ) from exc
             db.insert(
                 "engagement_goals",
                 {
@@ -139,7 +212,9 @@ def set_original_goal(
                     "target": resolved_target,
                     "scope": dump_json(resolved_scope),
                     "policy": dump_json(policy or {}),
-                    "required_outcomes": dump_json(required_outcomes or []),
+                    "required_outcomes": dump_json(goal_outcomes),
+                    "schema_version": work_contract.GOAL_SCHEMA,
+                    "contract_version": work_contract.CONTRACT_VERSION,
                     "created_at": now,
                     "updated_at": now,
                     "updated_by": str(actor or "system"),
@@ -149,7 +224,10 @@ def set_original_goal(
             goal = _load_goal(db, engagement_id)
             if not _looks_like_ctf(objective):
                 _ensure_original_engagement_objective(
-                    db, engagement_id, objective, required_outcomes=required_outcomes
+                    db,
+                    engagement_id,
+                    objective,
+                    required_outcomes=goal_outcomes,
                 )
             emit_event(
                 db,
@@ -186,15 +264,24 @@ def set_original_goal(
                 "reason": "goal change refused: explicit authorization and reason are required",
             }
 
+        try:
+            goal_outcomes = strict_outcomes or work_contract.build_default_goal_outcomes(
+                objective,
+                engagement_id,
+                objective_id=_original_id(engagement_id),
+                kind="ctf" if _looks_like_ctf(objective) else "engagement",
+            )
+        except work_contract.ContractViolation as exc:
+            raise ObjectiveError(
+                "original objective violates the work contract: " + "; ".join(exc.errors)
+            ) from exc
         db.update(
             "engagement_goals",
             {
                 "original_objective": objective,
-                "required_outcomes": dump_json(
-                    required_outcomes
-                    if required_outcomes is not None
-                    else existing.get("required_outcomes", [])
-                ),
+                "required_outcomes": dump_json(goal_outcomes),
+                "schema_version": work_contract.GOAL_SCHEMA,
+                "contract_version": work_contract.CONTRACT_VERSION,
                 "updated_at": now,
                 "updated_by": str(actor or "operator"),
                 "change_reason": str(reason).strip()[:1000],
@@ -204,11 +291,22 @@ def set_original_goal(
         )
         original = _find_original_objective(db, engagement_id)
         if original and original["kind"] != "ctf_flag":
+            mode = next(
+                (
+                    item.get("acceptance_mode", "coverage")
+                    for item in goal_outcomes
+                    if item.get("required")
+                ),
+                "coverage",
+            )
             db.update(
                 "investigation_objectives",
                 {
                     "description": objective,
                     "required_outcome": objective,
+                    "acceptance_mode": mode,
+                    "contract_version": work_contract.CONTRACT_VERSION,
+                    "required_outcomes": dump_json(goal_outcomes),
                     "change_reason": str(reason).strip()[:1000],
                     "updated_at": now,
                 },
@@ -268,18 +366,45 @@ def _ensure_original_engagement_objective(
     if existing:
         return existing
     now = now_iso()
-    requirements = (
-        list_of_strings(required_outcomes)
-        if required_outcomes
-        else ["verified evidence for the stated engagement objective"]
+    outcomes = list(required_outcomes or [])
+    if not outcomes:
+        outcomes = work_contract.build_default_goal_outcomes(
+            objective,
+            engagement_id,
+            objective_id=objective_id,
+            kind="engagement",
+        )
+    descriptions = [
+        str(item.get("description") or "").strip()
+        for item in outcomes
+        if isinstance(item, dict) and str(item.get("description") or "").strip()
+    ]
+    mode = next(
+        (
+            str(item.get("acceptance_mode") or "coverage")
+            for item in outcomes
+            if isinstance(item, dict) and item.get("required")
+        ),
+        "coverage",
     )
+    metadata = {
+        "required": True,
+        "acceptance_mode": mode,
+        "contract_version": work_contract.CONTRACT_VERSION,
+        "required_outcomes": outcomes,
+    }
     row = {
         "id": objective_id,
         "engagement_id": engagement_id,
         "kind": "engagement",
         "description": objective,
         "required_outcome": objective,
-        "evidence_requirements": dump_json(requirements),
+        "acceptance_mode": mode,
+        "contract_version": work_contract.CONTRACT_VERSION,
+        "required_outcomes": dump_json(outcomes),
+        "evidence_requirements": dump_json(descriptions or [objective]),
+        "expected_result_schema": work_contract.WORK_RESULT_SCHEMA,
+        "owner_agent_id": "",
         "status": "pending",
         "assigned_agent": "",
         "dependencies": dump_json([]),
@@ -289,7 +414,7 @@ def _ensure_original_engagement_objective(
         "flag_value": "",
         "original": 1,
         "change_reason": "",
-        "metadata": dump_json({}),
+        "metadata": dump_json(metadata),
         "created_at": now,
         "updated_at": now,
         "completed_at": "",
@@ -324,6 +449,11 @@ def create_objective(
     description = " ".join(str(description or "").split())[:2000]
     if not engagement_id or not description:
         raise ObjectiveError("engagement_id and description are required")
+    outcome_text = " ".join(str(required_outcome or description).split())[:2000]
+    if work_contract._is_placeholder_outcome(outcome_text):
+        raise ObjectiveError(
+            "an objective required_outcome must name a real result, not a placeholder"
+        )
     oid = str(objective_id or "").strip() or f"{engagement_id}:{new_id('obj')}"
     store = store_for(db_path, create=True)
     with store.tx() as db:
@@ -335,12 +465,35 @@ def create_objective(
         now = now_iso()
         meta = dict(metadata or {})
         meta["required"] = bool(required)
+        kind_value = str(kind or "generic")
+        mode = str(meta.get("acceptance_mode") or "").strip().lower()
+        if mode not in work_contract.ACCEPTANCE_MODES:
+            mode = work_contract.infer_acceptance_mode(description, kind=kind_value)
+        meta["acceptance_mode"] = mode
+        meta["contract_version"] = work_contract.CONTRACT_VERSION
+        outcomes = [
+            {
+                "id": f"outcome:{oid}",
+                "schema_version": work_contract.OUTCOME_SCHEMA,
+                "description": outcome_text,
+                "acceptance_mode": mode,
+                "required": bool(required),
+                "objective_ids": [oid],
+            }
+        ]
+        if required:
+            meta["required_outcomes"] = outcomes
         row = {
             "id": oid,
             "engagement_id": engagement_id,
-            "kind": str(kind or "generic"),
+            "kind": kind_value,
             "description": description,
-            "required_outcome": " ".join(str(required_outcome or description).split())[:2000],
+            "required_outcome": outcome_text,
+            "acceptance_mode": mode,
+            "contract_version": work_contract.CONTRACT_VERSION,
+            "required_outcomes": dump_json(outcomes),
+            "expected_result_schema": work_contract.WORK_RESULT_SCHEMA,
+            "owner_agent_id": str(assigned_agent or ""),
             "evidence_requirements": dump_json(list_of_strings(evidence_requirements or [])),
             "status": "pending",
             "assigned_agent": str(assigned_agent or ""),
@@ -392,6 +545,51 @@ def list_objectives(
         return [item for item in (_objective_row(row) for row in rows) if item]
 
 
+def primary_objective(
+    engagement_id: str, *, db_path: Any = None
+) -> dict[str, Any] | None:
+    """Return the canonical objective work can inherit, or None if ambiguous."""
+    objectives = list_objectives(engagement_id, db_path=db_path)
+    required = [
+        item
+        for item in objectives
+        if metadata_required(item)
+        and item.get("id")
+        and str(item.get("id")).lower() != "root"
+    ]
+    originals = [item for item in required if bool(item.get("original"))]
+    if len(originals) == 1:
+        return originals[0]
+    if len(required) == 1:
+        return required[0]
+    return None
+
+
+def ensure_primary_objective(
+    engagement_id: str,
+    *,
+    description: str = "",
+    target: str = "",
+    db_path: Any = None,
+) -> dict[str, Any]:
+    """Resolve a real canonical objective for runtime wiring, creating a goal if absent."""
+    current = primary_objective(engagement_id, db_path=db_path)
+    if current is not None:
+        return current
+    goal = get_goal(engagement_id, db_path=db_path)
+    if goal is None or not str(goal.get("original_objective") or "").strip():
+        text = " ".join(str(description or "").split()) or (
+            f"Assess {target}" if str(target or "").strip() else "Assess the authorized engagement"
+        )
+        set_original_goal(engagement_id, text, target=target, db_path=db_path)
+    current = primary_objective(engagement_id, db_path=db_path)
+    if current is None:
+        raise ObjectiveError(
+            "engagement has no unambiguous canonical objective; name objective_id explicitly"
+        )
+    return current
+
+
 def _flag_format_ok(value: str, flag_format: str) -> bool:
     text = str(value or "").strip()
     if not text:
@@ -420,7 +618,7 @@ def _ctf_objective_row(db: _Session, engagement_id: str) -> dict[str, Any] | Non
 
 def _finding(db: _Session, engagement_id: str, finding_id: str) -> dict[str, Any] | None:
     return db.one(
-        "SELECT id, type, title, status, verified, evidence FROM findings "
+        "SELECT id, type, title, status, verified, evidence, source_tool FROM findings "
         "WHERE engagement_id = ? AND id = ?",
         (engagement_id, finding_id),
     )
@@ -430,7 +628,14 @@ def _finding_has_proof(row: dict[str, Any]) -> bool:
     status = str(row.get("status") or "").strip().upper()
     if status not in _VERIFIED_FINDING_STATUSES:
         return False
-    if int(row.get("verified") or 0) == 1:
+    source_tool = str(row.get("source_tool") or "").strip().lower()
+    if source_tool:
+        # WP4: a scanner self-claim is never verifier proof.
+        from database.verification_provenance import VERIFIER_TOOLS
+
+        if source_tool not in VERIFIER_TOOLS:
+            return False
+    if int(row.get("verified") or 0) == 1 and not source_tool:
         return True
     evidence = load_json(row.get("evidence"), {})
     if not isinstance(evidence, dict):
@@ -498,11 +703,42 @@ def _missing_for_verified(db: _Session, objective: dict[str, Any]) -> list[str]:
             missing.append("per-flag objective evidence")
     elif kind in {"vulnerability", "finding"}:
         matched = False
-        for ref in verification:
-            row = _finding(db, engagement_id, ref)
-            if row is not None and _finding_has_proof(row):
+        proof_required = (
+            str(objective.get("acceptance_mode") or "coverage").lower() == "proof"
+        )
+        try:
+            from supervision import proof as proof_service
+
+            receipt = proof_service.latest_verification_receipt(
+                engagement_id,
+                verification_result_id=verification[0] if verification else "",
+                db_path=None,
+            )
+            if receipt and receipt.get("proof_status") == "reproduced":
                 matched = True
-                break
+        except Exception:
+            receipt = None
+        if not matched:
+            for ref in verification:
+                try:
+                    from supervision import proof as proof_service
+
+                    row = proof_service.resolve_authoritative_row(ref)
+                    if row is not None:
+                        row_missing = proof_service.objective_proof_missing(
+                            engagement_id,
+                            [ref],
+                            proof_required=proof_required,
+                        )
+                        if not row_missing:
+                            matched = True
+                            break
+                except Exception:
+                    pass
+                row = _finding(db, engagement_id, ref)
+                if row is not None and _finding_has_proof(row):
+                    matched = True
+                    break
         if not matched:
             missing.append("accepted verification proof on a persisted finding")
     elif kind in {"coverage", "auth_flow", "component", "engagement", "generic"}:
@@ -532,10 +768,56 @@ def _allowed_transition(current: str, target: str) -> bool:
         # A captured flag with exact value and evidence can move straight from
         # pending (or a previously blocked state) to verified; the evidence gate
         # below is still enforced for every target.
-        "pending": {"pending", "in_progress", "blocked", "verified"},
-        "in_progress": {"in_progress", "blocked", "satisfied", "verified", "pending"},
-        "blocked": {"blocked", "in_progress", "satisfied", "verified"},
-        "satisfied": {"satisfied", "verified", "in_progress", "blocked"},
+        "pending": {
+            "pending",
+            "in_progress",
+            "needs_replan",
+            "blocked",
+            "partially_completed",
+            "verified",
+        },
+        "in_progress": {
+            "in_progress",
+            "needs_replan",
+            "blocked",
+            "partially_completed",
+            "satisfied",
+            "verified",
+            "pending",
+        },
+        "needs_replan": {
+            "needs_replan",
+            "in_progress",
+            "blocked",
+            "partially_completed",
+            "satisfied",
+            "verified",
+            "pending",
+        },
+        "blocked": {
+            "blocked",
+            "needs_replan",
+            "in_progress",
+            "partially_completed",
+            "satisfied",
+            "verified",
+        },
+        "partially_completed": {
+            "partially_completed",
+            "needs_replan",
+            "blocked",
+            "in_progress",
+            "pending",
+            "satisfied",
+            "verified",
+        },
+        "satisfied": {
+            "satisfied",
+            "verified",
+            "in_progress",
+            "needs_replan",
+            "blocked",
+        },
     }
     return target in transitions.get(current, {target})
 
@@ -1121,6 +1403,21 @@ def finalize_engagement(engagement_id: str, *, db_path: Any = None) -> dict[str,
     engagement_id = str(engagement_id or "").strip()
     audit = objective_audit(engagement_id, db_path=db_path)
     store = store_for(db_path, create=True)
+    # WP5: derive the engagement outcome from recorded facts so no surface can
+    # publish a caller-supplied label or a completion claim without proof.
+    engagement_outcome: dict[str, Any] = {}
+    try:
+        from assessment_outcome import (
+            collect_engagement_outcome_facts,
+            store_engagement_outcome,
+        )
+
+        facts = collect_engagement_outcome_facts(engagement_id, db_path=db_path)
+        engagement_outcome = store_engagement_outcome(
+            engagement_id, facts, db_path=db_path
+        )
+    except Exception:
+        engagement_outcome = {}
     with store.tx() as db:
         now = now_iso()
         if audit["complete"]:
@@ -1131,6 +1428,7 @@ def finalize_engagement(engagement_id: str, *, db_path: Any = None) -> dict[str,
                 return {
                     "completed": False,
                     "audit": audit,
+                    "outcome": engagement_outcome,
                     "event_id": "",
                     "reason": "engagement not found",
                 }
@@ -1139,6 +1437,7 @@ def finalize_engagement(engagement_id: str, *, db_path: Any = None) -> dict[str,
                     "completed": True,
                     "already_completed": True,
                     "audit": audit,
+                    "outcome": engagement_outcome,
                     "event_id": "",
                     "reason": "engagement already completed",
                 }
@@ -1162,6 +1461,7 @@ def finalize_engagement(engagement_id: str, *, db_path: Any = None) -> dict[str,
                 "completed": True,
                 "already_completed": False,
                 "audit": audit,
+                "outcome": engagement_outcome,
                 "event_id": event["id"],
             }
         row = db.one("SELECT status FROM engagements WHERE id = ?", (engagement_id,))
@@ -1183,6 +1483,7 @@ def finalize_engagement(engagement_id: str, *, db_path: Any = None) -> dict[str,
         return {
             "completed": False,
             "audit": audit,
+            "outcome": engagement_outcome,
             "event_id": event["id"],
             "reason": audit["reason"],
         }
@@ -1421,7 +1722,7 @@ def canonical_engagement_state(engagement_id: str, *, db_path: Any = None) -> di
             "policy": (goal or {}).get("policy") or {},
             "grants_execution": False,
         },
-        "required_outcomes": list_of_strings((goal or {}).get("required_outcomes")),
+        "required_outcomes": work_contract.outcome_descriptions(goal),
         "objectives": objectives,
         "completed_work": {
             "objectives": [

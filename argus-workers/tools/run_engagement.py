@@ -737,6 +737,26 @@ def attach_run(
     except Exception:
         pass
 
+    # Shared-state coordination: mirror the governed run into the coordination
+    # store so the runtime is populated by live execution and the operator view
+    # (`argus coordination`) reflects real activity. Best-effort.
+    try:
+        from coordination.runtime import record_tool_run
+
+        record_tool_run(
+            engagement_id,
+            tool=tool,
+            outcome_class=resolved_outcome,
+            evidence_ref=str(evidence_file),
+            finding_ids=finding_ids,
+            finding_count=len(rows),
+            target=str(target or ""),
+            db_path=path,
+            org_id=str(os.getenv("ARGUS_ORG_ID") or ""),
+        )
+    except Exception:
+        pass
+
     return {
         "engagement_id": engagement_id,
         "evidence_file": str(evidence_file),

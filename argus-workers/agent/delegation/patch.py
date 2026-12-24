@@ -17,7 +17,7 @@ Documented policies:
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agent.delegation.generator import is_duplicate, normalize_title
@@ -47,6 +47,11 @@ class PlanItem:
     depends_on: tuple[str, ...] = ()
     is_new: bool = False
     completion_condition: str | None = None
+    #: WP2: alternative work items keep the tool and payload/context that make
+    #: their technique distinct from the failed subtask.
+    tool: str | None = None
+    arguments: dict[str, Any] = field(default_factory=dict)
+    work_kind: str = "specialist"
 
     @property
     def editable(self) -> bool:
@@ -81,6 +86,9 @@ def plan_items(rows: Iterable[dict[str, Any]]) -> list[PlanItem]:
                 status=row["status"],
                 depends_on=tuple(str(dep) for dep in depends_on),
                 completion_condition=row.get("completion_condition"),
+                tool=row.get("tool"),
+                arguments=dict(row.get("arguments") or {}),
+                work_kind=str(row.get("work_kind") or "specialist"),
             )
         )
     return items
@@ -214,6 +222,17 @@ def apply_patch(
                     depends_on=tuple(
                         str(dep) for dep in (operation.get("depends_on") or [])
                     ),
+                    tool=(
+                        str(operation.get("tool")).strip()
+                        if operation.get("tool") is not None
+                        else None
+                    ),
+                    arguments=(
+                        dict(operation.get("arguments") or {})
+                        if isinstance(operation.get("arguments"), dict)
+                        else {}
+                    ),
+                    work_kind=str(operation.get("work_kind") or "specialist"),
                 ),
                 after_id=after_id,
                 beginning=beginning,

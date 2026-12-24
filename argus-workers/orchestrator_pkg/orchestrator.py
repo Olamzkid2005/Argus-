@@ -2250,6 +2250,23 @@ class Orchestrator:
             from llm_service import LLMService
 
             llm_service = LLMService(llm_client=llm_client)
+            objective_id = None
+            try:
+                from supervision.objectives import ensure_primary_objective
+
+                canonical = ensure_primary_objective(
+                    self.engagement_id,
+                    target=str(getattr(recon_context, "target_url", "") or ""),
+                )
+                objective_id = str(canonical.get("id") or "") or None
+            except Exception:  # noqa: BLE001 - objective lookup is best effort here
+                objective_id = None
+            try:
+                from supervision.store import default_db_path
+
+                swarm_replan_db_path = str(default_db_path())
+            except Exception:  # noqa: BLE001
+                swarm_replan_db_path = None
             swarm = SwarmOrchestrator(
                 llm_service=llm_service,
                 tool_runner=self.tool_runner,
@@ -2258,6 +2275,8 @@ class Orchestrator:
                 decision_repo=getattr(self, "decision_repo", None),
                 auth_config=auth_config,
                 bug_bounty_mode=bug_bounty_mode,
+                objective_id=objective_id,
+                replan_db_path=swarm_replan_db_path,
             )
             swarm_findings, _tools = swarm.run(timeout=600)
             normalized = []
@@ -2655,10 +2674,27 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001 - shared state falls back in-memory
             logger.debug("Shared hypothesis store unavailable: %s", exc)
 
+        objective_id = None
+        try:
+            from supervision.objectives import ensure_primary_objective
+
+            canonical = ensure_primary_objective(
+                self.engagement_id, target=str(target or "")
+            )
+            objective_id = str(canonical.get("id") or "") or None
+        except Exception:  # noqa: BLE001 - objective lookup is best effort here
+            objective_id = None
+        try:
+            from supervision.store import default_db_path
+
+            replan_db_path = str(default_db_path())
+        except Exception:  # noqa: BLE001
+            replan_db_path = None
         supervisor = PhaseSupervisor(
             engagement_id=self.engagement_id,
             phase="scanning",
             target=target,
+            objective_id=objective_id,
             llm_service=LLMService(llm_client=llm_client),
             tool_executor=_execute,
             tool_catalogue=catalogue,
@@ -2675,6 +2711,7 @@ class Orchestrator:
             application_model=application_model,
             finding_verifier=_verify_blitz_finding,
             hypotheses=hypotheses,
+            replan_db_path=replan_db_path,
         )
         result = supervisor.run()
         artifacts = getattr(result, "artifacts", None)

@@ -37,6 +37,7 @@ from agent.delegation.models import DelegationError
 from agent.delegation.primary import PrimaryAgent
 from agent.delegation.registry import SpecialistRegistry
 from exceptions import SecurityError
+from supervision import contract as work_contract
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,67 @@ def _is_refusal_status(status: Any) -> str | None:
     if name == "scope_error":
         return "scope"
     return None
+
+
+def _result_identity(request: Mapping[str, Any] | None, *, role: str = "") -> dict[str, str]:
+    data = dict(request or {})
+    work_item_id = str(
+        data.get("work_item_id") or data.get("subtask_id") or ""
+    ).strip()
+    owner = str(data.get("owner_agent_id") or "").strip()
+    if not owner:
+        owner = f"specialist:{role}" if role else "delegation-worker"
+    return {
+        "engagement_id": str(data.get("engagement_id") or "").strip(),
+        "objective_id": str(data.get("objective_id") or "").strip(),
+        "work_item_id": work_item_id,
+        "owner_agent_id": owner,
+    }
+
+
+def _contract_envelope(
+    identity: Mapping[str, str],
+    *,
+    result_schema: str,
+    contract_version: str,
+    status: str,
+    conclusion: str,
+    summary: str,
+    actions: list[dict[str, Any]] | None = None,
+    blockers: list[dict[str, Any]] | None = None,
+    findings: list[dict[str, Any]] | None = None,
+    evidence_refs: list[str] | None = None,
+    observations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a complete contract-shaped result from a real execution/refusal."""
+    action_list = list(actions or [])
+    refs = list(evidence_refs or [])
+    for action in action_list:
+        for ref in action.get("evidence_refs") or []:
+            if str(ref) not in refs:
+                refs.append(str(ref))
+    payload = {
+        "contract_version": contract_version or work_contract.CONTRACT_VERSION,
+        "result_schema": result_schema or work_contract.WORK_RESULT_SCHEMA,
+        **dict(identity),
+        "status": status,
+        "conclusion": conclusion,
+        "summary": summary,
+        "actions": action_list,
+        "blockers": list(blockers or []),
+        "findings": list(findings or []),
+        "evidence_refs": refs,
+        "observations": list(observations or []),
+        "discoveries": [],
+        "attempts": [],
+        "proposed_next_actions": [],
+    }
+    try:
+        return work_contract.validate_result(payload, context=dict(identity))
+    except work_contract.ContractViolation as exc:
+        raise DelegationError(
+            "executor result violates the work contract: " + "; ".join(exc.errors)
+        ) from exc
 
 
 class ApprovalError(DelegationError):
@@ -295,23 +357,72 @@ class ToolCallSpecialistRunner:
         target = str(request.get("target") or "").strip()
         allowed = set(request.get("allowed_tools") or [])
         authorized = set(request.get("authorized_targets") or [])
+        identity = _result_identity(request, role=self._role)
         if tool not in self._tools or (allowed and tool not in allowed):
+            summary = f"specialist {self._role}: tool {tool!r} not in allowed set"
+            ref = f"specialist:{self._role}:refused:{tool or 'tool'}"
             return {
-                "status": "refused",
-                "summary": f"specialist {self._role}: tool {tool!r} not in allowed set",
-                "findings": [],
-                "evidence_refs": [],
+                **_contract_envelope(
+                    identity,
+                    result_schema=work_contract.SPECIALIST_RESULT_SCHEMA,
+                    contract_version=work_contract.CONTRACT_VERSION,
+                    status="blocked",
+                    conclusion="none",
+                    summary=summary,
+                    actions=[
+                        {
+                            "action_id": f"{identity['work_item_id']}:refused",
+                            "tool": tool or "unknown",
+                            "outcome": "refused",
+                            "evidence_refs": [ref],
+                        }
+                    ],
+                    blockers=[
+                        {
+                            "code": "scope_denied",
+                            "summary": summary,
+                            "observed_evidence": summary,
+                            "evidence_refs": [ref],
+                            "unblock_condition": "Authorize the tool for this work item before dispatch.",
+                        }
+                    ],
+                    evidence_refs=[ref],
+                ),
                 "source_agent": f"specialist:{self._role}",
             }
         if target and authorized and target not in authorized:
+            summary = (
+                f"specialist {self._role}: target {target!r} outside "
+                "authorized targets"
+            )
+            ref = f"specialist:{self._role}:refused:target"
             return {
-                "status": "refused",
-                "summary": (
-                    f"specialist {self._role}: target {target!r} outside "
-                    "authorized targets"
+                **_contract_envelope(
+                    identity,
+                    result_schema=work_contract.SPECIALIST_RESULT_SCHEMA,
+                    contract_version=work_contract.CONTRACT_VERSION,
+                    status="blocked",
+                    conclusion="none",
+                    summary=summary,
+                    actions=[
+                        {
+                            "action_id": f"{identity['work_item_id']}:refused",
+                            "tool": tool or "unknown",
+                            "outcome": "refused",
+                            "evidence_refs": [ref],
+                        }
+                    ],
+                    blockers=[
+                        {
+                            "code": "scope_denied",
+                            "summary": summary,
+                            "observed_evidence": summary,
+                            "evidence_refs": [ref],
+                            "unblock_condition": "Add the target to the authorized targets for this work item.",
+                        }
+                    ],
+                    evidence_refs=[ref],
                 ),
-                "findings": [],
-                "evidence_refs": [],
                 "source_agent": f"specialist:{self._role}",
             }
         try:
@@ -327,14 +438,31 @@ class ToolCallSpecialistRunner:
         for finding in findings:
             if isinstance(finding, dict):
                 finding.setdefault("source_agent", f"specialist:{self._role}")
+        evidence_ref = f"specialist:{self._role}:{tool}"
+        completed = status in ("success", "success_empty")
+        action = {
+            "action_id": f"{identity['work_item_id'] or self._role}:{tool}",
+            "tool": tool,
+            "canonical_arguments": {"argv": argv},
+            "outcome": "completed" if completed else "failed",
+            "evidence_refs": [evidence_ref],
+            "result": {"status": status},
+        }
         return {
-            "status": "ok" if status in ("success", "success_empty") else status,
-            "summary": f"specialist {self._role}: {tool} -> {status}",
-            "findings": findings,
-            "observations": _asset_observations_from_result(
-                tool, argv, result, source=f"specialist:{self._role}"
+            **_contract_envelope(
+                identity,
+                result_schema=work_contract.SPECIALIST_RESULT_SCHEMA,
+                contract_version=work_contract.CONTRACT_VERSION,
+                status="completed" if completed else "failed",
+                conclusion=("finding" if findings else "no_finding") if completed else "none",
+                summary=f"specialist {self._role}: {tool} -> {status}",
+                actions=[action],
+                findings=findings,
+                evidence_refs=[evidence_ref],
+                observations=_asset_observations_from_result(
+                    tool, argv, result, source=f"specialist:{self._role}"
+                ),
             ),
-            "evidence_refs": [f"specialist:{self._role}:{tool}"],
             "source_agent": f"specialist:{self._role}",
         }
 
@@ -450,10 +578,36 @@ class RealToolExecutor:
                 intelligence=request.get("intelligence"),
             )
 
+        result_context = {
+            "engagement_id": engagement_id,
+            "objective_id": str(
+                subtask.get("objective_id") or task.get("objective_id") or ""
+            ),
+            "work_item_id": subtask_id,
+            "owner_agent_id": str(
+                subtask.get("owner_agent_id") or task.get("owner_agent_id") or ""
+            ),
+            "contract_version": str(
+                subtask.get("contract_version")
+                or task.get("contract_version")
+                or work_contract.CONTRACT_VERSION
+            ),
+            "result_schema": str(
+                subtask.get("result_schema")
+                or task.get("result_schema")
+                or work_contract.WORK_RESULT_SCHEMA
+            ),
+        }
+
         approval_refusal = validate_approval(tool, arguments)
         if approval_refusal is not None:
             return self._refused(
-                action_id, tool, argv, approval_refusal, facts=facts
+                action_id,
+                tool,
+                argv,
+                approval_refusal,
+                facts=facts,
+                context=result_context,
             )
 
         governance = self._governance(engagement_id)
@@ -468,6 +622,7 @@ class RealToolExecutor:
                     argv,
                     {"check": "budget", "reason": f"budget gate refused: {reason}"},
                     facts=facts,
+                    context=result_context,
                 )
 
         try:
@@ -500,7 +655,12 @@ class RealToolExecutor:
                 getattr(result, "error_message", "") or getattr(result, "stderr", "")
             )
             return self._refused(
-                action_id, tool, argv, {"check": check, "reason": reason}, facts=facts
+                action_id,
+                tool,
+                argv,
+                {"check": check, "reason": reason},
+                facts=facts,
+                context=result_context,
             )
 
         outcome = "completed" if status in ("success", "success_empty") else "failed"
@@ -533,18 +693,33 @@ class RealToolExecutor:
         head = _stdout_head(getattr(result, "stdout", ""))
         if head:
             summary = f"{summary}: {head}"
-        output: dict[str, Any] = {
-            "summary": summary,
-            "actions": [action],
-            "observations": _asset_observations_from_result(
-                tool, [str(part) for part in argv], result, source=f"tool:{tool}"
-            ),
-        }
         if findings:
             for finding in findings:
                 if isinstance(finding, dict):
                     finding.setdefault("source_tool", tool)
-            output["findings"] = findings
+        output = _contract_envelope(
+            {
+                "engagement_id": result_context["engagement_id"],
+                "objective_id": result_context["objective_id"],
+                "work_item_id": result_context["work_item_id"],
+                "owner_agent_id": result_context["owner_agent_id"],
+            },
+            result_schema=result_context["result_schema"],
+            contract_version=result_context["contract_version"],
+            status="completed" if outcome == "completed" else "failed",
+            conclusion=(
+                ("finding" if findings else "no_finding")
+                if outcome == "completed"
+                else "none"
+            ),
+            summary=summary,
+            actions=[action],
+            findings=findings,
+            evidence_refs=[f"tool:{tool}:{action_id}"],
+            observations=_asset_observations_from_result(
+                tool, [str(part) for part in argv], result, source=f"tool:{tool}"
+            ),
+        )
         if evidence and outcome == "failed":
             output["evidence_refs"] = [f"tool:{tool}:{action_id}"]
         _ = facts
@@ -578,6 +753,7 @@ class RealToolExecutor:
                 "specialist routing needs capabilities (fail closed): "
                 f"got {specialist_spec!r}"
             )
+        task = request.get("task") or {}
         agent = PrimaryAgent(self._registry())
         outcome = agent.handle(
             dict(subtask),
@@ -588,6 +764,12 @@ class RealToolExecutor:
             ],
             allowed_tools=[tool],
             engagement_id=engagement_id,
+            objective_id=str(
+                subtask.get("objective_id") or task.get("objective_id") or ""
+            ),
+            owner_agent_id=str(
+                subtask.get("owner_agent_id") or task.get("owner_agent_id") or ""
+            ),
             intelligence=intelligence,
             extra={
                 "tool": tool,
@@ -596,16 +778,17 @@ class RealToolExecutor:
             },
         )
         merged = outcome.as_result()
-        merged["actions"] = [
-            {
-                "action_id": action_id,
-                "tool": tool,
-                "canonical_arguments": {"specialist": True},
-                "outcome": "completed",
-                "result": {"specialists": merged.get("specialists", [])},
-                "evidence_refs": merged.get("evidence_refs", []),
-            }
-        ]
+        if not merged.get("actions") and merged.get("evidence_refs"):
+            merged["actions"] = [
+                {
+                    "action_id": action_id,
+                    "tool": tool,
+                    "canonical_arguments": {"specialist": True},
+                    "outcome": "completed",
+                    "result": {"specialists": merged.get("specialists", [])},
+                    "evidence_refs": merged.get("evidence_refs", []),
+                }
+            ]
         return merged
 
     # ----- refusals -----
@@ -618,30 +801,68 @@ class RealToolExecutor:
         refusal: dict[str, Any],
         *,
         facts: list[Any] | None = None,
+        context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         reason = str(refusal.get("reason") or "refused by policy")
         logger.warning(
             "real tool executor refused %s %s: %s", tool, argv, reason[:200]
         )
-        return {
-            "summary": f"refused ({refusal.get('check')}): {reason[:300]}",
-            "actions": [
-                {
-                    "action_id": action_id,
-                    "tool": tool,
-                    "canonical_arguments": {
-                        "argv": [str(part) for part in argv]
-                    },
-                    "outcome": REFUSED,
-                    "result": {
-                        "check": refusal.get("check"),
-                        "reason": reason,
-                    },
-                    "evidence_refs": [],
-                }
-            ],
-            "refusal": refusal,
+        ctx = dict(context or {})
+        check = str(refusal.get("check") or "policy")
+        ref = f"refusal:{tool}:{action_id}"
+        action = {
+            "action_id": action_id,
+            "tool": tool,
+            "canonical_arguments": {"argv": [str(part) for part in argv]},
+            "outcome": REFUSED,
+            "result": {"check": check, "reason": reason},
+            "evidence_refs": [ref],
         }
+        blockers: list[dict[str, Any]] = []
+        if check in ("scope", "egress"):
+            blockers.append(
+                {
+                    "code": "scope_denied",
+                    "summary": f"{check} denied {tool}: {reason[:500]}",
+                    "observed_evidence": reason[:2000],
+                    "evidence_refs": [ref],
+                    "unblock_condition": (
+                        "Authorize the target in engagement scope or remove it from the work item."
+                    ),
+                }
+            )
+        elif check == "approval":
+            blockers.append(
+                {
+                    "code": "operator_input_required",
+                    "summary": f"approval required for high-impact tool {tool}",
+                    "observed_evidence": reason[:2000],
+                    "evidence_refs": [ref],
+                    "unblock_condition": (
+                        "Provide arguments.approval from an operator for this tool call."
+                    ),
+                }
+            )
+        status = "blocked" if blockers else "failed"
+        envelope = _contract_envelope(
+            {
+                "engagement_id": ctx.get("engagement_id", ""),
+                "objective_id": ctx.get("objective_id", ""),
+                "work_item_id": ctx.get("work_item_id", ""),
+                "owner_agent_id": ctx.get("owner_agent_id", ""),
+            },
+            result_schema=ctx.get("result_schema") or work_contract.WORK_RESULT_SCHEMA,
+            contract_version=ctx.get("contract_version")
+            or work_contract.CONTRACT_VERSION,
+            status=status,
+            conclusion="none",
+            summary=f"refused ({check}): {reason[:300]}",
+            actions=[action],
+            blockers=blockers,
+            evidence_refs=[ref],
+        )
+        envelope["refusal"] = refusal
+        return envelope
 
 
 def tool_runner_factory(

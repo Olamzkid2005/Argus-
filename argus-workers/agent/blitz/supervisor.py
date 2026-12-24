@@ -20,7 +20,7 @@ import inspect
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import events
@@ -49,6 +49,7 @@ from .planner import BlitzPlanner, PhaseContext
 from .synthesis import synthesize
 from .telemetry import BlitzTelemetry
 from .tool_selection import ToolSelector, discoverable_facts
+from supervision import contract as work_contract
 
 
 @dataclass
@@ -94,6 +95,8 @@ class PhaseSupervisor:
     target: str
     llm_service: Any
     tool_executor: Callable[[str, dict[str, Any], float], Any]
+    objective_id: str | None = None
+    acceptance_conditions: tuple[dict[str, Any], ...] | None = None
     tool_catalogue: tuple[dict[str, Any], ...] = ()
     scope_validator: Any = None
     engagement_state: Any = None
@@ -135,6 +138,10 @@ class PhaseSupervisor:
     hypotheses: Any = None
     #: Bound on findings sent to the independent verifier per phase.
     max_findings_to_verify: int = 10
+    #: WP2 durable replan store path and engagement attempt-limit override.
+    #: Standalone tests leave these None so they do not touch the home DB.
+    replan_db_path: Any = None
+    attempt_limit: int | None = None
 
     _planner: BlitzPlanner | None = None
     _state: _RunState = field(default_factory=_RunState)
@@ -149,6 +156,7 @@ class PhaseSupervisor:
     _limits_reached: list[str] = field(default_factory=list)
     _stalled_handled: set[str] = field(default_factory=set)
     _replan_attempts: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    _replan_requests: list[dict[str, Any]] = field(default_factory=list)
     _lineage: dict[str, str] = field(default_factory=dict)
     _replanned_from: dict[str, str] = field(default_factory=dict)
     _recorded_reports: set[str] = field(default_factory=set)
@@ -252,6 +260,8 @@ class PhaseSupervisor:
         return PhaseContext(
             phase=self.phase,
             target=self.target,
+            objective_id=self.objective_id,
+            acceptance_conditions=self.acceptance_conditions,
             capabilities=self.capabilities,
             tools=self.tool_catalogue,
             findings=self.prior_findings,
@@ -348,6 +358,17 @@ class PhaseSupervisor:
                 evidence_refs=[str(ref) for ref in raw.get("evidence_refs") or ()],
                 unresolved=[str(q) for q in raw.get("unresolved") or ()],
                 errors=[str(e) for e in raw.get("errors") or ()],
+                engagement_id=str(raw.get("engagement_id") or self.engagement_id),
+                objective_id=str(raw.get("objective_id") or ""),
+                work_item_id=str(raw.get("work_item_id") or agent_id),
+                owner_agent_id=str(raw.get("owner_agent_id") or ""),
+                contract_valid=bool(raw.get("contract_valid")),
+                contract_errors=[str(e) for e in raw.get("contract_errors") or ()],
+                contract_result=(
+                    dict(raw["contract_result"])
+                    if isinstance(raw.get("contract_result"), dict)
+                    else None
+                ),
             )
             reports[agent_id] = report
         return reports
@@ -409,6 +430,92 @@ class PhaseSupervisor:
                 return
             time.sleep(min(0.25, max(deadline - time.monotonic(), 0.0)))
 
+    def _resolve_spec_contract(self, spec: BlitzAgentSpec) -> BlitzAgentSpec:
+        """Resolve defaults and validate one Blitz work item before dispatch."""
+        if spec.objective_id is None:
+            if self.objective_id is not None:
+                objective_id = str(self.objective_id).strip()
+            else:
+                objective_id = f"{self.engagement_id}:blitz:{self.phase}:{spec.id}"
+        else:
+            objective_id = str(spec.objective_id).strip()
+        if not objective_id or objective_id.lower() == "root":
+            raise BlitzPlanError(
+                f"agent {spec.id!r} has no real objective_id; cannot dispatch"
+            )
+        if spec.acceptance_conditions is None:
+            if self.acceptance_conditions is not None:
+                conditions = tuple(dict(item) for item in self.acceptance_conditions)
+            elif spec.deliverables:
+                conditions = tuple(
+                    {"type": "deliverable", "description": item}
+                    for item in spec.deliverables
+                )
+            else:
+                conditions = ({"type": "contract_result_valid"},)
+        else:
+            conditions = tuple(
+                dict(item) if isinstance(item, dict) else {"type": str(item)}
+                for item in spec.acceptance_conditions
+            )
+        if not conditions:
+            raise BlitzPlanError(
+                f"agent {spec.id!r} has no acceptance conditions; cannot dispatch"
+            )
+        owner = spec.owner_agent_id or f"blitz:{self.phase}:{spec.id}"
+        try:
+            if spec.required_outcomes:
+                work_contract.validate_required_outcomes(
+                    list(spec.required_outcomes),
+                    engagement_id=self.engagement_id,
+                    objective_id=objective_id,
+                )
+            work_contract.validate_work_item(
+                {
+                    "work_item_id": str(spec.id),
+                    "engagement_id": self.engagement_id,
+                    "objective_id": objective_id,
+                    "owner_agent_id": owner,
+                    "role": spec.role,
+                    "task_type": spec.work_kind or "specialist",
+                    "required_capabilities": [],
+                    "targets": [self.target],
+                    "status": "running",
+                    "contract_version": spec.contract_version,
+                    "result_schema": spec.result_schema,
+                    "acceptance_conditions": conditions,
+                    "question": spec.instructions or spec.objective,
+                }
+            )
+        except work_contract.ContractViolation as exc:
+            raise BlitzPlanError(
+                f"agent {spec.id!r} violates the work contract: "
+                + "; ".join(exc.errors)
+            ) from exc
+        return replace(
+            spec,
+            objective_id=objective_id,
+            acceptance_conditions=conditions,
+            owner_agent_id=owner,
+        )
+
+    def _contract_ready_specs(
+        self, specs: list[BlitzAgentSpec], result: BlitzPhaseResult
+    ) -> list[BlitzAgentSpec]:
+        ready: list[BlitzAgentSpec] = []
+        for spec in specs:
+            try:
+                ready.append(self._resolve_spec_contract(spec))
+            except BlitzPlanError as exc:
+                message = f"agent {spec.id} was not dispatched: {exc}"
+                result.errors.append(message)
+                self._emit(
+                    "agent_dispatch_refused",
+                    agent_id=spec.id,
+                    reason=str(exc)[:500],
+                )
+        return ready
+
     def _run_agent(
         self,
         spec: BlitzAgentSpec,
@@ -416,6 +523,7 @@ class PhaseSupervisor:
         catalogue: dict[str, dict[str, Any]],
         wave: int = 0,
     ) -> BlitzAgentReport:
+        spec = self._resolve_spec_contract(spec)
         # The monitor must only judge agents that actually started. A queued
         # agent in a bounded pool is not stagnating while earlier agents run;
         # reset its progress clock before exposing it to the monitor.
@@ -644,6 +752,12 @@ class PhaseSupervisor:
                                 status="failed",
                                 errors=[f"agent crashed: {exc}"],
                                 target=self.target,
+                                engagement_id=self.engagement_id,
+                                objective_id=str(spec.objective_id or ""),
+                                work_item_id=spec.id,
+                                owner_agent_id=spec.owner_agent_id or "",
+                                contract_valid=False,
+                                contract_errors=[f"agent crashed: {exc}"],
                             )
                         )
         finally:
@@ -757,17 +871,258 @@ class PhaseSupervisor:
         reports: list[BlitzAgentReport],
         specs_by_id: dict[str, BlitzAgentSpec],
     ) -> list[BlitzAgentReport]:
+        """Reports that need a justified alternative or blocker.
+
+        Includes stopped/stalled agents, failed agents, timed-out or cancelled
+        agents, explicitly rejected agents and blocked contract results.
+        """
         stalled: list[BlitzAgentReport] = []
+        failed_statuses = {
+            "stalled",
+            "failed",
+            "timeout",
+            "cancelled",
+            "blocked",
+            "rejected",
+            "error",
+            "inconclusive",
+        }
         for report in reports:
             if report.agent_id in self._stalled_handled:
                 continue
+            status = str(report.status or "").lower()
+            contract_rejected = bool(
+                report.contract_errors
+                and status in {"failed", "rejected", "blocked", "error"}
+            )
             if (
-                report.status == "stalled"
+                status in failed_statuses
                 or report.stalled
+                or contract_rejected
                 or self._governor.stop_reason(report.agent_id) == "stagnation"
             ):
                 stalled.append(report)
         return stalled
+
+    @staticmethod
+    def _spec_approach(
+        spec: BlitzAgentSpec,
+        objective_id: str,
+        *,
+        target: str = "",
+        agent_id: str = "",
+    ) -> dict[str, Any]:
+        tools = [str(tool).strip() for tool in (spec.tools or ()) if str(tool).strip()]
+        approach = {
+            "hypothesis": str(spec.objective or ""),
+            "objective": str(objective_id or ""),
+            "tool": ",".join(tools) if tools else "any",
+            "tools": tools,
+            "input_class": str(spec.role or "specialist"),
+            "endpoint": str(target or ""),
+            "auth_context": "engagement_context",
+            "target": str(target or ""),
+            "agent_id": str(agent_id or spec.id or ""),
+        }
+        approach["fingerprint"] = work_contract.approach_fingerprint(approach)
+        return approach
+
+    def _record_blitz_failure(
+        self,
+        *,
+        report: BlitzAgentReport,
+        previous_spec: BlitzAgentSpec,
+        root: str,
+        attempts: list[dict[str, Any]],
+        wave: int,
+        result: BlitzPhaseResult,
+    ) -> dict[str, Any]:
+        """Record one durable attempt and replan request for a Blitz failure."""
+        objective_id = str(
+            report.objective_id
+            or previous_spec.objective_id
+            or self.objective_id
+            or f"{self.engagement_id}:blitz:{self.phase}:{root}"
+        ).strip()
+        if not objective_id or objective_id.lower() == "root":
+            objective_id = f"{self.engagement_id}:blitz:{self.phase}:{root}"
+        work_item_id = str(report.work_item_id or report.agent_id or previous_spec.id)
+        approach = self._spec_approach(
+            previous_spec,
+            objective_id,
+            target=self.target,
+            agent_id=report.agent_id,
+        )
+        approach["work_item_id"] = work_item_id
+        approach["fingerprint"] = work_contract.approach_fingerprint(approach)
+        reason = "; ".join(
+            [str(error) for error in (report.errors or ())[:3] if str(error)]
+        ) or str(report.summary or report.status or "agent failed")
+        failure = work_contract.classify_failure(
+            report.status or "failed", reason=reason
+        )
+        if failure == "none":
+            failure = "other"
+        occurrence = (
+            f"blitz:{self.engagement_id}:{self.phase}:{root}:"
+            f"{work_item_id}:{wave}:{report.status}:{len(attempts)}"
+        )
+        recorded: dict[str, Any]
+        if self.replan_db_path is not None:
+            from supervision import replanning as replan_service
+
+            recorded = replan_service.record_failure_and_replan(
+                engagement_id=self.engagement_id,
+                objective_id=objective_id,
+                work_item_id=work_item_id,
+                agent_id=str(report.agent_id or previous_spec.id),
+                outcome=(
+                    "timeout"
+                    if str(report.status).lower() in {"timeout", "stalled"}
+                    else "rejected"
+                    if str(report.status).lower() == "rejected"
+                    else "failed"
+                ),
+                failure_class=failure,
+                reason=reason,
+                observed_result=reason,
+                hypothesis=str(approach.get("hypothesis") or ""),
+                expected_signal=str(previous_spec.instructions or previous_spec.objective or "")[:2000],
+                technique_fingerprint=approach,
+                evidence_refs=[
+                    str(
+                        (previous_spec.id if not report.tool_executions else report.tool_executions[0].execution_id)
+                        or f"blitz-report:{work_item_id}"
+                    )
+                ],
+                source="blitz",
+                occurrence_key=occurrence,
+                attempt_limit=self.attempt_limit,
+                db_path=self.replan_db_path,
+            )
+        else:
+            import hashlib
+
+            digest = hashlib.sha256(occurrence.encode("utf-8")).hexdigest()[:24]
+            attempt_id = f"attempt-{digest}"
+            request_id = f"replan-{digest}"
+            attempt = {
+                "attempt_id": attempt_id,
+                "engagement_id": self.engagement_id,
+                "objective_id": objective_id,
+                "work_item_id": work_item_id,
+                "agent_id": str(report.agent_id or previous_spec.id),
+                "attempt_number": len(attempts) + 1,
+                "outcome": "failed",
+                "failure_class": failure,
+                "technique_fingerprint": approach,
+                "hypothesis": str(approach.get("hypothesis") or ""),
+                "observed_result": reason,
+                "replan_request_id": request_id,
+            }
+            request = {
+                "request_id": request_id,
+                "engagement_id": self.engagement_id,
+                "objective_id": objective_id,
+                "work_item_id": work_item_id,
+                "attempt_id": attempt_id,
+                "failure_class": failure,
+                "source": "blitz",
+                "failed_hypothesis": str(approach.get("hypothesis") or ""),
+                "failed_fingerprint": str(approach.get("fingerprint") or ""),
+                "reason": reason,
+                "status": "open",
+                "decision": "",
+            }
+            recorded = {
+                "attempt": attempt,
+                "request": request,
+                "objective": None,
+                "limit_reached": False,
+                "created": True,
+            }
+        self._replan_requests.append(dict(recorded.get("request") or {}))
+        if not any(
+            str(item.get("attempt_id")) == str((recorded.get("attempt") or {}).get("attempt_id"))
+            for item in attempts
+        ):
+            attempts.append(
+                {
+                    "agent_id": previous_spec.id,
+                    "objective": previous_spec.objective,
+                    "tools": list(previous_spec.tools),
+                    "hypothesis": str(approach.get("hypothesis") or ""),
+                    "fingerprint": objective_fingerprint(
+                        previous_spec.objective, previous_spec.tools
+                    ),
+                    "contract_fingerprint": str(approach.get("fingerprint") or ""),
+                    "outcome": report.status,
+                    "attempt_id": str((recorded.get("attempt") or {}).get("attempt_id") or ""),
+                    "replan_request_id": str((recorded.get("request") or {}).get("request_id") or ""),
+                }
+            )
+        return {
+            "recorded": recorded,
+            "approach": approach,
+            "request_id": str((recorded.get("request") or {}).get("request_id") or ""),
+            "attempt_id": str((recorded.get("attempt") or {}).get("attempt_id") or ""),
+            "objective_id": objective_id,
+            "work_item_id": work_item_id,
+        }
+
+    def _resolve_blitz_blocker(
+        self,
+        request_id: str,
+        *,
+        previous_spec: BlitzAgentSpec,
+        report: BlitzAgentReport,
+        reason: str,
+        objective_id: str,
+        work_item_id: str,
+    ) -> dict[str, Any] | None:
+        """Persist a valid blocker when the planner has no viable alternative."""
+        if not request_id or self.replan_db_path is None:
+            return None
+        from supervision import replanning as replan_service
+
+        blocker = {
+            "code": "approaches_exhausted",
+            "summary": (
+                f"No materially different alternative approach for {previous_spec.id} "
+                f"({previous_spec.objective[:120]})"
+            )[:1000],
+            "observed_evidence": str(reason or "planner returned no alternative")[:2000],
+            "evidence_refs": [f"blitz:{self.phase}:{work_item_id}"],
+            "unblock_condition": (
+                "Provide a new tool, hypothesis, input/payload class, "
+                "endpoint/parameter or auth context for this objective"
+            ),
+            "attempted_actions": [
+                {
+                    "agent_id": previous_spec.id,
+                    "objective": previous_spec.objective,
+                    "tools": list(previous_spec.tools),
+                }
+            ],
+        }
+        try:
+            resolved = replan_service.resolve_replan_request(
+                request_id,
+                blocker=blocker,
+                resolution_note=str(reason or "no viable alternative")[:2000],
+                db_path=self.replan_db_path,
+            )
+            for item in self._replan_requests:
+                if str(item.get("request_id")) == request_id:
+                    item.update(resolved.get("request") or {})
+            return resolved
+        except Exception as exc:  # noqa: BLE001 - invalid blocker stays visible
+            self._emit(
+                "replan_blocker_invalid",
+                request_id=request_id,
+                reason=str(exc)[:500],
+            )
+            return None
 
     def _validate_alternative(
         self,
@@ -782,6 +1137,30 @@ class PhaseSupervisor:
         previous_objective = _normalize_objective(previous_spec.objective)
         previous_tools = tuple(sorted(str(t).strip().lower() for t in (previous_spec.tools or ())))
         seen_fingerprints = {str(item.get("fingerprint")) for item in attempts}
+        seen_contract_fingerprints = {
+            str(item.get("contract_fingerprint"))
+            for item in attempts
+            if str(item.get("contract_fingerprint") or "").strip()
+        }
+        prior_approaches: list[dict[str, Any]] = []
+        for item in attempts:
+            prior_item = dict(item)
+            if not prior_item.get("contract_fingerprint"):
+                legacy_approach = {
+                    "hypothesis": str(
+                        prior_item.get("hypothesis")
+                        or prior_item.get("objective")
+                        or ""
+                    ),
+                    "objective": str(prior_item.get("objective") or ""),
+                    "tools": list(prior_item.get("tools") or ()),
+                }
+                prior_item["fingerprint"] = work_contract.approach_fingerprint(
+                    legacy_approach
+                )
+            else:
+                prior_item["fingerprint"] = str(prior_item["contract_fingerprint"])
+            prior_approaches.append(prior_item)
         seen_agent_ids = set(existing_ids) | {spec.id for spec in plan.agents}
         if len(seen_agent_ids) != len(existing_ids) + len(plan.agents):
             raise BlitzPlanError("alternative plan reuses an existing agent id")
@@ -796,6 +1175,35 @@ class PhaseSupervisor:
                     "alternative repeats a previous objective/strategy fingerprint "
                     f"({fp}); different wording or a new agent id is not a new strategy"
                 )
+            candidate_approach = {
+                "hypothesis": spec.objective,
+                "objective": str(self.objective_id or ""),
+                "tool": ",".join(spec.tools) if spec.tools else "any",
+                "tools": list(spec.tools),
+                "input_class": spec.role,
+                "endpoint": self.target,
+                "auth_context": "engagement_context",
+                "target": self.target,
+                "agent_id": spec.id,
+            }
+            candidate_approach["fingerprint"] = work_contract.approach_fingerprint(
+                candidate_approach
+            )
+            if candidate_approach["fingerprint"] in seen_contract_fingerprints:
+                raise BlitzPlanError(
+                    "alternative repeats a previous technique fingerprint "
+                    f"({candidate_approach['fingerprint']}); different wording "
+                    "or a new agent id is not a new strategy"
+                )
+            try:
+                work_contract.validate_alternative_approach(
+                    candidate_approach,
+                    prior_approaches,
+                )
+            except work_contract.ContractViolation as exc:
+                raise BlitzPlanError(
+                    "; ".join(exc.errors)
+                ) from exc
             if normalized == previous_objective and tools == previous_tools:
                 raise BlitzPlanError(
                     "alternative repeats the stalled objective with the same tool "
@@ -853,6 +1261,53 @@ class PhaseSupervisor:
             previous_spec = specs_by_id.get(agent_id)
             if previous_spec is None:
                 continue
+            root = self._lineage.get(agent_id, agent_id)
+            attempts = self._replan_attempts.setdefault(root, [])
+            failure_record = self._record_blitz_failure(
+                report=report,
+                previous_spec=previous_spec,
+                root=root,
+                attempts=attempts,
+                wave=wave,
+                result=result,
+            )
+            recorded = failure_record["recorded"]
+            request_id = failure_record["request_id"]
+            if recorded.get("limit_reached"):
+                message = (
+                    f"replan for {agent_id} stopped: engagement attempt limit reached"
+                )
+                self._emit(
+                    "replan_limit_reached",
+                    agent_id=agent_id,
+                    wave=wave,
+                    reason=message,
+                    request_id=request_id,
+                )
+                result.errors.append(message)
+                self._objectives.mark_unresolved(agent_id, message)
+                result.replans.append(
+                    {
+                        "previous_agent_id": agent_id,
+                        "wave": wave,
+                        "status": (
+                            "blocked"
+                            if str((recorded.get("request") or {}).get("decision"))
+                            == "blocker"
+                            else "limit_reached"
+                        ),
+                        "decision": str(
+                            (recorded.get("request") or {}).get("decision") or "partial"
+                        ),
+                        "reason": message,
+                        "attempts": len(attempts),
+                        "attempt_id": failure_record["attempt_id"],
+                        "replan_request_id": request_id,
+                        "request": recorded.get("request"),
+                        "limit_reached": True,
+                    }
+                )
+                continue
             # A replacement must not start while the stalled agent's process
             # tree is still alive. Terminate it again, then refuse to replan
             # if any owned pid remains.
@@ -875,21 +1330,9 @@ class PhaseSupervisor:
                 result.errors.append(message)
                 self._objectives.mark_unresolved(agent_id, message)
                 continue
-            root = self._lineage.get(agent_id, agent_id)
-            attempts = self._replan_attempts.setdefault(root, [])
-            if not attempts:
-                attempts.append(
-                    {
-                        "agent_id": previous_spec.id,
-                        "objective": previous_spec.objective,
-                        "tools": list(previous_spec.tools),
-                        "fingerprint": objective_fingerprint(
-                            previous_spec.objective, previous_spec.tools
-                        ),
-                        "outcome": report.status,
-                    }
-                )
             stall_payload = {
+                "failed_attempt_id": failure_record["attempt_id"],
+                "replan_request_id": request_id,
                 "reason": self._governor.stop_reason(agent_id)
                 or "; ".join(report.errors[:2])
                 or "stagnation",
@@ -916,11 +1359,23 @@ class PhaseSupervisor:
                     wave=wave,
                     reason=str(exc),
                     attempts=len(attempts),
+                    replan_request_id=request_id,
                 )
                 result.errors.append(
                     f"replan for agent {agent_id} was not generated: {exc}"
                 )
                 self._objectives.mark_unresolved(agent_id, f"replan unavailable: {exc}")
+                result.replans.append(
+                    {
+                        "previous_agent_id": agent_id,
+                        "wave": wave,
+                        "status": "rejected",
+                        "reason": str(exc),
+                        "attempts": len(attempts),
+                        "attempt_id": failure_record["attempt_id"],
+                        "replan_request_id": request_id,
+                    }
+                )
                 continue
             try:
                 specs, difference_note = self._validate_alternative(
@@ -932,6 +1387,8 @@ class PhaseSupervisor:
                     agent_id=agent_id,
                     wave=wave,
                     reason=str(exc),
+                    attempts=len(attempts),
+                    replan_request_id=request_id,
                     proposed_agents=[
                         {"id": spec.id, "objective": spec.objective[:200], "tools": list(spec.tools)}
                         for spec in plan.agents[:6]
@@ -944,6 +1401,16 @@ class PhaseSupervisor:
                 self._objectives.mark_unresolved(
                     agent_id, f"replan refused: {exc}"
                 )
+                blocker_resolution = None
+                if not plan.delegate or not plan.agents:
+                    blocker_resolution = self._resolve_blitz_blocker(
+                        request_id,
+                        previous_spec=previous_spec,
+                        report=report,
+                        reason=str(exc),
+                        objective_id=failure_record["objective_id"],
+                        work_item_id=failure_record["work_item_id"],
+                    )
                 result.replans.append(
                     {
                         "previous_agent_id": agent_id,
@@ -951,12 +1418,31 @@ class PhaseSupervisor:
                         "status": "rejected",
                         "reason": str(exc),
                         "attempts": len(attempts),
+                        "attempt_id": failure_record["attempt_id"],
+                        "replan_request_id": request_id,
+                        "blocker_id": str(
+                            ((blocker_resolution or {}).get("blocker") or {}).get(
+                                "blocker_id"
+                            )
+                            or ""
+                        ),
                     }
                 )
                 continue
             # Accept the alternative. Record its fingerprint immediately so a
             # later attempt in the same phase cannot repeat it.
+            failed_attempt_id = str(failure_record["attempt_id"] or "")
             for spec in specs:
+                if failed_attempt_id and failed_attempt_id not in (
+                    f"{spec.objective} {spec.instructions}"
+                ):
+                    spec = replace(
+                        spec,
+                        instructions=(
+                            f"{spec.instructions.rstrip()} Replaces failed attempt "
+                            f"{failed_attempt_id}; request {request_id}."
+                        )[:4000],
+                    )
                 existing_ids.add(spec.id)
                 fp = objective_fingerprint(spec.objective, spec.tools)
                 if not any(item.get("fingerprint") == fp for item in attempts):
@@ -972,11 +1458,52 @@ class PhaseSupervisor:
                 self._lineage[spec.id] = root
                 self._replanned_from[spec.id] = agent_id
                 accepted_specs.append(spec)
+            resolved_request: dict[str, Any] = {}
+            alternate_spec = specs[0]
+            alternate_approach = self._spec_approach(
+                alternate_spec,
+                failure_record["objective_id"],
+                target=self.target,
+                agent_id=alternate_spec.id,
+            )
+            alternate_approach["work_item_id"] = alternate_spec.id
+            alternate_approach["fingerprint"] = work_contract.approach_fingerprint(
+                alternate_approach
+            )
+            if request_id and self.replan_db_path is not None:
+                from supervision import replanning as replan_service
+
+                try:
+                    resolved_request = replan_service.resolve_replan_request(
+                        request_id,
+                        alternative_work_item_id=str(alternate_spec.id),
+                        alternative_approach=alternate_approach,
+                        resolution_note=(
+                            f"blitz accepted {alternate_spec.id}: {difference_note}"
+                        )[:2000],
+                        db_path=self.replan_db_path,
+                    )
+                except Exception as exc:  # noqa: BLE001 - request stays open
+                    self._emit(
+                        "replan_resolution_failed",
+                        agent_id=agent_id,
+                        request_id=request_id,
+                        reason=str(exc)[:500],
+                    )
+                for item in self._replan_requests:
+                    if str(item.get("request_id")) == request_id:
+                        item.update((resolved_request.get("request") or {}))
             entry = {
                 "previous_agent_id": agent_id,
                 "wave": wave,
                 "status": "accepted",
                 "reason": stall_payload["reason"],
+                "attempt_id": failure_record["attempt_id"],
+                "replan_request_id": request_id,
+                "request_status": (
+                    str((resolved_request.get("request") or {}).get("status") or "")
+                    or ("open" if self.replan_db_path is not None else "resolved")
+                ),
                 "stalled_state": stall_payload["state"],
                 "failed_objective": previous_spec.objective[:300],
                 "failed_tools": list(previous_spec.tools),
@@ -994,6 +1521,12 @@ class PhaseSupervisor:
                 "recovered": False,
             }
             result.replans.append(entry)
+            for internal in self._replan_requests:
+                if str(internal.get("request_id")) == request_id and "resolved" not in internal:
+                    internal["status"] = entry["request_status"]
+                    internal["decision"] = "alternative"
+                    internal["next_work_item_id"] = str(alternate_spec.id)
+                    internal["alternative_fingerprint"] = alternate_approach["fingerprint"]
             pending_replans[agent_id] = entry
             reasons.append(plan.reasoning or difference_note)
         if not accepted_specs:
@@ -1269,6 +1802,7 @@ class PhaseSupervisor:
             "hypotheses": hypothesis_snapshot,
             "stalled_agents": stalled_agents,
             "replans": [dict(item) for item in result.replans],
+            "replan_requests": [dict(item) for item in self._replan_requests],
             "spec_learning": spec_learning,
             "eligibility": (
                 self._eligibility.as_dict() if self._eligibility is not None else {}
@@ -1496,6 +2030,13 @@ class PhaseSupervisor:
                 result.errors.append(
                     "every agent in this wave targeted a hypothesis already "
                     "rejected in this engagement; nothing was dispatched"
+                )
+                break
+            newly_spawned = self._contract_ready_specs(newly_spawned, result)
+            if not newly_spawned:
+                result.errors.append(
+                    "every agent in this wave failed the work contract; nothing "
+                    "was dispatched"
                 )
                 break
 

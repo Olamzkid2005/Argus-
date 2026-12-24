@@ -30,6 +30,7 @@ from control_plane.intelligence_submission import (
 from database.connection import get_db
 from database.dispatcher_graph import DispatcherGraph
 from database.graph_errors import GraphClaimLostError, GraphMutationError
+from database.graph_intents import IntentProposal
 from database.graph_repository import ExplorationGraphRepository
 
 logger = logging.getLogger(__name__)
@@ -1070,25 +1071,35 @@ class PostgresControlPlaneStore:
             }
         if decision.kind != "intents":
             raise ProtocolError(f"unknown reason decision {decision.kind!r}")
-        created: list[dict[str, Any]] = []
+        # Unify with the graph proposal pipeline: the reason path emits the
+        # same typed IntentProposal contract and the dispatcher/repository
+        # validates scope, fact ownership, goal ownership, duplicate
+        # suppression and lineage edges. The objective guard keeps cross-path
+        # dedup (an intent the graph planner already created for the same
+        # direction is not recreated here).
+        proposals: list[IntentProposal] = []
         for intent in decision.intents:
-            payload = {
-                "objective": intent.description,
-                "from_fact_ids": sorted(intent.from_fact_ids),
-                "goal_node_id": str(goal["id"]) if goal else None,
-            }
             if self._intent_objective_exists(engagement_id, intent.description):
                 continue
-            created.append(
-                self._graph.create_node(
-                    engagement_id,
-                    "intent",
-                    payload=payload,
-                    state="open",
-                    origin="reason",
+            proposals.append(
+                IntentProposal(
+                    objective=intent.description,
+                    from_fact_ids=tuple(sorted(intent.from_fact_ids)),
+                    goal_node_id=str(goal["id"]) if goal else None,
+                    rationale="fact-and-intent reason path",
                 )
             )
-        return {"kind": "intents", "created": created, "truncated": decision.truncated}
+        applied = (
+            self._graph.apply_intent_proposals(engagement_id, proposals)
+            if proposals
+            else {"created": [], "suppressed": [], "proposals_received": 0}
+        )
+        return {
+            "kind": "intents",
+            "created": applied.get("created", []),
+            "suppressed": applied.get("suppressed", []),
+            "truncated": decision.truncated,
+        }
 
     # ----- explore -----
 

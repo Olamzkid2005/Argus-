@@ -127,6 +127,7 @@ _DECODE_COLUMNS: dict[str, dict[str, type]] = {
         "retry_policy": dict,
         "completion_conditions": list,
         "required_deliverables": list,
+        "required_outcomes": list,
         "targets": list,
         "progress": dict,
     },
@@ -137,6 +138,7 @@ _DECODE_COLUMNS: dict[str, dict[str, type]] = {
         "finding_ids": list,
         "verification_refs": list,
         "acceptance_checks": dict,
+        "validation_errors": list,
     },
     "agents": {"capabilities": list, "resource_usage": dict},
     "events": {"payload": dict},
@@ -144,8 +146,31 @@ _DECODE_COLUMNS: dict[str, dict[str, type]] = {
 }
 
 _BOOL_COLUMNS = frozenset(
-    {"requires_ack", "collaborative", "stale", "redacted", "is_commander"}
+    {
+        "requires_ack",
+        "collaborative",
+        "stale",
+        "redacted",
+        "is_commander",
+        "result_validated",
+    }
 )
+
+_TASK_CONTRACT_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("contract_version", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+    ("result_schema", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+    ("work_kind", "TEXT NOT NULL DEFAULT 'generic'"),
+    ("required_outcomes", "TEXT NOT NULL DEFAULT '[]'"),
+)
+
+_LANDED_CONTRACT_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("contract_version", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+    ("result_schema", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+    ("result_status", "TEXT NOT NULL DEFAULT ''"),
+    ("result_validated", "INTEGER NOT NULL DEFAULT 0"),
+    ("validation_errors", "TEXT NOT NULL DEFAULT '[]'"),
+)
+
 
 
 def _decode(kind: str, row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -317,7 +342,69 @@ class CoordinationStore:
                 )
             return
         self._database.executescript(SCHEMA_SQL)
+        self._ensure_sqlite_contract_columns()
         return
+
+    def _ensure_sqlite_contract_columns(self) -> None:
+        """Add contract columns to an existing local coordination database."""
+        with self._tx(True) as tx:
+            for table, columns in (
+                ("coord_tasks", _TASK_CONTRACT_COLUMNS),
+                ("coord_landed", _LANDED_CONTRACT_COLUMNS),
+            ):
+                rows = tx.all(f"PRAGMA table_info({table})")
+                existing = {str(row.get("name") or "") for row in rows}
+                for name, ddl in columns:
+                    if existing and name not in existing:
+                        tx.run(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+    # ── canonical objective lookup (same database, existing ledger) ────────
+
+    def list_objectives(self, engagement_id: str) -> list[dict[str, Any]]:
+        """Read canonical objectives for contract resolution; never creates rows."""
+        try:
+            with self._tx(False) as tx:
+                rows = tx.all(
+                    "SELECT * FROM investigation_objectives WHERE engagement_id = ? "
+                    "ORDER BY created_at, id",
+                    (str(engagement_id),),
+                )
+        except Exception:
+            return []
+        objectives: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["metadata"] = loads(item.get("metadata"), {}) or {}
+            item["required_outcomes"] = loads(item.get("required_outcomes"), []) or []
+            item["original"] = bool(item.get("original"))
+            objectives.append(item)
+        return objectives
+
+    def get_objective(
+        self, objective_id: str, *, engagement_id: str | None = None
+    ) -> dict[str, Any] | None:
+        try:
+            with self._tx(False) as tx:
+                if engagement_id is None:
+                    row = tx.one(
+                        "SELECT * FROM investigation_objectives WHERE id = ?",
+                        (str(objective_id),),
+                    )
+                else:
+                    row = tx.one(
+                        "SELECT * FROM investigation_objectives WHERE id = ? "
+                        "AND engagement_id = ?",
+                        (str(objective_id), str(engagement_id)),
+                    )
+        except Exception:
+            return None
+        if not row:
+            return None
+        item = dict(row)
+        item["metadata"] = loads(item.get("metadata"), {}) or {}
+        item["required_outcomes"] = loads(item.get("required_outcomes"), []) or []
+        item["original"] = bool(item.get("original"))
+        return item
 
     # ── event log + durable cursors ────────────────────────────────────────
 
@@ -1103,7 +1190,55 @@ class CoordinationStore:
         now: float,
         enforce_limits: bool,
         question: str | None = None,
+        contract_version: str = "legacy.v0",
+        result_schema: str = "legacy.v0",
+        work_kind: str = "generic",
+        required_outcomes: Sequence[dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        if str(objective_id or "").strip().lower() == "root":
+            raise CoordinationValidationError(
+                "synthetic objective_id 'root' is not allowed; use a canonical objective"
+            )
+        conditions = list(completion_conditions or [])
+        outcomes = list(required_outcomes or [])
+        if str(contract_version) != "legacy.v0":
+            if not conditions:
+                conditions = [
+                    {"type": "contract_result_valid"},
+                    {"type": "field_required", "field": "deliverable_summary"},
+                ]
+            if objective_id:
+                objective_row = tx.one(
+                    "SELECT id FROM investigation_objectives "
+                    "WHERE id = ? AND engagement_id = ?",
+                    (str(objective_id), engagement_id),
+                )
+                if objective_row is None:
+                    raise CoordinationValidationError(
+                        f"objective {objective_id!r} does not exist in this engagement"
+                    )
+            from supervision import contract as work_contract
+
+            try:
+                work_contract.validate_new_work_item(
+                    {
+                        "engagement_id": engagement_id,
+                        "objective_id": objective_id,
+                        "task_type": task_type,
+                        "role": task_type,
+                        "required_capabilities": list(required_capabilities),
+                        "targets": list(targets),
+                        "status": "READY",
+                        "contract_version": contract_version,
+                        "result_schema": result_schema,
+                        "completion_conditions": conditions,
+                        "question": question or title,
+                    }
+                )
+            except work_contract.ContractViolation as exc:
+                raise CoordinationValidationError(
+                    "work item violates the contract: " + "; ".join(exc.errors)
+                ) from exc
         if dedupe_key is None:
             dedupe_key = _default_task_dedupe(
                 engagement_id, parent_task_id, objective_id, task_type, title, targets
@@ -1237,9 +1372,13 @@ class CoordinationStore:
             0,
             retries,
             dumps(dict(retry_policy or {})),
-            dumps(list(completion_conditions or [])),
+            dumps(conditions),
             dumps(list(required_deliverables or [])),
             max(0, int(required_evidence)),
+            contract_version,
+            result_schema,
+            work_kind,
+            dumps(outcomes),
             failure_reason,
             blocked_reason,
             dedupe_key,
@@ -1249,7 +1388,7 @@ class CoordinationStore:
             dumps(list(targets or [])),
             "{}",
             now,
-            question,
+            question or title,
         )
         row = tx.returning(
             "INSERT INTO coord_tasks "
@@ -1257,9 +1396,10 @@ class CoordinationStore:
             " task_type, required_capabilities, priority, status, collaborative, created_by_agent_id, "
             " created_at, started_at, completed_at, lease_expires_at, lease_heartbeat_at, claim_token, "
             " fencing_version, max_retries, retry_policy, completion_conditions, required_deliverables, "
-            " required_evidence, failure_reason, blocked_reason, dedupe_key, depth, origin_note_id, "
+            " required_evidence, contract_version, result_schema, work_kind, required_outcomes, "
+            " failure_reason, blocked_reason, dedupe_key, depth, origin_note_id, "
             " origin_event, targets, progress, last_progress_at, question) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT DO NOTHING RETURNING *",
             params,
         )
@@ -1341,6 +1481,10 @@ class CoordinationStore:
         dependencies: Iterable[str] | None = None,
         question: str | None = None,
         enforce_limits: bool = True,
+        contract_version: str = "legacy.v0",
+        result_schema: str = "legacy.v0",
+        work_kind: str = "generic",
+        required_outcomes: Iterable[dict[str, Any]] | None = None,
         now: float | None = None,
     ) -> tuple[dict[str, Any], bool]:
         stamp = self.now(now)
@@ -1374,6 +1518,10 @@ class CoordinationStore:
                 now=stamp,
                 enforce_limits=enforce_limits,
                 question=question,
+                contract_version=contract_version,
+                result_schema=result_schema,
+                work_kind=work_kind,
+                required_outcomes=list(required_outcomes or []),
             )
 
     def get_task(self, task_id: str, *, engagement_id: str | None = None) -> dict[str, Any] | None:
@@ -2724,6 +2872,8 @@ class CoordinationStore:
         finding_ids: Iterable[str] | None = None,
         verification_refs: Iterable[str] | None = None,
         submission_key: str | None = None,
+        contract_version: str = "legacy.v0",
+        result_schema: str = "legacy.v0",
         now: float | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Record a submission under a live, fenced claim.
@@ -2780,8 +2930,8 @@ class CoordinationStore:
                 "INSERT INTO coord_landed "
                 "(submission_id, org_id, engagement_id, task_id, agent_id, claim_token, attempt_number, "
                 " deliverable_summary, structured_output, evidence_refs, graph_changes, finding_ids, "
-                " verification_refs, submitted_at, acceptance_status, submission_key) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                " verification_refs, contract_version, result_schema, submitted_at, acceptance_status, submission_key) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT DO NOTHING RETURNING *",
                 (
                     submission_id,
@@ -2797,6 +2947,8 @@ class CoordinationStore:
                     dumps(list(graph_changes or [])),
                     dumps([str(f) for f in (finding_ids or []) if str(f)]),
                     dumps([str(v) for v in (verification_refs or []) if str(v)]),
+                    contract_version,
+                    result_schema,
                     stamp,
                     AcceptanceStatus.PENDING.value,
                     submission_key or None,
@@ -2944,6 +3096,18 @@ class CoordinationStore:
                     submission_id,
                 ),
             )
+            contract_check = dict(checks or {}).get("result_contract") or {}
+            if isinstance(contract_check, dict):
+                tx.run(
+                    "UPDATE coord_landed SET result_validated = ?, result_status = ?, "
+                    "validation_errors = ? WHERE submission_id = ?",
+                    (
+                        1 if contract_check.get("valid") else 0,
+                        str(contract_check.get("result_status") or ""),
+                        dumps(list(contract_check.get("errors") or [])),
+                        submission_id,
+                    ),
+                )
             task_id = str(task["task_id"])
             if decision_value == AcceptanceStatus.ACCEPTED.value:
                 validate_task_transition(str(task["status"]), TaskStatus.ACCEPTED.value)
@@ -3318,6 +3482,8 @@ class CoordinationStore:
             if not task:
                 raise TaskNotFoundError(f"task {task_id!r} does not exist")
             refs = [str(r) for r in (evidence_refs or []) if str(r)]
+            parent = _decode("tasks", task) or dict(task)
+            parent_outcomes = list(parent.get("required_outcomes") or [])
             title = f"Assistance: {capability or 'investigation'} for {task['title']}"[:200]
             dedupe = "assist:" + hashlib.sha256(
                 f"{task_id}|{capability}|{_norm_text(description)}|{requesting_agent_id}".encode()
@@ -3335,6 +3501,7 @@ class CoordinationStore:
                 priority=int(task.get("priority") or 0) + 1,
                 created_by_agent_id=requesting_agent_id,
                 completion_conditions=[
+                    {"type": "contract_result_valid"},
                     {"type": "field_required", "field": "deliverable_summary"},
                 ],
                 required_deliverables=["deliverable_summary"],
@@ -3349,6 +3516,10 @@ class CoordinationStore:
                 dependencies=[],
                 now=stamp,
                 enforce_limits=True,
+                contract_version="1.0",
+                result_schema="argus.specialist_result.v1",
+                work_kind="specialist",
+                required_outcomes=parent_outcomes,
             )
             if not created:
                 existing_request = tx.one(

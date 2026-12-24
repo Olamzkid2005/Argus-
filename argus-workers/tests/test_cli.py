@@ -40,6 +40,8 @@ class TestBuildParser:
             "timeline",
             # Shared-state coordination operator view
             "coordination",
+            # Investigation supervision bridge
+            "supervision",
             # SPEC experience catalogue
             "spec",
             # Business flow operator surface

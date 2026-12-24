@@ -47,6 +47,7 @@ class RefinerService:
         *,
         facts: list[dict[str, Any]] | None = None,
         graph_changes: list[dict[str, Any]] | None = None,
+        replan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Assemble exactly the context plan §4.7 requires the Refiner to see."""
         task = self._store.find_task(task_id)
@@ -79,6 +80,7 @@ class RefinerService:
             "all_subtasks": subtasks,
             "facts": list(facts or []),
             "graph_changes": list(graph_changes or []),
+            "replan": dict(replan or {}),
         }
 
     def refine_after(
@@ -89,6 +91,7 @@ class RefinerService:
         facts: list[dict[str, Any]] | None = None,
         graph_changes: list[dict[str, Any]] | None = None,
         rationale: str | None = None,
+        replan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Ask the Refiner for a patch and persist it atomically, or reject it."""
         if self._agent is None:
@@ -98,6 +101,7 @@ class RefinerService:
             completed_subtask_id,
             facts=facts,
             graph_changes=graph_changes,
+            replan=replan,
         )
         operations = _operations(self._agent.propose(request))
         if not operations:

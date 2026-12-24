@@ -53,6 +53,20 @@ def _accept(harness, team, task_id: str, *, actor: Any | None = None) -> dict[st
         task_id,
         claimed["claim_token"],
         deliverable_summary="work completed",
+        structured_output={
+            "status": "completed",
+            "conclusion": "no_finding",
+            "summary": "work completed",
+            "actions": [
+                {
+                    "action_id": "dag-action-1",
+                    "tool": "test-tool",
+                    "outcome": "completed",
+                    "evidence_refs": ["tool:test-tool:dag-action-1"],
+                }
+            ],
+            "findings": [],
+        },
     )
     assert result["accepted"] is True, result
     assert result["task"]["status"] == TaskStatus.ACCEPTED.value
@@ -899,7 +913,21 @@ def test_collaborative_task_allows_explicit_authorized_multiple_owners(stack):
         task["task_id"],
         primary["claim_token"],
         deliverable_summary="collaborative finished",
-        structured_output={"deliverable_summary": "collaborative finished"},
+        structured_output={
+            "deliverable_summary": "collaborative finished",
+            "status": "completed",
+            "conclusion": "no_finding",
+            "summary": "collaborative finished",
+            "actions": [
+                {
+                    "action_id": "collab-action-1",
+                    "tool": "test-tool",
+                    "outcome": "completed",
+                    "evidence_refs": ["tool:test-tool:collab-action-1"],
+                }
+            ],
+            "findings": [],
+        },
     )
     assert result["accepted"] is True
     assert result["task"]["status"] == TaskStatus.ACCEPTED.value

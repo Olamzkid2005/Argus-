@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from agent.delegation.models import ACTIVE_SUBTASK_STATUSES, DelegationError
+from supervision import contract as work_contract
 
 
 class Reporter:
@@ -45,12 +46,51 @@ class Reporter:
         actions: list[dict[str, Any]] = []
         subtask_summaries: list[dict[str, Any]] = []
         for row in subtasks:
-            result = row.get("result") or {}
+            result = dict(row.get("result") or {})
+            if row.get("status") == "finished":
+                context = {
+                    "engagement_id": str(task.get("engagement_id") or ""),
+                    "objective_id": str(
+                        row.get("objective_id") or task.get("objective_id") or ""
+                    ),
+                    "work_item_id": str(row["id"]),
+                    "owner_agent_id": str(
+                        row.get("owner_agent_id")
+                        or task.get("owner_agent_id")
+                        or ""
+                    ),
+                }
+                payload = dict(result)
+                for key, value in context.items():
+                    if not payload.get(key) and value:
+                        payload[key] = value
+                if not payload.get("contract_version"):
+                    payload["contract_version"] = str(
+                        row.get("contract_version") or ""
+                    )
+                if not payload.get("result_schema"):
+                    payload["result_schema"] = str(row.get("result_schema") or "")
+                try:
+                    result = work_contract.validate_result(payload, context=context)
+                except work_contract.ContractViolation as exc:
+                    raise DelegationError(
+                        f"subtask {row['id']} has no contract-valid persisted result: "
+                        + "; ".join(exc.errors)
+                    ) from exc
             for finding in result.get("findings") or []:
                 findings.append({**dict(finding), "subtask_id": str(row["id"])})
             for ref in result.get("evidence_refs") or []:
                 evidence_refs.add(str(ref))
+            seen_action_ids: set[str] = set()
+            for action in result.get("actions") or []:
+                if isinstance(action, dict) and action.get("action_id"):
+                    seen_action_ids.add(str(action["action_id"]))
+                    actions.append({**dict(action), "subtask_id": str(row["id"])})
+                    for ref in action.get("evidence_refs") or []:
+                        evidence_refs.add(str(ref))
             for action in self._store.find_actions(row["id"]):
+                if str(action.get("action_id") or "") in seen_action_ids:
+                    continue
                 actions.append(action)
                 for ref in action.get("evidence_refs") or []:
                     evidence_refs.add(str(ref))
@@ -76,6 +116,8 @@ class Reporter:
         body = {
             "task_id": str(task["id"]),
             "engagement_id": str(task["engagement_id"]),
+            "objective_id": str(task.get("objective_id") or ""),
+            "contract_version": work_contract.CONTRACT_VERSION,
             "objective": task["objective"],
             "status": task["status"],
             "summary": "; ".join(

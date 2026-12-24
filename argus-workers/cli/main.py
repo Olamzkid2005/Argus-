@@ -27,6 +27,7 @@ from cli.cmd import (
     scan,
     scope,
     spec,
+    supervision,
     surface,
     timeline,
     trends,
@@ -710,6 +711,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--dsn", default=None, help="PostgreSQL DSN for the coordination database"
     )
 
+    # argus supervision
+    supervision_parser = subparsers.add_parser(
+        "supervision",
+        help=(
+            "Run an investigation supervision bridge command "
+            "(objectives, replan, skills, tool receipts)"
+        ),
+    )
+    supervision_parser.add_argument(
+        "supervision_command",
+        help="Bridge command, e.g. state, objective-create, replan, capabilities",
+    )
+    supervision_parser.add_argument(
+        "--payload", default="", help="JSON payload (default: read stdin)"
+    )
+    supervision_parser.add_argument(
+        "--db", "-d", default=None, help="SQLite database path"
+    )
+
     # argus spec
     spec_parser = subparsers.add_parser(
         "spec",
@@ -915,6 +935,7 @@ def main() -> int:
         "memory-gc": memory_gc.cmd_memory_gc,
         "timeline": timeline.cmd_timeline,
         "coordination": coordination.cmd_coordination,
+        "supervision": supervision.cmd_supervision,
         "spec": spec.cmd_spec,
         "business-flows": flows.cmd_flows,
     }

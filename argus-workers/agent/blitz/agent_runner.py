@@ -47,6 +47,7 @@ from .models import (
     BlitzToolExecution,
     UsageMeter,
 )
+from supervision import contract as work_contract
 
 #: Failures with these markers mean authorization/scope/policy or tool
 #: eligibility stopped the work: the result is blocked, not a clean negative.
@@ -950,6 +951,99 @@ class BlitzSubAgent:
                             execution_id=attributable[0],
                         )
 
+    def _contract_result(
+        self,
+        *,
+        report_status: str,
+        summary: str,
+        findings: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], list[str]]:
+        objective_id = str(
+            self.spec.objective_id
+            or f"{self.engagement_id}:blitz:{self.phase}:{self.spec.id}"
+        ).strip()
+        owner = str(
+            self.spec.owner_agent_id or f"blitz:{self.phase}:{self.spec.id}"
+        ).strip()
+        actions: list[dict[str, Any]] = []
+        for execution in self._executions:
+            actions.append(
+                {
+                    "action_id": execution.execution_id,
+                    "tool": execution.tool or "unknown",
+                    "outcome": "completed" if execution.success else "failed",
+                    "evidence_refs": [execution.execution_id],
+                    "result": {
+                        "status": execution.status,
+                        "success": execution.success,
+                        "error": execution.error[:400],
+                    },
+                }
+            )
+        blockers: list[dict[str, Any]] = []
+        all_blocked = bool(self._errors) and all(
+            _is_blocked_error(message) for message in self._errors
+        )
+        if report_status == "blocked" or (not actions and all_blocked):
+            observed = "; ".join(self._errors[:4]) or summary or self.spec.objective
+            blockers.append(
+                {
+                    "code": "scope_denied",
+                    "summary": observed[:500],
+                    "observed_evidence": observed[:2000],
+                    "evidence_refs": [],
+                    "unblock_condition": (
+                        "Resolve the scope, authorization or policy condition, "
+                        "then rerun this work item."
+                    ),
+                }
+            )
+        if report_status == "completed" and any(
+            execution.success for execution in self._executions
+        ):
+            contract_status = "completed"
+        elif blockers and not actions:
+            contract_status = "blocked"
+        else:
+            contract_status = "failed"
+        conclusion = (
+            "finding"
+            if findings
+            else ("no_finding" if contract_status == "completed" else "none")
+        )
+        payload: dict[str, Any] = {
+            "contract_version": work_contract.CONTRACT_VERSION,
+            "result_schema": work_contract.SPECIALIST_RESULT_SCHEMA,
+            "engagement_id": self.engagement_id,
+            "objective_id": objective_id,
+            "work_item_id": str(self.spec.id),
+            "owner_agent_id": owner,
+            "status": contract_status,
+            "conclusion": conclusion,
+            "summary": summary or f"{self.spec.id}: {report_status}",
+            "actions": actions,
+            "blockers": blockers,
+            "findings": [dict(finding) for finding in findings],
+            "evidence_refs": [
+                execution.execution_id
+                for execution in self._executions
+                if execution.execution_id
+            ],
+            "discoveries": [],
+            "attempts": [],
+            "proposed_next_actions": [],
+        }
+        context = {
+            "engagement_id": self.engagement_id,
+            "objective_id": objective_id,
+            "work_item_id": str(self.spec.id),
+            "owner_agent_id": owner,
+        }
+        try:
+            return work_contract.validate_result(payload, context=context), []
+        except work_contract.ContractViolation as exc:
+            return payload, list(exc.errors)
+
     # ── lifecycle ─────────────────────────────────────────────────────────
 
     def run(self) -> BlitzAgentReport:
@@ -1218,13 +1312,19 @@ class BlitzSubAgent:
             for finding in self._findings
             if str(finding.get("verification_status")) == "confirmed"
         ]
+        report_summary = summary or (self.spec.objective if status != "failed" else "")
+        contract_result, contract_errors = self._contract_result(
+            report_status=status,
+            summary=report_summary,
+            findings=self._findings,
+        )
         report = BlitzAgentReport(
             agent_id=self.spec.id,
             role=self.spec.role,
             phase=self.phase,
             objective=self.spec.objective,
             status=status,
-            summary=summary or (self.spec.objective if status != "failed" else ""),
+            summary=report_summary,
             findings=self._findings,
             evidence_refs=evidence_refs,
             tool_executions=list(self._executions),
@@ -1255,6 +1355,17 @@ class BlitzSubAgent:
             interrupted=self._interrupted,
             eligible_tools=sorted(self._permitted_tools()),
             tool_fingerprints=list(self._tool_fingerprints),
+            engagement_id=self.engagement_id,
+            objective_id=str(self.spec.objective_id or contract_result.get("objective_id") or ""),
+            work_item_id=str(self.spec.id),
+            owner_agent_id=str(
+                self.spec.owner_agent_id or contract_result.get("owner_agent_id") or ""
+            ),
+            contract_version=work_contract.CONTRACT_VERSION,
+            result_schema=work_contract.SPECIALIST_RESULT_SCHEMA,
+            contract_valid=not contract_errors,
+            contract_errors=list(contract_errors),
+            contract_result=contract_result,
         )
         if self._stalled:
             self._emit(

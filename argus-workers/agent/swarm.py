@@ -18,6 +18,7 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from streaming import (
     emit_swarm_merge_complete,
     emit_swarm_metrics,
 )
+from supervision import contract as work_contract
 from tools import scope_validator
 from utils.logging_utils import ScanLogger
 
@@ -1118,8 +1120,31 @@ class SwarmOrchestrator:
         decision_repo: Any = None,
         auth_config: dict | None = None,
         bug_bounty_mode: bool = False,
+        objective_id: str | None = None,
+        replan_db_path: Any = None,
+        attempt_limit: int | None = None,
     ):
+        if objective_id is not None:
+            cleaned_objective = str(objective_id).strip()
+            if not cleaned_objective or cleaned_objective.lower() == "root":
+                raise ValueError(
+                    "SwarmOrchestrator objective_id must name a real objective"
+                )
+            objective_id = cleaned_objective
         self.bug_bounty_mode = bug_bounty_mode
+        self.objective_id = objective_id
+        #: Per-specialist validated contract results (domain -> result).
+        self.contract_results: dict[str, dict[str, Any]] = {}
+        #: Specialists whose result failed the shared work contract.
+        self.rejected_specialists: list[dict[str, Any]] = []
+        #: WP2 durable attempts, replan requests and distinct alternatives.
+        self.replan_db_path = replan_db_path
+        self.attempt_limit = attempt_limit
+        self.attempts: list[dict[str, Any]] = []
+        self.replan_requests: list[dict[str, Any]] = []
+        self.replan_alternatives: list[dict[str, Any]] = []
+        self._swarm_attempts_by_objective: dict[str, list[dict[str, Any]]] = {}
+        self._swarm_run_token = uuid.uuid4().hex
         # In-flight cross-agent learning: shared memory for signal exchange
         self.swarm_memory = SwarmMemory()
         # Deep copy happens inside each agent's __init__
@@ -1137,6 +1162,529 @@ class SwarmOrchestrator:
             for cls in self.SPECIALIST_CLASSES
         ]
         self.auth_config = auth_config or {}
+
+    def _validate_specialist_result(
+        self,
+        agent: Any,
+        raw_findings: Any,
+        *,
+        engagement_id: str,
+    ) -> dict[str, Any] | None:
+        """Build and validate one specialist's contract result from real actions."""
+        domain = str(getattr(agent, "DOMAIN", "") or "unknown")
+        if not hasattr(self, "contract_results"):
+            self.contract_results = {}
+        if not hasattr(self, "rejected_specialists"):
+            self.rejected_specialists = []
+        if getattr(self, "objective_id", None) is None:
+            objective_id = ""
+            try:
+                from supervision.objectives import primary_objective
+
+                canonical = primary_objective(engagement_id)
+                objective_id = str((canonical or {}).get("id") or "").strip()
+            except Exception:  # noqa: BLE001 - no canonical objective fails closed
+                objective_id = ""
+        else:
+            objective_id = str(getattr(self, "objective_id", "")).strip()
+        work_item_id = f"swarm:{domain}"
+        owner = f"specialist:{domain}"
+        attempted = sorted(
+            str(item) for item in (getattr(agent, "tools_attempted", set()) or set())
+        )
+        executed = {
+            str(item) for item in (getattr(agent, "tools_executed", set()) or set())
+        }
+        actions: list[dict[str, Any]] = []
+        for tool in attempted:
+            success = tool in executed
+            actions.append(
+                {
+                    "action_id": f"{domain}:{tool}",
+                    "tool": tool or "unknown",
+                    "outcome": "completed" if success else "failed",
+                    "evidence_refs": [f"swarm:{domain}:{tool}"],
+                }
+            )
+        findings = [
+            dict(finding)
+            for finding in (raw_findings or [])
+            if isinstance(finding, dict)
+        ]
+        if findings:
+            status = "completed"
+            conclusion = "finding"
+        elif any(tool in executed for tool in attempted):
+            status = "completed"
+            conclusion = "no_finding"
+        else:
+            status = "failed"
+            conclusion = "none"
+        payload: dict[str, Any] = {
+            "contract_version": work_contract.CONTRACT_VERSION,
+            "result_schema": work_contract.SPECIALIST_RESULT_SCHEMA,
+            "engagement_id": engagement_id,
+            "objective_id": objective_id,
+            "work_item_id": work_item_id,
+            "owner_agent_id": owner,
+            "status": status,
+            "conclusion": conclusion,
+            "summary": (
+                f"specialist {domain}: {len(findings)} finding(s) from "
+                f"{len(actions)} tool action(s)"
+            ),
+            "actions": actions,
+            "blockers": [],
+            "findings": findings,
+            "evidence_refs": [
+                f"swarm:{domain}:{tool}" for tool in attempted
+            ],
+            "discoveries": [],
+            "attempts": [],
+            "proposed_next_actions": [],
+        }
+        context = {
+            "engagement_id": engagement_id,
+            "objective_id": objective_id,
+            "work_item_id": work_item_id,
+            "owner_agent_id": owner,
+        }
+        try:
+            validated = work_contract.validate_result(payload, context=context)
+        except work_contract.ContractViolation as exc:
+            self.rejected_specialists.append(
+                {
+                    "domain": domain,
+                    "errors": list(exc.errors),
+                    "contract_result": payload,
+                }
+            )
+            logger.warning(
+                "Swarm specialist %s result rejected by the work contract: %s",
+                domain,
+                "; ".join(exc.errors[:4]),
+            )
+            return None
+        self.contract_results[domain] = validated
+        return validated
+
+    def _effective_replan_db_path(self) -> Any:
+        replan_db_path = getattr(self, "replan_db_path", None)
+        if replan_db_path is not None:
+            value = str(replan_db_path)
+            return value or None
+        for name in ("ARGUS_REPLAN_DB_PATH", "ARGUS_LOCAL_DB", "ARGUS_RUN_DB"):
+            value = str(os.getenv(name) or "").strip()
+            if value:
+                return value
+        return None
+
+    @staticmethod
+    def _swarm_objective_id(
+        objective_id: str | None, engagement_id: str, domain: str
+    ) -> str:
+        cleaned = str(objective_id or "").strip()
+        if cleaned and cleaned.lower() != "root":
+            return cleaned
+        try:
+            from supervision.objectives import primary_objective
+
+            canonical = primary_objective(engagement_id)
+            cleaned = str((canonical or {}).get("id") or "").strip()
+            if cleaned and cleaned.lower() != "root":
+                return cleaned
+        except Exception:  # noqa: BLE001 - keep a real per-specialist key
+            pass
+        return f"{engagement_id}:swarm:{domain}"
+
+    @staticmethod
+    def _swarm_approach(
+        agent: Any,
+        objective_id: str,
+        engagement_id: str,
+        *,
+        target: str = "",
+    ) -> dict[str, Any]:
+        domain = str(getattr(agent, "DOMAIN", "") or "unknown")
+        attempted = sorted(
+            str(item) for item in (getattr(agent, "tools_attempted", set()) or set())
+        )
+        tools = attempted or list(getattr(agent, "PRIORITY_TOOLS", []) or [])[:1] or [domain]
+        approach = {
+            "hypothesis": f"{domain} specialist investigation",
+            "objective": objective_id,
+            "tool": ",".join(tools),
+            "tools": tools,
+            "input_class": f"{domain}_specialist_suite",
+            "endpoint": target,
+            "parameter": "default",
+            "auth_context": "swarm_context",
+            "target": target,
+            "agent_id": f"specialist:{domain}",
+            "work_item_id": f"swarm:{domain}",
+        }
+        approach["fingerprint"] = work_contract.approach_fingerprint(approach)
+        return approach
+
+    def _record_specialist_failure(
+        self,
+        agent: Any,
+        *,
+        outcome: str,
+        failure_class: str | None = None,
+        reason: str = "",
+        containment: str = "",
+        source: str = "swarm",
+    ) -> dict[str, Any]:
+        """Record one durable attempt/replan request after a specialist failure."""
+        domain = str(getattr(agent, "DOMAIN", "") or "unknown")
+        engagement_id = str(getattr(agent, "engagement_id", "") or "")
+        objective_id = self._swarm_objective_id(
+            getattr(self, "objective_id", None), engagement_id, domain
+        )
+        target = ""
+        try:
+            targets = agent._get_targets() if hasattr(agent, "_get_targets") else []
+            target = str(targets[0]) if targets else ""
+        except Exception:
+            target = str(getattr(getattr(agent, "recon_context", None), "target_url", "") or "")
+        approach = self._swarm_approach(
+            agent, objective_id, engagement_id, target=target
+        )
+        failure = str(failure_class or "").strip().lower()
+        if not failure or failure == "none":
+            failure = work_contract.classify_failure(
+                outcome, reason=f"{reason} {containment}"
+            )
+        if failure not in work_contract.FAILURE_CLASSES or failure == "none":
+            failure = "inconclusive"
+        run_token = str(getattr(self, "_swarm_run_token", "") or "").strip()
+        if not run_token:
+            run_token = uuid.uuid4().hex
+            self._swarm_run_token = run_token
+        attempt_index = len(getattr(self, "attempts", []) or []) + 1
+        occurrence = (
+            f"swarm:{engagement_id}:{run_token}:{domain}:{attempt_index}:"
+            f"{outcome}:{failure}"
+        )
+        path = self._effective_replan_db_path()
+        if path is not None:
+            from supervision import replanning as replan_service
+
+            recorded = replan_service.record_failure_and_replan(
+                engagement_id=engagement_id,
+                objective_id=objective_id,
+                work_item_id=f"swarm:{domain}",
+                agent_id=f"specialist:{domain}",
+                outcome=outcome,
+                failure_class=failure,
+                reason=reason or outcome,
+                observed_result=f"{reason} {containment}".strip() or outcome,
+                hypothesis=str(approach.get("hypothesis") or ""),
+                expected_signal=(
+                    f"Validated {domain} specialist result with action evidence"
+                ),
+                technique_fingerprint=approach,
+                evidence_refs=[
+                    f"swarm:{engagement_id}:{domain}",
+                    f"swarm:{domain}:{','.join(approach.get('tools') or [])}",
+                ],
+                source=source,
+                occurrence_key=occurrence,
+                attempt_limit=getattr(self, "attempt_limit", None),
+                db_path=path,
+            )
+        else:
+            import hashlib as _hashlib
+
+            digest = _hashlib.sha256(occurrence.encode("utf-8")).hexdigest()[:24]
+            attempt_id = f"attempt-{digest}"
+            request_id = f"replan-{digest}"
+            attempt = {
+                "attempt_id": attempt_id,
+                "engagement_id": engagement_id,
+                "objective_id": objective_id,
+                "work_item_id": f"swarm:{domain}",
+                "agent_id": f"specialist:{domain}",
+                "outcome": outcome,
+                "failure_class": failure,
+                "technique_fingerprint": approach,
+                "hypothesis": str(approach.get("hypothesis") or ""),
+                "observed_result": f"{reason} {containment}".strip() or outcome,
+                "replan_request_id": request_id,
+            }
+            request = {
+                "request_id": request_id,
+                "engagement_id": engagement_id,
+                "objective_id": objective_id,
+                "work_item_id": f"swarm:{domain}",
+                "attempt_id": attempt_id,
+                "failure_class": failure,
+                "source": source,
+                "failed_hypothesis": str(approach.get("hypothesis") or ""),
+                "failed_fingerprint": str(approach.get("fingerprint") or ""),
+                "reason": reason or outcome,
+                "status": "open",
+                "decision": "",
+            }
+            recorded = {
+                "attempt": attempt,
+                "request": request,
+                "objective": None,
+                "limit_reached": False,
+                "created": True,
+            }
+        journal = {
+            "attempt": recorded.get("attempt") or {},
+            "request": recorded.get("request") or {},
+            "objective": recorded.get("objective"),
+            "limit_reached": bool(recorded.get("limit_reached")),
+            "attempt_id": str((recorded.get("attempt") or {}).get("attempt_id") or ""),
+            "request_id": str((recorded.get("request") or {}).get("request_id") or ""),
+            "objective_id": objective_id,
+            "work_item_id": f"swarm:{domain}",
+            "approach": approach,
+            "path": path,
+            "agent": agent,
+        }
+        if not hasattr(self, "attempts"):
+            self.attempts = []
+        if not hasattr(self, "replan_requests"):
+            self.replan_requests = []
+        if not hasattr(self, "replan_alternatives"):
+            self.replan_alternatives = []
+        if not hasattr(self, "_swarm_attempts_by_objective"):
+            self._swarm_attempts_by_objective = {}
+        self.attempts.append(dict(journal["attempt"]))
+        self.replan_requests.append(dict(journal["request"]))
+        previous = self._swarm_attempts_by_objective.setdefault(objective_id, [])
+        if not any(
+            str(item.get("attempt_id")) == journal["attempt_id"]
+            for item in previous
+        ):
+            previous.append(
+                {
+                    "attempt_id": journal["attempt_id"],
+                    "work_item_id": journal["work_item_id"],
+                    "hypothesis": str(approach.get("hypothesis") or ""),
+                    "fingerprint": str(approach.get("fingerprint") or ""),
+                    "technique_fingerprint": approach,
+                    "outcome": outcome,
+                }
+            )
+        self._emit_swarm_replan(journal)
+        return journal
+
+    def _emit_swarm_replan(self, journal: dict[str, Any]) -> None:
+        request = journal.get("request") or {}
+        domain = str((journal.get("approach") or {}).get("agent_id") or "").replace(
+            "specialist:", ""
+        )
+        engagement_id = str(request.get("engagement_id") or "")
+        try:
+            _emit_swarm_event(
+                engagement_id,
+                domain or "swarm",
+                "replan_requested",
+                request_id=journal.get("request_id"),
+                attempt_id=journal.get("attempt_id"),
+                objective_id=journal.get("objective_id"),
+                status=str(request.get("status") or "open"),
+                limit_reached=bool(journal.get("limit_reached")),
+            )
+        except Exception:  # noqa: BLE001 - telemetry is non-fatal
+            pass
+
+    def _ensure_swarm_alternative(self, journal: dict[str, Any]) -> dict[str, Any]:
+        """Resolve the request with a distinct approach, or leave a blocker."""
+        if not journal or journal.get("limit_reached"):
+            return {
+                "request_id": journal.get("request_id") if journal else "",
+                "attempt_id": journal.get("attempt_id") if journal else "",
+                "alternative_work_item_id": "",
+                "alternative_approach": None,
+                "resolved": False,
+                "limit_reached": bool(journal.get("limit_reached")) if journal else False,
+            }
+        agent = journal.get("agent")
+        domain = str(getattr(agent, "DOMAIN", "") or "unknown")
+        objective_id = str(journal.get("objective_id") or "")
+        request_id = str(journal.get("request_id") or "")
+        attempt_id = str(journal.get("attempt_id") or "")
+        failed_approach = dict(journal.get("approach") or {})
+        failed_tools = [
+            str(item).lower()
+            for item in (failed_approach.get("tools") or failed_approach.get("tool") or [])
+            if str(item)
+        ]
+        if isinstance(failed_approach.get("tool"), str) and not failed_approach.get("tools"):
+            failed_tools = [
+                part.strip().lower()
+                for part in failed_approach["tool"].split(",")
+                if part.strip()
+            ]
+        priority = [str(item) for item in (getattr(agent, "PRIORITY_TOOLS", []) or [])]
+        base_target = str(failed_approach.get("target") or failed_approach.get("endpoint") or "")
+        decision = ""
+        chosen: dict[str, Any] | None = None
+        candidates: list[dict[str, Any]] = []
+        for index in range(6):
+            alt_tool = next(
+                (
+                    tool
+                    for tool in priority[index:] + ["httpx", "curl", "browser_navigation", "nuclei"]
+                    if tool.lower() not in failed_tools
+                ),
+                f"alternate-tool-{index + 1}",
+            )
+            alt = {
+                "hypothesis": (
+                    f"Alternative {domain} approach after attempt {attempt_id}: "
+                    f"use {alt_tool} with a different input class and auth context"
+                ),
+                "objective": objective_id,
+                "tool": alt_tool,
+                "tools": [alt_tool],
+                "input_class": f"alternate_{domain}_input_{index + 1}",
+                "endpoint": (
+                    f"{base_target}#alternate-{index + 1}"
+                    if base_target
+                    else f"alternate-endpoint-{index + 1}"
+                ),
+                "parameter": f"alternate_parameter_{index + 1}",
+                "auth_context": "fresh_session" if index % 2 == 0 else "unauth_control",
+                "target": base_target,
+                "agent_id": f"specialist:{domain}:alternative-{index + 1}",
+                "work_item_id": f"swarm:{domain}:alternative-{index + 1}",
+            }
+            alt["fingerprint"] = work_contract.approach_fingerprint(alt)
+            candidates.append(alt)
+            previous = list(self._swarm_attempts_by_objective.get(objective_id, []))
+            prior_approaches = [
+                {
+                    "hypothesis": str(item.get("hypothesis") or ""),
+                    "objective": objective_id,
+                    "tool": str((item.get("technique_fingerprint") or {}).get("tool") or ""),
+                    "tools": list((item.get("technique_fingerprint") or {}).get("tools") or []),
+                    "input_class": str((item.get("technique_fingerprint") or {}).get("input_class") or ""),
+                    "endpoint": str((item.get("technique_fingerprint") or {}).get("endpoint") or ""),
+                    "parameter": str((item.get("technique_fingerprint") or {}).get("parameter") or ""),
+                    "auth_context": str((item.get("technique_fingerprint") or {}).get("auth_context") or ""),
+                    "target": str((item.get("technique_fingerprint") or {}).get("target") or ""),
+                    "fingerprint": str(item.get("fingerprint") or ""),
+                }
+                for item in previous
+            ]
+            try:
+                work_contract.validate_alternative_approach(
+                    alt,
+                    prior_approaches,
+                    failed_attempt=failed_approach,
+                )
+            except work_contract.ContractViolation:
+                continue
+            chosen = alt
+            break
+        if chosen is None:
+            blocked: dict[str, Any] = {}
+            if request_id and journal.get("path") is not None:
+                from supervision.replanning import block_request_without_alternative
+
+                try:
+                    blocked = block_request_without_alternative(
+                        request_id,
+                        reason="no distinct alternative approach candidate",
+                        db_path=journal.get("path"),
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep request visible
+                    logger.warning(
+                        "Swarm exhausted blocker failed for %s: %s", request_id, exc
+                    )
+            return {
+                "request_id": request_id,
+                "attempt_id": attempt_id,
+                "alternative_work_item_id": "",
+                "alternative_approach": None,
+                "resolved": False,
+                "limit_reached": False,
+                "reason": "no distinct alternative approach candidate",
+                "request": blocked.get("request") or journal.get("request") or {},
+                "blocker_id": str(
+                    ((blocked.get("blocker") or {}).get("blocker_id")) or ""
+                ),
+            }
+        path = journal.get("path")
+        request = dict(journal.get("request") or {})
+        resolved: dict[str, Any] = {}
+        if request_id and path is not None:
+            from supervision import replanning as replan_service
+
+            try:
+                resolved = replan_service.resolve_replan_request(
+                    request_id,
+                    alternative_work_item_id=str(chosen.get("work_item_id") or ""),
+                    alternative_approach=chosen,
+                    resolution_note=(
+                        f"swarm created alternative {chosen.get('work_item_id')} "
+                        f"naming failed attempt {attempt_id} with tool "
+                        f"{chosen.get('tool')} and input class "
+                        f"{chosen.get('input_class')}"
+                    ),
+                    db_path=path,
+                )
+                request = dict(resolved.get("request") or request)
+                decision = "alternative"
+            except Exception as exc:  # noqa: BLE001 - keep request durable open
+                logger.warning(
+                    "Swarm replan resolution rejected for %s: %s", request_id, exc
+                )
+                resolved = {"error": str(exc)}
+                decision = ""
+        else:
+            request.update(
+                {
+                    "status": "resolved",
+                    "decision": "alternative",
+                    "next_work_item_id": chosen.get("work_item_id"),
+                    "alternative_fingerprint": chosen.get("fingerprint"),
+                    "resolution_note": (
+                        f"alternative {chosen.get('work_item_id')} names "
+                        f"failed attempt {attempt_id}"
+                    ),
+                }
+            )
+            decision = "alternative"
+        for index, item in enumerate(self.replan_requests):
+            if str(item.get("request_id")) == request_id:
+                self.replan_requests[index] = dict(request)
+                break
+        record = {
+            "request_id": request_id,
+            "attempt_id": attempt_id,
+            "objective_id": objective_id,
+            "domain": domain,
+            "work_item_id": chosen.get("work_item_id"),
+            "alternative_work_item_id": chosen.get("work_item_id"),
+            "alternative_approach": chosen,
+            "status": str(request.get("status") or ""),
+            "decision": "alternative" if decision else "",
+            "resolved": bool(decision),
+            "limit_reached": False,
+        }
+        self.replan_alternatives.append(record)
+        try:
+            _emit_swarm_event(
+                str(request.get("engagement_id") or ""),
+                domain,
+                "replan_alternative_planned",
+                request_id=request_id,
+                alternative_work_item_id=chosen.get("work_item_id"),
+                fingerprint=chosen.get("fingerprint"),
+                decision=decision,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return record
 
     def run(self, timeout: int = 1800) -> tuple[list[dict], set[str]]:
         """Run all active specialists in parallel and merge findings.
@@ -1230,6 +1778,24 @@ class SwarmOrchestrator:
                 agent_timeouts[domain] = agent_timeouts.get(domain, 0) + 1
                 completed.add(domain)
                 timed_out.add(domain)
+                agent_for_domain = next(
+                    (a for a in active if a.DOMAIN == domain), None
+                )
+                if agent_for_domain is not None:
+                    try:
+                        journal = self._record_specialist_failure(
+                            agent_for_domain,
+                            outcome="timeout",
+                            failure_class="timeout",
+                            reason=reason,
+                        )
+                        self._ensure_swarm_alternative(journal)
+                    except Exception as exc:  # noqa: BLE001 - never mask timeout
+                        logger.warning(
+                            "Swarm replan record failed for %s timeout: %s",
+                            domain,
+                            exc,
+                        )
 
             while pending:
                 now = time.monotonic()
@@ -1252,24 +1818,128 @@ class SwarmOrchestrator:
                     domain = futures_map.get(future, "?")
                     try:
                         result = future.result()
-                        if result:
+                        agent = next(
+                            (a for a in active if a.DOMAIN == domain), None
+                        )
+                        validated = self._validate_specialist_result(
+                            agent,
+                            result,
+                            engagement_id=active[0].engagement_id,
+                        )
+                        if validated is None:
+                            metrics.per_agent_errors[domain] = (
+                                metrics.per_agent_errors.get(domain, 0) + 1
+                            )
+                            agent_findings_count[domain] = 0
+                            agent_errors[domain] = agent_errors.get(domain, 0) + 1
+                            _agent_complete(
+                                active[0].engagement_id,
+                                domain,
+                                status="rejected",
+                                findings_count=0,
+                            )
+                            completed.add(domain)
+                            rejection = next(
+                                (
+                                    item
+                                    for item in reversed(getattr(self, "rejected_specialists", []))
+                                    if item.get("domain") == domain
+                                ),
+                                {},
+                            )
+                            if agent is not None:
+                                try:
+                                    journal = self._record_specialist_failure(
+                                        agent,
+                                        outcome="rejected",
+                                        failure_class="rejected",
+                                        reason=(
+                                            "contract rejected: "
+                                            + "; ".join(
+                                                str(err)
+                                                for err in (rejection.get("errors") or [])[:4]
+                                            )
+                                        ),
+                                        source="swarm:contract_rejection",
+                                    )
+                                    self._ensure_swarm_alternative(journal)
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.warning(
+                                        "Swarm replan record failed for %s rejection: %s",
+                                        domain,
+                                        exc,
+                                    )
+                            continue
+                        result_status = str(validated.get("status") or "")
+                        result_conclusion = str(validated.get("conclusion") or "")
+                        accepted_findings = list(validated.get("findings") or [])
+                        if (
+                            result_status != "completed"
+                            or result_conclusion in {"inconclusive", "none"}
+                        ) and agent is not None:
+                            outcome_kind = (
+                                "inconclusive"
+                                if result_conclusion == "inconclusive"
+                                or (
+                                    result_status == "failed"
+                                    and result_conclusion == "none"
+                                )
+                                else "failed"
+                            )
+                            try:
+                                journal = self._record_specialist_failure(
+                                    agent,
+                                    outcome=outcome_kind,
+                                    reason=str(
+                                        validated.get("summary")
+                                        or "specialist result was inconclusive"
+                                    ),
+                                    source=(
+                                        "swarm:inconclusive"
+                                        if outcome_kind == "inconclusive"
+                                        else "swarm"
+                                    ),
+                                )
+                                self._ensure_swarm_alternative(journal)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Swarm replan record failed for %s %s: %s",
+                                    domain,
+                                    outcome_kind,
+                                    exc,
+                                )
+                            if result_status != "completed" and not accepted_findings:
+                                metrics.per_agent_errors[domain] = (
+                                    metrics.per_agent_errors.get(domain, 0) + 1
+                                )
+                                agent_findings_count[domain] = 0
+                                agent_errors[domain] = agent_errors.get(domain, 0) + 1
+                                _agent_complete(
+                                    active[0].engagement_id,
+                                    domain,
+                                    status=outcome_kind,
+                                    findings_count=0,
+                                )
+                                completed.add(domain)
+                                continue
+                        if accepted_findings:
                             logger.info(
                                 "Specialist %s returned %d findings",
                                 domain,
-                                len(result),
+                                len(accepted_findings),
                             )
-                            proof = _proof_status_counts(result)
+                            proof = _proof_status_counts(accepted_findings)
                             metrics.per_agent_proof_status[domain] = proof
                             _agent_complete(
                                 active[0].engagement_id,
                                 domain,
                                 status="completed",
-                                findings_count=len(result),
+                                findings_count=len(accepted_findings),
                                 proof_status=proof,
                             )
-                            agent_findings_count[domain] = len(result)
+                            agent_findings_count[domain] = len(accepted_findings)
                             with all_findings_lock:
-                                all_findings.extend(result)
+                                all_findings.extend(accepted_findings)
                             completed.add(domain)
                         else:
                             logger.info("Specialist %s returned no findings", domain)
@@ -1296,6 +1966,23 @@ class SwarmOrchestrator:
                         agent_findings_count[domain] = 0
                         agent_errors[domain] = agent_errors.get(domain, 0) + 1
                         completed.add(domain)
+                        agent_for_domain = next(
+                            (a for a in active if a.DOMAIN == domain), None
+                        )
+                        if agent_for_domain is not None:
+                            try:
+                                journal = self._record_specialist_failure(
+                                    agent_for_domain,
+                                    outcome="failed",
+                                    reason=f"{type(e).__name__}: {e}",
+                                )
+                                self._ensure_swarm_alternative(journal)
+                            except Exception as record_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Swarm replan record failed for %s error: %s",
+                                    domain,
+                                    record_exc,
+                                )
 
                 # Enforce the per-agent deadline for agents still running.
                 expired = [f for f in pending if agent_deadlines[f] <= now]

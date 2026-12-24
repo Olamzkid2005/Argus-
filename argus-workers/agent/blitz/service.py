@@ -285,6 +285,12 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
         )
         return _mcp_payload_to_result(name, target, payload)
 
+    try:
+        from supervision.store import default_db_path
+
+        replan_db_path = str(default_db_path())
+    except Exception:  # noqa: BLE001 - durable replan path is best effort
+        replan_db_path = None
     supervisor = PhaseSupervisor(
         engagement_id=engagement_id,
         phase=phase,
@@ -310,6 +316,7 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
         telemetry=telemetry,
         artifact_dir=artifact_dir,
         finding_verifier=_verify_finding_for_blitz,
+        replan_db_path=replan_db_path,
     )
     try:
         result: BlitzPhaseResult = supervisor.run()

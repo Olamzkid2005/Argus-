@@ -48,6 +48,7 @@ from coordination.models import (
     ResourceLimits,
     TaskStatus,
 )
+from coordination.runtime import coordination_block, record_tool_run
 from coordination.store import CoordinationStore
 
 __all__ = [
@@ -69,6 +70,8 @@ __all__ = [
     "CoordinationStore",
     "CoordinationValidationError",
     "DependencyCycleError",
+    "coordination_block",
+    "record_tool_run",
     "GovernanceDecision",
     "GovernanceGate",
     "GovernanceViolation",

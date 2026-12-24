@@ -1132,11 +1132,23 @@ def _output_results(
         outcome = decide_outcome(findings=findings)
 
     annotated = classification["verified"] + classification["rejected"] + classification["candidates"]
+    engagement_outcome = None
+    try:
+        from assessment_outcome import (
+            collect_engagement_outcome_facts,
+            store_engagement_outcome,
+        )
+
+        facts = collect_engagement_outcome_facts(engagement_id)
+        engagement_outcome = store_engagement_outcome(engagement_id, facts)
+    except Exception:
+        engagement_outcome = None
     output = {
         "engagement_id": engagement_id,
         "target": target,
         "status": outcome.status.value,
         "outcome": outcome.to_dict(),
+        "engagement_outcome": engagement_outcome,
         "total_findings": total,
         "summary": summary,
         "verified_findings": classification["verified"],

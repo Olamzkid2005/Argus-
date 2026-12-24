@@ -806,9 +806,8 @@ export const layer = Layer.effect(
           // Only configuration failures stay typed. Anything else raised while loading
           // (filesystem errors, bugs) keeps its previous fatal-defect behaviour rather
           // than becoming an ordinary, apparently recoverable configuration error.
-          Effect.catchIf(
-            (error) => !(error instanceof ConfigLoadError.LoadError),
-            (error) => Effect.die(error),
+          Effect.catch((error) =>
+            error instanceof ConfigLoadError.LoadError ? Effect.fail(error) : Effect.die(error),
           ),
         )
       }),

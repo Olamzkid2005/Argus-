@@ -52,6 +52,8 @@ class IntentTaskRunner:
         reporter: Reporter | None = None,
         reflector: Any | None = None,
         max_steps: int = 50,
+        replan_db_path: Any = None,
+        attempt_limit: int | None = None,
     ) -> None:
         self._store = store
         self._generator = generator
@@ -66,6 +68,8 @@ class IntentTaskRunner:
             refiner=refiner_service,
             reporter=self._reporter,
             reflector=reflector,
+            replan_db_path=replan_db_path,
+            attempt_limit=attempt_limit,
         )
         self._max_steps = max_steps
 
@@ -89,6 +93,7 @@ class IntentTaskRunner:
         request = {
             "task_id": str(task["id"]),
             "engagement_id": str(task["engagement_id"]),
+            "objective_id": str(task.get("objective_id") or ""),
             "objective": task["objective"],
             "intent": {
                 "id": str(intent.get("id") or ""),
@@ -104,7 +109,11 @@ class IntentTaskRunner:
             ),
         }
         raw = self._generator.generate(request)
-        plan = validate_generated_plan(raw)
+        plan = validate_generated_plan(
+            raw,
+            objective_id=str(task.get("objective_id") or ""),
+            engagement_id=str(task.get("engagement_id") or ""),
+        )
         self._store.insert_plan(str(task["id"]), plan.drafts)
         logger.info(
             "intent %s planned %d subtask(s) on task %s",
@@ -150,6 +159,19 @@ class IntentTaskRunner:
         if not objective:
             raise DelegationError("an intent objective is required to start a task")
 
+        objective_id = str(intent.get("objective_id") or "").strip()
+        if not objective_id:
+            objective_id = f"{engagement_id}:intent:{intent_id}"
+            from supervision.objectives import create_objective
+
+            create_objective(
+                engagement_id,
+                objective,
+                objective_id=objective_id,
+                kind="task",
+                required_outcome=objective,
+                required=True,
+            )
         task = self._task_for_intent(engagement_id, intent_id)
         if task is None:
             task = self._store.create_task(
@@ -157,6 +179,7 @@ class IntentTaskRunner:
                 objective,
                 intent_id=intent_id,
                 task_context_ref=f"intent:{intent_id}",
+                objective_id=objective_id,
             )
         task_id = str(task["id"])
         if task["status"] == "finished":

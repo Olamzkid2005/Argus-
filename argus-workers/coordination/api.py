@@ -58,6 +58,7 @@ from coordination.models import (
     validate_completion_conditions,
 )
 from coordination.store import CoordinationStore
+from supervision import contract as work_contract
 from utils.logging_utils import redact_string, redact_value
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,7 @@ class CoordinationAPI:
         *,
         governance: GovernanceGate | None = None,
         knowledge: KnowledgeBridge | None = None,
+        discovery_ingestor: Any = None,
         metrics: Any = None,
         journal: Any = None,
         clock: Callable[[], float] | None = None,
@@ -117,6 +119,7 @@ class CoordinationAPI:
         self.store = store
         self.governance: GovernanceGate = governance or ArgusGovernanceGate(store)
         self.knowledge = knowledge or KnowledgeBridge(None)
+        self.discovery_ingestor = discovery_ingestor
         self.metrics = metrics
         self.journal = journal
         self._clock = clock or store._clock  # noqa: SLF001 - shared clock
@@ -339,6 +342,16 @@ class CoordinationAPI:
         )
         decision.require("announcement refused by engagement governance")
         roles = [str(r).strip().lower() for r in (recipient_roles or []) if str(r).strip()]
+        existing_superseded = None
+        if supersedes:
+            if not is_commander:
+                self._audit_denial(
+                    ctx, "authorization.commander", "only the commander may supersede an announcement"
+                )
+                raise CoordinationAuthorizationError(
+                    "only the commander may supersede an announcement"
+                )
+            existing_superseded = self._require_announcement_in_scope(ctx, supersedes)
         announcement, _created = self.store.create_announcement(
             org_id=ctx.org_id,
             engagement_id=ctx.engagement_id,
@@ -354,17 +367,9 @@ class CoordinationAPI:
             idempotency_key=idempotency_key,
             now=self._now(now),
         )
-        if supersedes:
-            if not is_commander:
-                self._audit_denial(
-                    ctx, "authorization.commander", "only the commander may supersede an announcement"
-                )
-                raise CoordinationAuthorizationError(
-                    "only the commander may supersede an announcement"
-                )
-            existing = self._require_announcement_in_scope(ctx, supersedes)
+        if existing_superseded is not None:
             self.store.supersede_announcement(
-                existing["announcement_id"],
+                existing_superseded["announcement_id"],
                 superseded_by=announcement["announcement_id"],
                 org_id=ctx.org_id,
                 engagement_id=ctx.engagement_id,
@@ -815,6 +820,65 @@ class CoordinationAPI:
             self._audit_denial(ctx, f"claim.{operation}", str(exc))
             raise
 
+    def _claimed_work_contract_errors(
+        self, ctx: AgentContext, task: dict[str, Any]
+    ) -> list[str]:
+        errors: list[str] = []
+        objective_id = str(task.get("objective_id") or "").strip()
+        objective = None
+        if not objective_id or objective_id.lower() == "root":
+            errors.append("claimed task has no canonical objective_id")
+        else:
+            try:
+                objective = self.store.get_objective(
+                    objective_id, engagement_id=ctx.engagement_id
+                )
+            except Exception:  # noqa: BLE001 - lookup failure fails closed
+                objective = None
+            if not objective:
+                errors.append(
+                    f"objective {objective_id!r} is not a real objective in this engagement"
+                )
+        owner = str(task.get("owner_agent_id") or "").strip()
+        claim_kind = str(task.get("claim_kind") or task.get("_claim_kind") or "owner")
+        if not owner:
+            errors.append("claimed task has no owner_agent_id")
+        elif owner != ctx.agent_id and not (
+            bool(task.get("collaborative")) and claim_kind == "collaborator"
+        ):
+            errors.append("claimed task owner does not match the claimant")
+        contract_version = str(task.get("contract_version") or "").strip()
+        if contract_version != work_contract.CONTRACT_VERSION:
+            errors.append(
+                f"task contract_version {contract_version or 'missing'!r} is not current "
+                f"({work_contract.CONTRACT_VERSION})"
+            )
+        if not list(task.get("completion_conditions") or []):
+            errors.append("task has no acceptance conditions")
+        if not errors:
+            try:
+                work_contract.validate_work_item(
+                    {
+                        "id": str(task.get("task_id") or ""),
+                        "task_id": str(task.get("task_id") or ""),
+                        "engagement_id": str(task.get("engagement_id") or ctx.engagement_id),
+                        "objective_id": objective_id,
+                        "task_type": str(task.get("task_type") or "generic"),
+                        "role": str(task.get("task_type") or "generic"),
+                        "required_capabilities": list(task.get("required_capabilities") or []),
+                        "targets": list(task.get("targets") or []),
+                        "status": str(task.get("status") or "RUNNING"),
+                        "owner_agent_id": owner,
+                        "contract_version": contract_version,
+                        "result_schema": str(task.get("result_schema") or ""),
+                        "completion_conditions": list(task.get("completion_conditions") or []),
+                        "question": str(task.get("question") or task.get("title") or ""),
+                    }
+                )
+            except work_contract.ContractViolation as exc:
+                errors.extend(exc.errors)
+        return errors
+
     def _require_task_in_scope(self, ctx: AgentContext, task_id: str) -> dict[str, Any]:
         task = self.store.get_task(str(task_id), engagement_id=ctx.engagement_id)
         if not task:
@@ -980,6 +1044,24 @@ class CoordinationAPI:
                 pass
             self._audit_denial(ctx, "scope.task_claim", "claimed task targets are outside scope")
             raise GovernanceViolation("claimed task targets are outside engagement scope")
+        contract_errors = self._claimed_work_contract_errors(ctx, claimed)
+        if contract_errors:
+            try:
+                self.store.release_task(
+                    org_id=ctx.org_id,
+                    engagement_id=ctx.engagement_id,
+                    task_id=str(claimed["task_id"]),
+                    agent_id=ctx.agent_id,
+                    claim_token=str(claimed["claim_token"]),
+                    reason="contract_rejected",
+                    now=stamp,
+                )
+            except CoordinationError:
+                pass
+            raise CoordinationValidationError(
+                "work item cannot be dispatched under the work contract: "
+                + "; ".join(contract_errors[:6])
+            )
         if str(claimed.get("task_type")) == "assistance":
             self.store.claim_assistance_for_follow_up(
                 engagement_id=ctx.engagement_id,
@@ -1087,13 +1169,39 @@ class CoordinationAPI:
         parent = None
         if parent_task_id:
             parent = self._require_task_in_scope(ctx, parent_task_id)
-            if objective_id is None:
-                objective_id = parent.get("objective_id")
-        if objective_id is None:
-            objective_id = "root"
+        try:
+            resolved_objective_id = work_contract.resolve_work_objective_id(
+                self.store.list_objectives(ctx.engagement_id),
+                ctx.engagement_id,
+                explicit=objective_id,
+                parent_objective_id=(parent or {}).get("objective_id"),
+            )
+        except work_contract.ContractViolation as exc:
+            raise CoordinationValidationError(
+                "work item objective rejected: " + "; ".join(exc.errors)
+            ) from exc
+        objective = self.store.get_objective(
+            resolved_objective_id, engagement_id=ctx.engagement_id
+        )
+        if objective is None:
+            raise CoordinationValidationError(
+                f"objective {resolved_objective_id!r} does not exist in this engagement"
+            )
         dep_ids = [str(d) for d in (dependencies or []) if str(d)]
         if origin_note_id:
             self._require_note_in_scope(ctx, origin_note_id)
+        caps = normalise_capabilities(required_capabilities)
+        work_kind = "specialist" if caps else "generic"
+        result_schema = (
+            work_contract.SPECIALIST_RESULT_SCHEMA
+            if work_kind == "specialist"
+            else work_contract.WORK_RESULT_SCHEMA
+        )
+        acceptance_conditions = conditions or [
+            {"type": "contract_result_valid"},
+            {"type": "field_required", "field": "deliverable_summary"},
+        ]
+        question_value = question_value or clean_title
         stamp = self._now(now)
         task, created = self.store.create_task(
             org_id=ctx.org_id,
@@ -1101,12 +1209,12 @@ class CoordinationAPI:
             title=clean_title,
             description=clean_description,
             task_type=kind,
-            objective_id=str(objective_id),
+            objective_id=resolved_objective_id,
             parent_task_id=str(parent_task_id) if parent_task_id else None,
-            required_capabilities=normalise_capabilities(required_capabilities),
+            required_capabilities=caps,
             priority=priority,
             created_by_agent_id=ctx.agent_id,
-            completion_conditions=conditions,
+            completion_conditions=acceptance_conditions,
             required_deliverables=deliverables,
             required_evidence=max(0, int(required_evidence)),
             max_retries=max_retries,
@@ -1118,6 +1226,10 @@ class CoordinationAPI:
             origin_event=f"agent:{ctx.agent_id}",
             dependencies=dep_ids,
             question=question_value,
+            contract_version=work_contract.CONTRACT_VERSION,
+            result_schema=result_schema,
+            work_kind=work_kind,
+            required_outcomes=list(objective.get("required_outcomes") or []),
             now=stamp,
         )
         if created:
@@ -1375,6 +1487,12 @@ class CoordinationAPI:
             finding_ids=finding_list,
             verification_refs=verification_list,
             submission_key=submission_key,
+            contract_version=str(
+                task.get("contract_version") or work_contract.LEGACY_CONTRACT_VERSION
+            ),
+            result_schema=str(
+                task.get("result_schema") or work_contract.LEGACY_RESULT_SCHEMA
+            ),
             now=stamp,
         ))
         if not created:
@@ -1389,6 +1507,8 @@ class CoordinationAPI:
         result = evaluate_submission(
             store=self.store, gate=self.governance, task=task, submission=submission
         )
+        if result.passed:
+            self._ingest_accepted_discoveries(ctx, task, submission, result)
         decision = AcceptanceStatus.ACCEPTED.value if result.passed else AcceptanceStatus.REJECTED.value
         reason = "" if result.passed else ("; ".join(result.reasons)[:1000] or "incomplete submission")
         reviewed_submission, updated_task = self.store.review_submission(
@@ -1460,6 +1580,8 @@ class CoordinationAPI:
             submission=submission,
             manual_custom_attested=bool(acknowledge_custom),
         )
+        if decided == AcceptanceStatus.ACCEPTED.value and result.passed:
+            self._ingest_accepted_discoveries(ctx, task, submission, result)
         if decided == AcceptanceStatus.ACCEPTED.value and not result.passed:
             raise AcceptanceError(
                 "submission cannot be accepted: " + "; ".join(result.reasons)[:500]
@@ -1482,6 +1604,42 @@ class CoordinationAPI:
             "reasons": result.reasons,
             "checks": result.checks,
         }
+
+    def _ingest_accepted_discoveries(
+        self,
+        ctx: AgentContext,
+        task: dict[str, Any],
+        submission: dict[str, Any],
+        result: Any,
+    ) -> dict[str, Any] | None:
+        """Make graph ingestion part of acceptance (WP3)."""
+        if self.discovery_ingestor is None:
+            return None
+        normalized = (getattr(result, "checks", {}) or {}).get("normalized_result")
+        if not isinstance(normalized, dict):
+            return None
+        try:
+            summary = self.discovery_ingestor.ingest_result(
+                normalized,
+                task=task,
+                submission=submission,
+            )
+        except Exception as exc:  # noqa: BLE001 - graph failure must reject
+            summary = {
+                "ok": False,
+                "status": "failed",
+                "reason": str(exc)[:500],
+                "discoveries": [],
+                "decisions": [],
+            }
+        result.checks["discovery_ingestion"] = summary
+        if not summary.get("ok", False):
+            result.passed = False
+            reason = (
+                str(summary.get("reason") or "one or more discoveries were not ingested")[:500]
+            )
+            result.reasons.append(f"graph_ingest: {reason}")
+        return summary
 
     def read_submissions(
         self,

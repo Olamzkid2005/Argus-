@@ -1163,6 +1163,51 @@ def _suggested_todos(
     return todos
 
 
+def _incremental_intelligence_block(
+    engagement_id: str,
+    *,
+    objective: str = "",
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Retrieve current Incremental Intelligence for the free-form brief.
+
+    The conversational path bypasses the orchestrator planner, so without this
+    the verified angles and ineffective approaches accumulated by earlier
+    engagements were never surfaced (and no usage history was recorded).
+    Failure isolated: the brief still returns when the service is unavailable.
+    """
+    try:
+        from incremental_intelligence.service import (
+            get_incremental_service,
+            incremental_intelligence_enabled,
+        )
+
+        if not incremental_intelligence_enabled():
+            return {
+                "available": False,
+                "reason": "Incremental Intelligence is disabled",
+                "authorization": {"grants_execution": False},
+            }
+        service = get_incremental_service()
+        result = service.retrieve(
+            engagement_id,
+            objective=str(objective or ""),
+            limit=limit,
+            purpose="planning",
+        )
+        data = result.to_dict() if hasattr(result, "to_dict") else {}
+        data.setdefault("available", bool(getattr(result, "available", False)))
+        data.setdefault("authorized", bool(getattr(result, "authorized", False)))
+        data.setdefault("authorization", {"grants_execution": False})
+        return data
+    except Exception as exc:  # noqa: BLE001 - brief must survive
+        return {
+            "available": False,
+            "reason": str(exc)[:200],
+            "authorization": {"grants_execution": False},
+        }
+
+
 def _summarize_activation(skill: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(skill, dict) or not skill:
         return {}
@@ -1422,6 +1467,39 @@ def _supervision_block(
     return block
 
 
+def _coordination_block(
+    engagement_id: str,
+    *,
+    objective: str = "",
+    target: str = "",
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read shared-state coordination state and intelligence adapters for the brief."""
+    try:
+        from coordination.runtime import coordination_block
+
+        return coordination_block(
+            engagement_id,
+            objective=str(objective or ""),
+            target=str(target or ""),
+            db_path=db_path,
+        )
+    except Exception as exc:  # noqa: BLE001 - brief must survive any coordination failure
+        return {
+            "available": False,
+            "reason": str(exc)[:200],
+            "agents": 0,
+            "tasks": 0,
+            "notes": 0,
+            "open_tasks": [],
+            "intelligence": {
+                "recall": {"enabled": False, "experiences": [], "count": 0},
+                "retrieve": {"enabled": False, "records": [], "count": 0},
+            },
+            "authorization": {"grants_execution": False},
+        }
+
+
 def build_brief(
     engagement_id: str,
     *,
@@ -1630,6 +1708,10 @@ def build_brief(
         ctf=bool(ctf_block.get("tracked")),
         db_path=explicit_db_path,
     )
+    incremental_intelligence_block = _incremental_intelligence_block(
+        engagement_id,
+        objective=str(objective or "") or str(ctf_block.get("objective") or ""),
+    )
     application_model = _application_dependency_model(
         findings, local_hypotheses, graph_context
     )
@@ -1650,6 +1732,12 @@ def build_brief(
         hypotheses=hypotheses,
         findings=findings,
         spec_recall=spec_recall_block,
+        db_path=explicit_db_path,
+    )
+    coordination_block = _coordination_block(
+        engagement_id,
+        objective=str(objective or "").strip(),
+        target=target_value,
         db_path=explicit_db_path,
     )
 
@@ -1717,6 +1805,7 @@ def build_brief(
         "graph": graph_block,
         "ctf": ctf_block,
         "spec_recall": spec_recall_block,
+        "incremental_intelligence": incremental_intelligence_block,
         "application_model": application_model,
         "stagnation": stagnation_block,
         "objectives": supervision_block.get("objectives", {}),
@@ -1730,6 +1819,7 @@ def build_brief(
             "available": bool(supervision_block.get("available")),
             "reason": supervision_block.get("reason", ""),
         },
+        "coordination": coordination_block,
         "planner_todos": planner_todos[:10],
         "suggested_todos": suggested,
         "local_findings_count": len(findings),
@@ -1737,8 +1827,11 @@ def build_brief(
         "guidance": (
             "Native Argus security tools are attached in this session. "
             "SPEC objectives, graph hypotheses and todos are planning data "
-            "only: stay in engagement scope, verify before claiming a finding, "
-            "and keep todowrite aligned with suggested_todos."
+            "only: stay in engagement scope, verify before claiming a finding. "
+            "Use todowrite to update todo statuses as work advances (this tool "
+            "only seeds them). This brief never writes SPEC: after a confirmed "
+            "finding persist it (verification_agent + submit_deterministic_outcome) "
+            "so later engagements can recall it."
         ),
         "authorization": {"grants_execution": False},
     }

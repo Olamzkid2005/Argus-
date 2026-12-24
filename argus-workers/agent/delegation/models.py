@@ -17,6 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from supervision import contract as work_contract
+
 #: Maximum number of active planned subtasks in one task (plan §4.5/§4.7).
 MAX_ACTIVE_SUBTASKS = 15
 
@@ -168,6 +170,14 @@ class SubtaskDraft:
     #: Tool arguments as a JSON-serializable object (``argv`` list, ``timeout``,
     #: ``approval`` record, specialist routing). Validated by the generator.
     arguments: dict[str, Any] = field(default_factory=dict)
+    #: WP0/WP1 work contract: every draft belongs to a real objective and
+    #: declares acceptance conditions and the required result schema.
+    objective_id: str = ""
+    acceptance_conditions: tuple[dict[str, Any], ...] = ()
+    required_outcomes: tuple[dict[str, Any], ...] = ()
+    contract_version: str = work_contract.CONTRACT_VERSION
+    result_schema: str = work_contract.SPECIALIST_RESULT_SCHEMA
+    work_kind: str = "specialist"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -177,6 +187,12 @@ class SubtaskDraft:
             "completion_condition": self.completion_condition,
             "tool": self.tool,
             "arguments": dict(self.arguments),
+            "objective_id": self.objective_id,
+            "acceptance_conditions": [dict(item) for item in self.acceptance_conditions],
+            "required_outcomes": [dict(item) for item in self.required_outcomes],
+            "contract_version": self.contract_version,
+            "result_schema": self.result_schema,
+            "work_kind": self.work_kind,
         }
 
 

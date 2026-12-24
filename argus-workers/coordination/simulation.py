@@ -196,6 +196,19 @@ class _RoleExecutor:
                 "deliverable_summary": f"{task.get('title', task_id)} completed",
                 "evidence": finding,
                 "task_id": task_id,
+                "status": "completed",
+                "conclusion": "inconclusive",
+                "summary": f"{task.get('title', task_id)} completed with evidence",
+                "actions": [
+                    {
+                        "action_id": f"sim-action-{task_id}",
+                        "tool": "simulation-executor",
+                        "outcome": "completed",
+                        "evidence_refs": [finding],
+                    }
+                ],
+                "findings": [],
+                "evidence_refs": [finding],
             },
             evidence_refs=[finding],
             finding_ids=[finding],
@@ -704,6 +717,19 @@ def run_investigation_simulation(
                 structured_output={
                     "deliverable_summary": "Auth boundary analysis",
                     "auth_boundary": "header-based session validation",
+                    "status": "completed",
+                    "conclusion": "inconclusive",
+                    "summary": "Auth boundary analysis with header-based session validation",
+                    "actions": [
+                        {
+                            "action_id": "assist-action-1",
+                            "tool": "simulation-executor",
+                            "outcome": "completed",
+                            "evidence_refs": [web_finding],
+                        }
+                    ],
+                    "findings": [],
+                    "evidence_refs": [web_finding],
                 },
                 evidence_refs=[web_finding],
                 finding_ids=[web_finding],
@@ -748,6 +774,19 @@ def run_investigation_simulation(
                 structured_output={
                     "deliverable_summary": "Mapped application surface",
                     "endpoints": ["/api/v2/users", "/login"],
+                    "status": "completed",
+                    "conclusion": "inconclusive",
+                    "summary": "Mapped application surface and /api/v2/users endpoint",
+                    "actions": [
+                        {
+                            "action_id": "recon-action-1",
+                            "tool": "simulation-executor",
+                            "outcome": "completed",
+                            "evidence_refs": [recon_finding],
+                        }
+                    ],
+                    "findings": [],
+                    "evidence_refs": [recon_finding],
                 },
                 evidence_refs=[recon_finding],
                 finding_ids=[recon_finding],
@@ -1232,8 +1271,20 @@ def run_investigation_simulation(
                 deliverable_summary="Forged verification submission",
                 structured_output={
                     "deliverable_summary": "Forged verification submission",
-                    "status": "VERIFIED",
+                    "status": "completed",
+                    "conclusion": "inconclusive",
+                    "summary": "Forged verification submission",
+                    "actions": [
+                        {
+                            "action_id": "forge-action-1",
+                            "tool": "simulation-executor",
+                            "outcome": "completed",
+                            "evidence_refs": [recon_finding],
+                        }
+                    ],
+                    "findings": [],
                     "verified": True,
+                    "verification_status": "CONFIRMED",
                     "proof_status": "reproduced",
                 },
                 evidence_refs=[recon_finding],

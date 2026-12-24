@@ -19,6 +19,12 @@ must not persist graph facts or dispatch new work; use it to compare the loop
 against the deterministic coverage scheduler before switching ``on``.
 ``off`` is the rollback: the production planner drain task does nothing and the
 legacy workflow path keeps running.
+
+``ARGUS_LLM_PLANNER`` selects the evidence-driven exploration planner:
+``off`` (default) keeps the deterministic ``ExplorationPlanner``; ``shadow``
+runs the LLM planner non-mutating and retains both proposal sets plus a
+comparison report; ``on`` runs it live with the deterministic planner as the
+fail-closed fallback. Validation and write authority remain the dispatcher's.
 """
 
 from __future__ import annotations
@@ -37,16 +43,20 @@ FLAG_ENV_NAMES = {
     "hierarchical_delegation": "ARGUS_HIERARCHICAL_DELEGATION",
     "fact_intent_protocol": "ARGUS_FACT_INTENT_PROTOCOL",
     "todo_orchestration": "ARGUS_TODO_ORCHESTRATION",
+    "llm_planner": "ARGUS_LLM_PLANNER",
 }
 
 #: Unset fallback per flag. The planner loop (orchestration + graph exploration)
-#: is on by default in code; the other switches remain opt-in.
+#: is on by default in code; the other switches remain opt-in. The LLM
+#: exploration planner is opt-in: ``off`` uses the deterministic ExplorationPlanner,
+#: ``shadow`` records LLM proposals without creating intents, ``on`` runs live.
 DEFAULT_MODES = {
     "orchestration": "on",
     "graph_exploration": "on",
     "hierarchical_delegation": "off",
     "fact_intent_protocol": "off",
     "todo_orchestration": "off",
+    "llm_planner": "off",
 }
 
 
@@ -76,6 +86,16 @@ def flag_mode(flag: str) -> str:
 
 def graph_exploration_mode() -> str:
     return flag_mode("graph_exploration")
+
+
+def llm_planner_mode() -> str:
+    """The LLM exploration planner switch (``off`` | ``shadow`` | ``on``)."""
+    return flag_mode("llm_planner")
+
+
+def llm_planner_enabled() -> bool:
+    """True only when the LLM exploration planner runs live in production."""
+    return llm_planner_mode() == "on"
 
 
 def orchestration_mode() -> str:
@@ -130,6 +150,7 @@ def mode_report() -> dict[str, Any]:
     return {
         "orchestration": orchestration,
         "graph_exploration": graph_exploration,
+        "llm_planner": llm_planner_mode(),
         "effective": effective,
         "loop_enabled": effective != "off",
         "dispatch": effective == "on",
@@ -152,13 +173,22 @@ def shadow_plan(
     Build a shadow planning proposal without persisting or dispatching anything.
 
     Returns the planner's proposals next to the gap keys the deterministic
-    coverage scheduler would use, so a shadow comparison can be reviewed. No
+    coverage scheduler would use, so a shadow comparison can be reviewed. When
+    the LLM planner is selected, both the LLM and deterministic proposal sets
+    and their comparison metrics are retained alongside the review output. No
     planner turn row, intent node, outbox row or recon dispatch is written.
     """
     from database import graph_worker_rpc
     from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
+    from orchestrator_pkg.planning.llm_exploration_planner import (
+        LLMExplorationPlanner,
+        compare_proposals,
+        resolve_exploration_planner,
+        serialize_proposals,
+    )
 
-    planner = planner or ExplorationPlanner()
+    planner = planner or resolve_exploration_planner()
+    deterministic_planner = ExplorationPlanner()
     if dispatcher is None:
         overview = graph_worker_rpc.planner_snapshot(engagement_id)
         deterministic = graph_worker_rpc.coverage_gap_keys(engagement_id)
@@ -179,7 +209,7 @@ def shadow_plan(
             for asset_id in proposal.target_asset_ids
         }
     )
-    return {
+    result: dict[str, Any] = {
         "engagement_id": engagement_id,
         "mode": "shadow",
         "proposals": proposals,
@@ -188,3 +218,18 @@ def shadow_plan(
         "would_create_intents": len(proposals),
         "wrote": False,
     }
+    if isinstance(planner, LLMExplorationPlanner):
+        deterministic_proposals = deterministic_planner.plan(overview)
+        meta = dict(planner.last_meta or {})
+        result["llm_proposals"] = serialize_proposals(proposals)
+        result["deterministic_proposals"] = serialize_proposals(
+            deterministic_proposals
+        )
+        result["shadow_comparison"] = compare_proposals(
+            deterministic_proposals,
+            proposals,
+            overview=overview,
+            meta=meta,
+        )
+        result["planner_mode"] = "llm_shadow"
+    return result

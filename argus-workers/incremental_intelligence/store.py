@@ -1297,6 +1297,89 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
 
 
 _store: IncrementalIntelligenceStore | None = None
+class _TenantRoutingIncrementalIntelligenceStore(IncrementalIntelligenceStore):
+    """Route each tenant to the backend that can hold its records.
+
+    Mirrors ``TenantRoutingSpecStore``: a PostgreSQL server is configured
+    process-wide, but a local (free-form SQLite) engagement carries the
+    non-UUID placeholder tenant ``local``. Without routing, retrieval tried to
+    compare the UUID ``org_id`` column against ``local`` and failed with
+    ``invalid input syntax for type uuid``. A UUID tenant goes to PostgreSQL;
+    any other tenant goes to the local SQLite store.
+    """
+
+    backend = "postgres"
+
+    def __init__(
+        self,
+        primary: IncrementalIntelligenceStore,
+        local: IncrementalIntelligenceStore | None = None,
+    ) -> None:
+        self._primary = primary
+        self._local = (
+            local
+            if local is not None
+            else _SQLiteIncrementalIntelligenceStore(_local_db_path())
+        )
+
+    def _for(self, tenant_id: str) -> IncrementalIntelligenceStore:
+        from spec.store import is_postgres_tenant
+
+        return self._primary if is_postgres_tenant(tenant_id) else self._local
+
+    def get_head(self, tenant_id: str, intelligence_id: str):
+        return self._for(tenant_id).get_head(tenant_id, intelligence_id)
+
+    def find_by_key(self, tenant_id: str, intelligence_key: str):
+        return self._for(tenant_id).find_by_key(tenant_id, intelligence_key)
+
+    def get_history(self, tenant_id: str, intelligence_id: str):
+        return self._for(tenant_id).get_history(tenant_id, intelligence_id)
+
+    def query_heads_reporting(self, tenant_id: str, **kwargs: Any):
+        return self._for(tenant_id).query_heads_reporting(tenant_id, **kwargs)
+
+    def query_heads_reporting_page(self, tenant_id: str, **kwargs: Any):
+        return self._for(tenant_id).query_heads_reporting_page(tenant_id, **kwargs)
+
+    def create_head(self, record: IntelligenceRecord):
+        return self._for(record.tenant_id).create_head(record)
+
+    def append_version(self, record: IntelligenceRecord, expected_version: int):
+        return self._for(record.tenant_id).append_version(record, expected_version)
+
+    def append_link(
+        self,
+        tenant_id: str,
+        from_intelligence_id: str,
+        to_intelligence_id: str,
+        relation: str,
+        detail: str = "",
+    ) -> bool:
+        return self._for(tenant_id).append_link(
+            tenant_id,
+            from_intelligence_id,
+            to_intelligence_id,
+            relation,
+            detail,
+        )
+
+    def links_for(self, tenant_id: str, intelligence_id: str):
+        return self._for(tenant_id).links_for(tenant_id, intelligence_id)
+
+    def record_usage(self, tenant_id: str, event: dict[str, Any]):
+        return self._for(tenant_id).record_usage(tenant_id, event)
+
+    def usage_for(self, tenant_id: str, **kwargs: Any):
+        return self._for(tenant_id).usage_for(tenant_id, **kwargs)
+
+    def close(self) -> None:
+        try:
+            self._primary.close()
+        finally:
+            self._local.close()
+
+
 _store_lock = threading.Lock()
 
 
@@ -1312,7 +1395,9 @@ def get_incremental_store(
     with _store_lock:
         if _store is None:
             _store = (
-                _PostgresIncrementalIntelligenceStore()
+                _TenantRoutingIncrementalIntelligenceStore(
+                    _PostgresIncrementalIntelligenceStore()
+                )
                 if backend == "postgres"
                 else _SQLiteIncrementalIntelligenceStore()
             )
@@ -1322,7 +1407,7 @@ def get_incremental_store(
 def reset_incremental_store() -> None:
     global _store
     with _store_lock:
-        if _store is not None and _store.backend == "sqlite":
+        if _store is not None:
             try:
                 _store.close()
             except Exception:  # pragma: no cover - best-effort cleanup

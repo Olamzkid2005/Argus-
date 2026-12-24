@@ -261,7 +261,17 @@ def load_ledger(
     if not engagement_id:
         return _empty_ledger("")
     if db_path is None and _postgres_mode():
-        return _load_postgres(engagement_id)
+        try:
+            return _load_postgres(engagement_id)
+        except Exception:
+            # A configured DATABASE_URL may point at a server that does not
+            # host the assessment tables (e.g. a local free-form session whose
+            # ledger lives in the sqlite assessment store). Fall back to the
+            # local ledger instead of losing the durable state.
+            path = _default_db_path()
+            if path.exists():
+                return _load_sqlite(engagement_id, path)
+            return _empty_ledger(engagement_id)
     path = Path(db_path) if db_path else _default_db_path()
     if not path.exists():
         return _empty_ledger(engagement_id)
@@ -572,7 +582,10 @@ def apply_updates(
             or ledger.get("flag_format")
         ):
             if db_path is None and _postgres_mode():
-                _save_postgres(ledger)
+                try:
+                    _save_postgres(ledger)
+                except Exception:
+                    _save_sqlite(ledger, _default_db_path())
             else:
                 path = Path(db_path) if db_path else _default_db_path()
                 _save_sqlite(ledger, path)

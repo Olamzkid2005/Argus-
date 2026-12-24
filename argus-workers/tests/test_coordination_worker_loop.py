@@ -5,7 +5,37 @@ from __future__ import annotations
 import pytest
 
 from coordination.models import ResourceLimits, TaskStatus
-from coordination.worker_loop import AutonomousAgent, ExecutorResult
+from coordination.worker_loop import AutonomousAgent, ExecutorResult as _ExecutorResult
+
+
+def ExecutorResult(*args, **kwargs):
+    """Test helper: attach a contract-valid structured result to submissions."""
+    if (
+        "structured_output" not in kwargs
+        and not kwargs.get("blocker")
+        and not kwargs.get("releases")
+        and not kwargs.get("assistance")
+    ):
+        summary = str(kwargs.get("deliverable_summary") or "work complete")
+        kwargs.setdefault(
+            "structured_output",
+            {
+                "status": "completed",
+                "conclusion": "no_finding",
+                "summary": summary,
+                "actions": [
+                    {
+                        "action_id": "test-action-1",
+                        "tool": "test-tool",
+                        "outcome": "completed",
+                        "evidence_refs": ["tool:test-tool:test-action-1"],
+                    }
+                ],
+                "findings": [],
+                "evidence_refs": ["tool:test-tool:test-action-1"],
+            },
+        )
+    return _ExecutorResult(*args, **kwargs)
 from tests.coordination_support import (
     assign_standard_team,
     make_harness,

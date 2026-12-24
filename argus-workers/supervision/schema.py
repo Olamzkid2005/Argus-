@@ -140,6 +140,8 @@ CREATE TABLE IF NOT EXISTS engagement_goals (
     scope TEXT NOT NULL DEFAULT '[]',
     policy TEXT NOT NULL DEFAULT '{}',
     required_outcomes TEXT NOT NULL DEFAULT '[]',
+    schema_version TEXT NOT NULL DEFAULT 'legacy.v0',
+    contract_version TEXT NOT NULL DEFAULT 'legacy.v0',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     updated_by TEXT NOT NULL DEFAULT '',
@@ -152,6 +154,11 @@ CREATE TABLE IF NOT EXISTS investigation_objectives (
     kind TEXT NOT NULL DEFAULT 'generic',
     description TEXT NOT NULL DEFAULT '',
     required_outcome TEXT NOT NULL DEFAULT '',
+    acceptance_mode TEXT NOT NULL DEFAULT 'coverage',
+    contract_version TEXT NOT NULL DEFAULT 'legacy.v0',
+    required_outcomes TEXT NOT NULL DEFAULT '[]',
+    expected_result_schema TEXT NOT NULL DEFAULT 'legacy.v0',
+    owner_agent_id TEXT NOT NULL DEFAULT '',
     evidence_requirements TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'pending',
     assigned_agent TEXT NOT NULL DEFAULT '',
@@ -187,6 +194,28 @@ CREATE TABLE IF NOT EXISTS replan_decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_replan_decisions_engagement
     ON replan_decisions(engagement_id, created_at);
+
+CREATE TABLE IF NOT EXISTS discovery_plan_decisions (
+    decision_id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL DEFAULT '',
+    discovery_id TEXT NOT NULL DEFAULT '',
+    graph_item_id TEXT NOT NULL DEFAULT '',
+    graph_item_type TEXT NOT NULL DEFAULT '',
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    work_item_id TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0,
+    payload TEXT NOT NULL DEFAULT '{}',
+    contract_version TEXT NOT NULL DEFAULT '1.0',
+    consumed_at TEXT NOT NULL DEFAULT '',
+    consumed_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_discovery_plan_decisions_engagement
+    ON discovery_plan_decisions(engagement_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_discovery_plan_decisions_discovery
+    ON discovery_plan_decisions(engagement_id, discovery_id);
 
 CREATE TABLE IF NOT EXISTS strategy_state (
     engagement_id TEXT PRIMARY KEY,
@@ -286,6 +315,157 @@ CREATE TABLE IF NOT EXISTS hypothesis_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_hypothesis_attempts_hypothesis
     ON hypothesis_attempts(engagement_id, hypothesis_id, created_at);
+
+CREATE TABLE IF NOT EXISTS work_item_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL DEFAULT '',
+    engagement_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL,
+    work_item_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT '',
+    attempt_number INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL,
+    technique_fingerprint TEXT NOT NULL DEFAULT '{}',
+    hypothesis TEXT NOT NULL DEFAULT '',
+    expected_signal TEXT NOT NULL DEFAULT '',
+    observed_result TEXT NOT NULL DEFAULT '',
+    failure_class TEXT NOT NULL DEFAULT '',
+    evidence_refs TEXT NOT NULL DEFAULT '[]',
+    next_work_item_id TEXT NOT NULL DEFAULT '',
+    blocker_id TEXT NOT NULL DEFAULT '',
+    replan_request_id TEXT NOT NULL DEFAULT '',
+    contract_version TEXT NOT NULL DEFAULT '1.0',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_work_item_attempts_work
+    ON work_item_attempts(engagement_id, work_item_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_work_item_attempts_objective
+    ON work_item_attempts(engagement_id, objective_id, created_at);
+
+CREATE TABLE IF NOT EXISTS work_item_blockers (
+    blocker_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL DEFAULT '',
+    engagement_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL DEFAULT '',
+    work_item_id TEXT NOT NULL DEFAULT '',
+    agent_id TEXT NOT NULL DEFAULT '',
+    code TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    observed_evidence TEXT NOT NULL DEFAULT '',
+    evidence_refs TEXT NOT NULL DEFAULT '[]',
+    unblock_condition TEXT NOT NULL DEFAULT '',
+    attempted_actions TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'open',
+    resolved_by TEXT NOT NULL DEFAULT '',
+    contract_version TEXT NOT NULL DEFAULT '1.0',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_work_item_blockers_work
+    ON work_item_blockers(engagement_id, work_item_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_work_item_blockers_objective
+    ON work_item_blockers(engagement_id, objective_id, status);
+
+CREATE TABLE IF NOT EXISTS work_replan_requests (
+    request_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL DEFAULT '',
+    engagement_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL,
+    work_item_id TEXT NOT NULL DEFAULT '',
+    attempt_id TEXT NOT NULL DEFAULT '',
+    attempt_number INTEGER NOT NULL DEFAULT 0,
+    failure_class TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    failed_hypothesis TEXT NOT NULL DEFAULT '',
+    failed_fingerprint TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    decision TEXT NOT NULL DEFAULT '',
+    next_work_item_id TEXT NOT NULL DEFAULT '',
+    alternative_fingerprint TEXT NOT NULL DEFAULT '',
+    blocker_id TEXT NOT NULL DEFAULT '',
+    resolution_note TEXT NOT NULL DEFAULT '',
+    contract_version TEXT NOT NULL DEFAULT '1.0',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    resolved_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_work_replan_requests_objective
+    ON work_replan_requests(engagement_id, objective_id, status);
+CREATE INDEX IF NOT EXISTS idx_work_replan_requests_work
+    ON work_replan_requests(engagement_id, work_item_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_work_replan_requests_attempt
+    ON work_replan_requests(engagement_id, objective_id, attempt_id);
+
+CREATE TABLE IF NOT EXISTS work_outcome_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL DEFAULT '',
+    work_item_id TEXT NOT NULL DEFAULT '',
+    result_schema TEXT NOT NULL DEFAULT 'legacy.v0',
+    contract_version TEXT NOT NULL DEFAULT 'legacy.v0',
+    result_status TEXT NOT NULL DEFAULT '',
+    result_payload TEXT NOT NULL DEFAULT '{}',
+    proof_state TEXT NOT NULL DEFAULT 'unverified',
+    verification_record_id TEXT NOT NULL DEFAULT '',
+    producer_work_item_id TEXT NOT NULL DEFAULT '',
+    producer_agent_id TEXT NOT NULL DEFAULT '',
+    verifier_work_item_id TEXT NOT NULL DEFAULT '',
+    verifier_agent_id TEXT NOT NULL DEFAULT '',
+    legacy INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_work_outcome_snapshots_engagement
+    ON work_outcome_snapshots(engagement_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_work_outcome_snapshots_work
+    ON work_outcome_snapshots(engagement_id, work_item_id, created_at);
+
+CREATE TABLE IF NOT EXISTS verification_receipts (
+    receipt_id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL DEFAULT '',
+    objective_id TEXT NOT NULL DEFAULT '',
+    verification_result_id TEXT NOT NULL DEFAULT '',
+    contract_id TEXT NOT NULL DEFAULT '',
+    contract_version TEXT NOT NULL DEFAULT '',
+    verifier_id TEXT NOT NULL DEFAULT '',
+    verifier_version TEXT NOT NULL DEFAULT '',
+    producer_work_item_id TEXT NOT NULL DEFAULT '',
+    verifier_work_item_id TEXT NOT NULL DEFAULT '',
+    producer_agent_id TEXT NOT NULL DEFAULT '',
+    verifier_agent_id TEXT NOT NULL DEFAULT '',
+    proof_status TEXT NOT NULL DEFAULT 'unverified',
+    target TEXT NOT NULL DEFAULT '',
+    auth_context TEXT NOT NULL DEFAULT '{}',
+    observed_result TEXT NOT NULL DEFAULT '',
+    control_result TEXT NOT NULL DEFAULT '',
+    evidence_refs TEXT NOT NULL DEFAULT '[]',
+    artifact_hashes TEXT NOT NULL DEFAULT '{}',
+    replay_steps TEXT NOT NULL DEFAULT '[]',
+    expires_at TEXT NOT NULL DEFAULT '',
+    contract_version_policy TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verification_receipts_engagement
+    ON verification_receipts(engagement_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_verification_receipts_finding
+    ON verification_receipts(engagement_id, finding_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_verification_receipts_result
+    ON verification_receipts(engagement_id, verification_result_id, created_at);
+
+CREATE TABLE IF NOT EXISTS engagement_outcome_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    input_digest TEXT NOT NULL DEFAULT '',
+    unresolved_outcome_ids TEXT NOT NULL DEFAULT '[]',
+    reasons TEXT NOT NULL DEFAULT '[]',
+    facts TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_engagement_outcome_snapshots_engagement
+    ON engagement_outcome_snapshots(engagement_id, created_at);
 """
 
 #: Additive hypothesis columns. Each entry is (name, SQLite/Postgres column type).
@@ -301,20 +481,58 @@ HYPOTHESIS_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
+GOAL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("schema_version", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+    ("contract_version", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+)
+
+ATTEMPT_WP2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("replan_request_id", "TEXT NOT NULL DEFAULT ''"),
+)
+
+OBJECTIVE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("acceptance_mode", "TEXT NOT NULL DEFAULT 'coverage'"),
+    ("contract_version", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+    ("required_outcomes", "TEXT NOT NULL DEFAULT '[]'"),
+    ("expected_result_schema", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+    ("owner_agent_id", "TEXT NOT NULL DEFAULT ''"),
+)
+
+FINDING_PROVENANCE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("producer_work_item_id", "TEXT NOT NULL DEFAULT ''"),
+    ("verifier_work_item_id", "TEXT NOT NULL DEFAULT ''"),
+    ("producer_agent_id", "TEXT NOT NULL DEFAULT ''"),
+    ("verifier_agent_id", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+def _add_columns(
+    conn: sqlite3.Connection,
+    table: str,
+    columns: tuple[tuple[str, str], ...],
+) -> None:
+    existing = {
+        row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if not existing:
+        return
+    for name, ddl in columns:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
 def ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
     """Create/upgrade the supervision tables on a local SQLite connection."""
     conn.executescript(TABLES_SQL)
-    existing = {
-        row[1] for row in conn.execute("PRAGMA table_info(hypotheses)").fetchall()
-    }
-    if existing:
-        for name, ddl in HYPOTHESIS_COLUMNS:
-            if name not in existing:
-                conn.execute(f"ALTER TABLE hypotheses ADD COLUMN {name} {ddl}")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_hypotheses_canonical "
-            "ON hypotheses(engagement_id, canonical_key)"
-        )
+    _add_columns(conn, "hypotheses", HYPOTHESIS_COLUMNS)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_hypotheses_canonical "
+        "ON hypotheses(engagement_id, canonical_key)"
+    )
+    _add_columns(conn, "work_item_attempts", ATTEMPT_WP2_COLUMNS)
+    _add_columns(conn, "engagement_goals", GOAL_COLUMNS)
+    _add_columns(conn, "investigation_objectives", OBJECTIVE_COLUMNS)
+    _add_columns(conn, "findings", FINDING_PROVENANCE_COLUMNS)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_negative_results_hypothesis "
         "ON negative_results(engagement_id, hypothesis_id, created_at)"

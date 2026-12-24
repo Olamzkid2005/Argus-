@@ -25,6 +25,7 @@ from coordination.governance import (  # type: ignore[attr-defined]
     validate_evidence_refs,
 )
 from coordination.models import json_list, json_object
+from supervision import contract as work_contract
 
 
 @dataclass
@@ -88,6 +89,85 @@ def evaluate_submission(
         "submission_not_empty",
         _present(summary) or bool(structured),
         "the submission has no deliverable summary and no structured output",
+    )
+
+    # 1a) Shared objective/ownership/result contract (WP0/WP1).
+    objective_errors: list[str] = []
+    objective_id = str(task.get("objective_id") or "").strip()
+    if not objective_id or objective_id.lower() == "root":
+        objective_errors.append("work item has no canonical objective_id")
+    else:
+        try:
+            objective = store.get_objective(
+                objective_id, engagement_id=engagement_id or None
+            )
+        except Exception:  # noqa: BLE001 - lookup failure fails closed
+            objective = None
+        if not objective:
+            objective_errors.append(
+                f"objective {objective_id!r} is not a real objective in this engagement"
+            )
+        elif str(objective.get("engagement_id") or "") != engagement_id:
+            objective_errors.append("objective belongs to another engagement")
+    record(
+        "objective_contract",
+        not objective_errors,
+        "; ".join(objective_errors),
+        {"objective_id": objective_id},
+    )
+
+    owner_errors: list[str] = []
+    submission_agent = str(submission.get("agent_id") or "").strip()
+    task_owner = str(task.get("owner_agent_id") or "").strip()
+    if not task_owner:
+        owner_errors.append("claimed work item has no owner_agent_id")
+    if not submission_agent:
+        owner_errors.append("result has no owner/submitting agent identity")
+    if task_owner and submission_agent and task_owner != submission_agent:
+        allowed_collaborator = False
+        if bool(task.get("collaborative")):
+            try:
+                participants = store.list_participants(str(task.get("task_id") or ""))
+                allowed_collaborator = any(
+                    str(item.get("agent_id") or "") == submission_agent
+                    and str(item.get("status") or "").upper()
+                    in {"ACTIVE", "RUNNING", "CLAIMED"}
+                    for item in participants
+                )
+            except Exception:  # noqa: BLE001 - lookup failure fails closed
+                allowed_collaborator = False
+        if not allowed_collaborator:
+            owner_errors.append("result owner does not match the work item owner")
+    record(
+        "owner_contract",
+        not owner_errors,
+        "; ".join(owner_errors),
+        {"owner_agent_id": task_owner, "submitting_agent_id": submission_agent},
+    )
+
+    normalized_result, contract_errors = work_contract.normalize_result_for_task(
+        task,
+        submission,
+        result_schema=str(task.get("result_schema") or work_contract.WORK_RESULT_SCHEMA),
+    )
+    result_status = ""
+    if normalized_result is not None:
+        result_status = str(normalized_result.get("status") or "")
+    elif isinstance(structured, dict):
+        result_status = str(structured.get("status") or "")
+    contract_valid = not contract_errors
+    contract_summary = {
+        "valid": contract_valid,
+        "errors": list(contract_errors),
+        "result_status": result_status,
+        "contract_version": str(task.get("contract_version") or work_contract.LEGACY_CONTRACT_VERSION),
+        "result_schema": str(task.get("result_schema") or work_contract.LEGACY_RESULT_SCHEMA),
+    }
+    record(
+        "result_contract",
+        contract_valid,
+        "contract violation: " + "; ".join(contract_errors[:6]) if contract_errors else "",
+        contract_summary,
     )
 
     # 2) Declared evidence references resolve to authorized engagement records.
@@ -179,6 +259,8 @@ def evaluate_submission(
         kind = str(condition.get("type") or "")
         if kind == "always":
             record("condition:always", True)
+        elif kind == "contract_result_valid":
+            record("condition:contract_result_valid", contract_valid)
         elif kind == "min_evidence":
             needed = int(condition.get("count", 1) or 0)
             record(
@@ -253,7 +335,9 @@ def evaluate_submission(
         checks={
             "evaluated_at_source": "coordination.acceptance",
             "checks": checks,
+            "result_contract": contract_summary,
             "valid_evidence_refs": valid_refs,
+            "normalized_result": normalized_result,
         },
     )
 

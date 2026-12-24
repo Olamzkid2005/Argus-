@@ -328,7 +328,7 @@ class LLMAgentConfig:
     model: str = "gpt-4o-mini"
     max_iterations: int = 10
     temperature: float = 0.1
-    max_tokens_plan: int = 300  # tokens per tool selection call
+    max_tokens_plan: int = 1000  # tokens per tool selection / review call
     max_tokens_synth: int = 2000  # tokens for findings synthesis
     max_tokens_report: int = 3000  # tokens for final report
     context_max_tokens: int = 6000  # max context passed to LLM (raised from 3500)
@@ -349,6 +349,7 @@ class LLMAgentConfig:
             model=os.getenv("LLM_AGENT_MODEL", "gpt-4o-mini"),
             max_iterations=int(os.getenv("LLM_AGENT_MAX_ITERATIONS", "10")),
             temperature=float(os.getenv("LLM_AGENT_TEMPERATURE", "0.1")),
+            max_tokens_plan=int(os.getenv("LLM_AGENT_MAX_TOKENS_PLAN", "1000")),
             zero_finding_stop=int(os.getenv("LLM_AGENT_ZERO_FINDING_STOP", "4")),
         )
 
@@ -462,6 +463,7 @@ LLM_MAX_COST_PER_ENGAGEMENT = CONFIG.llm.max_cost_per_engagement
 LLM_AGENT_MODEL = CONFIG.llm_agent.model
 LLM_AGENT_MAX_ITERATIONS = CONFIG.llm_agent.max_iterations
 LLM_AGENT_TEMPERATURE = CONFIG.llm_agent.temperature
+LLM_AGENT_MAX_TOKENS_PLAN = CONFIG.llm_agent.max_tokens_plan
 LLM_AGENT_MAX_TOKENS_SYNTH = CONFIG.llm_agent.max_tokens_synth
 LLM_AGENT_MAX_TOKENS_REPORT = CONFIG.llm_agent.max_tokens_report
 LLM_AGENT_CONTEXT_MAX_TOKENS = CONFIG.llm_agent.context_max_tokens

@@ -71,6 +71,7 @@ fi
 # the loop. ARGUS_ORCHESTRATION_V2=off is the one-switch rollback.
 export ARGUS_ORCHESTRATION_V2="${ARGUS_ORCHESTRATION_V2:-on}"
 export ARGUS_GRAPH_EXPLORATION="${ARGUS_GRAPH_EXPLORATION:-on}"
+export ARGUS_LLM_PLANNER="${ARGUS_LLM_PLANNER:-off}"
 
 ARGUS_PKG="$SCRIPT_DIR/Argus-Tui/packages/opencode"
 ARGUS_CLI_PKG="$SCRIPT_DIR/Argus-Tui/packages/cli"

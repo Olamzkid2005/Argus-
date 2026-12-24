@@ -1116,3 +1116,498 @@ def decide_outcome(
         counts=counts,
         reasons=reasons,
     )
+
+
+# ── WP5: one truthful engagement outcome calculator ───────────────────
+
+class EngagementOutcome(StrEnum):
+    """Engagement-level outcome vocabulary (FIVE-MANDATES-PLAN Section 5)."""
+
+    VERIFIED = "verified"
+    COMPLETED = "completed"
+    PARTIALLY_COMPLETED = "partially_completed"
+    BLOCKED = "blocked"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+
+
+#: Exit codes for the engagement outcome. Only ``verified`` and ``completed``
+#: return success; partial and blocked runs are distinct non-zero codes.
+ENGAGEMENT_EXIT_CODES: dict[EngagementOutcome, int] = {
+    EngagementOutcome.VERIFIED: 0,
+    EngagementOutcome.COMPLETED: 0,
+    EngagementOutcome.PARTIALLY_COMPLETED: 6,
+    EngagementOutcome.BLOCKED: 5,
+    EngagementOutcome.FAILED: 1,
+    EngagementOutcome.INTERRUPTED: 130,
+}
+PARTIALLY_COMPLETED_EXIT_CODE = 6
+BLOCKED_EXIT_CODE = 5
+ENGAGEMENT_OUTCOME_POLICY_VERSION = "argus.engagement_outcome.v1"
+
+_SETTLED_OBJECTIVE_STATES = frozenset(
+    {"verified", "satisfied", "completed", "done", "closed", "settled"}
+)
+_OPEN_WORK_STATES = frozenset(
+    {
+        "ready",
+        "pending",
+        "running",
+        "claimed",
+        "in_progress",
+        "retrying",
+        "queued",
+        "created",
+        "blocked",
+    }
+)
+
+
+def _eng_text(value: Any, limit: int = 400) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _eng_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "valid"}
+
+
+def _eng_facts_digest(facts: dict[str, Any]) -> str:
+    canonical = json.dumps(facts, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def calculate_engagement_outcome(
+    facts: dict[str, Any] | None = None,
+    *,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Derive the one truthful engagement outcome from recorded facts.
+
+    The caller never supplies a final outcome label: only facts are accepted.
+    A ``status``/``outcome`` key in the facts mapping is deliberately ignored.
+    See Section 5 of ``docs/FIVE-MANDATES-PLAN.md`` for the vocabulary.
+    """
+    source = dict(facts or {})
+    stamp = str(now or datetime.now(UTC).isoformat())
+    reasons: list[str] = []
+    unresolved: list[str] = []
+    required_outcomes = [
+        dict(item)
+        for item in (source.get("required_outcomes") or [])
+        if isinstance(item, dict)
+    ]
+    objectives = [
+        dict(item) for item in (source.get("objectives") or []) if isinstance(item, dict)
+    ]
+    objectives_by_id = {
+        _eng_text(item.get("id")): item for item in objectives if item.get("id")
+    }
+    work_items = [
+        dict(item)
+        for item in (source.get("work_items") or [])
+        if isinstance(item, dict)
+    ]
+    proof_checks = [
+        dict(item) for item in (source.get("proof_checks") or []) if isinstance(item, dict)
+    ]
+    blockers = [
+        dict(item) for item in (source.get("blockers") or []) if isinstance(item, dict)
+    ]
+
+    digest = _eng_facts_digest(source)
+    base = {
+        "policy_version": ENGAGEMENT_OUTCOME_POLICY_VERSION,
+        "timestamp": stamp,
+        "input_digest": digest,
+        "unresolved_outcome_ids": unresolved,
+        "reasons": reasons,
+    }
+
+    def finish(outcome: EngagementOutcome, **extra: Any) -> dict[str, Any]:
+        return {
+            **base,
+            "outcome": outcome.value,
+            "exit_code": ENGAGEMENT_EXIT_CODES[outcome],
+            **extra,
+        }
+
+    # Execution states are kept separate from engagement outcome.
+    if _eng_bool(source.get("persistence_failed")):
+        reasons.append("persistence_failed")
+        return finish(
+            EngagementOutcome.FAILED, exit_code=PERSISTENCE_FAILED_EXIT_CODE
+        )
+    if _eng_bool(source.get("authorization_refused")):
+        reasons.append("authorization_refused")
+        return finish(
+            EngagementOutcome.FAILED, exit_code=AUTHORIZATION_REFUSED_EXIT_CODE
+        )
+    if _eng_bool(source.get("interrupted")):
+        reasons.append("interrupted")
+        return finish(EngagementOutcome.INTERRUPTED)
+    if _eng_bool(source.get("execution_failed")):
+        reasons.append("execution_failed")
+        return finish(EngagementOutcome.FAILED)
+
+    goal = source.get("goal")
+    if not isinstance(goal, dict) or not required_outcomes:
+        reasons.append("objective_contract_missing")
+        return finish(EngagementOutcome.PARTIALLY_COMPLETED)
+
+    required = [item for item in required_outcomes if item.get("required", True)]
+    if not required:
+        reasons.append("objective_contract_missing")
+        return finish(EngagementOutcome.PARTIALLY_COMPLETED)
+
+    unresolved_required: list[dict[str, Any]] = []
+    proof_required = False
+    all_proof_valid = True
+    for outcome in required:
+        outcome_id = _eng_text(
+            outcome.get("id") or outcome.get("outcome_id") or outcome.get("description"),
+            200,
+        )
+        mode = _eng_text(
+            outcome.get("acceptance_mode") or outcome.get("mode") or "coverage", 32
+        ).lower()
+        is_proof = mode == "proof"
+        if is_proof:
+            proof_required = True
+        linked_ids = [
+            _eng_text(item, 200)
+            for item in (outcome.get("objective_ids") or [])
+            if _eng_text(item, 200)
+        ]
+        linked = [objectives_by_id[item] for item in linked_ids if item in objectives_by_id]
+        if linked:
+            objectives_settled = all(
+                _eng_text(item.get("status"), 40).lower() in _SETTLED_OBJECTIVE_STATES
+                for item in linked
+            )
+        else:
+            # An outcome without linked objectives can still carry a recorded
+            # settled fact from a concrete coverage run.
+            objectives_settled = _eng_bool(outcome.get("settled"))
+
+        proof_valid = False
+        if is_proof:
+            checks = [
+                item
+                for item in proof_checks
+                if _eng_text(item.get("outcome_id"), 200) == outcome_id
+                or _eng_text(item.get("objective_id"), 200) in linked_ids
+                or (
+                    not item.get("outcome_id")
+                    and not item.get("objective_id")
+                    and _eng_text(item.get("id"), 200) == outcome_id
+                )
+            ]
+            proof_valid = bool(checks) and all(_eng_bool(item.get("valid")) for item in checks)
+            if not proof_valid:
+                all_proof_valid = False
+
+        settled = objectives_settled and (proof_valid if is_proof else True)
+        if not settled:
+            unresolved_required.append(outcome)
+            if outcome_id:
+                unresolved.append(outcome_id)
+
+    # Required work that is still open prevents a terminal completion claim.
+    open_required_work = []
+    for item in work_items:
+        if item.get("required") is False:
+            continue
+        status = _eng_text(item.get("status"), 40).lower()
+        if status not in _OPEN_WORK_STATES:
+            continue
+        open_required_work.append(item)
+
+    if not unresolved_required and not open_required_work:
+        if proof_required:
+            if not all_proof_valid:
+                reasons.append("proof_not_valid")
+                return finish(EngagementOutcome.PARTIALLY_COMPLETED)
+            return finish(EngagementOutcome.VERIFIED)
+        return finish(EngagementOutcome.COMPLETED)
+
+    # Valid external blockers only produce ``blocked`` when no viable work
+    # remains. Budget, time and model failures stay partial.
+    valid_blocker_for_unresolved = False
+    blocker_targets: set[str] = set()
+    for blocker in blockers:
+        valid = blocker.get("valid")
+        if valid is None:
+            valid = (
+                bool(_eng_text(blocker.get("code"), 80))
+                and bool(_eng_text(blocker.get("observed_evidence"), 500))
+                and bool(_eng_text(blocker.get("unblock_condition"), 300))
+                and _eng_text(blocker.get("status"), 30).lower()
+                not in {"resolved", "closed"}
+            )
+        if not _eng_bool(valid):
+            continue
+        target = _eng_text(
+            blocker.get("outcome_id") or blocker.get("objective_id"), 200
+        )
+        if target:
+            blocker_targets.add(target)
+    if unresolved_required:
+        # ``blocked`` means every unsettled required outcome is held by a valid
+        # external precondition. One blocked outcome plus another unblocked
+        # outcome is only partially completed.
+        valid_blocker_for_unresolved = all(
+            (_eng_text(item.get("id"), 200) in blocker_targets)
+            or any(
+                _eng_text(oid, 200) in blocker_targets
+                for oid in (item.get("objective_ids") or [])
+            )
+            for item in unresolved_required
+        )
+    viable_work = any(
+        _eng_bool(item.get("viable", True))
+        and _eng_text(item.get("status"), 40).lower()
+        in (_OPEN_WORK_STATES - {"blocked"})
+        for item in open_required_work
+    )
+    if valid_blocker_for_unresolved and not viable_work:
+        reasons.append("valid_blocker")
+        return finish(EngagementOutcome.BLOCKED)
+
+    if unresolved_required:
+        reasons.append("required_outcome_unresolved")
+    if open_required_work:
+        reasons.append("required_work_open")
+    return finish(EngagementOutcome.PARTIALLY_COMPLETED)
+
+
+def _outcome_snapshot_row(row: dict[str, Any]) -> dict[str, Any]:
+    def _load(value: Any, default: Any) -> Any:
+        if isinstance(value, (dict, list)):
+            return value
+        if not value:
+            return default
+        try:
+            parsed = json.loads(str(value))
+        except (TypeError, ValueError):
+            return default
+        return parsed if isinstance(parsed, type(default)) else default
+
+    return {
+        "snapshot_id": row.get("snapshot_id", ""),
+        "engagement_id": row.get("engagement_id", ""),
+        "outcome": row.get("outcome", ""),
+        "policy_version": row.get("policy_version", ""),
+        "input_digest": row.get("input_digest", ""),
+        "unresolved_outcome_ids": _load(row.get("unresolved_outcome_ids"), []),
+        "reasons": _load(row.get("reasons"), []),
+        "facts": _load(row.get("facts"), {}),
+        "created_at": row.get("created_at", ""),
+    }
+
+
+def store_engagement_outcome(
+    engagement_id: str,
+    facts: dict[str, Any],
+    *,
+    now: str | None = None,
+    db_path: Any = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Calculate and persist the outcome, replacing a changed previous result.
+
+    Recomputes every time; a new snapshot is written when the input digest
+    changes (or ``force``). Returns the calculated outcome with ``snapshot_id``.
+    """
+    from supervision.store import dump_json, new_id, now_iso, store_for
+
+    engagement = str(engagement_id or "").strip()
+    if not engagement:
+        raise ValueError("engagement_id is required")
+    outcome = calculate_engagement_outcome(facts, now=now)
+    store = store_for(db_path, create=True)
+    with store.tx() as db:
+        latest = db.one(
+            "SELECT * FROM engagement_outcome_snapshots WHERE engagement_id = ? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (engagement,),
+        )
+        if (
+            latest
+            and not force
+            and str(latest.get("input_digest") or "") == outcome["input_digest"]
+            and str(latest.get("policy_version") or "") == outcome["policy_version"]
+        ):
+            stored = _outcome_snapshot_row(latest)
+            return {**outcome, "snapshot_id": stored["snapshot_id"]}
+        snapshot_id = new_id("outcome")
+        row = {
+            "snapshot_id": snapshot_id,
+            "engagement_id": engagement,
+            "outcome": outcome["outcome"],
+            "policy_version": outcome["policy_version"],
+            "input_digest": outcome["input_digest"],
+            "unresolved_outcome_ids": dump_json(outcome["unresolved_outcome_ids"]),
+            "reasons": dump_json(outcome["reasons"]),
+            "facts": dump_json(facts),
+            "created_at": outcome["timestamp"],
+        }
+        db.insert("engagement_outcome_snapshots", row)
+    return {**outcome, "snapshot_id": snapshot_id}
+
+
+def latest_engagement_outcome(
+    engagement_id: str, *, db_path: Any = None
+) -> dict[str, Any] | None:
+    """Read the latest stored calculated outcome snapshot."""
+    from supervision.store import store_for
+
+    engagement = str(engagement_id or "").strip()
+    if not engagement:
+        return None
+    try:
+        store = store_for(db_path, create=False)
+        with store.tx() as db:
+            row = db.one(
+                "SELECT * FROM engagement_outcome_snapshots WHERE engagement_id = ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (engagement,),
+            )
+    except Exception:
+        return None
+    if not row:
+        return None
+    snapshot = _outcome_snapshot_row(row)
+    return {
+        **snapshot,
+        "exit_code": engagement_outcome_exit_code(snapshot["outcome"]),
+    }
+
+
+def engagement_outcome_exit_code(outcome: str) -> int:
+    try:
+        return ENGAGEMENT_EXIT_CODES[EngagementOutcome(str(outcome).strip().lower())]
+    except ValueError:
+        return 1
+
+
+def collect_engagement_outcome_facts(
+    engagement_id: str, *, db_path: Any = None
+) -> dict[str, Any]:
+    """Read recorded facts for the outcome calculator from the existing stores.
+
+    Only reads existing tables; legacy rows without a goal/contract produce the
+    ``objective_contract_missing`` partial outcome rather than an inferred
+    completion claim.
+    """
+    from supervision.store import list_of_strings, load_json, store_for
+
+    engagement = str(engagement_id or "").strip()
+    if not engagement:
+        return {"goal": None, "required_outcomes": []}
+    try:
+        store = store_for(db_path, create=False)
+    except Exception:
+        return {"goal": None, "required_outcomes": []}
+    with store.tx() as db:
+        goal_row = db.one(
+            "SELECT * FROM engagement_goals WHERE engagement_id = ?", (engagement,)
+        )
+        objective_rows = db.execute(
+            "SELECT * FROM investigation_objectives WHERE engagement_id = ?",
+            (engagement,),
+        ) or []
+        try:
+            work_rows = db.execute(
+                "SELECT task_id, objective_id, status, work_kind FROM coord_tasks "
+                "WHERE engagement_id = ?",
+                (engagement,),
+            ) or []
+        except Exception:
+            work_rows = []
+        try:
+            blocker_rows = db.execute(
+                "SELECT * FROM work_item_blockers WHERE engagement_id = ? "
+                "AND status = 'open'",
+                (engagement,),
+            ) or []
+        except Exception:
+            blocker_rows = []
+
+    goal = None
+    required_outcomes: list[dict[str, Any]] = []
+    if goal_row:
+        goal = {
+            "original_objective": goal_row.get("original_objective", ""),
+            "contract_version": goal_row.get("contract_version", "legacy.v0"),
+        }
+        raw = load_json(goal_row.get("required_outcomes"), [])
+        if isinstance(raw, list):
+            required_outcomes = [item for item in raw if isinstance(item, dict)]
+
+    objectives = []
+    proof_checks = []
+    for row in objective_rows:
+        status = str(row.get("status") or "").lower()
+        objective_id = str(row.get("id") or "")
+        mode = str(row.get("acceptance_mode") or "coverage").lower()
+        objectives.append(
+            {
+                "id": objective_id,
+                "status": status,
+                "acceptance_mode": mode,
+            }
+        )
+        if status in _SETTLED_OBJECTIVE_STATES:
+            # The objective lifecycle gate now requires proof for verified
+            # vulnerability/finding objectives; a verified objective is a
+            # recorded proof fact for its linked required outcome.
+            proof_checks.append(
+                {
+                    "objective_id": objective_id,
+                    "valid": bool(
+                        list_of_strings(row.get("evidence_refs"))
+                        and list_of_strings(row.get("verification_refs"))
+                    ),
+                }
+            )
+
+    work_items = [
+        {
+            "id": str(row.get("task_id") or ""),
+            "objective_id": str(row.get("objective_id") or ""),
+            "status": str(row.get("status") or ""),
+            "required": True,
+        }
+        for row in work_rows
+    ]
+    blockers = []
+    from supervision.contract import validate_blocker
+
+    for row in blocker_rows:
+        raw = dict(row)
+        raw["evidence_refs"] = load_json(row.get("evidence_refs"), [])
+        try:
+            validate_blocker(raw)
+            valid = True
+        except Exception:
+            valid = False
+        blockers.append(
+            {
+                "objective_id": str(row.get("objective_id") or ""),
+                "code": str(row.get("code") or ""),
+                "observed_evidence": str(row.get("observed_evidence") or ""),
+                "unblock_condition": str(row.get("unblock_condition") or ""),
+                "status": str(row.get("status") or "open"),
+                "valid": valid,
+            }
+        )
+    return {
+        "goal": goal,
+        "required_outcomes": required_outcomes,
+        "objectives": objectives,
+        "work_items": work_items,
+        "proof_checks": proof_checks,
+        "blockers": blockers,
+    }

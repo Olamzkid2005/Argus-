@@ -409,6 +409,16 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_coordination_worker_loop.py": ("agent", "workers"),
     "test_coordination_migration.py": ("database",),
     "test_coordination_supervision_recovery.py": ("workers", "agent", "continuity"),
+    # Shared work contract (WP0/WP1): schemas, validators, schema persistence,
+    # dispatch enforcement and dispatch-path conformance.
+    "test_work_contract.py": ("agent", "workers", "security"),
+    "test_work_contract_enforcement.py": ("database", "agent", "workers", "orchestrator"),
+    "test_work_contract_schema.py": ("database",),
+    "test_work_contract_dispatch_conformance.py": ("agent", "swarm", "workers", "orchestrator"),
+    "test_work_replanning.py": ("agent", "swarm", "workers", "orchestrator"),
+    "test_work_discoveries.py": ("agent", "workers", "orchestrator", "database"),
+    "test_work_proof.py": ("agent", "workers", "database", "security"),
+    "test_work_outcome.py": ("agent", "workers", "database", "orchestrator"),
 }
 
 # Ordered (group, pattern) rules applied to the path relative to tests/.

@@ -27,6 +27,12 @@ from .adaptive_planner import (
     WorkflowPlan,
 )
 from .engagement_intelligence import EngagementIntelligenceRuntime
+from .llm_exploration_planner import (
+    LLMExplorationPlanner,
+    compare_proposals,
+    llm_planner_shadow,
+    resolve_exploration_planner,
+)
 from .spec_graph_activation import (
     DualGraphActivator,
     SpecActivation,
@@ -42,6 +48,10 @@ from .verification_replanning import (
 __all__ = [
     "DualGraphActivator",
     "EngagementIntelligenceRuntime",
+    "LLMExplorationPlanner",
+    "compare_proposals",
+    "llm_planner_shadow",
+    "resolve_exploration_planner",
     "ReplanDecision",
     "SpecActivation",
     "SpecEvidenceTracker",

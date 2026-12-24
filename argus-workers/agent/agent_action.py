@@ -21,6 +21,8 @@ class AgentAction:
         input_tokens: int = 0,
         output_tokens: int = 0,
         source: str = "",
+        hypothesis_tested: str = "",
+        expected_result: str = "",
     ):
         self.action_id = action_id or str(uuid.uuid4())
         self.tool = tool
@@ -33,6 +35,12 @@ class AgentAction:
         self.confidence = confidence
         self.estimated_runtime = estimated_runtime
         self.expected_signal = expected_signal
+        # What this action is meant to establish: the hypothesis it tests and
+        # the observable result that would confirm or refute it. Used by the
+        # post-run review step so an outcome is judged against an expectation
+        # instead of a fixed confidence rule.
+        self.hypothesis_tested = str(hypothesis_tested or "")
+        self.expected_result = str(expected_result or "")
         # Actual LLM token counts from the response (blocker 48)
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
@@ -51,6 +59,8 @@ class AgentAction:
             "confidence": self.confidence,
             "estimated_runtime": self.estimated_runtime,
             "expected_signal": self.expected_signal,
+            "hypothesis_tested": self.hypothesis_tested,
+            "expected_result": self.expected_result,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "source": self.source,

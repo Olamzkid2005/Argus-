@@ -110,13 +110,21 @@ class CoordinationHarness:
         )
 
     def add_other_engagement(self, *, org_id: str | None = None) -> str:
+        from supervision.objectives import set_original_goal
         from tests.incremental_support import new_engagement
 
-        return new_engagement(
+        engagement_id = new_engagement(
             self.db_path,
             org_id=org_id or self.org_id,
             authorized_scope=DEFAULT_SCOPE,
         )
+        set_original_goal(
+            engagement_id,
+            "Assess the authorized engagement and report verified findings",
+            target="app.example.com",
+            db_path=self.db_path,
+        )
+        return engagement_id
 
     # -- time --------------------------------------------------------------
 
@@ -146,6 +154,7 @@ def make_harness(
     authorized_scope: dict[str, Any] | None = None,
     governance: GovernanceGate | None = None,
     engagement_metadata: dict[str, Any] | None = None,
+    discovery_ingestor: Any = None,
     env: bool = True,
 ) -> CoordinationHarness:
     """Build a real coordination stack on a temp SQLite database."""
@@ -178,7 +187,55 @@ def make_harness(
     store = CoordinationStore(
         sqlite_path=db_path, limits=limits or ResourceLimits(), clock=clock
     )
-    api = CoordinationAPI(store, governance=governance)
+    api = CoordinationAPI(
+        store,
+        governance=governance,
+        discovery_ingestor=discovery_ingestor,
+    )
+    from supervision.objectives import create_objective, set_original_goal
+
+    set_original_goal(
+        engagement_id,
+        "Assess the authorized engagement and report verified findings",
+        target="app.example.com",
+        db_path=db_path,
+    )
+    for legacy_id in (
+        "obj-1",
+        "obj-2",
+        "obj-api",
+        "obj-auth",
+        "obj-blocked",
+        "obj-cancel",
+        "obj-cancel-dep",
+        "obj-cycle",
+        "obj-dedupe",
+        "obj-deps",
+        "obj-derived",
+        "obj-enum",
+        "obj-evidence",
+        "obj-fail-dep",
+        "obj-flood",
+        "obj-foreign",
+        "obj-infra",
+        "obj-login",
+        "obj-ops",
+        "obj-priority",
+        "obj-ready",
+        "obj-recon",
+        "obj-restart",
+        "obj-tree",
+        "obj-web",
+    ):
+        create_objective(
+            engagement_id,
+            f"Supporting work for {legacy_id}",
+            objective_id=legacy_id,
+            kind="task",
+            required_outcome=f"Complete the supporting outcome for {legacy_id}",
+            required=False,
+            db_path=db_path,
+        )
     return CoordinationHarness(
         db_path=db_path,
         org_id=org_id,

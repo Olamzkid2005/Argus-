@@ -587,7 +587,9 @@ Return ONLY valid JSON. No markdown, no explanation outside the JSON.
 {{
   "tool": "<exact tool name from catalogue above>",
   "arguments": {{ "target": "<url>" }},
-  "reasoning": "<1-3 sentences citing the specific recon signal driving this choice>"
+  "reasoning": "<1-3 sentences citing the specific recon signal driving this choice>",
+  "hypothesis_tested": "<the hypothesis or question this action tests, or empty>",
+  "expected_result": "<observable result that would confirm the hypothesis, or empty>"
 }}
 """
 
@@ -615,7 +617,9 @@ Return ONLY valid JSON. No markdown, no explanation outside the JSON.
 {{
   "tool": "<exact tool name from catalogue above>",
   "arguments": {{ "target": "<repo path or url>" }},
-  "reasoning": "<1-3 sentences citing the specific recon signal driving this choice>"
+  "reasoning": "<1-3 sentences citing the specific recon signal driving this choice>",
+  "hypothesis_tested": "<the hypothesis or question this action tests, or empty>",
+  "expected_result": "<observable result that would confirm the hypothesis, or empty>"
 }}
 """
 
@@ -652,8 +656,75 @@ Return ONLY valid JSON. No markdown, no explanation outside the JSON.
 {{
   "tool": "<exact tool name from catalogue above>",
   "arguments": {{ "target": "<url>" }},
-  "reasoning": "<1-3 sentences citing the specific bug bounty priority and recon signal>"
+  "reasoning": "<1-3 sentences citing the specific bug bounty priority and recon signal>",
+  "hypothesis_tested": "<the hypothesis or question this action tests, or empty>",
+  "expected_result": "<observable result that would confirm the hypothesis, or empty>"
 }}
+"""
+
+CANDIDATE_PROPOSAL_SYSTEM_PROMPT = """You are a senior penetration tester choosing what to test next.
+
+State the question first. Then propose 2-3 candidate tools that could answer it.
+Each candidate must name the tool, the concrete question it answers, and the
+cheapest decisive check that tool performs.
+
+Return ONLY valid JSON (no markdown):
+{
+  "question": "<the one question the next test must answer>",
+  "candidates": [
+    {"tool": "<tool name>", "question": "<what this tool answers>", "cost": "<low|medium|high>"}
+  ]
+}
+Use only tools in AVAILABLE TOOLS. Do not repeat tools already tried clean.
+"""
+
+RESULT_REVIEW_SYSTEM_PROMPT = """You are a senior penetration tester reviewing a tool result.
+
+You are given the hypothesis a tool was testing, the expected result, and what
+the tool actually reported. Decide which one fits best:
+  match       - the result supports the hypothesis
+  contradict  - the result refutes the hypothesis
+  inconclusive - the result neither supports nor refutes it
+
+Return ONLY valid JSON (no markdown):
+{
+  "verdict": "match|contradict|inconclusive",
+  "reason": "<one sentence citing the observed result>",
+  "confidence_delta": <number between -0.30 and 0.30>
+}
+Base the verdict on evidence in the result, not on the tool name.
+"""
+
+SELF_CRITIQUE_SYSTEM_PROMPT = """You are a senior penetration tester reviewing a proposed action.
+
+Answer two questions briefly:
+  1. Does this action answer the stated question or test the stated hypothesis?
+  2. Is a cheaper or safer test available that answers it faster?
+
+Return ONLY valid JSON (no markdown):
+{
+  "proceed": true|false,
+  "reason": "<one sentence>",
+  "alternative_tool": "<tool name to use instead, or empty>",
+  "alternative_arguments": {}
+}
+Use only tools in AVAILABLE TOOLS. If the action is not decisive, say so.
+"""
+
+REPLAN_SYSTEM_PROMPT = """You are a senior penetration tester. The last action produced the same
+result as an earlier action, so repeating it is wasted work.
+
+Choose a DIFFERENT tool or different arguments that add new evidence. Do not
+repeat actions already tried clean.
+
+Return ONLY valid JSON (no markdown):
+{
+  "tool": "<exact tool name from AVAILABLE TOOLS>",
+  "arguments": {"target": "<url>"},
+  "reasoning": "<why this different action adds new evidence>",
+  "hypothesis_tested": "<hypothesis or question>",
+  "expected_result": "<observable result that would confirm it>"
+}
 """
 
 
@@ -884,7 +955,8 @@ def _build_hypotheses_section(hypotheses: list[dict] | None) -> str:
 
     Renders the top unverified hypotheses so the LLM can prioritize tools
     that confirm or refute them. Sorted by descending confidence so the
-    highest-confidence hypotheses appear first.
+    highest-confidence hypotheses appear first. Every hypothesis shows a
+    NEXT_EXPERIMENT so the loop always has an active question.
     """
     if not hypotheses:
         return ""
@@ -895,6 +967,8 @@ def _build_hypotheses_section(hypotheses: list[dict] | None) -> str:
         status = h.get("status", "UNVERIFIED")
         steps = h.get("verification_steps", [])
         tool_names = [s.get("tool", "?") for s in steps if isinstance(s, dict)]
+        if not tool_names:
+            tool_names = [str(t) for t in (h.get("suggested_tools") or []) if t]
         # Experiment history: what was tried, with what outcome. A hypothesis
         # is investigated, not just scanned — the next tool must be one whose
         # outcome still discriminates (not yet tried, or tried inconclusively).
@@ -908,8 +982,13 @@ def _build_hypotheses_section(hypotheses: list[dict] | None) -> str:
             detail += f" [already clean: {', '.join(tried_clean)} — do NOT repeat these]"
         if tried_inconclusive:
             detail += f" [inconclusive, retry allowed: {', '.join(tried_inconclusive)}]"
-        if next_exp and status == "UNVERIFIED":
+        if next_exp:
             detail += f" NEXT_EXPERIMENT={next_exp}"
+        elif status == "UNVERIFIED":
+            detail += " NEXT_EXPERIMENT=none (all suggested tools clean — reject this hypothesis)"
+        hyp_id = h.get("id")
+        if hyp_id:
+            detail += f" [id={hyp_id}]"
         lines.append(f"  - [{conf:.2f}] {desc} {detail}")
     lines.append(
         "Investigate the highest-confidence unverified hypothesis: run its "
@@ -935,6 +1014,11 @@ def build_tool_selection_prompt(
     skill_guidance: str = "",
     spec_recall: str = "",
     reasoning_profile: str = "",
+    state_block: str = "",
+    tool_outcome_guidance: str = "",
+    active_plan: str = "",
+    replan_context: str = "",
+    candidates: list[dict] | None = None,
 ) -> str:
     """
     Build the user prompt for tool selection.
@@ -1020,6 +1104,18 @@ def build_tool_selection_prompt(
     if reasoning_profile:
         prompt_parts.append(_sanitize_for_llm(str(reasoning_profile)))
 
+    # ── Section 0.35: Cross-engagement tool outcomes ───────────────
+    # Real outcome counts recorded for this technology signature. Advisory:
+    # it reorders candidates and never adds tools or bypasses policy.
+    if tool_outcome_guidance:
+        prompt_parts.append(_sanitize_for_llm(str(tool_outcome_guidance)))
+
+    # ── Section 0.4: Active Blitz plan / replan directive ──────────
+    if active_plan:
+        prompt_parts.append(f"=== ACTIVE PLAN ===\n{active_plan}")
+    if replan_context:
+        prompt_parts.append(f"=== REPLAN REQUIRED ===\n{replan_context}")
+
     # ── Section 0.5: Scan Candidates (structured, from Idea 6) ──────
     if candidate_list and hasattr(candidate_list, "to_llm_summary"):
         summary = candidate_list.to_llm_summary()
@@ -1060,11 +1156,39 @@ def build_tool_selection_prompt(
     # ── Section 3: Recon findings ──────────────────────────────────
     prompt_parts.append(f"=== RECON FINDINGS ===\n{recon_context}")
 
+    # ── Section 3.25: Compact state block (ranked, survives budget) ─
+    # Small structured summary computed from the observation store: assets,
+    # endpoints with parameters, tools tried with outcome, open hypotheses,
+    # untested surface. Placed late so the most relevant facts stay in the
+    # prompt when earlier sections are cut.
+    if state_block:
+        prompt_parts.append(f"=== COMPACT STATE ===\n{_sanitize_for_llm(str(state_block))}")
+
     # ── Section 3.5: Active Hypotheses (from Hypothesis Engine) ──
     if hypotheses:
         hyp_section = _build_hypotheses_section(hypotheses)
         if hyp_section:
             prompt_parts.append(hyp_section)
+
+    # ── Section 3.6: Candidate options for pass-2 selection ────────
+    if candidates:
+        lines = ["=== CANDIDATE OPTIONS ==="]
+        for index, candidate in enumerate(candidates[:5], start=1):
+            if not isinstance(candidate, dict):
+                continue
+            name = _sanitize_for_prompt(str(candidate.get("tool", "?")))
+            question = _sanitize_for_prompt(str(candidate.get("question", "")))
+            cost = _sanitize_for_prompt(str(candidate.get("cost", "")))
+            lines.append(
+                f"  {index}. {name} — answers: {question or 'unspecified'} "
+                f"(cost={cost or 'unknown'})"
+            )
+        lines.append(
+            "Pick the cheapest decisive test from CANDIDATE OPTIONS. Return "
+            "the normal JSON object with tool, arguments, reasoning, "
+            "hypothesis_tested and expected_result."
+        )
+        prompt_parts.append("\n".join(lines))
 
     # ── Section 4: Observation history ─────────────────────────────
     obs = observation_history or "No tools have run yet."

@@ -1168,11 +1168,26 @@ def test_submission_key_idempotency_survives_acceptance_and_rejects_foreign_reus
     api = harness.api
     task, _ = api.create_subtask(team["commander"], title="Idempotent submission")
     claim = api.claim_subtask(team["recon"], task_id=task["task_id"])
+    structured = {
+        "status": "completed",
+        "conclusion": "no_finding",
+        "summary": "done",
+        "actions": [
+            {
+                "action_id": "idem-action-1",
+                "tool": "test-tool",
+                "outcome": "completed",
+                "evidence_refs": ["tool:test-tool:idem-action-1"],
+            }
+        ],
+        "findings": [],
+    }
     first = api.submit_landed_work(
         team["recon"],
         task["task_id"],
         claim["claim_token"],
         deliverable_summary="done",
+        structured_output=structured,
         submission_key="sub-1",
     )
     assert first["accepted"] is True
