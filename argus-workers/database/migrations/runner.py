@@ -123,9 +123,17 @@ def _bootstrap_base_schema(conn) -> list[str]:
 
 
 def _get_applied(conn) -> set[str]:
-    """Return the set of already-applied migration filenames."""
+    """Return the set of successfully applied migration filenames.
+
+    A row whose status is ``failed`` or ``rolled_back`` is retried on the next
+    run so a corrected migration (or a schema fixed out of band) can recover
+    instead of being skipped forever because its filename exists.
+    """
     with conn.cursor() as cursor:
-        cursor.execute("SELECT filename FROM _migrations ORDER BY filename")
+        cursor.execute(
+            "SELECT filename FROM _migrations "
+            "WHERE status = 'applied' ORDER BY filename"
+        )
         return {row[0] for row in cursor.fetchall()}
 
 

@@ -159,3 +159,10 @@ const table = sqliteTable("session", {
   `investigation_learning.replan_decisions_to_events` and learned as diagnostics too; accepted
   decisions are marked with an `investigation.replan.learned` supervision event so later briefs
   skip them. A replan created during the brief is learned in the same brief.
+- **Offensive investigation engine wiring (PR #107)**: React offensive actions tag their
+  `AgentResult` and findings with `objective_id`/`strategy_id`/`step_id`; normalization and
+  verification promotion preserve the linkage, the orchestrator hydrates engine verification
+  payloads from promoted evidence, and `run_reporting` loads persisted findings before calling
+  `_notify_offensive_report`. The free-form brief exposes persisted offensive objectives,
+  hypotheses and strategies (`offensive_investigation`) and seeds todos from them. `_get_applied`
+  only treats `status='applied'` migrations as done, so failed migrations retry.

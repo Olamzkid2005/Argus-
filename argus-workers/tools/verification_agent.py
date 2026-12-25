@@ -211,6 +211,12 @@ class VerificationAgent(AbstractTool):
                 "goal_node_id": attribution.get("goal_node_id", ""),
                 "proves_goal_ids": attribution.get("proves_goal_ids", []),
             }
+            for linkage_key in ("objective_id", "strategy_id", "step_id"):
+                value = str(finding.get(linkage_key) or "").strip()
+                if value:
+                    normalized[linkage_key] = value
+                    if isinstance(normalized.get("evidence"), dict):
+                        normalized["evidence"].setdefault(linkage_key, value)
             verified_findings.append(normalized)
 
             status = promoted_status

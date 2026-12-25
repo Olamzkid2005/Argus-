@@ -1313,6 +1313,9 @@ class Orchestrator:
                     decision_repo=decision_repo,
                     mode="bugbounty" if bug_bounty_mode else None,
                 )
+                # Keep the agent's tool registry for any offensive-engine
+                # instance created later by the verification/report hooks.
+                self._offensive_registry = getattr(agent, "registry", None)
 
                 # Phase 3/4: AEE owns the execution lifecycle when
                 # CLEAN_ORCHESTRATOR is enabled.
@@ -1473,9 +1476,25 @@ class Orchestrator:
                     # Merge them first, then parse output for anything else,
                     # skipping entries already collected structurally.
                     seen: set[tuple] = set()
+                    result_objective = str(
+                        getattr(r, "objective_id", "") or ""
+                    ).strip()
+                    result_strategy = str(
+                        getattr(r, "strategy_id", "") or ""
+                    ).strip()
+                    result_step = str(
+                        getattr(r, "step_id", "") or ""
+                    ).strip()
                     for f in getattr(r, "findings", None) or []:
                         if not isinstance(f, dict):
                             continue
+                        if result_objective:
+                            f = dict(f)
+                            f.setdefault("objective_id", result_objective)
+                            if result_strategy:
+                                f.setdefault("strategy_id", result_strategy)
+                            if result_step:
+                                f.setdefault("step_id", result_step)
                         norm = self._normalize_finding(f, r.tool)
                         if norm:
                             all_findings.append(norm)
@@ -1491,6 +1510,13 @@ class Orchestrator:
                         for p in parsed:
                             if not isinstance(p, dict):
                                 continue
+                            if result_objective:
+                                p = dict(p)
+                                p.setdefault("objective_id", result_objective)
+                                if result_strategy:
+                                    p.setdefault("strategy_id", result_strategy)
+                                if result_step:
+                                    p.setdefault("step_id", result_step)
                             norm = self._normalize_finding(p, r.tool)
                             if norm and (
                                 norm.get("type"),
@@ -3595,9 +3621,8 @@ class Orchestrator:
 
         # Verified objective-linked findings that reach the report close the
         # verification -> reporting loop in the investigation engine.
-        for finding in job.get("findings") or []:
-            if isinstance(finding, dict):
-                self._notify_offensive_report(finding)
+        for finding in self._findings_for_offensive_hooks(job):
+            self._notify_offensive_report(finding)
 
         # ── 2. TargetProfileService — target profile upsert ──
         profile_svc = TargetProfileService(
@@ -3785,33 +3810,137 @@ class Orchestrator:
         No fallback verifier/contract identity is invented and a raw ``success``
         status is never accepted as verification. The engine resolves the
         authoritative persisted verification record by id and validates it; a
-        finding without such an id produces no payload.
+        finding without such an id produces no payload. Proof fields may live
+        in a ``verification`` block, the promoted finding's top-level keys, or
+        the persisted evidence dictionary (where the verification agent writes
+        them); read all three without synthesizing any value.
         """
         verification = finding.get("verification")
         payload = dict(verification) if isinstance(verification, dict) else {}
-        if not str(payload.get("verification_result_id") or "").strip():
-            result_id = str(finding.get("verification_result_id") or "").strip()
-            if result_id:
-                payload["verification_result_id"] = result_id
+        evidence = finding.get("evidence")
+        if isinstance(evidence, str):
+            try:
+                import json as _json
+
+                evidence = _json.loads(evidence)
+            except (TypeError, ValueError):
+                evidence = None
+        if not isinstance(evidence, dict):
+            evidence = {}
+        sources = (payload, finding, evidence)
+
+        def pick(*keys: str):
+            for source in sources:
+                if not isinstance(source, dict):
+                    continue
+                for key in keys:
+                    value = source.get(key)
+                    if value not in (None, "", []):
+                        return value
+            return None
+
+        result_id = pick("verification_result_id", "result_id", "verification_id")
+        if not str(payload.get("verification_result_id") or "").strip() and result_id is not None:
+            payload["verification_result_id"] = str(result_id)
         if not str(payload.get("verification_result_id") or "").strip():
             return None
-        finding_id = str(finding.get("id") or finding.get("finding_id") or "").strip()
+        finding_id = str(pick("finding_id", "id") or "").strip()
         if finding_id:
             payload.setdefault("finding_id", finding_id)
-        # Copy matching top-level provenance fields only when the verification
-        # block omitted them; the engine still validates them against the row.
-        for key in (
-            "proof_status",
-            "contract_id",
-            "contract_version",
-            "verifier_id",
-            "verifier_version",
-            "evidence_refs",
-            "verification_timestamp",
-        ):
-            if payload.get(key) in (None, "", []) and finding.get(key) not in (None, "", []):
-                payload[key] = finding[key]
+        # Copy matching provenance fields from the promoted finding/evidence
+        # when the verification block omitted them; the engine validates every
+        # field against the authoritative row.
+        mapped_fields = (
+            ("proof_status", ("proof_status",)),
+            ("contract_id", ("contract_id", "verification_contract_id", "contract")),
+            (
+                "contract_version",
+                ("contract_version", "verification_contract_version"),
+            ),
+            ("verifier_id", ("verifier_id", "verifier")),
+            ("verifier_version", ("verifier_version",)),
+            (
+                "evidence_refs",
+                ("evidence_refs", "proof_evidence_refs", "proof_refs", "artifact_refs"),
+            ),
+            (
+                "verification_timestamp",
+                ("verification_timestamp", "verified_at", "timestamp"),
+            ),
+        )
+        for key, options in mapped_fields:
+            if payload.get(key) in (None, "", []):
+                value = pick(*options)
+                if value not in (None, "", []):
+                    payload[key] = value
+        refs = payload.get("evidence_refs")
+        if isinstance(refs, str):
+            payload["evidence_refs"] = [refs]
+        elif isinstance(refs, (tuple, set)):
+            payload["evidence_refs"] = list(refs)
+        real_http = payload.get("real_http")
+        if real_http is None:
+            real_http = pick("real_http")
+        payload["real_http"] = real_http is True
         return payload
+
+    def _findings_for_offensive_hooks(self, job: dict) -> list[dict]:
+        """Findings for the report hook, loading persisted rows when absent.
+
+        The report job built by the task context carries only the engagement
+        id, so the hook must read the saved findings. Objective linkage is
+        hydrated from the persisted evidence when the top-level field is not
+        present on the DB row.
+        """
+        candidates: list[dict] = []
+        for key in ("findings", "scored_findings"):
+            for item in job.get(key) or []:
+                if isinstance(item, dict):
+                    candidates.append(dict(item))
+        if not candidates:
+            repo = getattr(self, "finding_repo", None)
+            owned = False
+            try:
+                if repo is None:
+                    from database.sqlite_backend import SQLiteFindingRepo
+                    from tools.run_engagement import default_db_path
+
+                    path = default_db_path()
+                    if path is not None and path.exists():
+                        repo = SQLiteFindingRepo(str(path))
+                        owned = True
+                if repo is not None:
+                    rows, _total = repo.get_findings_by_engagement(
+                        self.engagement_id, limit=1000
+                    )
+                    candidates = [
+                        dict(row) for row in rows if isinstance(row, dict)
+                    ]
+            except Exception as exc:  # noqa: BLE001 - hook loading is non-fatal
+                logger.debug("Offensive report hook finding load failed: %s", exc)
+            finally:
+                if owned and repo is not None:
+                    try:
+                        repo.close()
+                    except Exception:
+                        pass
+        hydrated: list[dict] = []
+        for finding in candidates:
+            item = dict(finding)
+            evidence = item.get("evidence")
+            if isinstance(evidence, str):
+                try:
+                    import json as _json
+
+                    evidence = _json.loads(evidence)
+                except (TypeError, ValueError):
+                    evidence = None
+            if isinstance(evidence, dict):
+                for key in ("objective_id", "strategy_id", "step_id"):
+                    if not item.get(key) and evidence.get(key):
+                        item[key] = str(evidence[key])
+            hydrated.append(item)
+        return hydrated
 
     def _notify_offensive_verification(self, finding: dict) -> bool:
         objective_id = str(finding.get("objective_id") or "").strip()
@@ -4673,6 +4802,9 @@ class Orchestrator:
                 "goal_node_id",
                 "proves_goal_ids",
                 "source_tool",
+                "objective_id",
+                "strategy_id",
+                "step_id",
             )
             if finding.get(key)
         }
@@ -4726,12 +4858,31 @@ class Orchestrator:
                 "status_authoritative",
                 "verification_status",
                 "verification_reason",
+                "verification",
+                "verification_result_id",
                 "confidence",
                 "evidence",
                 "goal_node_id",
                 "proves_goal_ids",
+                "objective_id",
+                "strategy_id",
+                "step_id",
             ):
                 if key in promoted_finding and promoted_finding[key] not in (None, ""):
+                    if key == "evidence" and isinstance(promoted_finding[key], dict):
+                        target_evidence = target.get("evidence")
+                        merged_evidence = (
+                            dict(target_evidence)
+                            if isinstance(target_evidence, dict)
+                            else {}
+                        )
+                        merged_evidence.update(promoted_finding[key])
+                        for linkage_key in ("objective_id", "strategy_id", "step_id"):
+                            value = str(target.get(linkage_key) or "").strip()
+                            if value:
+                                merged_evidence.setdefault(linkage_key, value)
+                        target[key] = merged_evidence
+                        continue
                     target[key] = promoted_finding[key]
             # The verdict is applied to the scanner's own finding, so the
             # persistence upsert (engagement, endpoint, type, source_tool)

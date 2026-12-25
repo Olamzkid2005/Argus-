@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from agent.agent_action import AgentAction
 from agent.agent_result import AgentResult
 from agent.auth_context import AuthContext
 from agent.auth_sessions import AuthSessionError, EngagementAuthSessions
@@ -4295,3 +4296,174 @@ def test_f22_long_running_retry_renews_lease_and_prevents_takeover(
     assert hypotheses
     assert len({item["hypothesis_id"] for item in hypotheses}) == len(hypotheses)
     assert repo.list_observation_retries(engagement_id) == []
+
+
+def test_objective_linkage_propagates_from_react_result_through_normalization():
+    from orchestrator_pkg.normalizer_utils import normalize_finding
+    from parsers.normalizer import FindingNormalizer
+
+    class FakeEngine:
+        def __init__(self):
+            self.recorded = []
+
+        def record_result(self, carried, result):
+            self.recorded.append((dict(carried), result))
+            return {
+                "objective_id": carried.get("objective_id"),
+                "objective_status": "SUPPORTED",
+                "evaluation": {"verdict": "matched"},
+            }
+
+        def create_objectives_from_hypotheses(self, hypotheses):
+            return []
+
+        def analyze_graph(self):
+            return {}
+
+    engine = FakeEngine()
+    agent = ReActAgent(
+        ToolRegistry(), max_iterations=0, engagement_id="eng-link", phase="scan"
+    )
+    agent._offensive_engine = engine
+    agent._offensive_actions = {}
+    action = AgentAction(tool="http_request", arguments={}, reasoning="test")
+    action._offensive_action = {
+        "objective_id": "obj-link",
+        "strategy_id": "strategy-link",
+        "step_id": "step-link",
+        "tool": "http_request",
+        "arguments": {},
+    }
+    result = AgentResult(
+        tool="http_request",
+        success=True,
+        output="{}",
+        findings=[
+            {
+                "type": "BOLA",
+                "severity": "HIGH",
+                "endpoint": "https://app.example.test/api/users/1",
+                "evidence": {},
+            }
+        ],
+    )
+    summary = agent._offensive_after_result(action, result)
+    assert summary["objective_id"] == "obj-link"
+    assert engine.recorded
+    assert result.objective_id == "obj-link"
+    assert result.findings[0]["objective_id"] == "obj-link"
+    assert result.findings[0]["strategy_id"] == "strategy-link"
+    assert result.findings[0]["step_id"] == "step-link"
+    assert result.findings[0]["evidence"]["objective_id"] == "obj-link"
+
+    norm = normalize_finding(FindingNormalizer(), result.findings[0], "http_request")
+    assert norm is not None
+    assert norm["objective_id"] == "obj-link"
+    assert norm["strategy_id"] == "strategy-link"
+    assert norm["step_id"] == "step-link"
+    assert norm["evidence"]["objective_id"] == "obj-link"
+
+
+def test_promoted_verification_keeps_objective_and_hydrates_engine_payload():
+    from orchestrator_pkg.orchestrator import Orchestrator
+
+    target = {
+        "id": "f-link-1",
+        "type": "BOLA",
+        "severity": "HIGH",
+        "endpoint": "https://app.example.test/api/users/1",
+        "objective_id": "obj-link-1",
+        "strategy_id": "strategy-link-1",
+        "step_id": "step-link-1",
+        "evidence": {"objective_id": "obj-link-1", "baseline": "captured"},
+        "confidence": 0.5,
+        "status": "PENDING",
+        "source_tool": "http_request",
+    }
+    promoted = {
+        "id": "f-link-1",
+        "type": "BOLA",
+        "severity": "HIGH",
+        "endpoint": "https://app.example.test/api/users/1",
+        "confidence": 0.9,
+        "source_tool": "http_request",
+        "status": "CONFIRMED",
+        "verification_status": "CONFIRMED",
+        "status_authoritative": True,
+        "verification_result_id": "vr-link-1",
+        "objective_id": "obj-link-1",
+        "strategy_id": "strategy-link-1",
+        "step_id": "step-link-1",
+        "evidence": {
+            "verification_result_id": "vr-link-1",
+            "proof_status": "reproduced",
+            "verification_contract_id": "bola-object-access",
+            "verification_contract_version": "1.0.0",
+            "verifier_id": "bola.BOLAVerifier",
+            "verifier_version": "1.0.0",
+            "verification_timestamp": "2026-12-19T10:00:00+00:00",
+            "proof_evidence_refs": ["/tmp/argus-proof-link.json"],
+            "real_http": True,
+        },
+    }
+    updated = Orchestrator._merge_promoted_findings([target], [promoted])
+    assert updated[0] is target
+    assert target["status"] == "CONFIRMED"
+    assert target["verification_result_id"] == "vr-link-1"
+    assert target["objective_id"] == "obj-link-1"
+    assert target["evidence"]["objective_id"] == "obj-link-1"
+    assert target["evidence"]["baseline"] == "captured"
+    assert target["evidence"]["proof_status"] == "reproduced"
+
+    orchestrator = object.__new__(Orchestrator)
+    payload = orchestrator._offensive_verification_payload(target)
+    assert payload is not None
+    assert payload["verification_result_id"] == "vr-link-1"
+    assert payload["finding_id"] == "f-link-1"
+    assert payload["proof_status"] == "reproduced"
+    assert payload["contract_id"] == "bola-object-access"
+    assert payload["contract_version"] == "1.0.0"
+    assert payload["verifier_id"] == "bola.BOLAVerifier"
+    assert payload["verifier_version"] == "1.0.0"
+    assert payload["evidence_refs"] == ["/tmp/argus-proof-link.json"]
+    assert payload["real_http"] is True
+
+
+def test_report_hook_loads_persisted_findings_and_objective_linkage(tmp_path):
+    from database.sqlite_backend import SQLiteFindingRepo
+    from orchestrator_pkg.orchestrator import Orchestrator
+
+    repo = SQLiteFindingRepo(str(tmp_path / "report-link.db"))
+    try:
+        repo.create_finding(
+            "eng-report-link",
+            "BOLA",
+            "HIGH",
+            "https://app.example.test/api/users/1",
+            {
+                "objective_id": "obj-report-1",
+                "verification_result_id": "vr-report-1",
+                "proof_status": "reproduced",
+                "verification_contract_id": "bola-object-access",
+                "verification_contract_version": "1.0.0",
+                "verifier_id": "bola.BOLAVerifier",
+                "verifier_version": "1.0.0",
+                "verification_timestamp": "2026-12-19T10:00:00+00:00",
+                "proof_evidence_refs": ["/tmp/argus-proof-report.json"],
+                "real_http": True,
+            },
+            0.9,
+            "http_request",
+        )
+        orchestrator = object.__new__(Orchestrator)
+        orchestrator.engagement_id = "eng-report-link"
+        orchestrator.finding_repo = repo
+        rows = orchestrator._findings_for_offensive_hooks({})
+        assert len(rows) == 1
+        assert rows[0]["objective_id"] == "obj-report-1"
+        payload = orchestrator._offensive_verification_payload(rows[0])
+        assert payload is not None
+        assert payload["verification_result_id"] == "vr-report-1"
+        assert payload["contract_id"] == "bola-object-access"
+    finally:
+        repo.close()

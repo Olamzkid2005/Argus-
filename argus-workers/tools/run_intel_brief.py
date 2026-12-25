@@ -1309,6 +1309,7 @@ def _suggested_todos(
     spec_recall: dict[str, Any] | None = None,
     stagnation: dict[str, Any] | None = None,
     supervision: dict[str, Any] | None = None,
+    offensive: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1365,6 +1366,32 @@ def _suggested_todos(
             ),
             "high",
         )
+
+    if isinstance(offensive, dict) and offensive.get("available"):
+        for objective in offensive.get("objectives") or []:
+            if not isinstance(objective, dict):
+                continue
+            title = str(
+                objective.get("title")
+                or objective.get("statement")
+                or objective.get("objective_id")
+                or ""
+            ).strip()
+            if not title:
+                continue
+            question = str(objective.get("security_question") or "").strip()
+            content = f"Investigate objective: {title}"
+            if question and question.lower() not in title.lower():
+                content += f" — {question}"
+            add(content, "high")
+        for hypothesis in offensive.get("hypotheses") or []:
+            if not isinstance(hypothesis, dict):
+                continue
+            statement = str(
+                hypothesis.get("statement") or hypothesis.get("description") or ""
+            ).strip()
+            if statement:
+                add(f"Test offensive hypothesis: {statement}", "high")
 
     if isinstance(supervision, dict) and supervision.get("available"):
         replan = supervision.get("replan") or {}
@@ -1791,6 +1818,129 @@ def _supervision_block(
     return block
 
 
+def _offensive_investigation_block(
+    engagement_id: str, *, db_path: Path | None = None
+) -> dict[str, Any]:
+    """Read the offensive investigation engine's persisted state for the brief."""
+    try:
+        from database.investigation_repository import InvestigationRepository
+    except Exception as exc:  # noqa: BLE001 - brief must survive
+        return {
+            "available": False,
+            "reason": f"investigation repository unavailable: {exc}"[:200],
+            "objectives": [],
+            "hypotheses": [],
+            "strategies": [],
+            "counts": {},
+        }
+    repo = None
+    try:
+        kwargs: dict[str, Any] = {}
+        if db_path is not None:
+            kwargs["db_path"] = str(db_path)
+        repo = InvestigationRepository(**kwargs)
+        objectives = [
+            item
+            for item in (repo.list_objectives(engagement_id) or [])
+            if isinstance(item, dict)
+        ]
+        hypotheses = [
+            item
+            for item in (repo.list_hypotheses(engagement_id, limit=100) or [])
+            if isinstance(item, dict)
+        ]
+        strategies = [
+            item
+            for item in (repo.list_strategies(engagement_id, limit=100) or [])
+            if isinstance(item, dict)
+        ]
+        terminal_objective = {
+            "COMPLETED",
+            "REFUTED",
+            "INCONCLUSIVE",
+            "CANCELLED",
+            "SUPERSEDED",
+        }
+        terminal_hypothesis = {
+            "SUPPORTED",
+            "REFUTED",
+            "INCONCLUSIVE",
+            "SUPERSEDED",
+        }
+        open_objectives = [
+            item
+            for item in objectives
+            if str(item.get("status") or "").upper() not in terminal_objective
+        ]
+        open_hypotheses = [
+            item
+            for item in hypotheses
+            if str(item.get("status") or "").upper() not in terminal_hypothesis
+        ]
+        return {
+            "available": True,
+            "reason": "",
+            "objectives": [
+                {
+                    "objective_id": str(item.get("objective_id") or ""),
+                    "title": str(item.get("title") or ""),
+                    "statement": str(item.get("statement") or ""),
+                    "status": str(item.get("status") or ""),
+                    "objective_type": str(item.get("objective_type") or ""),
+                    "security_question": str(item.get("security_question") or ""),
+                    "priority": float(item.get("priority") or 0),
+                    "confidence": float(item.get("confidence") or 0),
+                    "hypothesis_refs": list(item.get("hypothesis_refs") or [])[:10],
+                }
+                for item in open_objectives[:20]
+            ],
+            "hypotheses": [
+                {
+                    "hypothesis_id": str(item.get("hypothesis_id") or ""),
+                    "statement": str(item.get("statement") or ""),
+                    "status": str(item.get("status") or ""),
+                    "confidence": float(item.get("confidence") or 0),
+                    "security_question": str(item.get("security_question") or ""),
+                }
+                for item in open_hypotheses[:20]
+            ],
+            "strategies": [
+                {
+                    "strategy_id": str(item.get("strategy_id") or ""),
+                    "objective_id": str(item.get("objective_id") or ""),
+                    "status": str(item.get("status") or ""),
+                    "revision": int(item.get("revision") or 0),
+                    "confidence": float(item.get("confidence") or 0),
+                    "priority": float(item.get("priority") or 0),
+                }
+                for item in strategies[:20]
+            ],
+            "counts": {
+                "objectives": len(objectives),
+                "open_objectives": len(open_objectives),
+                "hypotheses": len(hypotheses),
+                "open_hypotheses": len(open_hypotheses),
+                "strategies": len(strategies),
+            },
+            "authorization": {"grants_execution": False},
+        }
+    except Exception as exc:  # noqa: BLE001 - brief must survive
+        return {
+            "available": False,
+            "reason": str(exc)[:200],
+            "objectives": [],
+            "hypotheses": [],
+            "strategies": [],
+            "counts": {},
+        }
+    finally:
+        if repo is not None:
+            try:
+                repo.close()
+            except Exception:
+                pass
+
+
 def _coordination_block(
     engagement_id: str,
     *,
@@ -2051,6 +2201,14 @@ def build_brief(
         engagement_id,
         objective=str(objective or "") or str(ctf_block.get("objective") or ""),
     )
+    offensive_block = _offensive_investigation_block(
+        engagement_id, db_path=explicit_db_path
+    )
+    graph_objectives = [
+        item
+        for item in (graph_context.get("objectives") or [])
+        if isinstance(item, dict)
+    ]
     application_model = _application_dependency_model(
         findings, local_hypotheses, graph_context
     )
@@ -2106,6 +2264,7 @@ def build_brief(
         spec_recall=spec_recall_block,
         stagnation=stagnation_block,
         supervision=supervision_block,
+        offensive=offensive_block,
     )
 
     graph_block: dict[str, Any] = {
@@ -2122,6 +2281,8 @@ def build_brief(
         ],
         "hypothesis_count": len(hypotheses),
         "hypotheses": hypotheses[:20],
+        "objective_count": len(graph_objectives),
+        "objectives": graph_objectives[:20],
         "finding_count": len(findings_graph),
         "findings": [
             {
@@ -2163,6 +2324,7 @@ def build_brief(
         "spec_learning": spec_learning_block,
         "spec_recall": spec_recall_block,
         "incremental_intelligence": incremental_intelligence_block,
+        "offensive_investigation": offensive_block,
         "application_model": application_model,
         "stagnation": stagnation_block,
         "objectives": supervision_block.get("objectives", {}),

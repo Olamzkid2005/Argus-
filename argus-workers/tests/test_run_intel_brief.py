@@ -724,3 +724,53 @@ def test_build_brief_learns_supervision_replan_decisions_once(tmp_path, monkeypa
             store.close()
     finally:
         reset_spec_service()
+
+
+def test_build_brief_exposes_offensive_investigation_objectives(tmp_path):
+    from database.investigation_repository import InvestigationRepository
+    from investigation_intelligence.offensive_engine import (
+        OffensiveInvestigationEngine,
+    )
+
+    db_path = _seed_db(tmp_path)
+    repo = InvestigationRepository(db_path=str(db_path))
+    try:
+        engine = OffensiveInvestigationEngine(repo, engagement_id="eng-brief")
+        objective = engine._insert_objective(
+            objective_type="hypothesis_test",
+            title="Check cross-identity object access",
+            statement="Compare two identities on the same object.",
+            security_question="Can another identity read this object?",
+            rationale="Observation-driven objective for brief exposure.",
+            target_refs=["resource:object-1"],
+            canonical_key="brief:offensive-objective",
+            supporting_evidence_refs=["evidence/brief-objective.json"],
+            required_capabilities=["http_request"],
+            priority=0.8,
+            confidence=0.6,
+            created_by="test",
+        )
+        assert objective is not None
+        objective_id = objective["objective_id"]
+    finally:
+        repo.close()
+
+    brief = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        max_objectives=2,
+    )
+
+    offensive = brief["offensive_investigation"]
+    assert offensive["available"] is True
+    assert any(
+        item["objective_id"] == objective_id
+        and item["security_question"] == "Can another identity read this object?"
+        for item in offensive["objectives"]
+    )
+    assert any(
+        "Check cross-identity object access" in todo["content"]
+        for todo in brief["suggested_todos"]
+    )

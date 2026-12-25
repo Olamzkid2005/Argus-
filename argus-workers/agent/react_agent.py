@@ -4564,6 +4564,34 @@ Based on these findings, what capabilities should the next phase use?
                     getattr(action, "action_id", "")
                 )
             if carried is not None:
+                obj_id = str(carried.get("objective_id") or "").strip()
+                strat_id = str(carried.get("strategy_id") or "").strip()
+                step_id = str(carried.get("step_id") or "").strip()
+                if obj_id:
+                    # Link concrete findings back to the objective that drove
+                    # them so the verification/report hooks can close the
+                    # objective lifecycle end to end.
+                    try:
+                        result.objective_id = obj_id
+                        result.strategy_id = strat_id
+                        result.step_id = step_id
+                    except Exception:
+                        pass
+                    for finding in getattr(result, "findings", None) or []:
+                        if not isinstance(finding, dict):
+                            continue
+                        finding.setdefault("objective_id", obj_id)
+                        if strat_id:
+                            finding.setdefault("strategy_id", strat_id)
+                        if step_id:
+                            finding.setdefault("step_id", step_id)
+                        evidence = finding.get("evidence")
+                        if isinstance(evidence, dict):
+                            evidence = dict(evidence)
+                            evidence.setdefault("objective_id", obj_id)
+                            finding["evidence"] = evidence
+                        elif evidence is None:
+                            finding["evidence"] = {"objective_id": obj_id}
                 summary = engine.record_result(carried, result)
                 try:
                     hypotheses = summary.get("hypotheses_created") or None

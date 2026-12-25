@@ -98,7 +98,7 @@ def normalize_finding(
         # The Finding model has no title field, so take it from the raw parser
         # output and fall back to a derived label when the parser omitted one.
         title = str(raw_finding.get("title") or "").strip() or _title_from_evidence(raw_finding)
-        return {
+        normalized = {
             "type": finding.type,
             "title": title or _derive_title(finding.type),
             "severity": (
@@ -111,6 +111,21 @@ def normalize_finding(
             "confidence": finding.confidence,
             "source_tool": tool,
         }
+        # Offensive investigation objective linkage must survive normalization:
+        # the verification/report hooks close the objective lifecycle from the
+        # finding dict, and persistence stores evidence for later phases.
+        for key in ("objective_id", "strategy_id", "step_id"):
+            value = str(raw_finding.get(key) or "").strip()
+            if value:
+                normalized[key] = value
+        objective_id = normalized.get("objective_id")
+        if objective_id:
+            evidence = normalized.get("evidence")
+            if isinstance(evidence, dict):
+                evidence = dict(evidence)
+                evidence.setdefault("objective_id", objective_id)
+                normalized["evidence"] = evidence
+        return normalized
     except Exception as e:
         logger.warning("Failed to normalize finding: %s", e)
         return None
