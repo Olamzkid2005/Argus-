@@ -6,7 +6,7 @@
 - Worktree: `.worktrees/workflow-runner-orchestration-v2`
 - Base branch: `master` (same as `origin/master` at start)
 - Base commit: `4949a57c9c041ed63e47091bbed4eff549449d0f`
-- Commits: `a9269ee0` (initial orchestration), `e3cc6f46` (deterministic timing test), both pushed to `origin/feat/workflow-runner-orchestration-v2`, plus the runtime orchestration integration follow-up commit on the same branch (see `git log --oneline feat/workflow-runner-orchestration-v2`; this follow-up is local and not pushed).
+- Commits: `a9269ee0` (initial orchestration), `e3cc6f46` (deterministic timing test), both pushed to `origin/feat/workflow-runner-orchestration-v2`, plus the runtime orchestration integration follow-up commit `736f3d4a` on the same branch (pushed to `origin/feat/workflow-runner-orchestration-v2`).
 - Working-tree status after commit: clean (untracked node_modules symlinks are ignored; original worktree `.tmp/` and `scan-evidence-9987f5b7/` were never touched).
 
 ## B. Audit findings
@@ -97,7 +97,7 @@ The task model, scheduler, execution ledger, completion contracts and resume que
 
 ## H. Git delivery
 
-- Commits on `feat/workflow-runner-orchestration-v2`: `a9269ee0` and `e3cc6f46` (pushed to `origin/feat/workflow-runner-orchestration-v2`), plus the runtime orchestration integration follow-up commit on the same branch (local, not pushed).
-- Branch status: not merged; follow-up commit not pushed.
+- Commits on `feat/workflow-runner-orchestration-v2`: `a9269ee0` and `e3cc6f46` (pushed to `origin/feat/workflow-runner-orchestration-v2`), plus the runtime orchestration integration follow-up commit `736f3d4a` (pushed to `origin/feat/workflow-runner-orchestration-v2`).
+- Branch status: not merged; all commits pushed to `origin/feat/workflow-runner-orchestration-v2`.
 - Original worktree and `master` were not modified; all changes are inside `.worktrees/workflow-runner-orchestration-v2`.
 - Waiting for review and explicit approval before integration or further push.
