@@ -1,0 +1,28 @@
+{
+  "all_passed": true,
+  "benchmark": "assessment-lifecycle",
+  "elapsed_seconds": 1.1557,
+  "engagement_id": "bench-9579a7b4d9",
+  "stages": {
+    "detection": {
+      "finding_id": "7cb0b044-31ac-480e-851b-e9c372e4cda8",
+      "passed": true
+    },
+    "evidence": {
+      "captured_files": 5,
+      "passed": true,
+      "reference_count": 5
+    },
+    "persistence": {
+      "passed": true,
+      "persisted_verification_id": "f3dfa6e4-ab62-4ac1-ba83-c31671a672ed",
+      "report_state": "verified",
+      "verified": true
+    },
+    "reproduction": {
+      "passed": true,
+      "status": "CONFIRMED",
+      "verification_result_id": "f3dfa6e4-ab62-4ac1-ba83-c31671a672ed"
+    }
+  }
+}

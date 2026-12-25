@@ -21,6 +21,7 @@
  *                 so the parent test never mutates its own environment.
  */
 import { writeFileSync } from "fs"
+process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK = "1"
 import { EngagementStore } from "../../../../../src/argus/engagement/store"
 import { WorkflowRunner } from "../../../../../src/argus/workflow-runner"
 import { resumeCommand } from "../../../../../src/argus/commands/resume"
