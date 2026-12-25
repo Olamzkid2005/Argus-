@@ -802,13 +802,48 @@ export class EngagementStore implements IEngagementStore {
     // Creating a key is `argus encryption init`'s job (commands/encryption.ts).
     if (EngagementStore.encryptionEnabled) {
       if (EncryptionManager.loadKeySync() === null) {
-        // Without a key the encrypted DB paths throw, and the store would then
-        // fail every read and write. Degrade to plaintext for this process and
-        // say so, rather than half-working.
-        EngagementStore.encryptionEnabled = false
+        // Missing key is NOT an implicit opt-out. Protected writes must fail
+        // closed; only an explicit operator override may downgrade this process
+        // to plaintext. Read-only commands still work because opening an
+        // existing encrypted engagement reports the missing key on access.
+        if (EngagementStore.allowPlaintextOverride()) {
+          EngagementStore.encryptionEnabled = false
+        }
         EngagementStore.warnMissingMasterKeyOnce()
       }
     }
+  }
+
+  /**
+   * Explicit, operator-supplied opt-out of encryption-at-rest for this
+   * process. Setting storage.encryption.enabled: false in config is one form;
+   * the environment override exists for recovery/CI scenarios where the key
+   * cannot be loaded. An absent key alone never selects this path.
+   */
+  static allowPlaintextOverride(): boolean {
+    for (const name of [
+      "ARGUS_ALLOW_PLAINTEXT_FALLBACK",
+      "ARGUS_ALLOW_UNENCRYPTED_STORAGE",
+    ]) {
+      const value = (process.env[name] || "").trim().toLowerCase()
+      if (value === "1" || value === "true" || value === "yes") return true
+    }
+    return false
+  }
+
+  /** Require a usable master key before any protected write. */
+  private static requireWriteKey(engagementId: string): Buffer {
+    const masterKey = EncryptionManager.loadKeySync()
+    if (masterKey) return masterKey
+    const location = EncryptionManager.isFileBased()
+      ? `key file "${join(StoragePaths.basePath, ".master-key.enc")}"`
+      : `keychain service "${keychainServiceName()}", account "${keychainAccountName()}"`
+    throw new Error(
+      `Cannot write protected engagement data for ${engagementId}: no master key ` +
+      `could be loaded (${location}). Refusing to write plaintext. ` +
+      "Run `argus encryption init` to create the key, or explicitly opt out " +
+      "with storage.encryption.enabled: false or ARGUS_ALLOW_PLAINTEXT_FALLBACK=1.",
+    )
   }
 
   /**
@@ -842,9 +877,11 @@ export class EngagementStore implements IEngagementStore {
       ? "Run `argus encryption init --passphrase <your-passphrase>` to create a master key."
       : "Run `argus encryption init` to create a master key."
 
-    EngagementStore._missingKeyWarning =
-      `No master key could be loaded (${location}). Encryption at rest is off for this run, ` +
-      `so engagement databases will be written in plaintext. ${fix}`
+    const overridden = EngagementStore.allowPlaintextOverride()
+    EngagementStore._missingKeyWarning = overridden
+      ? `No master key could be loaded (${location}). Plaintext fallback is explicitly enabled for this run. ${fix}`
+      : `No master key could be loaded (${location}). Protected writes are blocked; ` +
+        `existing encrypted engagements cannot be opened until the key is restored. ${fix}`
 
     // The TUI owns the terminal (alternate screen + raw mode), so a stderr
     // write lands on top of the rendered frame. Leave the message for the UI.
@@ -853,8 +890,10 @@ export class EngagementStore implements IEngagementStore {
     process.stderr.write(
       `[Argus] WARNING: storage.encryption.enabled is true but no master key could be loaded ` +
       `(${location}).\n` +
-      `         Encryption at rest is OFF for this run; engagement databases will be written in ` +
-      `plaintext.\n` +
+      (overridden
+        ? "         Plaintext fallback was explicitly enabled by the operator.\n"
+        : "         Protected writes are blocked; set storage.encryption.enabled: false or\n" +
+          "         ARGUS_ALLOW_PLAINTEXT_FALLBACK=1 to opt into plaintext explicitly.\n") +
       `         ${fix}\n`,
     )
   }
@@ -1057,43 +1096,50 @@ export class EngagementStore implements IEngagementStore {
     const eng = this.getEngagement(engagementId)
     const wasLegacy = eng?.storageVersion === STORAGE_VERSION_LEGACY
 
-    // ── Encryption migration: 2 → 3 (must happen before _getEngagementDb) ──
-    // When encryption is enabled and the engagement is at version 2, encrypt
-    // the existing plaintext DB in-place and bump storage_version to 3.
-    // Then _getEngagementDb will correctly open via the encrypted path.
-    if (EngagementStore.encryptionEnabled && eng?.storageVersion === STORAGE_VERSION_PER_ENGAGEMENT) {
-      const masterKey = EncryptionManager.loadKeySync()
-      if (!masterKey) {
-        throw new Error(
-          `Cannot encrypt engagement ${engagementId}: master key not loaded. ` +
-          "Call EncryptionManager.getMasterKey() before opening encrypted engagements."
-        )
-      }
+    // ── Encryption path (new or migration 2 → 3) ──
+    // Encryption is the default for new engagements. A missing key is a hard
+    // error here: silently creating a plaintext database would defeat the
+    // operator's protection setting. Only an explicit opt-out (config false or
+    // env override) reaches the plaintext branch below.
+    if (EngagementStore.encryptionEnabled) {
+      const masterKey = EngagementStore.requireWriteKey(engagementId)
+      const needsMigration = eng?.storageVersion === STORAGE_VERSION_PER_ENGAGEMENT
 
       // A read may already have cached the open plaintext handle. Close it
       // before the file is renamed and its WAL removed; reusing that handle
       // would write into a database that no longer exists (SQLITE_IOERR).
       this._evictEngagementDb(engagementId)
-      if (existsSync(engPath)) {
+      if (needsMigration && existsSync(engPath)) {
         this._migratePlaintextToEncrypted(engPath, masterKey, engagementId)
       }
 
-      // Bump storage_version to 3 before calling _getEngagementDb
-      this.rootDb.update(engagements)
-        .set({ storage_version: STORAGE_VERSION_ENCRYPTED, updated_at: Date.now() })
-        .where(eq(engagements.id, engagementId))
-        .run()
+      // Bump storage_version to 3 before opening so _getEngagementDb takes
+      // the encrypted path (and EncryptedDbHandle creates a fresh encrypted
+      // temp database when the encrypted file does not yet exist).
+      if (!eng || eng.storageVersion < STORAGE_VERSION_ENCRYPTED) {
+        this.rootDb.update(engagements)
+          .set({ storage_version: STORAGE_VERSION_ENCRYPTED, updated_at: Date.now() })
+          .where(eq(engagements.id, engagementId))
+          .run()
+      }
 
-      // Now _getEngagementDb will see version 3 → encrypted path
       const pe = this._getEngagementDb(engagementId)
-      if (pe) return pe
+      if (!pe) {
+        throw new Error(`Cannot open encrypted engagement database for ${engagementId}`)
+      }
+      // Legacy data still lives in the root DB; copy it into the newly
+      // encrypted per-engagement database on its first write.
+      if (wasLegacy) {
+        this._migrateLegacyEngagement(engagementId, true)
+      }
+      return pe
     }
 
     // Try cached or existing plaintext DB
     const cached = this._getEngagementDb(engagementId)
     if (cached) return cached
 
-    // ── Create new per-engagement DB ──
+    // ── Create new per-engagement DB (explicit opt-out only) ──
     const BunSqliteDatabase = _loadBunSqlite()
     const sqlite = new BunSqliteDatabase(engPath)
     sqlite.exec("PRAGMA journal_mode = WAL")
@@ -1115,7 +1161,7 @@ export class EngagementStore implements IEngagementStore {
 
     // If this was a legacy engagement, migrate existing data from the root DB
     if (wasLegacy) {
-      this._migrateLegacyEngagement(engagementId)
+      this._migrateLegacyEngagement(engagementId, true)
     }
 
     return entry
@@ -1166,9 +1212,9 @@ export class EngagementStore implements IEngagementStore {
    * Migrate a legacy engagement's data from the root DB to its per-engagement DB.
    * Called automatically on the first write to a legacy engagement.
    */
-  private _migrateLegacyEngagement(engagementId: string): void {
+  private _migrateLegacyEngagement(engagementId: string, force = false): void {
     const eng = this.getEngagement(engagementId)
-    if (!eng || eng.storageVersion !== STORAGE_VERSION_LEGACY) return
+    if (!force && (!eng || eng.storageVersion !== STORAGE_VERSION_LEGACY)) return
 
     const pe = this._ensureEngagementDb(engagementId)
 

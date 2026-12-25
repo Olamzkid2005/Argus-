@@ -3,6 +3,8 @@ import { mkdtempSync, writeFileSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { CredentialStore } from "../../../src/argus/engagement/credentials"
+
+process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK = "1"
 import { EncryptionManager } from "../../../src/argus/storage/encryption"
 
 function makeTempCredsPath(): string {
@@ -210,3 +212,6 @@ describe("CredentialStore warning hygiene", () => {
     expect(warnings.filter((w) => w.includes("plaintext"))).toHaveLength(0)
   })
 })
+
+import { afterAll } from "bun:test"
+afterAll(() => { delete process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK })

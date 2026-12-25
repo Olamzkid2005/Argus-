@@ -66,6 +66,13 @@ const TEMP_SUFFIX = ".decrypted"
 const ENC_TMP_SUFFIX = ".encrypting"
 
 /**
+ * Sidecar recording which process owns the decrypted scratch file. A dead PID
+ * is unambiguous evidence of a crashed owner, so its plaintext copy can be
+ * removed immediately instead of waiting for the age-based directory sweep.
+ */
+const OWNER_SUFFIX = ".owner"
+
+/**
  * Unencrypted scratch files this module can leave on disk.
  *
  * `.decrypted` holds the whole engagement database in the clear, so it is the
@@ -100,18 +107,59 @@ const MIN_DIRECTORY_SWEEP_AGE_MS = 60_000
  * @param olderThanMs only remove scratch files at least this old (0 = all)
  * @returns the paths removed
  */
+function _pidIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM means the process exists but belongs to another user.
+    return (err as NodeJS.ErrnoException)?.code === "EPERM"
+  }
+}
+
 export function sweepEngagementScratchFiles(encryptedDbPath: string, olderThanMs = 0): string[] {
   const removed: string[] = []
+  const ownerPath = encryptedDbPath + OWNER_SUFFIX
+  let effectiveOlderThan = olderThanMs
+  let liveOwner = false
+  try {
+    if (existsSync(ownerPath)) {
+      const recorded = parseInt(readFileSync(ownerPath, "utf-8").trim(), 10)
+      if (!_pidIsAlive(recorded)) {
+        // The session that created this scratch copy is gone (crash/SIGKILL):
+        // its plaintext file is stale regardless of how recently it was made.
+        effectiveOlderThan = 0
+      } else if (recorded !== process.pid) {
+        // Any other live process owns this scratch copy, even on an explicit
+        // full sweep (olderThanMs = 0); deleting it would corrupt that session.
+        liveOwner = true
+      }
+    }
+  } catch {
+    /* an unreadable marker falls back to the age heuristic */
+  }
+  // A live owner keeps its working copy; a directory sweep must not delete the
+  // plaintext database of another running session even if its mtime is old.
+  if (liveOwner) return removed
   for (const suffix of SCRATCH_SUFFIXES) {
     const candidate = encryptedDbPath + suffix
     try {
       if (!existsSync(candidate)) continue
-      if (olderThanMs > 0 && Date.now() - statSync(candidate).mtimeMs < olderThanMs) continue
+      if (effectiveOlderThan > 0 && Date.now() - statSync(candidate).mtimeMs < effectiveOlderThan) continue
       rmSync(candidate, { force: true })
       removed.push(candidate)
     } catch {
       /* best-effort: a locked file is retried on the next open */
     }
+  }
+  if (effectiveOlderThan === 0) {
+    try {
+      if (existsSync(ownerPath)) {
+        rmSync(ownerPath, { force: true })
+        removed.push(ownerPath)
+      }
+    } catch { /* best-effort */ }
   }
   return removed
 }
@@ -257,6 +305,11 @@ export class EncryptedDbHandle {
     // branch overwrites it, but the create-fresh branch *opens* it — and a
     // stale file would then be read as if it were a database (SQLITE_NOTADB).
     sweepEngagementScratchFiles(this.encryptedDbPath)
+    // Mark ownership of the plaintext scratch copy so a crashed process's
+    // leftover is identifiable as stale even on the very next startup.
+    try {
+      writeFileSync(this.encryptedDbPath + OWNER_SUFFIX, String(process.pid), { mode: 0o600 })
+    } catch { /* marker is a recovery aid, not required to open */ }
 
     if (existsSync(this.encryptedDbPath)) {
       // ── Existing encrypted DB — decrypt and load ──
@@ -380,6 +433,7 @@ export class EncryptedDbHandle {
 
     // Clean up any residual files:
     sweepEngagementScratchFiles(this.encryptedDbPath)
+    try { rmSync(this.encryptedDbPath + OWNER_SUFFIX, { force: true }) } catch { /* best-effort */ }
   }
 
   /**

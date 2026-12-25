@@ -9,7 +9,6 @@ or ``direct_children`` value is ignored, never trusted.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import logging
 from datetime import UTC, datetime
@@ -21,6 +20,19 @@ from .models import (
     DISCOVERY_STATUSES,
     MESSAGE_TYPES,
     TERMINAL_AGENT_STATUSES,
+)
+from .policy import (
+    budget_violation,
+    target_covered,
+)
+from .policy import (
+    scope_covered as _scope_covered,
+)
+from .policy import (
+    tool_allowed as _tool_allowed,
+)
+from .policy import (
+    tools_covered as _tools_covered,
 )
 from .store import CollaborationStore, new_id, now_iso
 
@@ -44,28 +56,6 @@ def open_collaboration_journal() -> Any:
     except Exception as exc:  # noqa: BLE001 - journal is an additive integration
         logger.debug("collaboration continuity journal unavailable: %s", exc)
         return None
-
-
-def _tool_allowed(tool: str, tools: list[str]) -> bool:
-    """Whether a tool is inside an explicit authorization grant.
-
-    ``["*"]`` means unrestricted; an empty grant means no tools are
-    authorized (fail closed)."""
-    if not tools:
-        return False
-    allowed = {str(item).lower() for item in tools if str(item).strip()}
-    if "*" in allowed:
-        return True
-    lowered = str(tool or "").lower()
-    if not lowered:
-        return False
-    if lowered in allowed:
-        return True
-    return any(
-        fnmatch.fnmatch(lowered, pattern)
-        for pattern in allowed
-        if "*" in pattern or "?" in pattern
-    )
 
 
 class CollaborationError(RuntimeError):
@@ -101,52 +91,6 @@ def _as_list(value: Any) -> list[str]:
 
 def _normalize_objective(objective: str) -> str:
     return " ".join(str(objective or "").lower().split())
-
-
-def _scope_covered(child_scope: list[str], parent_scope: list[str]) -> bool:
-    """A child may only narrow its parent scope, never widen it."""
-    if not child_scope:
-        return True
-    if not parent_scope:
-        # An empty parent scope means the engagement's own scope authority is
-        # the boundary; a child may still declare a narrower explicit target.
-        return True
-    for target in child_scope:
-        lowered = target.lower()
-        if not any(
-            fnmatch.fnmatch(lowered, str(allowed).lower())
-            or lowered == str(allowed).lower()
-            for allowed in parent_scope
-        ):
-            return False
-    return True
-
-
-def _tools_covered(child_tools: list[str], parent_tools: list[str]) -> bool:
-    """A child may only narrow its parent's tool grant, never widen it.
-
-    An empty child request means "inherit the parent's grant", not "allow
-    everything". An empty parent grant authorizes no tools, so any non-empty
-    child request fails closed."""
-    if not child_tools:
-        return True
-    if not parent_tools:
-        return False
-    allowed = {tool.lower() for tool in parent_tools}
-    if "*" in allowed:
-        return True
-    for tool in child_tools:
-        lowered = tool.lower()
-        if lowered in allowed:
-            continue
-        if any(
-            fnmatch.fnmatch(lowered, pattern)
-            for pattern in allowed
-            if "*" in pattern or "?" in pattern
-        ):
-            continue
-        return False
-    return True
 
 
 def _json_size(value: Any) -> int:
@@ -471,6 +415,13 @@ class DelegationAuthority:
                     "child scope is not a subset of the parent's authorized scope",
                     reason="scope_escape",
                 )
+            if not target_covered(
+                str(target or ""), str(parent.get("target") or ""), parent_scope
+            ):
+                raise DelegationDenied(
+                    "child target is outside the parent's authorized target/scope",
+                    reason="target_escape",
+                )
             effective_scope = child_scope or parent_scope
 
             requested_tools = _as_list(tool_authorization)
@@ -483,30 +434,14 @@ class DelegationAuthority:
             effective_tools = requested_tools or parent_tools
 
             parent_remaining = dict(parent.get("budget_remaining") or {})
+            parent_budget = dict(parent.get("resource_budget") or {})
             requested_budget = dict(resource_budget or {})
+            violation = budget_violation(
+                requested_budget, parent_remaining, parent_budget
+            )
+            if violation is not None:
+                raise DelegationDenied(violation[1], reason=violation[0])
             if parent_remaining and requested_budget:
-                for key, value in requested_budget.items():
-                    if key not in parent_remaining:
-                        continue
-                    try:
-                        requested_val = float(value)
-                        remaining_val = float(parent_remaining[key])
-                    except (TypeError, ValueError):
-                        raise DelegationDenied(
-                            f"resource budget {key} must be numeric",
-                            reason="invalid_budget",
-                        ) from None
-                    if requested_val < 0:
-                        raise DelegationDenied(
-                            f"resource budget {key} cannot be negative",
-                            reason="invalid_budget",
-                        )
-                    if requested_val > remaining_val:
-                        raise DelegationDenied(
-                            f"requested {key}={requested_val} exceeds parent's "
-                            f"remaining budget {remaining_val}",
-                            reason="budget_exhausted",
-                        )
                 # Reserve the child's request from the parent atomically.
                 next_remaining = dict(parent_remaining)
                 for key, value in requested_budget.items():

@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { EngagementStore } from "@argus/engagement/store"
+
+process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK = "1"
 import { buildCheckpoint } from "@argus/engagement/checkpoint"
 import { scopeEntriesFor } from "@argus/browser/scope-guard"
 import { StoragePaths } from "@argus/storage/paths"
@@ -35,6 +37,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
+  delete process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK
   for (const path of cleanup) {
     try { rmSync(path, { recursive: true, force: true }) } catch { /* best-effort */ }
   }

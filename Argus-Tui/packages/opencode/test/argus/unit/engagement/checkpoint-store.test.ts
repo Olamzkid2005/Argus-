@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { EngagementStore } from "@argus/engagement/store"
+
+process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK = "1"
 import type { EngagementCheckpoint } from "@argus/engagement/checkpoint"
 
 let dir: string
@@ -12,6 +14,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
+  delete process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK
   try { rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }
 })
 
