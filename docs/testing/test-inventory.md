@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **721**
+- Test modules on disk: **725**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -24,19 +24,19 @@ to the module total.
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
 | `orchestrator` | 128 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 102 | `make test-agent` | `group_agent` |
+| `agent` | 104 | `make test-agent` | `group_agent` |
 | `swarm` | 14 | `make test-swarm` | `group_swarm` |
 | `workers` | 103 | `make test-workers` | `group_workers` |
-| `tools` | 157 | `make test-tools` | `group_tools` |
+| `tools` | 158 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
-| `database` | 89 | `make test-database` | `group_database` |
+| `database` | 90 | `make test-database` | `group_database` |
 | `intelligence` | 110 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 89 | `make test-scanning` | `group_scanning` |
 | `security` | 115 | `make test-security` | `group_security` |
 | `reporting` | 37 | `make test-reporting` | `group_reporting` |
 | `continuity` | 67 | `make test-continuity` | `group_continuity` |
-| `integration` | 42 | `make test-integration` | `group_integration` |
+| `integration` | 43 | `make test-integration` | `group_integration` |
 | `e2e` | 14 | `make test-e2e` | `group_e2e` |
 
 ## Inventory
@@ -204,6 +204,8 @@ to the module total.
 - `tests/test_blitz_tool_selection_objectives.py`
 - `tests/test_bounded_soak.py`
 - `tests/test_business_flow_planning.py`
+- `tests/test_collaboration_corrective.py`
+- `tests/test_collaboration_runtime.py`
 - `tests/test_context_budget.py`
 - `tests/test_context_stages.py`
 - `tests/test_coordination_api.py`
@@ -424,6 +426,7 @@ to the module total.
 - `tests/test_circuit_breaker_config.py`
 - `tests/test_cloud_enum_shim.py`
 - `tests/test_cloud_metadata_probe.py`
+- `tests/test_collaboration_corrective.py`
 - `tests/test_commix.py`
 - `tests/test_config_check.py`
 - `tests/test_context.py`
@@ -597,6 +600,7 @@ to the module total.
 - `tests/test_agent_decision_repository.py`
 - `tests/test_ai_explainability_repository.py`
 - `tests/test_autonomous_supervision.py` — needs PostgreSQL
+- `tests/test_collaboration_postgres.py` — needs PostgreSQL
 - `tests/test_connection.py`
 - `tests/test_control_plane.py`
 - `tests/test_coordination_acceptance.py`
@@ -1170,6 +1174,7 @@ to the module total.
 - `tests/test_browser_orphan.py`
 - `tests/test_browser_slots.py`
 - `tests/test_cli_integration.py`
+- `tests/test_collaboration_integration.py`
 - `tests/test_coordination_postgres.py` — needs PostgreSQL
 - `tests/test_coordination_simulation.py`
 - `tests/test_docker_airgap.py`
@@ -1251,6 +1256,8 @@ in `tests/grouping.py` to pin it.
 - `tests/test_circuit_breaker_config.py` — tools
 - `tests/test_cloud_enum_shim.py` — tools
 - `tests/test_cloud_metadata_probe.py` — tools
+- `tests/test_collaboration_corrective.py` — agent, tools
+- `tests/test_collaboration_runtime.py` — agent
 - `tests/test_config_check.py` — tools
 - `tests/test_connection.py` — database
 - `tests/test_context.py` — tools

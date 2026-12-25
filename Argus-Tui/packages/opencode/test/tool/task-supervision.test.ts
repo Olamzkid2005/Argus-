@@ -212,6 +212,20 @@ function stubOps(opts?: {
   }
 }
 
+async function waitFor<T>(
+  read: () => T | Promise<T>,
+  accept: (value: T) => boolean,
+  timeoutMs = 15_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  let value = await read()
+  while (!accept(value) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    value = await read()
+  }
+  return value
+}
+
 function ctxFor(chat: SessionID, assistant: MessageID, engagementId: string, ops: TaskPromptOps, extra: Record<string, any> = {}) {
   return {
     sessionID: chat,
@@ -443,17 +457,25 @@ describe("tool.task supervision actions", () => {
       expect(child.parentID).toBe(chat.id)
 
       const oldCollab = yield* Effect.promise(() =>
-        callCollaborationLifecycle("lookup", {
-          engagement_id: env.engagementId,
-          session_id: oldTask,
-        }),
+        waitFor(
+          () =>
+            callCollaborationLifecycle("lookup", {
+              engagement_id: env.engagementId,
+              session_id: oldTask,
+            }),
+          (result) => result.agent?.status === "cancelled",
+        ),
       )
       expect(oldCollab.agent?.status).toBe("cancelled")
       const newCollab = yield* Effect.promise(() =>
-        callCollaborationLifecycle("lookup", {
-          engagement_id: env.engagementId,
-          session_id: newTask,
-        }),
+        waitFor(
+          () =>
+            callCollaborationLifecycle("lookup", {
+              engagement_id: env.engagementId,
+              session_id: newTask,
+            }),
+          (result) => result.agent?.status === "completed",
+        ),
       )
       expect(newCollab.agent?.status).toBe("completed")
       const oldState = bridge(env.env, "state", { engagement_id: env.engagementId, task_id: oldTask })
@@ -479,7 +501,7 @@ describe("tool.task supervision actions", () => {
       expect(children.filter((item) => item.id === newTask)).toHaveLength(1)
     })
     return Effect.ensuring(body, Effect.sync(() => env.restore()))
-  })
+  }, 120_000)
 
   it.instance("normal task run records supervision start and final progress snapshot", () => {
     const env = setupEnv()
@@ -518,7 +540,15 @@ describe("tool.task supervision actions", () => {
       expect(result.metadata.state).toBe("completed")
       expect(childTask).toBeTruthy()
       expect(String(result.metadata.sessionId)).toBe(childTask)
-      const state = bridge(env.env, "state", { engagement_id: env.engagementId, task_id: childTask })
+      const state = yield* Effect.promise(() =>
+        waitFor(
+          () => bridge(env.env, "state", { engagement_id: env.engagementId, task_id: childTask }),
+          (value) =>
+            value.found === true &&
+            Array.isArray(value.progress?.new_evidence) &&
+            value.progress.new_evidence.includes("partner token has tenant_id"),
+        ),
+      )
       expect(state.found).toBe(true)
       expect(state.progress.new_evidence).toContain("partner token has tenant_id")
       expect(state.progress.findings.some((item: string) => item.includes("JWT confusion"))).toBe(true)
@@ -532,10 +562,14 @@ describe("tool.task supervision actions", () => {
       // The native TUI task lifecycle updates the same collaboration agent
       // record: creation, running and completion stay on the child id.
       const lifecycle = yield* Effect.promise(() =>
-        callCollaborationLifecycle("lookup", {
-          engagement_id: env.engagementId,
-          session_id: childTask,
-        }),
+        waitFor(
+          () =>
+            callCollaborationLifecycle("lookup", {
+              engagement_id: env.engagementId,
+              session_id: childTask,
+            }),
+          (result) => result.agent?.status === "completed",
+        ),
       )
       expect(lifecycle.success).toBe(true)
       expect(lifecycle.agent?.id).toBe(childTask)

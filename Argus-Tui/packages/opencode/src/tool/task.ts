@@ -311,11 +311,27 @@ export const TaskTool = Tool.define(
             .messages({ sessionID: input.taskId, limit: 40 })
             .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
           const snapshot = buildProgressSnapshot({ messages: msgs, status: "running" })
-          yield* bridgeBestEffort("progress", {
-            engagement_id: input.engagementId,
-            task_id: input.taskId,
-            snapshot,
-          })
+          // Empty heartbeats must not compete with the child's final snapshot:
+          // the store merges lists, but a late or failed empty write can still
+          // hold the database lock while the durable result is being saved.
+          const hasProgress =
+            Boolean(snapshot.summary || snapshot.current_hypothesis || snapshot.next_proposed_action) ||
+            [
+              snapshot.tools_invoked,
+              snapshot.endpoints_examined,
+              snapshot.new_evidence,
+              snapshot.findings,
+              snapshot.hypotheses_rejected,
+              snapshot.blockers,
+              snapshot.flags,
+            ].some((items) => items.length > 0)
+          if (hasProgress) {
+            yield* bridgeBestEffort("progress", {
+              engagement_id: input.engagementId,
+              task_id: input.taskId,
+              snapshot,
+            })
+          }
           const supervised = yield* bridgeBestEffort("supervise", {
             engagement_id: input.engagementId,
             task_id: input.taskId,
