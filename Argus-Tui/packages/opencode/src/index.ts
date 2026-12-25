@@ -30,6 +30,8 @@ import {
   ArgusDoctorCommand,
   ArgusReportCommand,
   ArgusResumeCommand,
+  ArgusRecommendCommand,
+  ArgusReconcileCommand,
   ArgusSkillCommand,
 } from "./argus/cli"
 import { EOL } from "os"
@@ -173,6 +175,8 @@ const cli = yargs(args)
   .command(ArgusDoctorCommand)
   .command(ArgusReportCommand)
   .command(ArgusResumeCommand)
+  .command(ArgusRecommendCommand)
+  .command(ArgusReconcileCommand)
   .command(ArgusSkillCommand)
   .fail((msg, err) => {
     if (

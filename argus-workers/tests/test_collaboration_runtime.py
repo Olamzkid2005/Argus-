@@ -612,3 +612,28 @@ class TestDelegationConfig:
     def test_invalid_configuration_rejected(self, depth, children):
         with pytest.raises(DelegationConfigError):
             validate_limits(depth, children)
+
+
+def test_collaboration_tools_are_advertised_over_mcp_list_tools():
+    """The 15 collaboration tools must be discoverable via MCP tools/list.
+
+    They are dispatched by name interception in call_tool, not the subprocess
+    registry, so without an explicit advertisement a model/planner cannot see
+    them. Assert every name is present and each entry is a well-formed schema.
+    """
+    from agent.collaboration.tools import (
+        COLLABORATION_TOOL_NAMES,
+        collaboration_tool_definitions,
+    )
+    from mcp_server import get_mcp_server
+
+    definitions = collaboration_tool_definitions()
+    assert {d["name"] for d in definitions} == set(COLLABORATION_TOOL_NAMES)
+    for entry in definitions:
+        assert entry["description"]
+        assert entry["inputSchema"]["type"] == "object"
+        assert "required" in entry["inputSchema"]
+        assert entry["capabilities"] == ["collaboration"]
+
+    advertised = {t["name"] for t in get_mcp_server().get_tools()}
+    assert set(COLLABORATION_TOOL_NAMES) <= advertised

@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **725**
+- Test modules on disk: **728**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,21 +23,21 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 128 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 104 | `make test-agent` | `group_agent` |
+| `orchestrator` | 129 | `make test-orchestrator` | `group_orchestrator` |
+| `agent` | 105 | `make test-agent` | `group_agent` |
 | `swarm` | 14 | `make test-swarm` | `group_swarm` |
 | `workers` | 103 | `make test-workers` | `group_workers` |
 | `tools` | 158 | `make test-tools` | `group_tools` |
-| `mcp` | 28 | `make test-mcp` | `group_mcp` |
-| `database` | 90 | `make test-database` | `group_database` |
-| `intelligence` | 110 | `make test-intelligence` | `group_intelligence` |
+| `mcp` | 29 | `make test-mcp` | `group_mcp` |
+| `database` | 91 | `make test-database` | `group_database` |
+| `intelligence` | 112 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 89 | `make test-scanning` | `group_scanning` |
 | `security` | 115 | `make test-security` | `group_security` |
-| `reporting` | 37 | `make test-reporting` | `group_reporting` |
+| `reporting` | 38 | `make test-reporting` | `group_reporting` |
 | `continuity` | 67 | `make test-continuity` | `group_continuity` |
 | `integration` | 43 | `make test-integration` | `group_integration` |
-| `e2e` | 14 | `make test-e2e` | `group_e2e` |
+| `e2e` | 15 | `make test-e2e` | `group_e2e` |
 
 ## Inventory
 
@@ -71,6 +71,7 @@ to the module total.
 - `tests/test_adaptive_planner/test_xxe_testing.py`
 - `tests/test_adaptive_planner_execution.py`
 - `tests/test_agent_planning.py`
+- `tests/test_assessment_identity_wiring.py`
 - `tests/test_assessment_orchestrator.py`
 - `tests/test_autonomy_workflows_integration.py` — needs PostgreSQL
 - `tests/test_blitz_orchestration.py`
@@ -196,6 +197,7 @@ to the module total.
 - `tests/test_agent_prompts.py`
 - `tests/test_agent_result.py`
 - `tests/test_agent_runtime.py`
+- `tests/test_assessment_identity_wiring.py`
 - `tests/test_automatic_context_compaction.py`
 - `tests/test_blitz_governor.py`
 - `tests/test_blitz_observability.py`
@@ -568,6 +570,7 @@ to the module total.
 - `tests/helpers/test_helper_mcp_server.py`
 - `tests/test_aee_agent_integration.py`
 - `tests/test_blitz_service.py`
+- `tests/test_collaboration_runtime.py`
 - `tests/test_control_plane_bridge.py`
 - `tests/test_engagement_policy_mcp.py`
 - `tests/test_health_server.py`
@@ -599,6 +602,7 @@ to the module total.
 - `tests/test_aee_persistence.py`
 - `tests/test_agent_decision_repository.py`
 - `tests/test_ai_explainability_repository.py`
+- `tests/test_assessment_identity_wiring.py`
 - `tests/test_autonomous_supervision.py` — needs PostgreSQL
 - `tests/test_collaboration_postgres.py` — needs PostgreSQL
 - `tests/test_connection.py`
@@ -792,9 +796,11 @@ to the module total.
 - `tests/test_verification_contracts_p6.py`
 - `tests/test_verification_http_egress.py`
 - `tests/test_verification_jwt_key_confusion_p6.py`
+- `tests/test_verification_linkage.py`
 - `tests/test_verification_persistence.py`
 - `tests/test_verification_persistence_p6_pg.py` — needs PostgreSQL
 - `tests/test_verification_replanning.py`
+- `tests/test_verification_to_report_e2e.py`
 - `tests/test_verifier_wiring.py`
 - `tests/test_vulnerability_knowledge_engine.py`
 - `tests/test_workflow_intelligence_engine.py`
@@ -1089,6 +1095,7 @@ to the module total.
 - `tests/test_tool_bugbounty_report_generator.py`
 - `tests/test_tool_metrics_engagement_binding.py`
 - `tests/test_tool_metrics_repository.py`
+- `tests/test_verification_to_report_e2e.py`
 - `tests/test_w6_coverage_gate.py`
 
 ### continuity
@@ -1223,6 +1230,7 @@ to the module total.
 - `tests/test_stage4_real_boundary.py`
 - `tests/test_test_grouping.py`
 - `tests/test_test_tooling.py`
+- `tests/test_verification_to_report_e2e.py`
 
 ## Classified from imports
 
@@ -1241,6 +1249,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_analyze.py` — workers
 - `tests/test_api_check.py` — tools
 - `tests/test_args.py` — tools
+- `tests/test_assessment_identity_wiring.py` — agent, database, orchestrator
 - `tests/test_automatic_context_compaction.py` — agent
 - `tests/test_autonomous_supervision.py` — database, tools
 - `tests/test_blitz_governor.py` — agent, tools
@@ -1257,7 +1266,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_cloud_enum_shim.py` — tools
 - `tests/test_cloud_metadata_probe.py` — tools
 - `tests/test_collaboration_corrective.py` — agent, tools
-- `tests/test_collaboration_runtime.py` — agent
+- `tests/test_collaboration_runtime.py` — agent, mcp
 - `tests/test_config_check.py` — tools
 - `tests/test_connection.py` — database
 - `tests/test_context.py` — tools

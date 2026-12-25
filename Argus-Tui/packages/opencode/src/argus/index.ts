@@ -24,6 +24,8 @@ import {
   ArgusDoctorCommand,
   ArgusReportCommand,
   ArgusResumeCommand,
+  ArgusRecommendCommand,
+  ArgusReconcileCommand,
   ArgusVerifyCommand,
   ArgusEvidenceCommand,
   ArgusConfigCommand,
@@ -92,6 +94,8 @@ async function main(): Promise<boolean> {
       .command(ArgusDoctorCommand)
       .command(ArgusReportCommand)
       .command(ArgusResumeCommand)
+      .command(ArgusRecommendCommand)
+      .command(ArgusReconcileCommand)
       .command(ArgusVerifyCommand)
       .command(ArgusEvidenceCommand)
       .command(ArgusFindingsCommand)

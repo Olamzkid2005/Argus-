@@ -14,6 +14,8 @@ import {
   ArgusDoctorCommand,
   ArgusReportCommand,
   ArgusResumeCommand,
+  ArgusRecommendCommand,
+  ArgusReconcileCommand,
   ArgusVerifyCommand,
   ArgusEvidenceCommand,
   ArgusConfigCommand,
@@ -37,6 +39,8 @@ const cli = yargs(hideBin(process.argv))
   .command(ArgusDoctorCommand)
   .command(ArgusReportCommand)
   .command(ArgusResumeCommand)
+  .command(ArgusRecommendCommand)
+  .command(ArgusReconcileCommand)
   .command(ArgusVerifyCommand)
   .command(ArgusEvidenceCommand)
   .command(ArgusConfigCommand)

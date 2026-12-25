@@ -1344,6 +1344,15 @@ class MCPServer:
             # without being deliberately disabled.
             entry["available"] = self._tool_is_available(tool)
             tools.append(entry)
+        # Collaboration tools are dispatched by name interception in call_tool
+        # rather than the subprocess registry, so advertise them here too —
+        # otherwise a model/planner cannot discover them through tools/list.
+        try:
+            from agent.collaboration.tools import collaboration_tool_definitions
+
+            tools.extend(collaboration_tool_definitions())
+        except Exception as e:  # pragma: no cover - defensive
+            logger.debug("Collaboration tool definitions unavailable: %s", e)
         return tools
 
     def _tool_is_available(self, tool: ToolDefinition) -> bool:

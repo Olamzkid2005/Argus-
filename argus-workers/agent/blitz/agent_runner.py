@@ -388,6 +388,12 @@ class BlitzSubAgent:
             "  - submit_verification_result {discovery_id, outcome, evidence_refs, notes}: "
             "record the verdict of your verification task.",
             "  - collaboration_hierarchy {}: inspect the hierarchy and statuses.",
+            "  - list_agent_children {}: list direct children and their status.",
+            "  - acknowledge_agent_messages {message_ids}: acknowledge processed messages.",
+            "  - request_verification {discovery_id, verifier_agent_id, reason}: ask an "
+            "independent peer to verify a discovery.",
+            "  - update_agent_progress {progress, objective}: record your current progress.",
+            "  - cancel_agent_subtree {reason, agent_id}: cancel your subtree or a descendant.",
         ]
 
     # ── execution ─────────────────────────────────────────────────────────

@@ -12,6 +12,8 @@
  *   /verify    — Browser-verify a finding
  *   /report    — Generate a report for an engagement
  *   /resume    — Resume a paused engagement
+ *   /recommend — Submit a structured work recommendation (pending task)
+ *   /reconcile — Reconcile an UNKNOWN_OUTCOME task execution
  *   /evidence  — Browse captured evidence
  *   /findings  — Show findings for the current engagement
  *   /engagements — List saved engagements
@@ -396,6 +398,44 @@ const commands: ArgusTuiCommand[] = [
     },
   },
   {
+    name: "recommend",
+    title: "Submit a work recommendation",
+    description: "Submit a structured recommendation as a pending task for an engagement",
+    slashes: ["recommend"],
+    needsTarget: false,
+    handler: async (args: string) => {
+      const { parseRecommendArgs, recommendCommand, formatRecommendResult } = await import("./commands/recommend")
+      const parsed = parseRecommendArgs(args)
+      if (parsed.error || !parsed.engagementId || !parsed.options) {
+        return parsed.error ?? "Usage: /recommend <engagement-id> <objective>"
+      }
+      const result = await recommendCommand(parsed.engagementId, parsed.options)
+      return formatRecommendResult(result)
+    },
+  },
+  {
+    name: "reconcile",
+    title: "Reconcile an uncertain task execution",
+    description: "Record an operator reconciliation for an UNKNOWN_OUTCOME attempt so the task can retry",
+    slashes: ["reconcile"],
+    needsTarget: false,
+    handler: async (args: string) => {
+      const tokens = args.trim().split(/\s+/).filter(Boolean)
+      if (tokens.length < 3) {
+        return "Usage: /reconcile <engagement-id> <execution-id> <confirmed_not_applied|confirmed_applied|confirmed_safe_to_retry> [detail]"
+      }
+      const [engagementId, executionId, outcome, ...detailParts] = tokens
+      const { reconcileCommand, formatReconcileResult } = await import("./commands/reconcile")
+      const result = await reconcileCommand(
+        engagementId,
+        executionId,
+        outcome as import("./commands/reconcile").ReconcileOutcome,
+        detailParts.join(" ") || undefined,
+      )
+      return formatReconcileResult(result)
+    },
+  },
+  {
     name: "help",
     title: "Show help",
     description: "Show all Argus commands with descriptions",
@@ -428,6 +468,8 @@ const commands: ArgusTuiCommand[] = [
         `  /open <id>         ${all.find((c) => c.name === "open")?.description ?? "Open engagement or finding"}`,
         `  /report <id>       ${all.find((c) => c.name === "report")?.description ?? "Generate report"} (--format markdown|json|html|sarif)`,
         `  /resume <id>       ${all.find((c) => c.name === "resume")?.description ?? "Resume a paused engagement"}`,
+        `  /recommend <id>    ${all.find((c) => c.name === "recommend")?.description ?? "Submit a work recommendation"}`,
+        `  /reconcile <id>    ${all.find((c) => c.name === "reconcile")?.description ?? "Reconcile an uncertain task execution"}`,
         "",
         // Tools
         "**Tools**",

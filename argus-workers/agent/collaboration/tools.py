@@ -171,6 +171,55 @@ _METADATA = {
 }
 
 
+def collaboration_tool_definitions() -> list[dict[str, Any]]:
+    """MCP ``tools/list`` entries for the collaboration tool surface.
+
+    Collaboration tools are dispatched by name interception in
+    ``mcp_server.call_tool`` rather than through the subprocess tool registry,
+    so they must be advertised explicitly; otherwise a model/planner cannot
+    discover them via ``tools/list``. They declare the ``collaboration``
+    capability and are agent capabilities, never planner-scheduled scanners.
+    """
+    definitions: list[dict[str, Any]] = []
+    for name in sorted(COLLABORATION_TOOL_NAMES):
+        meta = _METADATA[name]
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for param in meta.get("parameters", []):
+            properties[param["name"]] = {
+                "type": param.get("type", "string"),
+                "description": param.get("description", "") or f"{param['name']} parameter",
+            }
+            if param.get("required"):
+                required.append(param["name"])
+        definitions.append(
+            {
+                "name": name,
+                "description": meta.get("description", ""),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                },
+                "capabilities": ["collaboration"],
+                "signal_quality": "CANDIDATE",
+                "requires": {},
+                "priority": 0,
+                "cost": "low",
+                "credential_roles": [],
+                "risk_level": "low",
+                "target_kind": "any",
+                "required_env": [],
+                "optional_env": [],
+                "dependencies": [],
+                "disabled": False,
+                "pipeline_step": False,
+                "available": True,
+            }
+        )
+    return definitions
+
+
 def _parse_json_arg(value: Any, default: Any) -> Any:
     if value is None or value == "":
         return default

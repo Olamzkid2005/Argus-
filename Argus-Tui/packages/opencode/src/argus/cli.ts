@@ -285,6 +285,85 @@ export const ArgusResumeCommand = {
   },
 }
 
+export const ArgusRecommendCommand = {
+  command: "recommend <engagement-id>",
+  describe: "Submit a structured recommendation as a pending task (never executes it)",
+  builder: (yargs: Argv) =>
+    yargs
+      .positional("engagement-id", { describe: "Engagement ID to add the recommendation to", type: "string", demandOption: true })
+      .option("objective", { describe: "Objective the follow-up work should investigate", type: "string", demandOption: true })
+      .option("source", { describe: "Originating intelligence component", type: "string", default: "operator" })
+      .option("source-id", { describe: "Stable id of the source that produced the recommendation", type: "string" })
+      .option("capability", { describe: "Required capability (repeatable)", type: "string", array: true })
+      .option("dependency", { describe: "Dependency task id (repeatable)", type: "string", array: true })
+      .option("target", { describe: "In-scope target URL for the recommendation", type: "string" })
+      .option("priority", { describe: "Priority (-100..100)", type: "number" })
+      .option("evidence", { describe: "Evidence reference (repeatable)", type: "string", array: true })
+      .option("required-evidence", { describe: "Minimum evidence count for completion", type: "number" })
+      .option("verify", { describe: "Require confirmed verification for completion", type: "boolean", default: false }),
+  handler: async (argv: Record<string, unknown>) => {
+    const engagementId = argv.engagementId as string
+    const completion =
+      argv.requiredEvidence !== undefined || argv.verify === true
+        ? {
+            ...(argv.requiredEvidence !== undefined ? { requiredEvidenceCount: argv.requiredEvidence as number } : {}),
+            ...(argv.verify === true ? { verificationRequired: true } : {}),
+          }
+        : undefined
+    try {
+      const { recommendCommand, formatRecommendResult } = await import("./commands/recommend")
+      const result = await recommendCommand(engagementId, {
+        objective: argv.objective as string,
+        source: argv.source as string,
+        sourceId: argv.sourceId as string | undefined,
+        target: argv.target as string | undefined,
+        capabilities: argv.capability as string[] | undefined,
+        dependencies: argv.dependency as string[] | undefined,
+        priority: argv.priority as number | undefined,
+        evidenceReferences: argv.evidence as string[] | undefined,
+        completion,
+      })
+      process.stdout.write(formatRecommendResult(result) + "\n")
+      if (!result.accepted) process.exitCode = 1
+    } catch (e) {
+      process.stderr.write(`[Argus] recommend error: ${(e as Error).message}\n`)
+      process.exitCode = 1
+    }
+  },
+}
+
+export const ArgusReconcileCommand = {
+  command: "reconcile <engagement-id>",
+  describe: "Record an operator reconciliation for an UNKNOWN_OUTCOME task execution",
+  builder: (yargs: Argv) =>
+    yargs
+      .positional("engagement-id", { describe: "Engagement ID", type: "string", demandOption: true })
+      .option("execution-id", { describe: "Execution id of the UNKNOWN_OUTCOME attempt", type: "string", demandOption: true })
+      .option("outcome", {
+        describe: "confirmed_not_applied, confirmed_applied or confirmed_safe_to_retry",
+        type: "string",
+        demandOption: true,
+        choices: ["confirmed_not_applied", "confirmed_applied", "confirmed_safe_to_retry"] as const,
+      })
+      .option("detail", { describe: "Optional reconciliation notes", type: "string" }),
+  handler: async (argv: Record<string, unknown>) => {
+    try {
+      const { reconcileCommand, formatReconcileResult } = await import("./commands/reconcile")
+      const result = await reconcileCommand(
+        argv.engagementId as string,
+        argv.executionId as string,
+        argv.outcome as import("./commands/reconcile").ReconcileOutcome,
+        argv.detail as string | undefined,
+      )
+      process.stdout.write(formatReconcileResult(result) + "\n")
+      if (!result.reconciled) process.exitCode = 1
+    } catch (e) {
+      process.stderr.write(`[Argus] reconcile error: ${(e as Error).message}\n`)
+      process.exitCode = 1
+    }
+  },
+}
+
 export const ArgusVerifyCommand = {
   command: "verify <finding-id>",
   describe: "Re-run browser verification for a specific finding",

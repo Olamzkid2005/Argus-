@@ -138,3 +138,16 @@ const table = sqliteTable("session", {
 ## Type Checking
 
 - Always run `bun typecheck` from package directories (e.g., `packages/opencode`), never `tsc` directly.
+
+## Completed wiring notes (2026-12-25)
+
+- **Recommendation intake**: `WorkflowRunner.submitRecommendation` (validated by
+  `orchestration/recommendations.ts`) is wired to `argus recommend` and TUI `/recommend`
+  (`commands/recommend.ts`). Accepted work is persisted PENDING and admitted by
+  `admitDynamicTasks` on the next run/resume.
+- **Reconciliation**: `recordReconciliation` (`orchestration/runtime.ts`) is wired to
+  `argus reconcile` and TUI `/reconcile` (`commands/reconcile.ts`).
+- **Collaboration tools**: the 15 names in `agent/collaboration/tools.py` are advertised over MCP
+  `tools/list` via `collaboration_tool_definitions()` + `mcp_server.get_tools()` and excluded from
+  planner-vs-MCP drift by their `collaboration` capability. Blitz's `_collaboration_block` lists
+  all 15.

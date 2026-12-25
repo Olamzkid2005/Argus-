@@ -1160,13 +1160,16 @@ export class WorkersBridge {
     const mcpBlocked = new Set(
       mcpTools.filter((t) => t.disabled || t.available === false).map((t) => t.name),
     )
+    // Collaboration tools are agent capabilities advertised for discovery;
+    // they have no planner registry entry, so they are not drift.
+    const isPlannerTool = (t: ToolDefinition) => !(t.capabilities ?? []).includes("collaboration")
     const mcpKey = mcpTools
-      .filter((t) => !mcpBlocked.has(t.name))
+      .filter((t) => isPlannerTool(t) && !mcpBlocked.has(t.name))
       .map(nameAndCaps)
       .sort()
       .join("|")
     const regKey = regTools
-      .filter((t) => !mcpBlocked.has(t.name))
+      .filter((t) => isPlannerTool(t) && !mcpBlocked.has(t.name))
       .map(nameAndCaps)
       .sort()
       .join("|")
@@ -1189,7 +1192,11 @@ export class WorkersBridge {
     // agree with. Without this the report permanently listed every in-process
     // pipeline step (attack-graph, report-generator, the post-exploitation
     // trio) as "missing from the registry", burying the real mismatches.
-    const dispatchable = mcpTools.filter((t) => !t.disabled && t.available !== false)
+    // Collaboration tools are agent capabilities (advertised for discovery),
+    // not planner-scheduled scanners, so they have no registry entry.
+    const dispatchable = mcpTools.filter(
+      (t) => !t.disabled && t.available !== false && !(t.capabilities ?? []).includes("collaboration"),
+    )
 
     // Detect capability gaps: tools that exist in both but have different capability sets
     const capabilityGaps: string[] = []
