@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **729**
+- Test modules on disk: **730**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -34,9 +34,9 @@ to the module total.
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 89 | `make test-scanning` | `group_scanning` |
 | `security` | 115 | `make test-security` | `group_security` |
-| `reporting` | 38 | `make test-reporting` | `group_reporting` |
+| `reporting` | 39 | `make test-reporting` | `group_reporting` |
 | `continuity` | 69 | `make test-continuity` | `group_continuity` |
-| `integration` | 43 | `make test-integration` | `group_integration` |
+| `integration` | 44 | `make test-integration` | `group_integration` |
 | `e2e` | 15 | `make test-e2e` | `group_e2e` |
 
 ## Inventory
@@ -1065,6 +1065,7 @@ to the module total.
 
 ### reporting
 
+- `tests/test_assessment_lifecycle_benchmark.py`
 - `tests/test_assessment_metrics.py` — needs PostgreSQL
 - `tests/test_bugbounty_report_generator.py`
 - `tests/test_cli_compliance.py`
@@ -1182,6 +1183,7 @@ to the module total.
 - `tests/test_advanced_tools_integration.py`
 - `tests/test_aee_agent_integration.py`
 - `tests/test_agent_pipeline_integration.py`
+- `tests/test_assessment_lifecycle_benchmark.py`
 - `tests/test_autonomy_workflows_integration.py` — needs PostgreSQL
 - `tests/test_bola_workflow_integration.py`
 - `tests/test_browser_egress_boundary.py`
