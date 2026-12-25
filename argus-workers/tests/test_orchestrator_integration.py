@@ -55,11 +55,17 @@ class TestMCPServer:
     """Test the MCP Protocol Server tool registration and execution."""
 
     def test_mcp_server_initialization(self):
-        """Test that MCP server initializes with no tools (empty dir)."""
+        """Test that MCP server initializes with no subprocess tools (empty dir).
+
+        The collaboration tools are advertised by name interception, not from
+        the subprocess registry, so they are always present in tools/list.
+        """
+        from agent.collaboration.tools import COLLABORATION_TOOL_NAMES
         from mcp_server import MCPServer
 
         server = MCPServer(tools_dir="/tmp/argus_test_tools_empty")
-        assert server.get_tools() == []
+        names = {tool["name"] for tool in server.get_tools()}
+        assert names == set(COLLABORATION_TOOL_NAMES)
 
     def test_mcp_register_tool(self):
         """Test registering a tool with MCP server."""
@@ -78,8 +84,13 @@ class TestMCPServer:
         server.register_tool(tool)
 
         tools = server.get_tools()
-        assert len(tools) == 1
-        assert tools[0]["name"] == "test-tool"
+        names = [entry["name"] for entry in tools]
+        assert "test-tool" in names
+        # The subprocess registry holds only the tool just registered; the
+        # collaboration tools are advertised separately by name interception.
+        from agent.collaboration.tools import COLLABORATION_TOOL_NAMES
+
+        assert set(names) - set(COLLABORATION_TOOL_NAMES) == {"test-tool"}
 
     @patch("subprocess.run")
     def test_mcp_call_tool(self, mock_run):
