@@ -3770,6 +3770,10 @@ class Orchestrator:
                 agent_id="orchestrator",
             )
             self._offensive_engine_instance = engine
+            try:
+                engine.start_retry_worker()
+            except Exception:
+                pass
             return engine
         except Exception as exc:  # noqa: BLE001 - non-fatal
             logger.debug("Offensive engine unavailable in orchestrator: %s", exc)

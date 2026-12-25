@@ -738,6 +738,10 @@ class DualGraphActivator:
             stage = str(payload.get("stage") or "").strip()
             if boundary_id and stage:
                 return ("security_model_stage", f"{boundary_id}:{stage}")
+        if payload_type == "objective":
+            objective_id = str(payload.get("objective_id") or "").strip()
+            if objective_id:
+                return ("objective_id", objective_id)
         return None
 
     def _get_or_create_node(self, kind: str, payload: dict) -> dict:
@@ -1148,6 +1152,75 @@ class DualGraphActivator:
             )
         return node
 
+    def record_objective(
+        self,
+        objective_id: str,
+        title: str,
+        *,
+        statement: str = "",
+        objective_type: str = "",
+        status: str = "",
+        security_question: str = "",
+        hypothesis_refs: list[str] | tuple[str, ...] = (),
+        evidence_refs: list[str] | tuple[str, ...] = (),
+    ) -> dict:
+        """Record an investigation objective node with deterministic identity."""
+        objective_id = str(objective_id or "").strip()
+        if not objective_id:
+            raise ValueError("objective_id is required")
+        refs = _string_list(evidence_refs)
+        payload = {
+            "type": "objective",
+            "objective_id": objective_id,
+            "title": str(title or ""),
+            "statement": str(statement or ""),
+            "objective_type": str(objective_type or ""),
+            "status": str(status or ""),
+            "security_question": str(security_question or ""),
+            "hypothesis_ids": _string_list(hypothesis_refs),
+            "evidence_refs": refs,
+        }
+        node = self._get_or_create_node("objective", payload)
+        for ref in refs:
+            self.link_evidence_to_entity(
+                node["id"], ref, relationship="evidenced_by"
+            )
+        return node
+
+    def link_hypothesis_objective(
+        self, hypothesis_id: str, objective_id: str
+    ) -> dict:
+        """Link a hypothesis node to its objective with a deterministic edge."""
+        hypothesis_needle = str(hypothesis_id or "").strip()
+        objective_needle = str(objective_id or "").strip()
+        if not hypothesis_needle or not objective_needle:
+            raise ValueError("hypothesis_id and objective_id are required")
+        hypothesis = None
+        objective = None
+        for node in self._find_nodes():
+            payload = node.get("payload") or {}
+            if (
+                hypothesis is None
+                and str(payload.get("hypothesis_id") or "").strip()
+                == hypothesis_needle
+            ):
+                hypothesis = node
+            elif (
+                objective is None
+                and str(payload.get("objective_id") or "").strip()
+                == objective_needle
+            ):
+                objective = node
+            if hypothesis is not None and objective is not None:
+                break
+        if hypothesis is None:
+            raise ValueError(f"unknown hypothesis: {hypothesis_id}")
+        if objective is None:
+            raise ValueError(f"unknown objective: {objective_id}")
+        return self._attach_edge_once(
+            hypothesis["id"], objective["id"], "suggests_objective"
+        )
+
     def link_evidence_to_entity(
         self, entity_node_id: str, evidence_ref: str, *, relationship: str = "supports"
     ) -> dict:
@@ -1307,6 +1380,7 @@ class DualGraphActivator:
         nodes = self._find_nodes()
         investigation_nodes = []
         hypotheses = []
+        objectives: list[dict] = []
         findings: list[dict] = []
         finding_positions: dict[str, int] = {}
         for node in nodes:
@@ -1337,6 +1411,25 @@ class DualGraphActivator:
                         ),
                     }
                 )
+            elif payload.get("type") == "objective" or node.get("kind") == "objective":
+                objective_id = str(payload.get("objective_id") or "").strip()
+                if objective_id:
+                    objectives.append(
+                        {
+                            "id": node.get("id"),
+                            "objective_id": objective_id,
+                            "title": payload.get("title", ""),
+                            "objective_type": payload.get("objective_type", ""),
+                            "status": payload.get("status", ""),
+                            "statement": payload.get("statement", ""),
+                            "security_question": payload.get(
+                                "security_question", ""
+                            ),
+                            "hypothesis_ids": _string_list(
+                                payload.get("hypothesis_ids")
+                            ),
+                        }
+                    )
             elif payload.get("type") == "finding" or node.get("kind") == "finding":
                 finding_key = str(payload.get("finding_id") or item.get("id") or "")
                 position = finding_positions.get(finding_key)
@@ -1378,6 +1471,7 @@ class DualGraphActivator:
             "investigation_nodes": investigation_nodes,
             "investigation_edges": self._edges(),
             "hypotheses": hypotheses,
+            "objectives": objectives,
             "findings": findings,
             "suggested_objective_ids": suggested,
             "contradictions": self.find_contradictions(),

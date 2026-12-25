@@ -488,11 +488,27 @@ CREATE TABLE IF NOT EXISTS investigation_observation_retries (
     cursor_name TEXT NOT NULL,
     observation_id TEXT NOT NULL,
     observed_at TEXT NOT NULL DEFAULT '',
-    attempts INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    next_retry_at TEXT,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at TEXT,
     last_error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (engagement_id, cursor_name, observation_id)
+);
+
+CREATE TABLE IF NOT EXISTS investigation_graph_sync (
+    engagement_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, entity_type, entity_id)
 );
 """
 
@@ -862,7 +878,7 @@ class InvestigationRepository:
                             self._conn.execute(
                                 f"ALTER TABLE investigation_intel_objectives ADD COLUMN {column} {ddl}"
                             )
-                    # Same additive guarantee for the strategy tables.
+                    # Same additive guarantee for the strategy and recovery tables.
                     for table, table_additions in (
                         (
                             "attack_strategies",
@@ -875,6 +891,15 @@ class InvestigationRepository:
                             {
                                 "identity": "TEXT NOT NULL DEFAULT ''",
                                 "expected_identity_behavior": "TEXT NOT NULL DEFAULT ''",
+                            },
+                        ),
+                        (
+                            "investigation_observation_retries",
+                            {
+                                "status": "TEXT NOT NULL DEFAULT 'pending'",
+                                "next_retry_at": "TEXT",
+                                "lease_owner": "TEXT NOT NULL DEFAULT ''",
+                                "lease_expires_at": "TEXT",
                             },
                         ),
                     ):
@@ -2955,15 +2980,34 @@ class InvestigationRepository:
         engagement_id: str,
         cursor_name: str = "hypothesis_generation",
         *,
+        status: str | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
-        rows = self._fetchall(
+        sql = (
             "SELECT * FROM investigation_observation_retries "
-            "WHERE engagement_id = ? AND cursor_name = ? "
-            "ORDER BY observed_at ASC, observation_id ASC LIMIT ?",
-            (engagement_id, cursor_name, max(1, min(int(limit), 1000))),
+            "WHERE engagement_id = ? AND cursor_name = ?"
         )
+        params: list[Any] = [engagement_id, cursor_name]
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(str(status))
+        sql += " ORDER BY observed_at ASC, observation_id ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        rows = self._fetchall(sql, params)
         return [dict(row) for row in rows]
+
+    def get_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+    ) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT * FROM investigation_observation_retries "
+            "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ?",
+            (engagement_id, cursor_name, observation_id),
+        )
+        return dict(row) if row is not None else None
 
     def enqueue_observation_retry(
         self,
@@ -2973,6 +3017,7 @@ class InvestigationRepository:
         *,
         observed_at: str = "",
         error: str = "",
+        next_retry_at: str | None = None,
         now: Any = None,
     ) -> None:
         if not engagement_id or not observation_id:
@@ -2980,23 +3025,191 @@ class InvestigationRepository:
                 "engagement_id and observation_id are required"
             )
         now_iso = to_iso(now)
+        retry_at = to_iso(next_retry_at) if next_retry_at else now_iso
         self._execute(
             "INSERT INTO investigation_observation_retries "
             "(engagement_id, cursor_name, observation_id, observed_at, attempts, "
-            "last_error, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?) "
+            "status, next_retry_at, lease_owner, lease_expires_at, last_error, "
+            "created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 0, 'pending', ?, '', NULL, ?, ?, ?) "
             "ON CONFLICT (engagement_id, cursor_name, observation_id) DO UPDATE SET "
-            "observed_at = excluded.observed_at, attempts = attempts + 1, "
-            "last_error = excluded.last_error, updated_at = excluded.updated_at",
+            "observed_at = excluded.observed_at, status = 'pending', "
+            "next_retry_at = excluded.next_retry_at, lease_owner = '', "
+            "lease_expires_at = NULL, last_error = excluded.last_error, "
+            "updated_at = excluded.updated_at",
             (
                 engagement_id,
                 cursor_name,
                 observation_id,
                 observed_at,
+                retry_at,
                 str(error)[:1000],
                 now_iso,
                 now_iso,
             ),
         )
+
+    def claim_due_observation_retries(
+        self,
+        engagement_id: str,
+        cursor_name: str = "hypothesis_generation",
+        *,
+        now: Any = None,
+        lease_owner: str = "worker",
+        lease_seconds: float = 60.0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim retries that are due or whose lease expired.
+
+        A compare-and-swap update guards every claim so two workers cannot
+        process the same observation retry at the same time.
+        """
+        now_iso = to_iso(now)
+        lease_iso = add_seconds(now_iso, lease_seconds)
+        claimed: list[dict[str, Any]] = []
+        with self.transaction():
+            rows = self._fetchall(
+                "SELECT * FROM investigation_observation_retries "
+                "WHERE engagement_id = ? AND cursor_name = ? AND ("
+                "(status = 'pending' AND (next_retry_at IS NULL OR "
+                "next_retry_at = '' OR next_retry_at <= ?)) OR "
+                "(status = 'processing' AND (lease_expires_at IS NULL OR "
+                "lease_expires_at = '' OR lease_expires_at <= ?))) "
+                "ORDER BY observed_at ASC, observation_id ASC LIMIT ?",
+                (
+                    engagement_id,
+                    cursor_name,
+                    now_iso,
+                    now_iso,
+                    max(1, min(int(limit), 1000)),
+                ),
+            )
+            for row in rows:
+                observation_id = str(row.get("observation_id") or "")
+                if not observation_id:
+                    continue
+                token = f"{str(lease_owner or 'worker')}:{uuid.uuid4().hex}"
+                if str(row.get("status") or "") == "processing":
+                    changed = self._execute(
+                        "UPDATE investigation_observation_retries SET "
+                        "status = 'processing', lease_owner = ?, "
+                        "lease_expires_at = ?, attempts = attempts + 1, "
+                        "updated_at = ? WHERE engagement_id = ? AND "
+                        "cursor_name = ? AND observation_id = ? AND "
+                        "status = 'processing' AND lease_owner = ? AND "
+                        "(lease_expires_at IS NULL OR lease_expires_at = '' "
+                        "OR lease_expires_at <= ?)",
+                        (
+                            token,
+                            lease_iso,
+                            now_iso,
+                            engagement_id,
+                            cursor_name,
+                            observation_id,
+                            str(row.get("lease_owner") or ""),
+                            now_iso,
+                        ),
+                    )
+                else:
+                    changed = self._execute(
+                        "UPDATE investigation_observation_retries SET "
+                        "status = 'processing', lease_owner = ?, "
+                        "lease_expires_at = ?, attempts = attempts + 1, "
+                        "updated_at = ? WHERE engagement_id = ? AND "
+                        "cursor_name = ? AND observation_id = ? AND "
+                        "status = 'pending' AND (next_retry_at IS NULL OR "
+                        "next_retry_at = '' OR next_retry_at <= ?)",
+                        (
+                            token,
+                            lease_iso,
+                            now_iso,
+                            engagement_id,
+                            cursor_name,
+                            observation_id,
+                            now_iso,
+                        ),
+                    )
+                if changed == 0:
+                    continue
+                updated = self._fetchone(
+                    "SELECT * FROM investigation_observation_retries "
+                    "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ?",
+                    (engagement_id, cursor_name, observation_id),
+                )
+                if updated is not None:
+                    claimed.append(dict(updated))
+        return claimed
+
+    def complete_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+        *,
+        lease_owner: str,
+    ) -> bool:
+        if not lease_owner:
+            return False
+        changed = self._execute(
+            "DELETE FROM investigation_observation_retries "
+            "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ? "
+            "AND status = 'processing' AND lease_owner = ?",
+            (engagement_id, cursor_name, observation_id, str(lease_owner)),
+        )
+        return changed > 0
+
+    def fail_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+        *,
+        lease_owner: str,
+        error: str = "",
+        next_retry_at: str | None = None,
+        terminal: bool = False,
+        now: Any = None,
+    ) -> bool:
+        if not lease_owner:
+            return False
+        now_iso = to_iso(now)
+        if terminal:
+            changed = self._execute(
+                "UPDATE investigation_observation_retries SET status = 'failed', "
+                "last_error = ?, next_retry_at = NULL, lease_owner = '', "
+                "lease_expires_at = NULL, updated_at = ? WHERE engagement_id = ? "
+                "AND cursor_name = ? AND observation_id = ? AND "
+                "status = 'processing' AND lease_owner = ?",
+                (
+                    str(error)[:1000],
+                    now_iso,
+                    engagement_id,
+                    cursor_name,
+                    observation_id,
+                    str(lease_owner),
+                ),
+            )
+        else:
+            retry_at = (
+                to_iso(next_retry_at) if next_retry_at else now_iso
+            )
+            changed = self._execute(
+                "UPDATE investigation_observation_retries SET status = 'pending', "
+                "last_error = ?, next_retry_at = ?, lease_owner = '', "
+                "lease_expires_at = NULL, updated_at = ? WHERE engagement_id = ? "
+                "AND cursor_name = ? AND observation_id = ? AND "
+                "status = 'processing' AND lease_owner = ?",
+                (
+                    str(error)[:1000],
+                    retry_at,
+                    now_iso,
+                    engagement_id,
+                    cursor_name,
+                    observation_id,
+                    str(lease_owner),
+                ),
+            )
+        return changed > 0
 
     def clear_observation_retry(
         self,
@@ -3008,6 +3221,114 @@ class InvestigationRepository:
             "DELETE FROM investigation_observation_retries "
             "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ?",
             (engagement_id, cursor_name, observation_id),
+        )
+
+    # ── Canonical graph reconciliation state ─────────────────────────────
+
+    def get_graph_sync(
+        self,
+        engagement_id: str,
+        entity_type: str,
+        entity_id: str,
+    ) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT * FROM investigation_graph_sync "
+            "WHERE engagement_id = ? AND entity_type = ? AND entity_id = ?",
+            (engagement_id, entity_type, entity_id),
+        )
+        return dict(row) if row is not None else None
+
+    def list_graph_sync(
+        self,
+        engagement_id: str,
+        *,
+        status: str | None = None,
+        entity_type: str | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM investigation_graph_sync WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(str(status))
+        if entity_type is not None:
+            sql += " AND entity_type = ?"
+            params.append(str(entity_type))
+        sql += " ORDER BY entity_type ASC, entity_id ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 5000)))
+        return [dict(row) for row in self._fetchall(sql, params)]
+
+    def mark_graph_sync_pending(
+        self,
+        engagement_id: str,
+        entity_type: str,
+        entity_id: str,
+        *,
+        fingerprint: str = "",
+        now: Any = None,
+    ) -> None:
+        now_iso = to_iso(now)
+        self._execute(
+            "INSERT INTO investigation_graph_sync "
+            "(engagement_id, entity_type, entity_id, fingerprint, status, "
+            "attempts, last_error, updated_at) "
+            "VALUES (?, ?, ?, ?, 'pending', 0, '', ?) "
+            "ON CONFLICT (engagement_id, entity_type, entity_id) DO UPDATE SET "
+            "fingerprint = excluded.fingerprint, status = 'pending', "
+            "attempts = 0, last_error = '', updated_at = excluded.updated_at",
+            (engagement_id, entity_type, entity_id, fingerprint, now_iso),
+        )
+
+    def mark_graph_sync_synced(
+        self,
+        engagement_id: str,
+        entity_type: str,
+        entity_id: str,
+        *,
+        fingerprint: str = "",
+        now: Any = None,
+    ) -> None:
+        now_iso = to_iso(now)
+        self._execute(
+            "INSERT INTO investigation_graph_sync "
+            "(engagement_id, entity_type, entity_id, fingerprint, status, "
+            "attempts, last_error, updated_at) "
+            "VALUES (?, ?, ?, ?, 'synced', 1, '', ?) "
+            "ON CONFLICT (engagement_id, entity_type, entity_id) DO UPDATE SET "
+            "fingerprint = excluded.fingerprint, status = 'synced', "
+            "attempts = attempts + 1, last_error = '', "
+            "updated_at = excluded.updated_at",
+            (engagement_id, entity_type, entity_id, fingerprint, now_iso),
+        )
+
+    def mark_graph_sync_failed(
+        self,
+        engagement_id: str,
+        entity_type: str,
+        entity_id: str,
+        *,
+        fingerprint: str = "",
+        error: str = "",
+        now: Any = None,
+    ) -> None:
+        now_iso = to_iso(now)
+        self._execute(
+            "INSERT INTO investigation_graph_sync "
+            "(engagement_id, entity_type, entity_id, fingerprint, status, "
+            "attempts, last_error, updated_at) "
+            "VALUES (?, ?, ?, ?, 'failed', 1, ?, ?) "
+            "ON CONFLICT (engagement_id, entity_type, entity_id) DO UPDATE SET "
+            "fingerprint = excluded.fingerprint, status = 'failed', "
+            "attempts = attempts + 1, last_error = excluded.last_error, "
+            "updated_at = excluded.updated_at",
+            (
+                engagement_id,
+                entity_type,
+                entity_id,
+                fingerprint,
+                str(error)[:1000],
+                now_iso,
+            ),
         )
 
     # ── Observation-driven hypotheses ────────────────────────────────────

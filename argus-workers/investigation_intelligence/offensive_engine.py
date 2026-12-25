@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -31,6 +32,8 @@ from database.investigation_repository import (
     InvestigationRepository,
     OptimisticConcurrencyError,
     RepositoryValidationError,
+    add_seconds,
+    to_iso,
 )
 from investigation_intelligence.attack_paths import (
     AttackPathAnalysisService,
@@ -220,6 +223,12 @@ class OffensiveInvestigationEngine:
         canonical_graph: Any = None,
         verification_record_loader: Callable[[str], Mapping[str, Any] | None] | None = None,
         observation_cursor_name: str = "hypothesis_generation",
+        retry_max_attempts: int = 5,
+        retry_base_delay_seconds: float = 1.0,
+        retry_max_delay_seconds: float = 300.0,
+        retry_lease_seconds: float = 60.0,
+        retry_poll_interval_seconds: float = 5.0,
+        auto_recover: bool = True,
     ) -> None:
         if not engagement_id:
             raise ValueError("engagement_id is required")
@@ -269,6 +278,220 @@ class OffensiveInvestigationEngine:
         )
         self.budget = self.revisions.budget
         self._unproductive: dict[str, int] = {}
+        self.retry_max_attempts = max(1, int(retry_max_attempts))
+        self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
+        self.retry_max_delay_seconds = max(
+            self.retry_base_delay_seconds, float(retry_max_delay_seconds)
+        )
+        self.retry_lease_seconds = max(0.0, float(retry_lease_seconds))
+        self.retry_poll_interval_seconds = max(
+            0.0, float(retry_poll_interval_seconds)
+        )
+        self._retry_worker_thread: threading.Thread | None = None
+        self._retry_stop = threading.Event()
+        if auto_recover:
+            self._startup_recovery()
+
+    # ── recovery lifecycle ───────────────────────────────────────────────
+
+    def _clock_value(self) -> Any:
+        return self.clock() if callable(self.clock) else None
+
+    def _startup_recovery(self) -> None:
+        """Reconcile the canonical graph and drain eligible retries at startup."""
+        if self.canonical_graph is not None:
+            try:
+                self.reconcile_canonical_graph()
+            except Exception:
+                pass
+        try:
+            self.process_due_retries()
+        except Exception:
+            pass
+
+    def attach_canonical_graph(
+        self, activator: Any, *, reconcile: bool = True
+    ) -> dict[str, Any]:
+        """Attach a canonical graph and backfill existing persisted records."""
+        self.canonical_graph = activator
+        if activator is None or not reconcile:
+            return {"attached": activator is not None, "converged": False}
+        return self.reconcile_canonical_graph()
+
+    def _retry_delay_seconds(self, attempt_number: int) -> float:
+        exponent = max(0, int(attempt_number) - 1)
+        delay = self.retry_base_delay_seconds * (2 ** min(exponent, 20))
+        return max(0.0, min(self.retry_max_delay_seconds, delay))
+
+    def process_due_retries(self, *, limit: int = 100) -> dict[str, Any]:
+        """Claim and process due observation retries independently of ingest."""
+        now = self._clock_value()
+        created: list[dict[str, Any]] = []
+        processed = 0
+        failed = 0
+        exhausted = 0
+        try:
+            claimed = self.repo.claim_due_observation_retries(
+                self.engagement_id,
+                self.observation_cursor_name,
+                now=now,
+                lease_owner=self.execution_owner_id,
+                lease_seconds=self.retry_lease_seconds,
+                limit=limit,
+            )
+        except Exception:
+            claimed = []
+        for row in claimed:
+            observation_id = str(row.get("observation_id") or "")
+            lease_owner = str(row.get("lease_owner") or "")
+            attempts = int(row.get("attempts") or 0)
+            if not observation_id or not lease_owner:
+                continue
+            if attempts > self.retry_max_attempts:
+                try:
+                    self.repo.fail_observation_retry(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        observation_id,
+                        lease_owner=lease_owner,
+                        error="retry attempts exhausted after lease recovery",
+                        terminal=True,
+                        now=now,
+                    )
+                except Exception:
+                    pass
+                exhausted += 1
+                self.metric(
+                    "hypothesis_retry_exhausted",
+                    tags={"observation_id": observation_id},
+                )
+                continue
+            observation = self.repo.get_observation(
+                self.engagement_id, observation_id
+            )
+            if observation is None:
+                try:
+                    self.repo.complete_observation_retry(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        observation_id,
+                        lease_owner=lease_owner,
+                    )
+                except Exception:
+                    pass
+                continue
+            try:
+                batch_created, _unhandled, failed_ids = (
+                    self._persist_observation_hypotheses(
+                        [observation],
+                        retrying=True,
+                        retry_claims={observation_id: lease_owner},
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - bounded retry failure
+                terminal = attempts >= self.retry_max_attempts
+                next_at = (
+                    None
+                    if terminal
+                    else add_seconds(
+                        to_iso(now),
+                        self._retry_delay_seconds(max(1, attempts)),
+                    )
+                )
+                try:
+                    self.repo.fail_observation_retry(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        observation_id,
+                        lease_owner=lease_owner,
+                        error=str(exc),
+                        next_retry_at=next_at,
+                        terminal=terminal,
+                        now=now,
+                    )
+                except Exception:
+                    pass
+                failed += 1
+                if terminal:
+                    exhausted += 1
+                continue
+            created.extend(batch_created)
+            if observation_id in failed_ids:
+                failed += 1
+                try:
+                    current = self.repo.get_observation_retry(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        observation_id,
+                    )
+                except Exception:
+                    current = None
+                if current is not None and str(current.get("status") or "") == "failed":
+                    exhausted += 1
+                continue
+            try:
+                completed = self.repo.complete_observation_retry(
+                    self.engagement_id,
+                    self.observation_cursor_name,
+                    observation_id,
+                    lease_owner=lease_owner,
+                )
+            except Exception:
+                completed = False
+            if completed:
+                processed += 1
+        if created:
+            self._sync_canonical_graph(created)
+        return {
+            "claimed": len(claimed),
+            "processed": processed,
+            "failed": failed,
+            "exhausted": exhausted,
+            "hypotheses_created": created,
+        }
+
+    def start_retry_worker(self, *, poll_interval: float | None = None) -> bool:
+        """Start the background retry loop that drains durable retries."""
+        current = self._retry_worker_thread
+        if current is not None and current.is_alive():
+            return False
+        interval = (
+            self.retry_poll_interval_seconds
+            if poll_interval is None
+            else max(0.0, float(poll_interval))
+        )
+        stop_event = threading.Event()
+        self._retry_stop = stop_event
+
+        def loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    self.process_due_retries()
+                except Exception:
+                    pass
+                stop_event.wait(interval if interval > 0 else 0.05)
+
+        thread = threading.Thread(
+            target=loop,
+            name=f"argus-observation-retries-{self.engagement_id[:24]}",
+            daemon=True,
+        )
+        self._retry_worker_thread = thread
+        thread.start()
+        return True
+
+    def stop_retry_worker(self, timeout: float = 2.0) -> None:
+        event = getattr(self, "_retry_stop", None)
+        if event is not None:
+            event.set()
+        thread = self._retry_worker_thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=timeout)
+        self._retry_worker_thread = None
 
     # ── metrics ──────────────────────────────────────────────────────────
 
@@ -417,6 +640,14 @@ class OffensiveInvestigationEngine:
                     self.observation_store.record_many(original_objects)
             except Exception:
                 pass
+        for observation in stored:
+            observation_id = str(observation.get("observation_id") or "")
+            if observation_id:
+                self._mark_graph_sync_pending(
+                    "observation",
+                    observation_id,
+                    fingerprint=self._observation_fingerprint(observation),
+                )
         if update_graph and stored:
             self._update_graph_from_observations(stored)
             for observation in stored:
@@ -441,43 +672,10 @@ class OffensiveInvestigationEngine:
         """
         created: list[dict[str, Any]] = []
         now = self.clock() if callable(self.clock) else None
-        # First retry observations whose earlier hypothesis write failed.
-        try:
-            retries = self.repo.list_observation_retries(
-                self.engagement_id, self.observation_cursor_name, limit=500
-            )
-        except Exception:
-            retries = []
-        for retry_row in retries:
-            observation_id = str(retry_row.get("observation_id") or "")
-            if not observation_id:
-                continue
-            observation = self.repo.get_observation(
-                self.engagement_id, observation_id
-            )
-            if observation is None:
-                try:
-                    self.repo.clear_observation_retry(
-                        self.engagement_id,
-                        self.observation_cursor_name,
-                        observation_id,
-                    )
-                except Exception:
-                    pass
-                continue
-            retry_created, _unhandled, failed_ids = self._persist_observation_hypotheses(
-                [observation], retrying=True
-            )
-            created.extend(retry_created)
-            if observation_id not in failed_ids:
-                try:
-                    self.repo.clear_observation_retry(
-                        self.engagement_id,
-                        self.observation_cursor_name,
-                        observation_id,
-                    )
-                except Exception:
-                    pass
+        # Retries run through the durable leased queue. The independent worker
+        # uses the same path; this call only opportunistically drains due work.
+        retry_result = self.process_due_retries()
+        created.extend(retry_result.get("hypotheses_created") or [])
         cursor = self.repo.get_observation_cursor(
             self.engagement_id, self.observation_cursor_name
         )
@@ -541,7 +739,7 @@ class OffensiveInvestigationEngine:
     def _sync_canonical_graph(
         self, hypotheses: Sequence[Mapping[str, Any]]
     ) -> None:
-        """Mirror hypotheses, their objective links and evidence associations."""
+        """Mirror hypotheses, their evidence links and objective links."""
         activator = self.canonical_graph
         if activator is None:
             return
@@ -549,42 +747,17 @@ class OffensiveInvestigationEngine:
             hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
             if not hypothesis_id:
                 continue
-            try:
-                activator.record_hypothesis(
-                    hypothesis_id,
-                    str(
-                        hypothesis.get("statement")
-                        or hypothesis.get("security_question")
-                        or ""
-                    )[:1000],
-                    suggested_objective_ids=list(
-                        hypothesis.get("objective_ids") or []
-                    ),
-                    evidence_refs=list(
-                        hypothesis.get("supporting_evidence_refs") or []
-                    ),
-                )
-                recorder = getattr(activator, "record_hypothesis_evidence", None)
-                if callable(recorder):
-                    for ref in hypothesis.get("supporting_evidence_refs") or []:
-                        try:
-                            recorder(hypothesis_id, str(ref), supports=True)
-                        except Exception:
-                            pass
-                    for ref in hypothesis.get("refuting_evidence_refs") or []:
-                        try:
-                            recorder(hypothesis_id, str(ref), supports=False)
-                        except Exception:
-                            pass
-                self.metric(
-                    "canonical_graph_hypothesis_synced",
-                    tags={"hypothesis_id": hypothesis_id},
-                )
-            except Exception as exc:  # noqa: BLE001 - graph mirror is non-fatal
-                self.metric(
-                    "canonical_graph_sync_error",
-                    tags={"hypothesis_id": hypothesis_id, "error": str(exc)[:200]},
-                )
+            fingerprint = self._hypothesis_fingerprint(hypothesis)
+            self._mark_graph_sync_pending(
+                "hypothesis", hypothesis_id, fingerprint=fingerprint
+            )
+            self._sync_entity(
+                "hypothesis",
+                hypothesis_id,
+                fingerprint,
+                lambda h=hypothesis: self._apply_hypothesis_sync(h),
+                metric_name="canonical_graph_hypothesis_synced",
+            )
 
     def _sync_canonical_hypothesis_link(
         self, hypothesis: Mapping[str, Any], objective_id: str
@@ -594,6 +767,41 @@ class OffensiveInvestigationEngine:
             [*(hypothesis.get("objective_ids") or []), objective_id]
         )
         self._sync_canonical_graph([updated])
+        self._sync_objective_link(updated, objective_id)
+
+    def _sync_objective_link(
+        self, hypothesis: Mapping[str, Any], objective_id: str
+    ) -> None:
+        hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+        objective_id = str(objective_id or "")
+        if not hypothesis_id or not objective_id or self.canonical_graph is None:
+            return
+        entity_id = f"{hypothesis_id}:{objective_id}"
+        fingerprint = self._objective_link_fingerprint(hypothesis_id, objective_id)
+        self._mark_graph_sync_pending(
+            "objective_link", entity_id, fingerprint=fingerprint
+        )
+        self._sync_entity(
+            "objective_link",
+            entity_id,
+            fingerprint,
+            lambda: self._apply_objective_link_sync(hypothesis_id, objective_id),
+        )
+
+    def _sync_canonical_objective(self, objective: Mapping[str, Any]) -> None:
+        objective_id = str(objective.get("objective_id") or "")
+        if not objective_id or self.canonical_graph is None:
+            return
+        fingerprint = self._objective_fingerprint(objective)
+        self._mark_graph_sync_pending(
+            "objective", objective_id, fingerprint=fingerprint
+        )
+        self._sync_entity(
+            "objective",
+            objective_id,
+            fingerprint,
+            lambda o=objective: self._apply_objective_sync(o),
+        )
 
     def _sync_canonical_observation(
         self, observation: Mapping[str, Any]
@@ -602,10 +810,87 @@ class OffensiveInvestigationEngine:
         activator = self.canonical_graph
         if activator is None:
             return
+        observation_id = str(observation.get("observation_id") or "")
+        if not observation_id:
+            return
+        fingerprint = self._observation_fingerprint(observation)
+        self._sync_entity(
+            "observation",
+            observation_id,
+            fingerprint,
+            lambda o=observation: self._apply_observation_sync(o),
+        )
+
+    # ── canonical graph reconciliation ───────────────────────────────────
+
+    def _observation_fingerprint(self, observation: Mapping[str, Any]) -> str:
+        return _digest(
+            "observation",
+            observation.get("observation_id"),
+            observation.get("kind"),
+            observation.get("target"),
+            observation.get("status_code"),
+            observation.get("source_tool"),
+            observation.get("evidence_ref"),
+            observation.get("facts") or {},
+        )
+
+    def _hypothesis_fingerprint(self, hypothesis: Mapping[str, Any]) -> str:
+        return _digest(
+            "hypothesis",
+            hypothesis.get("hypothesis_id"),
+            hypothesis.get("statement"),
+            hypothesis.get("security_question"),
+            hypothesis.get("status"),
+            hypothesis.get("objective_ids") or [],
+            hypothesis.get("supporting_evidence_refs") or [],
+            hypothesis.get("refuting_evidence_refs") or [],
+            hypothesis.get("target_entities") or [],
+            hypothesis.get("source_observation_ids") or [],
+        )
+
+    def _objective_fingerprint(self, objective: Mapping[str, Any]) -> str:
+        return _digest(
+            "objective",
+            objective.get("objective_id"),
+            objective.get("title"),
+            objective.get("statement"),
+            objective.get("objective_type"),
+            objective.get("status"),
+            objective.get("security_question"),
+            objective.get("hypothesis_refs") or [],
+            objective.get("source_hypothesis_ids") or [],
+            objective.get("supporting_evidence_refs") or [],
+            objective.get("target_refs") or [],
+            objective.get("provenance") or {},
+        )
+
+    def _objective_link_fingerprint(
+        self, hypothesis_id: str, objective_id: str
+    ) -> str:
+        return _digest("objective_link", hypothesis_id, objective_id)
+
+    def _mark_graph_sync_pending(
+        self, entity_type: str, entity_id: str, *, fingerprint: str = ""
+    ) -> None:
+        if not entity_id:
+            return
+        try:
+            self.repo.mark_graph_sync_pending(
+                self.engagement_id,
+                entity_type,
+                entity_id,
+                fingerprint=fingerprint,
+                now=self._clock_value(),
+            )
+        except Exception:
+            pass
+
+    def _observation_sync_specs(
+        self, observation: Mapping[str, Any]
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str, str, str]]]:
         target = str(observation.get("target") or "").strip()
         facts = dict(observation.get("facts") or {})
-        evidence_ref = str(observation.get("evidence_ref") or "")
-        source = str(observation.get("source_tool") or "observation")
         actor = str(
             facts.get("identity")
             or facts.get("principal")
@@ -620,41 +905,46 @@ class OffensiveInvestigationEngine:
             or ""
         ).strip()
         endpoint = target if target.startswith(("http://", "https://")) else ""
+        assets: list[tuple[str, str]] = []
         if endpoint:
-            try:
-                activator.record_recon_asset(
-                    "endpoint", endpoint, source=source, evidence_ref=evidence_ref
-                )
-            except Exception:
-                pass
+            assets.append(("endpoint", endpoint))
         if resource:
-            try:
-                activator.record_recon_asset(
-                    "resource", resource, source=source, evidence_ref=evidence_ref
-                )
-            except Exception:
-                pass
+            assets.append(("resource", resource))
         for identity in _unique([actor, owner]):
-            try:
-                activator.record_recon_asset(
-                    "identity", identity, source=source, evidence_ref=evidence_ref
-                )
-            except Exception:
-                pass
-        record_relationship = getattr(activator, "record_asset_relationship", None)
-        if not callable(record_relationship):
-            return
+            assets.append(("identity", identity))
+        relationships: list[tuple[str, str, str, str, str]] = []
+        if endpoint and resource:
+            relationships.append(
+                (endpoint, "endpoint", resource, "resource", "contains")
+            )
+        wildcard_allow = facts.get("allowed")
+        if not isinstance(wildcard_allow, bool):
+            status = observation.get("status_code")
+            wildcard_allow = isinstance(status, int) and status < 400
+        if actor and resource and wildcard_allow:
+            relationships.append(
+                (actor, "identity", resource, "resource", "can_access")
+            )
+        if owner and resource:
+            relationships.append(
+                (owner, "identity", resource, "resource", "controls")
+            )
+        return assets, relationships
 
-        def relate(
-            parent: str,
-            parent_type: str,
-            child: str,
-            child_type: str,
-            kind: str,
-        ) -> None:
-            if not parent or not child:
-                return
-            try:
+    def _apply_observation_sync(self, observation: Mapping[str, Any]) -> None:
+        activator = self.canonical_graph
+        if activator is None:
+            raise RuntimeError("canonical graph is not attached")
+        source = str(observation.get("source_tool") or "observation")
+        evidence_ref = str(observation.get("evidence_ref") or "")
+        assets, relationships = self._observation_sync_specs(observation)
+        for asset_type, key in assets:
+            activator.record_recon_asset(
+                asset_type, key, source=source, evidence_ref=evidence_ref
+            )
+        record_relationship = getattr(activator, "record_asset_relationship", None)
+        if callable(record_relationship):
+            for parent, parent_type, child, child_type, kind in relationships:
                 record_relationship(
                     parent,
                     parent_type,
@@ -663,19 +953,484 @@ class OffensiveInvestigationEngine:
                     relationship=kind,
                     evidence_ref=evidence_ref,
                 )
+
+    def _apply_hypothesis_sync(self, hypothesis: Mapping[str, Any]) -> None:
+        activator = self.canonical_graph
+        if activator is None:
+            raise RuntimeError("canonical graph is not attached")
+        hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+        if not hypothesis_id:
+            return
+        activator.record_hypothesis(
+            hypothesis_id,
+            str(
+                hypothesis.get("statement")
+                or hypothesis.get("security_question")
+                or ""
+            )[:1000],
+            suggested_objective_ids=list(hypothesis.get("objective_ids") or []),
+            evidence_refs=list(hypothesis.get("supporting_evidence_refs") or []),
+        )
+        recorder = getattr(activator, "record_hypothesis_evidence", None)
+        if callable(recorder):
+            for ref in hypothesis.get("supporting_evidence_refs") or []:
+                recorder(hypothesis_id, str(ref), supports=True)
+            for ref in hypothesis.get("refuting_evidence_refs") or []:
+                recorder(hypothesis_id, str(ref), supports=False)
+
+    def _apply_objective_sync(self, objective: Mapping[str, Any]) -> None:
+        activator = self.canonical_graph
+        if activator is None:
+            raise RuntimeError("canonical graph is not attached")
+        recorder = getattr(activator, "record_objective", None)
+        if not callable(recorder):
+            return
+        objective_id = str(objective.get("objective_id") or "")
+        if not objective_id:
+            return
+        recorder(
+            objective_id,
+            str(
+                objective.get("title")
+                or objective.get("security_question")
+                or objective_id
+            ),
+            statement=str(objective.get("statement") or ""),
+            objective_type=str(objective.get("objective_type") or ""),
+            status=str(objective.get("status") or ""),
+            security_question=str(objective.get("security_question") or ""),
+            hypothesis_refs=_unique(
+                [
+                    *(objective.get("hypothesis_refs") or []),
+                    *(objective.get("source_hypothesis_ids") or []),
+                ]
+            ),
+            evidence_refs=list(
+                objective.get("supporting_evidence_refs") or []
+            ),
+        )
+
+    def _apply_objective_link_sync(
+        self, hypothesis_id: str, objective_id: str
+    ) -> None:
+        activator = self.canonical_graph
+        if activator is None:
+            raise RuntimeError("canonical graph is not attached")
+        linker = getattr(activator, "link_hypothesis_objective", None)
+        if callable(linker):
+            linker(hypothesis_id, objective_id)
+
+    def _sync_entity(
+        self,
+        entity_type: str,
+        entity_id: str,
+        fingerprint: str,
+        apply: Callable[[], None],
+        *,
+        metric_name: str = "",
+        now: Any = None,
+    ) -> bool:
+        now_value = self._clock_value() if now is None else now
+        try:
+            apply()
+        except Exception as exc:  # noqa: BLE001 - recorded for replay
+            try:
+                self.repo.mark_graph_sync_failed(
+                    self.engagement_id,
+                    entity_type,
+                    entity_id,
+                    fingerprint=fingerprint,
+                    error=str(exc),
+                    now=now_value,
+                )
             except Exception:
                 pass
+            self.metric(
+                "canonical_graph_sync_error",
+                tags={
+                    "entity_type": entity_type,
+                    "entity_id": entity_id,
+                    "hypothesis_id": entity_id if entity_type == "hypothesis" else "",
+                    "error": str(exc)[:200],
+                },
+            )
+            return False
+        try:
+            self.repo.mark_graph_sync_synced(
+                self.engagement_id,
+                entity_type,
+                entity_id,
+                fingerprint=fingerprint,
+                now=now_value,
+            )
+        except Exception:
+            pass
+        self.metric(
+            metric_name or "canonical_graph_entity_synced",
+            tags={"entity_type": entity_type, "entity_id": entity_id},
+        )
+        return True
 
-        if endpoint and resource:
-            relate(endpoint, "endpoint", resource, "resource", "contains")
-        wildcard_allow = facts.get("allowed")
-        if not isinstance(wildcard_allow, bool):
-            status = observation.get("status_code")
-            wildcard_allow = isinstance(status, int) and status < 400
-        if actor and resource and wildcard_allow:
-            relate(actor, "identity", resource, "resource", "can_access")
-        if owner and resource:
-            relate(owner, "identity", resource, "resource", "controls")
+    def _list_all_observations(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        observed_at = ""
+        observation_id = ""
+        while True:
+            try:
+                page = self.repo.list_observations_after(
+                    self.engagement_id,
+                    observed_at=observed_at,
+                    observation_id=observation_id,
+                    limit=500,
+                )
+            except Exception:
+                break
+            if not page:
+                break
+            items.extend(page)
+            last = page[-1]
+            observed_at = str(last.get("observed_at") or "")
+            observation_id = str(last.get("observation_id") or "")
+            if len(page) < 500:
+                break
+        return items
+
+    def _list_all_hypotheses(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            try:
+                page = self.repo.list_hypotheses(
+                    self.engagement_id, limit=1000, offset=offset
+                )
+            except Exception:
+                break
+            if not page:
+                break
+            items.extend(page)
+            if len(page) < 1000:
+                break
+            offset += len(page)
+        return items
+
+    def _canonical_entities(
+        self,
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[tuple[str, str]],
+    ]:
+        observations = self._list_all_observations()
+        hypotheses = self._list_all_hypotheses()
+        try:
+            objectives = list(self.repo.list_objectives(self.engagement_id))
+        except Exception:
+            objectives = []
+        hypothesis_ids = {
+            str(item.get("hypothesis_id") or "") for item in hypotheses
+        }
+        objective_ids = {
+            str(item.get("objective_id") or "") for item in objectives
+        }
+        links: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def add_link(hypothesis_id: str, objective_id: str) -> None:
+            key = (hypothesis_id, objective_id)
+            if (
+                hypothesis_id in hypothesis_ids
+                and objective_id in objective_ids
+                and key not in seen
+            ):
+                seen.add(key)
+                links.append(key)
+
+        for hypothesis in hypotheses:
+            hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+            for objective_id in hypothesis.get("objective_ids") or []:
+                add_link(hypothesis_id, str(objective_id or ""))
+        for objective in objectives:
+            objective_id = str(objective.get("objective_id") or "")
+            for hypothesis_id in [
+                *(objective.get("hypothesis_refs") or []),
+                *(objective.get("source_hypothesis_ids") or []),
+            ]:
+                add_link(str(hypothesis_id or ""), objective_id)
+        return observations, hypotheses, objectives, links
+
+    def _canonical_graph_missing(
+        self,
+        observations: Sequence[Mapping[str, Any]],
+        hypotheses: Sequence[Mapping[str, Any]],
+        objectives: Sequence[Mapping[str, Any]],
+        links: Sequence[tuple[str, str]],
+    ) -> list[str]:
+        missing: list[str] = []
+        activator = self.canonical_graph
+        query = getattr(activator, "query_for_planner", None)
+        context: Any = None
+        if callable(query):
+            try:
+                context = query()
+            except Exception:
+                context = None
+        if not isinstance(context, Mapping):
+            checks: list[tuple[str, str, str]] = []
+            for observation in observations:
+                observation_id = str(observation.get("observation_id") or "")
+                if observation_id:
+                    checks.append(
+                        (
+                            "observation",
+                            observation_id,
+                            self._observation_fingerprint(observation),
+                        )
+                    )
+            for hypothesis in hypotheses:
+                hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+                if hypothesis_id:
+                    checks.append(
+                        (
+                            "hypothesis",
+                            hypothesis_id,
+                            self._hypothesis_fingerprint(hypothesis),
+                        )
+                    )
+            for objective in objectives:
+                objective_id = str(objective.get("objective_id") or "")
+                if objective_id:
+                    checks.append(
+                        (
+                            "objective",
+                            objective_id,
+                            self._objective_fingerprint(objective),
+                        )
+                    )
+            for hypothesis_id, objective_id in links:
+                checks.append(
+                    (
+                        "objective_link",
+                        f"{hypothesis_id}:{objective_id}",
+                        self._objective_link_fingerprint(
+                            hypothesis_id, objective_id
+                        ),
+                    )
+                )
+            for entity_type, entity_id, fingerprint in checks:
+                try:
+                    row = self.repo.get_graph_sync(
+                        self.engagement_id, entity_type, entity_id
+                    )
+                except Exception:
+                    row = None
+                if (
+                    row is None
+                    or str(row.get("status") or "") != "synced"
+                    or str(row.get("fingerprint") or "") != fingerprint
+                ):
+                    missing.append(f"{entity_type}:{entity_id}")
+            return missing
+
+        asset_keys = set()
+        for asset in context.get("assets") or []:
+            if isinstance(asset, Mapping):
+                asset_keys.add(
+                    (
+                        str(asset.get("asset_type") or ""),
+                        str(asset.get("canonical_key") or ""),
+                    )
+                )
+        relationship_keys = set()
+        for relation in context.get("asset_relationships") or []:
+            if isinstance(relation, Mapping):
+                relationship_keys.add(
+                    (
+                        str(relation.get("from") or ""),
+                        str(relation.get("from_type") or ""),
+                        str(relation.get("to") or ""),
+                        str(relation.get("to_type") or ""),
+                        str(relation.get("type") or ""),
+                    )
+                )
+        has_relationship_writer = callable(
+            getattr(activator, "record_asset_relationship", None)
+        )
+        for observation in observations:
+            observation_id = str(observation.get("observation_id") or "")
+            if not observation_id:
+                continue
+            assets, relationships = self._observation_sync_specs(observation)
+            for asset_type, key in assets:
+                if (asset_type, key) not in asset_keys:
+                    missing.append(
+                        f"observation_asset:{observation_id}:{asset_type}:{key}"
+                    )
+            if has_relationship_writer:
+                for relation in relationships:
+                    if relation not in relationship_keys:
+                        missing.append(
+                            "observation_relationship:"
+                            f"{observation_id}:{relation[0]}:{relation[4]}:{relation[2]}"
+                        )
+        graph_hypotheses: dict[str, str] = {}
+        for item in context.get("hypotheses") or []:
+            if isinstance(item, Mapping):
+                hypothesis_id = str(item.get("hypothesis_id") or "")
+                if hypothesis_id:
+                    graph_hypotheses[hypothesis_id] = str(item.get("id") or "")
+        for hypothesis in hypotheses:
+            hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+            if hypothesis_id and hypothesis_id not in graph_hypotheses:
+                missing.append(f"hypothesis:{hypothesis_id}")
+        graph_objectives: dict[str, str] = {}
+        for item in context.get("objectives") or []:
+            if isinstance(item, Mapping):
+                objective_id = str(item.get("objective_id") or "")
+                if objective_id:
+                    graph_objectives[objective_id] = str(item.get("id") or "")
+        if callable(getattr(activator, "record_objective", None)):
+            for objective in objectives:
+                objective_id = str(objective.get("objective_id") or "")
+                if objective_id and objective_id not in graph_objectives:
+                    missing.append(f"objective:{objective_id}")
+        if callable(getattr(activator, "link_hypothesis_objective", None)):
+            edges = set()
+            for edge in context.get("investigation_edges") or []:
+                if isinstance(edge, Mapping):
+                    edges.add(
+                        (
+                            str(edge.get("source_node_id") or ""),
+                            str(edge.get("target_node_id") or ""),
+                            str(edge.get("edge_type") or ""),
+                        )
+                    )
+            for hypothesis_id, objective_id in links:
+                source_node = graph_hypotheses.get(hypothesis_id)
+                target_node = graph_objectives.get(objective_id)
+                if (
+                    source_node
+                    and target_node
+                    and (source_node, target_node, "suggests_objective")
+                    not in edges
+                ):
+                    missing.append(f"objective_link:{hypothesis_id}:{objective_id}")
+        return missing
+
+    def verify_canonical_graph_convergence(self) -> dict[str, Any]:
+        if self.canonical_graph is None:
+            return {
+                "attached": False,
+                "converged": False,
+                "missing": [],
+                "entities": 0,
+            }
+        observations, hypotheses, objectives, links = self._canonical_entities()
+        missing = self._canonical_graph_missing(
+            observations, hypotheses, objectives, links
+        )
+        return {
+            "attached": True,
+            "converged": not missing,
+            "missing": missing,
+            "entities": len(observations)
+            + len(hypotheses)
+            + len(objectives)
+            + len(links),
+        }
+
+    def reconcile_canonical_graph(self) -> dict[str, Any]:
+        """Backfill and converge all persisted investigation records."""
+        activator = self.canonical_graph
+        result: dict[str, Any] = {
+            "attached": activator is not None,
+            "entities": 0,
+            "synced": 0,
+            "failed": 0,
+            "failed_entities": [],
+            "missing": [],
+            "converged": False,
+        }
+        if activator is None:
+            return result
+        observations, hypotheses, objectives, links = self._canonical_entities()
+        now = self._clock_value()
+        failed_entities: list[str] = result["failed_entities"]
+
+        def run(
+            entity_type: str,
+            entity_id: str,
+            fingerprint: str,
+            apply: Callable[[], None],
+        ) -> None:
+            result["entities"] += 1
+            if self._sync_entity(
+                entity_type,
+                entity_id,
+                fingerprint,
+                apply,
+                now=now,
+            ):
+                result["synced"] += 1
+            else:
+                result["failed"] += 1
+                failed_entities.append(f"{entity_type}:{entity_id}")
+
+        for observation in observations:
+            observation_id = str(observation.get("observation_id") or "")
+            if not observation_id:
+                continue
+            run(
+                "observation",
+                observation_id,
+                self._observation_fingerprint(observation),
+                lambda o=observation: self._apply_observation_sync(o),
+            )
+        for hypothesis in hypotheses:
+            hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+            if not hypothesis_id:
+                continue
+            run(
+                "hypothesis",
+                hypothesis_id,
+                self._hypothesis_fingerprint(hypothesis),
+                lambda h=hypothesis: self._apply_hypothesis_sync(h),
+            )
+        for objective in objectives:
+            objective_id = str(objective.get("objective_id") or "")
+            if not objective_id:
+                continue
+            run(
+                "objective",
+                objective_id,
+                self._objective_fingerprint(objective),
+                lambda o=objective: self._apply_objective_sync(o),
+            )
+        for hypothesis_id, objective_id in links:
+            run(
+                "objective_link",
+                f"{hypothesis_id}:{objective_id}",
+                self._objective_link_fingerprint(hypothesis_id, objective_id),
+                lambda h=hypothesis_id, o=objective_id: self._apply_objective_link_sync(
+                    h, o
+                ),
+            )
+        result["missing"] = self._canonical_graph_missing(
+            observations, hypotheses, objectives, links
+        )
+        result["converged"] = (
+            result["failed"] == 0 and not result["missing"]
+        )
+        self.metric(
+            "canonical_graph_reconciled",
+            tags={
+                "converged": bool(result["converged"]),
+                "entities": result["entities"],
+                "failed": result["failed"],
+                "missing": len(result["missing"]),
+            },
+        )
+        return result
 
     def _import_canonical_graph(self) -> None:
         """Import canonical asset relationships into the local planning graph.
@@ -810,18 +1565,20 @@ class OffensiveInvestigationEngine:
         observations: Sequence[Mapping[str, Any]],
         *,
         retrying: bool = False,
+        retry_claims: Mapping[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], set[str], set[str]]:
         """Persist hypotheses, queue failures and return (created, unhandled, failed)."""
         created: list[dict[str, Any]] = []
         failed_ids: set[str] = set()
         unhandled_ids: set[str] = set()
+        claims = dict(retry_claims or {})
         observed_at_by_id = {
             str(item.get("observation_id") or ""): str(
                 item.get("observed_at") or ""
             )
             for item in observations
         }
-        now = self.clock() if callable(self.clock) else None
+        now = self._clock_value()
 
         def mark_failed(source_ids: Sequence[str], exc: Exception) -> None:
             affected = [str(item) for item in source_ids if str(item)] or list(
@@ -829,13 +1586,68 @@ class OffensiveInvestigationEngine:
             )
             for obs_id in affected:
                 failed_ids.add(obs_id)
+                lease_owner = claims.get(obs_id, "")
+                if lease_owner:
+                    try:
+                        row = self.repo.get_observation_retry(
+                            self.engagement_id,
+                            self.observation_cursor_name,
+                            obs_id,
+                        ) or {}
+                        attempts = int(row.get("attempts") or 0)
+                        terminal = attempts >= self.retry_max_attempts
+                        next_at = (
+                            None
+                            if terminal
+                            else add_seconds(
+                                to_iso(now),
+                                self._retry_delay_seconds(max(1, attempts)),
+                            )
+                        )
+                        self.repo.fail_observation_retry(
+                            self.engagement_id,
+                            self.observation_cursor_name,
+                            obs_id,
+                            lease_owner=lease_owner,
+                            error=str(exc)[:500],
+                            next_retry_at=next_at,
+                            terminal=terminal,
+                            now=now,
+                        )
+                        if terminal:
+                            self.metric(
+                                "hypothesis_retry_exhausted",
+                                tags={"observation_id": obs_id},
+                            )
+                        else:
+                            self.metric(
+                                "hypothesis_retry_queued",
+                                tags={"observation_id": obs_id},
+                            )
+                    except Exception as queue_exc:  # noqa: BLE001 - lease recovers it
+                        unhandled_ids.add(obs_id)
+                        self.metric(
+                            "hypothesis_retry_queue_error",
+                            tags={"observation_id": obs_id, "error": str(queue_exc)[:200]},
+                        )
+                    continue
                 try:
+                    existing_row = self.repo.get_observation_retry(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        obs_id,
+                    ) or {}
+                    attempt_number = int(existing_row.get("attempts") or 0) + 1
                     self.repo.enqueue_observation_retry(
                         self.engagement_id,
                         self.observation_cursor_name,
                         obs_id,
                         observed_at=observed_at_by_id.get(obs_id, ""),
                         error=str(exc)[:500],
+                        next_retry_at=add_seconds(
+                            to_iso(now),
+                            self._retry_delay_seconds(attempt_number),
+                        ),
                         now=now,
                     )
                     self.metric(
@@ -899,6 +1711,11 @@ class OffensiveInvestigationEngine:
                         or merged["supporting_evidence_refs"] != (existing.get("supporting_evidence_refs") or [])
                     ):
                         self.repo.save_hypothesis(self.engagement_id, merged)
+                        self._mark_graph_sync_pending(
+                            "hypothesis",
+                            str(merged.get("hypothesis_id") or ""),
+                            fingerprint=self._hypothesis_fingerprint(merged),
+                        )
                     self.metric(
                         "duplicate_investigation_suppressed",
                         tags={"kind": "hypothesis", "hypothesis_id": existing["hypothesis_id"]},
@@ -908,6 +1725,11 @@ class OffensiveInvestigationEngine:
             except Exception as exc:  # noqa: BLE001 - queue durable retry
                 mark_failed(source_ids, exc)
                 continue
+            self._mark_graph_sync_pending(
+                "hypothesis",
+                str(saved.get("hypothesis_id") or ""),
+                fingerprint=self._hypothesis_fingerprint(saved),
+            )
             created.append(saved)
             self.metric(
                 "hypothesis_generated",
@@ -1352,6 +2174,13 @@ class OffensiveInvestigationEngine:
             )
             refreshed = self.repo.get_objective(self.engagement_id, objective_id)
             row = refreshed or row
+        if row is not None:
+            self._mark_graph_sync_pending(
+                "objective",
+                str(row.get("objective_id") or ""),
+                fingerprint=self._objective_fingerprint(row),
+            )
+            self._sync_canonical_objective(row)
         return row
 
     def _available_capabilities(self) -> list[str]:

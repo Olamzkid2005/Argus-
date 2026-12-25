@@ -4464,6 +4464,10 @@ Based on these findings, what capabilities should the next phase use?
                 credential_provider=self._offensive_credentials_for,
             )
             self._offensive_engine = engine
+            try:
+                engine.start_retry_worker()
+            except Exception:
+                pass
             return engine
         except Exception as exc:  # noqa: BLE001 - engine failure must not break run
             logger.debug("Offensive engine unavailable: %s", exc)
