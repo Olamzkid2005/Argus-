@@ -215,7 +215,7 @@ function stubOps(opts?: {
 async function waitFor<T>(
   read: () => T | Promise<T>,
   accept: (value: T) => boolean,
-  timeoutMs = 15_000,
+  timeoutMs = 30_000,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs
   let value = await read()
@@ -501,7 +501,7 @@ describe("tool.task supervision actions", () => {
       expect(children.filter((item) => item.id === newTask)).toHaveLength(1)
     })
     return Effect.ensuring(body, Effect.sync(() => env.restore()))
-  }, 120_000)
+  }, 240_000)
 
   it.instance("normal task run records supervision start and final progress snapshot", () => {
     const env = setupEnv()
@@ -792,10 +792,14 @@ describe("tool.task supervision actions", () => {
       const cancelledJob = yield* background.get(childTask)
       expect(cancelledJob?.status).toBe("cancelled")
       const lifecycle = yield* Effect.promise(() =>
-        callCollaborationLifecycle("lookup", {
-          engagement_id: env.engagementId,
-          session_id: childTask,
-        }),
+        waitFor(
+          () =>
+            callCollaborationLifecycle("lookup", {
+              engagement_id: env.engagementId,
+              session_id: childTask,
+            }),
+          (result) => result.agent?.status === "cancelled",
+        ),
       )
       expect(lifecycle.agent?.status).toBe("cancelled")
 

@@ -54,7 +54,10 @@ export function callCollaborationLifecycle(
         cwd: workers,
         env,
         encoding: "utf-8",
-        timeout: options?.timeoutMs ?? 10_000,
+        // The Python store waits up to 15s for a SQLite write lock. The
+        // process timeout must be larger, or a busy database looks like a
+        // failed lifecycle update.
+        timeout: options?.timeoutMs ?? 30_000,
         maxBuffer: 4 * 1024 * 1024,
       },
       (error, stdout, stderr) => {

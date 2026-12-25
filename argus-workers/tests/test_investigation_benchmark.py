@@ -12,6 +12,11 @@ def _stable(report):
     environment = dict(copy["environment"])
     environment.pop("new_actual_wall_seconds", None)
     copy["environment"] = environment
+    # Which rounds show observed wall-clock overlap depends on thread
+    # scheduling; the logical metrics above are the deterministic part.
+    summary = dict(copy.get("lab_summary") or {})
+    summary.pop("concurrency_rounds", None)
+    copy["lab_summary"] = summary
     return copy
 
 
