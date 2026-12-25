@@ -188,10 +188,12 @@ disable it with `ARGUS_FF_SPEC_SELF_LEARNING=0` or through the TUI `/config`
 setting `features.spec_self_learning`, which forwards `0` or `1` to the worker
 as `ARGUS_FF_SPEC_SELF_LEARNING`.
 
-- Only the ReAct/MCP planning paths consult SPEC. The deterministic CLI
-  assessment pipeline, the free-form TUI path and the Blitz subagent loop have
-  no SPEC call site, so enabling the default does not make SPEC a universal
-  capability.
+- Only the ReAct/MCP planning paths and the free-form intelligence brief
+  consult SPEC. The free-form TUI path reaches it through `argus-intelligence`
+  (`tools/run_intel_brief.py`): the brief learns persisted verified findings
+  and supervision `replan_decisions` rows (adapted to learner decision events)
+  before recalling. Enabling the default does not by itself make every
+  deterministic pipeline write SPEC.
 - Local SQLite mode cannot promote an experience to reusable: authoritative
   verification lives in PostgreSQL, and local submissions correctly fail
   closed. A default-on feature therefore behaves differently depending on

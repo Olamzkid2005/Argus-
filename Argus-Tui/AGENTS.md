@@ -155,3 +155,7 @@ const table = sqliteTable("session", {
   findings with their persisted `verification_results` rows and calls
   `record_investigation_outcomes` (`spec_learning` in the brief) before recall, so free-form
   sessions write verified experiences automatically (the learner still requires canonical proof).
+  Supervision `replan_decisions` rows are adapted by
+  `investigation_learning.replan_decisions_to_events` and learned as diagnostics too; accepted
+  decisions are marked with an `investigation.replan.learned` supervision event so later briefs
+  skip them. A replan created during the brief is learned in the same brief.

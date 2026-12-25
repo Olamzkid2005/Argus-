@@ -1048,6 +1048,104 @@ def _hydrate_learning_finding(
     return hydrated
 
 
+def _load_replan_decisions(
+    engagement_id: str, *, db_path: Path | None = None, limit: int = 50
+) -> list[dict[str, Any]]:
+    """Persisted supervision replan decisions not yet handed to SPEC."""
+    try:
+        from supervision import progress as prog_service
+
+        rows = prog_service.list_replan_decisions(
+            engagement_id, limit=limit, db_path=db_path
+        )
+        learned = prog_service.learned_replan_decision_ids(
+            engagement_id, db_path=db_path
+        )
+    except Exception:
+        return []
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("id") or "").strip() not in learned
+    ]
+
+
+def _mark_learned_replan_decisions(
+    engagement_id: str,
+    rows: list[dict[str, Any]],
+    report: dict[str, Any],
+    db_path: Path | None,
+) -> int:
+    """Mark the decisions the learner accepted so a later brief skips them."""
+    row_ids = {
+        str(row.get("id") or row.get("decision_id") or "").strip()
+        for row in rows
+    } - {""}
+    if not row_ids:
+        return 0
+    recorded: dict[str, dict[str, Any]] = {}
+    for item in report.get("decisions") or []:
+        if not isinstance(item, dict) or not item.get("recorded"):
+            continue
+        decision_id = str(item.get("finding_id") or "").strip()
+        if decision_id in row_ids:
+            recorded.setdefault(decision_id, item)
+    if not recorded:
+        return 0
+    try:
+        from supervision import progress as prog_service
+    except Exception:
+        return 0
+    marked = 0
+    for decision_id, item in recorded.items():
+        if prog_service.mark_replan_decision_learned(
+            engagement_id,
+            decision_id,
+            relation=str(item.get("relation") or ""),
+            reason=str(item.get("reason") or ""),
+            db_path=db_path,
+        ):
+            marked += 1
+    return marked
+
+
+def _merge_spec_learning(
+    base: dict[str, Any], extra: dict[str, Any]
+) -> dict[str, Any]:
+    """Add a second learning pass (e.g. the current replan) to the brief block."""
+    if not isinstance(extra, dict) or not extra.get("available"):
+        return base
+    if not isinstance(base, dict) or not base.get("available"):
+        return extra
+    merged = dict(base)
+    for key in (
+        "attempted",
+        "accepted",
+        "verified_submissions",
+        "diagnostic_submissions",
+        "queued",
+        "skipped",
+        "replan_decisions",
+        "replan_decisions_learned",
+    ):
+        if key in base or key in extra:
+            merged[key] = int(merged.get(key) or 0) + int(extra.get(key) or 0)
+    decisions = list(merged.get("decisions") or [])
+    decisions.extend(item for item in extra.get("decisions") or [] if isinstance(item, dict))
+    merged["decisions"] = decisions[:50]
+    if merged.get("attempted"):
+        merged["reason"] = (
+            f"{merged.get('accepted', 0)}/{merged.get('attempted', 0)} "
+            "outcome(s) accepted for learning"
+        )
+        if merged.get("queued"):
+            merged["reason"] += f"; {merged['queued']} queued"
+    elif extra.get("reason"):
+        merged["reason"] = extra["reason"]
+    return merged
+
+
 def _spec_learning_block(
     runtime: Any,
     *,
@@ -1055,15 +1153,18 @@ def _spec_learning_block(
     findings: list[dict[str, Any]],
     objective: str = "",
     db_path: Path | None = None,
+    replan_decisions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Automatically persist this engagement's verified findings into SPEC.
+    """Automatically persist this engagement's findings and replan decisions.
 
     The free-form path never runs the orchestrator's verification-close pass,
     so ``argus-intelligence`` performs it: every local finding is paired with
     its latest persisted ``verification_results`` row and handed to the same
     ``EngagementIntelligenceRuntime.record_investigation_outcomes`` learner the
-    orchestrator uses. The learner — not this function — decides whether a
-    result is verified; it re-reads and validates the persisted row and refuses
+    orchestrator uses. Persisted supervision replan decisions are adapted to
+    the same decision contract (failed tool, reason, hypothesis) and learned
+    as diagnostics. The learner — not this function — decides whether a result
+    is verified; it re-reads and validates the persisted row and refuses
     metadata-only proof. Clean/unverified findings and failed verifications
     become diagnostics, never reusable experience.
     """
@@ -1074,7 +1175,10 @@ def _spec_learning_block(
             return {"available": False, "reason": "SPEC disabled", "attempted": 0}
     except Exception as exc:  # noqa: BLE001 - learning must not break the brief
         return {"available": False, "reason": f"SPEC unavailable: {exc}", "attempted": 0}
-    if not findings:
+    decision_rows = [
+        row for row in (replan_decisions or []) if isinstance(row, dict)
+    ]
+    if not findings and not decision_rows:
         return {
             "available": True,
             "attempted": 0,
@@ -1082,7 +1186,9 @@ def _spec_learning_block(
             "verified_submissions": 0,
             "diagnostic_submissions": 0,
             "queued": 0,
-            "reason": "no local findings",
+            "replan_decisions": 0,
+            "replan_decisions_learned": 0,
+            "reason": "no local findings or replan decisions",
         }
     hydrated: list[dict[str, Any]] = []
     for finding in findings[:200]:
@@ -1096,12 +1202,43 @@ def _spec_learning_block(
             _hydrate_learning_finding(finding, row) if row else dict(finding)
         )
     try:
+        from orchestrator_pkg.planning.investigation_learning import (
+            replan_decisions_to_events,
+        )
+
+        decision_events = (
+            replan_decisions_to_events(decision_rows) if decision_rows else []
+        )
+    except Exception as exc:  # noqa: BLE001 - learning is off the critical path
+        return {
+            "available": False,
+            "reason": f"SPEC decision adaptation failed: {exc}",
+            "attempted": 0,
+        }
+    if not hydrated and not decision_events:
+        return {
+            "available": True,
+            "attempted": 0,
+            "accepted": 0,
+            "verified_submissions": 0,
+            "diagnostic_submissions": 0,
+            "queued": 0,
+            "replan_decisions": 0,
+            "replan_decisions_learned": 0,
+            "reason": "no evaluated findings or replan decisions with a failed tool",
+        }
+    try:
         report = runtime.record_investigation_outcomes(
             findings=hydrated,
+            decisions=decision_events,
             objective=str(objective or "").strip(),
             synchronous=True,
         )
         data = report.to_dict() if hasattr(report, "to_dict") else {}
+        data["replan_decisions"] = len(decision_events)
+        data["replan_decisions_learned"] = _mark_learned_replan_decisions(
+            engagement_id, decision_rows, data, db_path
+        )
         return {"available": True, **data}
     except Exception as exc:  # noqa: BLE001 - learning is off the critical path
         return {"available": False, "reason": f"SPEC learning failed: {exc}", "attempted": 0}
@@ -1890,13 +2027,18 @@ def build_brief(
 
     # Learn before recalling so a finding verified since the last brief is
     # already reusable in this one. The learner re-validates the persisted row;
-    # this only supplies the finding/verification pairing.
+    # this only supplies the finding/verification pairing. Supervision replan
+    # decisions persisted since the last brief are learned in the same pass.
+    pending_replan_decisions = _load_replan_decisions(
+        engagement_id, db_path=explicit_db_path
+    )
     spec_learning_block = _spec_learning_block(
         runtime,
         engagement_id=engagement_id,
         findings=findings,
         objective=ctf_block.get("objective") or str(objective or ""),
         db_path=explicit_db_path,
+        replan_decisions=pending_replan_decisions,
     )
     spec_recall_block = _spec_recall_block(
         engagement_id,
@@ -1931,6 +2073,23 @@ def build_brief(
         spec_recall=spec_recall_block,
         db_path=explicit_db_path,
     )
+    # Supervision may have created a fresh replan decision in this brief; learn
+    # it immediately instead of waiting for the next one.
+    fresh_replan_decisions = _load_replan_decisions(
+        engagement_id, db_path=explicit_db_path
+    )
+    if fresh_replan_decisions:
+        spec_learning_block = _merge_spec_learning(
+            spec_learning_block,
+            _spec_learning_block(
+                runtime,
+                engagement_id=engagement_id,
+                findings=[],
+                objective=ctf_block.get("objective") or str(objective or ""),
+                db_path=explicit_db_path,
+                replan_decisions=fresh_replan_decisions,
+            ),
+        )
     coordination_block = _coordination_block(
         engagement_id,
         objective=str(objective or "").strip(),

@@ -630,3 +630,97 @@ def test_build_brief_automatically_learns_verified_finding(tmp_path, monkeypatch
             store.close()
     finally:
         reset_spec_service()
+
+
+def test_build_brief_learns_supervision_replan_decisions_once(tmp_path, monkeypatch):
+    """Free-form replan_decisions are adapted and learned as SPEC diagnostics."""
+    from database.sqlite_backend import SQLiteEngagementRepo
+    from spec.service import reset_spec_service
+    from spec.store import _SQLiteSpecStore
+    from supervision import progress
+
+    db_path = tmp_path / "spec-replan.db"
+    monkeypatch.setenv("ARGUS_SPEC_DB", str(db_path))
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    monkeypatch.delenv("ARGUS_CONTINUITY_DB", raising=False)
+    monkeypatch.delenv("ARGUS_LOCAL_DB", raising=False)
+    monkeypatch.delenv("ARGUS_RUN_DB", raising=False)
+
+    tenant = "00000000-0000-0000-0000-00000000b202"
+    created = SQLiteEngagementRepo(str(db_path)).create(
+        {
+            "org_id": tenant,
+            "target": "https://example.com",
+            "target_url": "https://example.com",
+            "status": "running",
+        }
+    )
+    engagement_id = str(created["id"])
+    progress.record_tool_call(
+        engagement_id,
+        "sqlmap",
+        endpoint="https://example.com/?id=1",
+        outcome_class="INCONCLUSIVE",
+        response_class="auth_401",
+        db_path=db_path,
+    )
+    replanned = progress.replan_investigation(
+        engagement_id,
+        objective="confirm SQL injection",
+        target="https://example.com",
+        force=True,
+        db_path=db_path,
+    )
+    assert replanned["replanned"] is True
+    decision_id = replanned["decision_id"]
+    rows = progress.list_replan_decisions(engagement_id, db_path=db_path)
+    assert any(
+        row["id"] == decision_id
+        and row["failed_strategy"].get("failed_tools") == ["sqlmap"]
+        for row in rows
+    )
+
+    reset_spec_service()
+    try:
+        brief = build_brief(
+            engagement_id,
+            objective="confirm SQL injection",
+            db_path=db_path,
+            graph=None,
+            activation=_activation(),
+            max_objectives=2,
+        )
+        learning = brief["spec_learning"]
+        assert learning["available"] is True
+        assert learning["replan_decisions"] >= 1
+        assert learning["replan_decisions_learned"] >= 1
+        assert learning["diagnostic_submissions"] >= 1
+
+        store = _SQLiteSpecStore(str(db_path))
+        try:
+            spec_rows = store.list_all(tenant, limit=50)
+            diagnostics = [
+                row for row in spec_rows if row.record_kind == "diagnostic"
+            ]
+            assert any(
+                row.tool_sequence == ["sqlmap"]
+                and row.objective == "confirm SQL injection"
+                for row in diagnostics
+            ), "the supervision replan decision was not written to SPEC"
+            before = len(spec_rows)
+
+            # A later brief must not re-learn the same decision row.
+            second = build_brief(
+                engagement_id,
+                objective="confirm SQL injection",
+                db_path=db_path,
+                graph=None,
+                activation=_activation(),
+                max_objectives=2,
+            )
+            assert second["spec_learning"]["replan_decisions"] == 0
+            assert len(store.list_all(tenant, limit=50)) == before
+        finally:
+            store.close()
+    finally:
+        reset_spec_service()

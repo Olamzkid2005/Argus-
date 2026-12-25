@@ -14,6 +14,7 @@ from orchestrator_pkg.planning.investigation_learning import (
     _canonical_proof,
     _finding_outcome,
     build_submission,
+    replan_decisions_to_events,
 )
 from spec.models import EnvironmentProfile
 
@@ -352,6 +353,68 @@ def test_replan_decision_records_the_failed_approach_without_a_finding():
     assert submission.rationale == "parameter is injectable"
     assert submission.failed is True
     assert submission.failure_kind == "verification"
+
+
+def test_supervision_replan_row_is_adapted_to_a_diagnostic():
+    row = {
+        "id": "replan-1",
+        "engagement_id": "eng-1",
+        "task_id": "",
+        "trigger_reason": "no new material progress for 400s across 3 activity event(s)",
+        "failed_strategy": {
+            "strategy_key": "web_parameter_angle_switch",
+            "name": "Parameter and input-angle switch",
+            "domain": "web",
+            "methodology": "Test a different input location on an untested endpoint",
+            "hypothesis": "parameter is injectable",
+            "tools": ["sqlmap", "dalfox"],
+            "failed_tools": ["sqlmap"],
+        },
+        "selected_strategy": {"strategy_key": "web_asset_route_discovery"},
+        "outcome": "selected",
+        "evidence_refs": ["evidence:req-1"],
+    }
+    events = replan_decisions_to_events([row])
+    assert len(events) == 1
+    assert events[0]["action"] == "replan"
+    assert events[0]["event"]["tool"] == "sqlmap"
+    assert events[0]["event"]["finding_id"] == "replan-1"
+    assert events[0]["event"]["failed_assumption"] == "parameter is injectable"
+    service = FakeSpecService()
+    report = _learn(
+        service,
+        objective="confirm SQL injection",
+        decisions=events,
+    )
+    assert report.diagnostics == 1
+    submission, _tenant = service.submissions[0]
+    assert submission.tool == "sqlmap"
+    assert submission.objective == "confirm SQL injection"
+    assert submission.rationale == "parameter is injectable"
+    assert submission.evidence_refs == ["evidence:req-1"]
+    assert submission.failed is True
+
+
+def test_blocked_replan_row_maps_blocked_and_unattributed_row_is_skipped():
+    blocked = {
+        "id": "replan-2",
+        "outcome": "blocked",
+        "trigger_reason": "blocked: no viable alternative strategy remains",
+        "failed_strategy": {"failed_tools": ["nuclei"]},
+        "evidence_refs": [],
+    }
+    events = replan_decisions_to_events([blocked])
+    assert len(events) == 1
+    assert events[0]["action"] == "blocked"
+    assert events[0]["event"]["tool"] == "nuclei"
+    no_tool = {
+        "id": "replan-3",
+        "outcome": "blocked",
+        "trigger_reason": "blocked: budget exhausted",
+        "failed_strategy": {},
+        "evidence_refs": [],
+    }
+    assert replan_decisions_to_events([no_tool]) == []
 
 
 def test_confirmed_decision_does_not_add_a_diagnostic():

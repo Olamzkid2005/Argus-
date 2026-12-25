@@ -486,9 +486,81 @@ def build_submission(
     )
 
 
+def replan_decisions_to_events(
+    rows: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Adapt persisted supervision replan rows to learner decision events.
+
+    A ``replan_decisions`` row stores the replaced approach in
+    ``failed_strategy`` (including observed ``failed_tools`` when available)
+    and the trigger in ``trigger_reason``. The SPEC learner's decision contract
+    expects ``{action, reason, event}`` with one concrete failed tool per
+    event, so each row expands into one decision per attributable failed tool.
+    Rows with no attributable tool are skipped: there is no observed
+    unsuccessful action to remember. Already-normalized decision events pass
+    through unchanged.
+    """
+    decisions: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if _text(row.get("action")) in ("replan", "blocked") and isinstance(
+            row.get("event"), Mapping
+        ):
+            decisions.append(dict(row))
+            continue
+        decision_id = _text(row.get("id") or row.get("decision_id"))
+        if not decision_id:
+            continue
+        failed = row.get("failed_strategy")
+        if not isinstance(failed, Mapping):
+            failed = {}
+        tools = _string_list(failed.get("failed_tools")) or _string_list(
+            failed.get("tools")
+        )
+        if not tools:
+            continue
+        outcome = _norm(row.get("outcome"))
+        action = "blocked" if outcome == "blocked" else "replan"
+        reason = _text(
+            row.get("trigger_reason")
+            or row.get("reason")
+            or f"strategy replan: {outcome or 'stagnation'}"
+        )
+        evidence_refs = _string_list(row.get("evidence_refs"))
+        phase = _text(failed.get("phase") or failed.get("domain") or "replan")
+        category = _text(failed.get("domain") or failed.get("strategy_key") or "")
+        assumption = _text(
+            failed.get("hypothesis")
+            or failed.get("methodology")
+            or failed.get("name")
+            or failed.get("strategy_key")
+        )
+        for tool in tools:
+            decisions.append(
+                {
+                    "action": action,
+                    "reason": reason,
+                    "event": {
+                        "outcome": "failed",
+                        "tool": tool,
+                        "phase": phase,
+                        "finding_id": decision_id,
+                        "task_id": _text(row.get("task_id")),
+                        "failed_assumption": assumption,
+                        "evidence_refs": list(evidence_refs),
+                        "category": category or tool,
+                        "replan_decision_id": decision_id,
+                    },
+                }
+            )
+    return decisions
+
+
 __all__ = [
     "InvestigationAttempt",
     "LearningReport",
     "build_submission",
     "outcome_attempts",
+    "replan_decisions_to_events",
 ]

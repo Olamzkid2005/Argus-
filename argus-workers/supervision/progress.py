@@ -1919,9 +1919,17 @@ def replan_investigation(
         state = {}
         used_keys = set()
 
-    failed_strategy = _strategy_from_state(
-        {"current_strategy": load_json(state.get("current_strategy"), {})}
+    failed_strategy = dict(
+        _strategy_from_state(
+            {"current_strategy": load_json(state.get("current_strategy"), {})}
+        )
+        or {}
     )
+    observed_failed = list_of_strings(evaluation.get("failed_tools") or [])
+    if observed_failed and not failed_strategy.get("failed_tools"):
+        # Keep the observed unsuccessful tools with the replaced approach so a
+        # persisted decision can be learned without re-reading activity.
+        failed_strategy["failed_tools"] = observed_failed
     consecutive = int(state.get("consecutive_replans") or 0)
     total = int(state.get("total_replans") or 0)
     cooldown_until = parse_ts(state.get("cooldown_until"))
@@ -2469,6 +2477,70 @@ def list_replan_decisions(
             item[key] = load_json(item.get(key), default)
         result.append(item)
     return result
+
+
+LEARNED_REPLAN_EVENT = "investigation.replan.learned"
+
+
+def learned_replan_decision_ids(
+    engagement_id: str, *, limit: int = 500, db_path: Any = None
+) -> set[str]:
+    """Decision ids already handed to the SPEC learner from this engagement."""
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id:
+        return set()
+    try:
+        store = store_for(db_path, create=False)
+    except Exception:
+        return set()
+    try:
+        with store.tx() as db:
+            rows = db.execute(
+                "SELECT payload FROM supervision_events "
+                "WHERE engagement_id = ? AND event_type = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (engagement_id, LEARNED_REPLAN_EVENT, int(limit)),
+            )
+    except Exception:
+        return set()
+    ids: set[str] = set()
+    for row in rows:
+        payload = load_json(row.get("payload"), {})
+        decision_id = str(payload.get("decision_id") or "").strip()
+        if decision_id:
+            ids.add(decision_id)
+    return ids
+
+
+def mark_replan_decision_learned(
+    engagement_id: str,
+    decision_id: str,
+    *,
+    relation: str = "",
+    reason: str = "",
+    db_path: Any = None,
+) -> bool:
+    """Record that one replan decision was accepted by the SPEC learner."""
+    engagement_id = str(engagement_id or "").strip()
+    decision_id = str(decision_id or "").strip()
+    if not engagement_id or not decision_id:
+        return False
+    try:
+        store = store_for(db_path, create=True)
+        with store.tx() as db:
+            emit_event(
+                db,
+                engagement_id,
+                LEARNED_REPLAN_EVENT,
+                payload={
+                    "decision_id": decision_id,
+                    "relation": str(relation or "")[:80],
+                    "reason": str(reason or "")[:300],
+                },
+            )
+        return True
+    except Exception:
+        return False
 
 
 def get_strategy_status(engagement_id: str, *, db_path: Any = None) -> dict[str, Any]:
