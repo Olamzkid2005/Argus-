@@ -431,10 +431,14 @@ describe("formatFindingsSummary", () => {
     void runner.run({ target: "https://example.com" })
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
+      // Generous limit: run() does a real DNS lookup for example.com first, and
+      // a slow resolver must not be mistaken for the checkpoint waiting on the
+      // worker ledger. A real wait on the unanswered RPC never resolves, so
+      // any finite limit still catches the regression.
       await Promise.race([
         ran,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("inserted phase never ran: the checkpoint waited on the worker ledger")), 2000)
+          timer = setTimeout(() => reject(new Error("inserted phase never ran: the checkpoint waited on the worker ledger")), 15_000)
         }),
       ])
     } finally {
