@@ -1,0 +1,142 @@
+# Workflow Runner 2.0 — Validation Evidence
+
+All commands run from `.worktrees/workflow-runner-orchestration-v2/Argus-Tui/packages/opencode` with Bun 1.3.14. No Docker. Tests use real temporary SQLite databases, real child processes for the ownership race, and existing in-process test doubles for worker execution. Node modules were symlinked from the main checkout; no dependency versions changed.
+
+## Exact commands and actual results
+
+### Typecheck
+
+```bash
+bun run typecheck
+# tsgo --noEmit — exit 0, no errors
+```
+
+### New behavioural suite
+
+```bash
+bun test \
+  test/argus/unit/engagement/lifecycle.test.ts \
+  test/argus/unit/orchestration/scheduler.test.ts \
+  test/argus/unit/orchestration/recommendations.test.ts \
+  test/argus/integration/orchestration/lifecycle-store.test.ts \
+  test/argus/integration/orchestration/task-ledger.test.ts \
+  test/argus/integration/orchestration/isolation-ownership.test.ts \
+  --timeout 60000
+# 53 pass, 0 fail, 238 expect() calls (6 files)
+```
+
+### Existing lifecycle / resume regression
+
+```bash
+bun test \
+  test/argus/integration/resume-finalization.test.ts \
+  test/argus/integration/resume-setup-cleanup.test.ts \
+  test/argus/integration/resume-teardown.test.ts \
+  test/argus/integration/resume-outcome-consistency.test.ts \
+  test/argus/unit/engagement/lifecycle.test.ts \
+  test/argus/integration/orchestration/lifecycle-store.test.ts \
+  --timeout 60000
+# 56 pass, 0 fail, 228 expect() calls (6 files)
+```
+
+### Runner / store / checkpoint / resume regression (10 files)
+
+```bash
+bun test \
+  test/argus/unit/workflow-runner.test.ts \
+  test/argus/unit/workflow-runner-self-healing.test.ts \
+  test/argus/unit/engagement-store.test.ts \
+  test/argus/integration/resume-flow.test.ts \
+  test/argus/integration/restart-resume-durability.test.ts \
+  test/argus/integration/resume-readonly-retry.test.ts \
+  test/argus/unit/engagement/checkpoint.test.ts \
+  test/argus/unit/engagement/checkpoint-store.test.ts \
+  test/argus/unit/engagement/completion-gate.test.ts \
+  test/argus/unit/engagement/recovers.test.ts \
+  --timeout 60000
+# 214 pass, 1 fail, 584 expect() calls
+# Failing test: WorkflowRunner > does not wait on the worker ledger before committing the post-replan checkpoint
+```
+
+That test is timing-sensitive (2-second timer waiting for an inserted phase). It passed in the Stage Zero baseline full-file run, failed in later full runs under load, and **also fails on unmodified `master` when run alone** (verified from `/Users/mac/Documents/Argus-/Argus-Tui/packages/opencode`). It is not caused by this branch's changes. No test was skipped or weakened.
+
+### Bridge / supervisor / executor regression
+
+```bash
+bun test \
+  test/argus/unit/bridge/mcp-client.test.ts \
+  test/argus/unit/bridge/supervisor.test.ts \
+  test/argus/unit/bridge/worker-supervisor.test.ts \
+  test/argus/unit/executor.test.ts \
+  --timeout 60000
+# 117 pass, 0 fail, 274 expect() calls (4 files)
+```
+
+### Stage Zero baseline (before changes)
+
+- 57 pass / 0 fail (checkpoint, checkpoint-store, completion-gate, recovers).
+- 192 pass / 0 fail / 581 expect() calls (9 runner/resume/store/recovery files).
+
+## Behavioural test map
+
+| Required test group | Test file / test name | Result |
+|---|---|---|
+| 1.1 Valid transition | `integration/orchestration/lifecycle-store.test.ts` > `valid transitions persist and are recorded in the transition history` | PASS |
+| 1.2 Invalid transition | `unit/engagement/lifecycle.test.ts`; `lifecycle-store.test.ts` > `invalid transitions are rejected without changing stored state`, `a skipped phase cannot become completed`, `a failed phase cannot become completed without explicit recovery`; `task-ledger.test.ts` > `policy and scope rejections do not retry and cannot be bypassed` | PASS |
+| 1.3 Terminal-state enforcement | `lifecycle.test.ts` > `terminal states cannot be reopened...`; `lifecycle-store.test.ts` > `terminal engagement rejects new work and status changes`; `isolation-ownership.test.ts` > `terminal_engagement` in runner intake test | PASS |
+| 1.4 Phase completion integrity | `lifecycle-store.test.ts` > `phase completion reflects required work: one incomplete phase keeps the phase set incomplete`; existing `completion-gate.test.ts` (all pass) | PASS |
+| 2.1 Dependency ordering | `unit/orchestration/scheduler.test.ts` > dependency-aware scheduling tests | PASS |
+| 2.2 Concurrency limits | `scheduler.test.ts` > `active executions never exceed the configured concurrency limit` | PASS |
+| 2.3 Duplicate task prevention | `unit/orchestration/recommendations.test.ts` > `duplicate recommendations do not create duplicate tasks`, `repeated recommendations for the same objective are deduplicated`; `isolation-ownership.test.ts` runner duplicate test | PASS |
+| 2.4 Budget enforcement | `scheduler.test.ts` > `budget exhaustion refuses additional scheduling` | PASS |
+| 3.1 Valid discovery recommendation | `recommendations.test.ts` > `valid in-scope discovery recommendation...`; `isolation-ownership.test.ts` > runner intake accepted test (real store) | PASS |
+| 3.2 Out-of-scope recommendation | `recommendations.test.ts` > `out-of-scope target is rejected before any task exists`; runner intake out-of-scope assertion | PASS |
+| 3.3 Cross-engagement recommendation | `recommendations.test.ts` > `cross-engagement recommendation is rejected`; runner intake cross-engagement assertion | PASS |
+| 3.4 Infinite generation protection | `recommendations.test.ts` > `bounded generation prevents uncontrolled task creation`, duplicate/objective tests | PASS |
+| 4.1 Normal execution | `task-ledger.test.ts` > `normal execution records the attempt, timestamps and result` (real store) | PASS |
+| 4.2 Repeated execution request | `task-ledger.test.ts` > `replaying a completed idempotency key does not execute again` | PASS |
+| 4.3 New retry attempt | `task-ledger.test.ts` > `a retry is a new attempt that preserves the original failure` | PASS |
+| 4.4 Uncertain side-effecting execution | `task-ledger.test.ts` > `an uncertain side-effecting execution is reconciled, not blindly retried`; failure classification tests | PASS (ledger-level, deterministic store; not a live worker kill) |
+| 5.1 Worker crash | Existing `bridge/supervisor.test.ts`, `bridge/worker-supervisor.test.ts`, `unit/executor.test.ts` | PASS (existing coverage; no new real-worker crash test) |
+| 5.2 MCP interruption | Existing `bridge/mcp-client.test.ts`; runner disconnect-failure tests in resume/runner files | PASS (existing coverage) |
+| 5.3 Non-retryable policy rejection | `task-ledger.test.ts` > `policy and scope rejections do not retry and cannot be bypassed` | PASS |
+| 5.4 Retry exhaustion | `task-ledger.test.ts` > `retries are bounded and exhaustion records the final failure` | PASS |
+| 5.5 Checkpoint persistence failure | Existing `resume-finalization.test.ts`, `resume-outcome-consistency.test.ts`; `task-ledger.test.ts` > `a persistence conflict is surfaced, not swallowed` | PASS |
+| 6.1 Process restart | Existing `restart-resume-durability.test.ts`, `resume-flow.test.ts` | PASS |
+| 6.2 No duplicate completed work | Existing `resume-flow.test.ts` > `completed work is not retried on a valid checkpoint`; new ledger duplicate test | PASS |
+| 6.3 Incomplete task reconciliation | Existing `resume-readonly-retry.test.ts`, `resume-setup-cleanup.test.ts`; new ledger reconcile test | PASS (phase-level existing; task-level deterministic) |
+| 6.4 Budget preservation | Existing `checkpoint.test.ts`, `resume-outcome-consistency.test.ts` replan budget tests | PASS |
+| 6.5 Competing resume attempts | `isolation-ownership.test.ts` > competing owner, expired lease takeover, two real processes racing, resume refused while owned | PASS (real two-process race) |
+| 7.1 Successful tool, missing evidence | `task-ledger.test.ts` > `successful tool output without required evidence does not satisfy the contract` | PASS |
+| 7.2 Unverified finding | `task-ledger.test.ts` > `verification failure cannot satisfy a verification-required contract`; existing `completion-gate.test.ts` | PASS |
+| 7.3 Correct evidence association | `task-ledger.test.ts` evidence association tests | PASS |
+| 7.4 Cross-engagement evidence isolation | `task-ledger.test.ts` > `evidence from another engagement or task is rejected` | PASS |
+| 7.5 Honest final report | `task-ledger.test.ts` > `honest summary communicates completed, failed, skipped and blocked outcomes`; existing completion-gate tests | PASS (task summary; report generator unchanged) |
+| 8.1 Two concurrent assessments | `isolation-ownership.test.ts` > `two engagements keep separate tasks, executions and checkpoints` | PASS |
+| 8.2 Independent failure | `isolation-ownership.test.ts` > `cancelling or failing one engagement's task does not affect the other` | PASS |
+| 8.3 Independent cancellation | Same test (task-level cancellation isolation) | PASS |
+| 8.4 Concurrent persistence | Same isolation test with concurrent updates | PASS |
+| 9.1 Worker startup failure | Existing `bridge` / `worker-supervisor` tests | PASS (unchanged existing coverage) |
+| 9.2 Graceful shutdown | Existing `resume-teardown.test.ts`, runner disconnect tests; bridge tests | PASS |
+| 9.3 Worker restart | Existing `worker-supervisor.test.ts` > restart tests | PASS |
+| 9.4 Response attribution | Existing `mcp-client.test.ts` (not modified) | PASS (existing coverage; not re-verified with a new live-worker test) |
+| 10 Regression and compatibility | Commands above | 214/215 (1 pre-existing timing flake), 117/117, 56/56, 53/53 |
+
+## Acceptance criteria status
+
+| Criterion area | Status | Notes |
+|---|---|---|
+| A. State and lifecycle correctness | Implemented and verified | Eng/phase transitions validated, persisted, audited; terminal enforcement; optimistic lock for engagements; skipped/blocked/failed rules. Phase/task writes are guarded by ownership lease but not per-row optimistic locking |
+| B. Task orchestration | Partially implemented and verified | Durable task model, lifecycle, scheduler, deps, concurrency/budget, dedup, audit. Scheduler is not yet wired into the main phase execution loop: phases still execute through the existing planner/executor |
+| C. Recovery and resumption | Partially implemented and verified | Attempt ledger, idempotency, classification, bounded retry, reconcile-before-retry, ownership lease, resume reconstruction. Live worker-crash-during-side-effect integration is covered by ledger decisions and existing bridge tests, not a new end-to-end kill test |
+| D. Evidence and verification | Partially implemented and verified | Task evidence association and completion contracts verified; existing verification authority and assessment completion gate unchanged; task contracts are not auto-evaluated during phase execution yet |
+| E. Concurrency and isolation | Implemented and verified for new scope | Two engagements concurrent persistence isolation and real two-process ownership race pass. MCP response attribution relies on existing mcp-client tests |
+| F. Security and architectural integrity | Implemented and verified | Recommendations cannot carry executable fields or expand scope; cross-engagement rejected; no new policy/verification authority; executor remains dispatch boundary; existing bridge/executor tests pass |
+| G. Maintainability | Implemented and verified | New modules are cohesive and tested; DDL is idempotent `CREATE TABLE IF NOT EXISTS`; audit entries added; no excluded programmes touched |
+
+## Skipped tests and limitations
+
+- No test was deliberately skipped.
+- One pre-existing timing-sensitive test (`does not wait on the worker ledger...`) failed in the final full rerun and fails on unmodified `master` alone; it is recorded, not hidden.
+- External PostgreSQL/Redis/worker-process integration was not required for the new deterministic tests and was not run; existing local tests were used.
+- Live LLM/provider calls were not made.

@@ -1,0 +1,194 @@
+/**
+ * Execution ledger: one durable record per execution attempt.
+ *
+ * The ledger answers three questions before any work starts:
+ *   - has this idempotency key already completed? (do not run it again)
+ *   - is an earlier attempt still in flight or of unknown outcome? (reconcile
+ *     first; never blindly repeat a side effect)
+ *   - otherwise, what is the next attempt number and its stable identity?
+ */
+
+import { createHash } from "crypto"
+import type {
+  AssessmentTask,
+  ITaskStore,
+  TaskExecutionRecord,
+} from "./types"
+import type { FailureClass, ExecutionStatus } from "./types"
+
+export interface StartDecisionInput {
+  engagementId: string
+  taskId: string
+  idempotencyKey: string
+  existingAttempts: TaskExecutionRecord[]
+  sideEffecting?: boolean
+}
+
+export type ExecutionStartDecision =
+  | { action: "execute"; attemptNumber: number }
+  | { action: "duplicate"; attempt: TaskExecutionRecord }
+  | { action: "reconcile"; attempt?: TaskExecutionRecord; reason: string }
+  | { action: "blocked"; attempt: TaskExecutionRecord; reason: string }
+
+export function nextAttemptNumber(existingAttempts: TaskExecutionRecord[], idempotencyKey: string): number {
+  const matching = existingAttempts.filter((attempt) => attempt.idempotencyKey === idempotencyKey)
+  return matching.reduce((max, attempt) => Math.max(max, attempt.attemptNumber), 0) + 1
+}
+
+/**
+ * Decide whether the next call for an idempotency key may execute.
+ * Order matters: a completed attempt always wins, then an uncertain/in-flight
+ * attempt must be reconciled, then an explicit block.
+ */
+export function decideExecutionStart(input: StartDecisionInput): ExecutionStartDecision {
+  const matching = input.existingAttempts
+    .filter((attempt) => attempt.idempotencyKey === input.idempotencyKey)
+    .sort((a, b) => a.attemptNumber - b.attemptNumber)
+
+  const completed = matching.find((attempt) => attempt.status === "COMPLETED")
+  if (completed) return { action: "duplicate", attempt: completed }
+
+  const uncertain = matching.find(
+    (attempt) =>
+      attempt.status === "UNKNOWN_OUTCOME" ||
+      attempt.status === "IN_FLIGHT" ||
+      attempt.failureClass === "unknown_outcome",
+  )
+  if (uncertain) {
+    return {
+      action: "reconcile",
+      attempt: uncertain,
+      reason:
+        uncertain.status === "IN_FLIGHT"
+          ? `attempt ${uncertain.attemptNumber} was left in flight; reconcile before retrying`
+          : `attempt ${uncertain.attemptNumber} has an uncertain outcome; reconcile before retrying`,
+    }
+  }
+
+  const blocked = matching.find((attempt) => attempt.status === "BLOCKED")
+  if (blocked) {
+    return {
+      action: "blocked",
+      attempt: blocked,
+      reason: `attempt ${blocked.attemptNumber} is blocked${blocked.failureClass ? ` by ${blocked.failureClass}` : ""}`,
+    }
+  }
+
+  // A side-effecting execution has no external idempotency guarantee: no
+  // prior attempt exists for this key, so a first attempt may proceed. Any
+  // later attempt only reaches here when earlier ones are known failures.
+  return { action: "execute", attemptNumber: nextAttemptNumber(input.existingAttempts, input.idempotencyKey) }
+}
+
+export function stableExecutionId(
+  engagementId: string,
+  taskId: string,
+  idempotencyKey: string,
+  attemptNumber: number,
+): string {
+  const digest = createHash("sha256")
+    .update(`${engagementId}|${taskId}|${idempotencyKey}|${attemptNumber}`)
+    .digest("hex")
+    .slice(0, 16)
+  return `exec-${digest}`
+}
+
+export interface BeginExecutionParams {
+  engagementId: string
+  taskId: string
+  idempotencyKey: string
+  workerIdentity?: string
+  sideEffecting?: boolean
+  now?: Date
+}
+
+export type BeginExecutionResult =
+  | { started: true; record: TaskExecutionRecord; nextTask: AssessmentTask }
+  | { started: false; action: "duplicate" | "reconcile" | "blocked"; attempt?: TaskExecutionRecord; reason: string }
+
+/**
+ * Record a new IN_FLIGHT attempt when the ledger allows one. The task row is
+ * updated with the new attempt count and execution id in the same call.
+ */
+export function beginTaskExecution(
+  store: ITaskStore,
+  task: AssessmentTask,
+  params: Omit<BeginExecutionParams, "engagementId" | "taskId">,
+): BeginExecutionResult {
+  const existingAttempts = store.getTaskExecutions(task.engagementId, task.taskId)
+  const decision = decideExecutionStart({
+    engagementId: task.engagementId,
+    taskId: task.taskId,
+    idempotencyKey: params.idempotencyKey,
+    existingAttempts,
+    sideEffecting: params.sideEffecting,
+  })
+  if (decision.action === "duplicate") {
+    return { started: false, action: "duplicate", attempt: decision.attempt, reason: "idempotency key already completed" }
+  }
+  if (decision.action === "reconcile") {
+    return { started: false, action: "reconcile", attempt: decision.attempt, reason: decision.reason }
+  }
+  if (decision.action === "blocked") {
+    return { started: false, action: "blocked", attempt: decision.attempt, reason: decision.reason }
+  }
+
+  const now = (params.now ?? new Date()).toISOString()
+  const record: TaskExecutionRecord = {
+    executionId: stableExecutionId(task.engagementId, task.taskId, params.idempotencyKey, decision.attemptNumber),
+    taskId: task.taskId,
+    engagementId: task.engagementId,
+    idempotencyKey: params.idempotencyKey,
+    attemptNumber: decision.attemptNumber,
+    status: "IN_FLIGHT",
+    workerIdentity: params.workerIdentity,
+    evidenceReferences: [],
+    startedAt: now,
+    createdAt: now,
+  }
+  store.recordTaskExecution(record)
+  // Move through the declared task lifecycle: PENDING -> READY -> RUNNING.
+  // A task re-queued from FAILED or BLOCKED follows the same path.
+  const ready =
+    task.status === "READY" || task.status === "RUNNING"
+      ? task
+      : store.saveTask({ ...task, status: "READY", updatedAt: now })
+  const nextTask = store.saveTask({
+    ...ready,
+    status: "RUNNING",
+    attemptCount: Math.max(task.attemptCount, decision.attemptNumber),
+    executionId: record.executionId,
+    updatedAt: now,
+  })
+  return { started: true, record, nextTask }
+}
+
+export interface CompleteExecutionParams {
+  status: ExecutionStatus
+  resultReference?: string
+  evidenceReferences?: string[]
+  failureClass?: FailureClass
+  failureDetail?: string
+  recoveryDecision?: string
+  checkpointId?: string
+  now?: Date
+}
+
+export function completeTaskExecution(
+  store: ITaskStore,
+  engagementId: string,
+  executionId: string,
+  params: CompleteExecutionParams,
+): void {
+  const now = (params.now ?? new Date()).toISOString()
+  store.updateTaskExecution(engagementId, executionId, {
+    status: params.status,
+    ...(params.resultReference !== undefined ? { resultReference: params.resultReference } : {}),
+    ...(params.evidenceReferences !== undefined ? { evidenceReferences: params.evidenceReferences } : {}),
+    ...(params.failureClass !== undefined ? { failureClass: params.failureClass } : {}),
+    ...(params.failureDetail !== undefined ? { failureDetail: params.failureDetail } : {}),
+    ...(params.recoveryDecision !== undefined ? { recoveryDecision: params.recoveryDecision } : {}),
+    ...(params.checkpointId !== undefined ? { checkpointId: params.checkpointId } : {}),
+    completedAt: now,
+  })
+}

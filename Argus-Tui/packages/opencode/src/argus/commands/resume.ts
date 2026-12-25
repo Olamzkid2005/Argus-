@@ -35,6 +35,7 @@ import { join } from "path"
 import { PROJECT_ROOT } from "../shared/path"
 import { degradationSummaryLines } from "../assessment/service"
 import { cliProgress } from "./progress"
+import { asTaskStore } from "../orchestration/types"
 
 /**
  * Authenticated resume requires every `credential:<role>` reference saved in
@@ -88,6 +89,32 @@ export async function resumeCommand(
     return `Engagement ${engagementId} cannot be resumed (status: ${engagement.status})`
   }
 
+  // Execution ownership: one owner per engagement. A second concurrent resume
+  // (another process, tab or worker) is refused instead of racing on the same
+  // phase rows and checkpoint. The lease expires so a dead owner cannot lock
+  // the engagement forever.
+  const ownershipStore = asTaskStore(store)
+  const ownerId = `resume-${process.pid}-${crypto.randomUUID()}`
+  let ownsEngagement = false
+  const releaseOwnership = () => {
+    if (!ownsEngagement) return
+    ownsEngagement = false
+    try {
+      ownershipStore?.releaseEngagementOwner(engagementId, ownerId)
+    } catch {
+      // Release is best-effort; the lease expires on its own.
+    }
+  }
+  if (ownershipStore) {
+    const claimed = ownershipStore.claimEngagementOwner(engagementId, ownerId)
+    if (!claimed.acquired) {
+      const holder = claimed.owner ? `${claimed.owner.ownerId} (pid ${claimed.owner.pid ?? "?"}, ${claimed.owner.host ?? "unknown host"})` : "another owner"
+      store.appendAuditLog(engagementId, "RESUME_OWNERSHIP_REFUSED", `Engagement is already owned by ${holder}`)
+      return `Engagement ${engagementId} is already being executed by ${holder}. Wait for that run to finish or for its lease to expire before resuming.`
+    }
+    ownsEngagement = true
+  }
+
   const workflowsDir = options?.workflowsPath ?? join(PROJECT_ROOT, "Argus-Tui/packages/opencode/src/argus/workflows")
   const toolsPath = join(workflowsDir, "tool-definitions.yaml")
 
@@ -103,6 +130,7 @@ export async function resumeCommand(
   // here would let a restart change what the operator authorized.
   const checkpoint = store.getLatestCheckpoint(engagementId)
   if (!checkpoint) {
+    releaseOwnership()
     store.updateStatus(engagementId, "PAUSED")
     store.appendAuditLog(engagementId, "RESUME_REFUSED",
       "No checkpoint exists for this engagement — nothing is known about the approved plan, so it cannot be resumed.")
@@ -125,6 +153,7 @@ export async function resumeCommand(
   })
 
   if (!validation.ok) {
+    releaseOwnership()
     store.updateStatus(engagementId, "PAUSED")
     store.appendAuditLog(
       engagementId,
@@ -159,6 +188,7 @@ export async function resumeCommand(
   // Stage 6.2 item 2: an interrupted state-changing action is ambiguous. Do not
   // replay it automatically; pause for an operator decision instead.
   if (validation.blockedActionIds.length > 0) {
+    releaseOwnership()
     store.updateStatus(engagementId, "PAUSED")
     store.appendAuditLog(
       engagementId,
@@ -205,6 +235,7 @@ export async function resumeCommand(
   ]
   const missingRefs = missingCredentialRefs(requiredRefs, availableRoles)
   if (missingRefs.length > 0) {
+    releaseOwnership()
     store.updateStatus(engagementId, "PAUSED")
     store.appendAuditLog(engagementId, "RESUME_PAUSED",
       `Required credential reference(s) unavailable: ${missingRefs.join(", ")}`)
@@ -691,9 +722,24 @@ export async function resumeCommand(
           continuityId,
         }
         phaseRecord.continuityId = continuityId
+        // A resumed retry may restart a completed read-only, failed or skipped
+        // phase. Record that as an explicit re-execution decision; every other
+        // transition stays on the normal validated lifecycle path.
+        const previousStatus = phaseRecord.status
+        const reexecutes =
+          previousStatus === "COMPLETED" ||
+          previousStatus === "PARTIAL" ||
+          previousStatus === "FAILED" ||
+          previousStatus === "SKIPPED"
         phaseRecord.status = "RUNNING"
         phaseRecord.startedAt = new Date().toISOString()
-        store.savePhase(engagementId, phaseRecord)
+        store.savePhase(
+          engagementId,
+          phaseRecord,
+          reexecutes
+            ? { allowReexecution: true, reason: `resume retry of ${phaseRecord.name} (previous status ${previousStatus})` }
+            : undefined,
+        )
 
         const result = await executor.execute(phase)
 
@@ -965,6 +1011,9 @@ export async function resumeCommand(
             // Store unavailable — the returned message still reports the failure.
           }
         }
+        // Always release execution ownership, whether the resume succeeded,
+        // failed or threw.
+        releaseOwnership()
       }
     }
   }

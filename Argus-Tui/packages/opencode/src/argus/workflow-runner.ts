@@ -36,6 +36,9 @@ import { detectTargetType, detectAuthState } from "./planner/strategy"
 import { reportInternalFailure } from "./self-maintenance"
 import { synthesizeHypotheses } from "./planner/replan-rules"
 import { collectSkillIds } from "./skills/planner-bridge"
+import { asTaskStore } from "./orchestration/types"
+import { validateRecommendation, type TaskRecommendation } from "./orchestration/recommendations"
+import { isTerminalEngagementStatus } from "./engagement/lifecycle"
 /**
  * One cheap HEAD/GET to prove the target answers before a probe-heavy phase.
  * Any response (even 4xx/5xx) counts as alive — only transport failure fails.
@@ -375,6 +378,14 @@ export interface WorkflowRunOptions {
    * pointed at a guessed page.
    */
   xssInjection?: XssDiscovery
+}
+
+export interface RecommendationIntakeResult {
+  accepted: boolean
+  duplicate?: boolean
+  taskId?: string
+  code?: string
+  reason?: string
 }
 
 export interface VerifyEngagementResult {
@@ -1370,6 +1381,90 @@ export class WorkflowRunner {
    * Creates an engagement, plans phases, executes them, and returns results.
    * Calls onProgress() with status updates for live TUI feedback.
    */
+  /**
+   * Accept a structured recommendation from an intelligence component or an
+   * operator and turn an accepted one into a persisted, schedulable task.
+   *
+   * A recommendation is validated for engagement identity, source, scope,
+   * shape and duplication. It never executes anything: the task it creates is
+   * PENDING and reaches execution only through the normal scheduler, policy,
+   * approval and executor boundaries.
+   */
+  async submitRecommendation(
+    engagementId: string,
+    recommendation: TaskRecommendation,
+  ): Promise<RecommendationIntakeResult> {
+    const store = this.deps?.store ?? new EngagementStore()
+    const engagement = store.getEngagement(engagementId)
+    if (!engagement) {
+      return { accepted: false, code: "engagement_not_found", reason: `Engagement ${engagementId} not found` }
+    }
+    if (isTerminalEngagementStatus(engagement.status)) {
+      return {
+        accepted: false,
+        code: "terminal_engagement",
+        reason: `Engagement ${engagementId} is ${engagement.status}; it cannot accept new work`,
+      }
+    }
+    const taskStore = asTaskStore(store)
+    if (!taskStore) {
+      return {
+        accepted: false,
+        code: "store_unsupported",
+        reason: "This engagement store does not support persisted tasks",
+      }
+    }
+    const existingTasks = taskStore.listTasks(engagementId)
+    const result = validateRecommendation(
+      // A payload that names another engagement stays a mismatch and is
+      // rejected; only an omitted engagementId is filled from the call site.
+      { ...recommendation, engagementId: recommendation?.engagementId ?? engagementId },
+      {
+        engagementId,
+        engagementTarget: engagement.target,
+        existingTasks,
+        validator: getTargetValidator(),
+      },
+    )
+    if (!result.ok) {
+      try {
+        store.appendAuditLog(
+          engagementId,
+          "RECOMMENDATION_REJECTED",
+          `${result.code}: ${result.reason}`,
+          { source: String(recommendation?.source ?? "unknown") },
+        )
+      } catch { /* audit is best-effort */ }
+      return { accepted: false, code: result.code, reason: result.reason }
+    }
+    if (result.duplicate) {
+      try {
+        store.appendAuditLog(
+          engagementId,
+          "RECOMMENDATION_DUPLICATE",
+          `Duplicate recommendation matches task ${result.task.taskId}`,
+          { taskId: result.task.taskId, source: result.task.source },
+        )
+      } catch { /* audit is best-effort */ }
+      return {
+        accepted: true,
+        duplicate: true,
+        taskId: result.task.taskId,
+        reason: result.reason,
+      }
+    }
+    try {
+      taskStore.saveTask(result.task)
+    } catch (error) {
+      return {
+        accepted: false,
+        code: "persistence_failure",
+        reason: (error as Error).message,
+      }
+    }
+    return { accepted: true, duplicate: false, taskId: result.task.taskId }
+  }
+
   async run(options: WorkflowRunOptions): Promise<WorkflowRunResult> {
     const startTime = Date.now()
     const target = options.target
@@ -1832,6 +1927,31 @@ export class WorkflowRunner {
     const bridge = this.deps?.bridge ?? new WorkersBridge(workersPath, undefined, { target })
     // Store bridge reference for mcpVerifyFindings() to access
     this.executorBridge = bridge
+
+    // One execution owner per engagement: a second runner cannot drive the
+    // same engagement at the same time. The lease expires if the owner dies.
+    const ownershipStore = options.engagementId ? asTaskStore(store) : null
+    const ownerId = `runner-${process.pid}-${crypto.randomUUID()}`
+    let ownsEngagement = false
+    const releaseOwnership = () => {
+      if (!ownsEngagement) return
+      ownsEngagement = false
+      try {
+        ownershipStore?.releaseEngagementOwner(engagementId, ownerId)
+      } catch {
+        // Release is best-effort; the lease expires on its own.
+      }
+    }
+    if (ownershipStore) {
+      const claimed = ownershipStore.claimEngagementOwner(engagementId, ownerId)
+      if (!claimed.acquired) {
+        const holder = claimed.owner
+          ? `${claimed.owner.ownerId} (pid ${claimed.owner.pid ?? "?"}, ${claimed.owner.host ?? "unknown host"})`
+          : "another owner"
+        throw new Error(`Engagement ${engagementId} is already being executed by ${holder}`)
+      }
+      ownsEngagement = true
+    }
 
     try {
       emit(`⠋ Connecting MCP workers...`)
@@ -2989,6 +3109,7 @@ export class WorkflowRunner {
           }
         }
         if (persistError && !executionError) executionError = persistError
+        releaseOwnership()
       }
     }
 
