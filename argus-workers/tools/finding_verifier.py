@@ -564,32 +564,38 @@ def _persist_http_verification(
             VerificationRepository,
         )
 
-        result_id = VerificationRepository().record(
-            engagement_id=engagement_id,
-            finding_id=str(
-                finding.get("id")
-                or finding.get("_saved_id")
-                or finding.get("finding_id")
-                or ""
-            ),
-            target=endpoint,
-            asset_id=str(finding.get("asset_id") or ""),
-            contract=contract,
-            proof_status=payload.get("proof_status", ""),
-            reproduced=outcome.get("reproduced"),
-            supported=outcome.get("supported", True),
-            completed=outcome.get("completed", True),
-            evidence_refs=evidence_refs,
-            control_refs=control_refs,
-            evidence=evidence,
-            error=outcome.get("error"),
-            blocked_reason=outcome.get("blocked_reason", ""),
-            scope_context={"engagement_id": engagement_id, "mode": "http"},
-            authorization_context={
-                "authorized": not outcome.get("blocked"),
-                "reason": outcome.get("blocked_reason", ""),
-            },
-        )
+        repo = VerificationRepository()
+        try:
+            result_id = repo.record(
+                engagement_id=engagement_id,
+                finding_id=str(
+                    finding.get("id")
+                    or finding.get("_saved_id")
+                    or finding.get("finding_id")
+                    or ""
+                ),
+                target=endpoint,
+                asset_id=str(finding.get("asset_id") or ""),
+                contract=contract,
+                proof_status=payload.get("proof_status", ""),
+                reproduced=outcome.get("reproduced"),
+                supported=outcome.get("supported", True),
+                completed=outcome.get("completed", True),
+                evidence_refs=evidence_refs,
+                control_refs=control_refs,
+                evidence=evidence,
+                error=outcome.get("error"),
+                blocked_reason=outcome.get("blocked_reason", ""),
+                scope_context={"engagement_id": engagement_id, "mode": "http"},
+                authorization_context={
+                    "authorized": not outcome.get("blocked"),
+                    "reason": outcome.get("blocked_reason", ""),
+                },
+            )
+        finally:
+            close = getattr(repo, "close", None)
+            if callable(close):
+                close()
     except Exception as exc:  # noqa: BLE001 - never fail verification over history
         logger.warning("HTTP verification result was not persisted: %s", exc)
         return {}

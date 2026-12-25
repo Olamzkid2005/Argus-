@@ -2493,6 +2493,7 @@ class Orchestrator:
                 reset_lab_between_items=bool(
                     getattr(self, "_coverage_reset_lab", False)
                 ),
+                finding_repo=getattr(self, "finding_repo", None),
             )
         except Exception as exc:  # noqa: BLE001 - non-fatal, degraded visibly
             logger.warning(

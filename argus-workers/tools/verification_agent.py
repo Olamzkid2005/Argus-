@@ -269,6 +269,7 @@ class VerificationAgent(AbstractTool):
         proof that does not name this id can never become reusable.
         """
         repo = getattr(ctx, "_verification_repo", None)
+        owns_repo = False
         if repo is None:
             try:
                 from database.repositories.verification_repository import (
@@ -276,6 +277,7 @@ class VerificationAgent(AbstractTool):
                 )
 
                 repo = VerificationRepository()
+                owns_repo = True
             except Exception as exc:  # pragma: no cover - import/config failure
                 logger.debug("Verification persistence unavailable: %s", exc)
                 return ""
@@ -318,6 +320,11 @@ class VerificationAgent(AbstractTool):
                 exc,
             )
             return ""
+        finally:
+            if owns_repo:
+                close = getattr(repo, "close", None)
+                if callable(close):
+                    close()
 
 
 #: Finding types whose weakness lives in source code rather than in an HTTP

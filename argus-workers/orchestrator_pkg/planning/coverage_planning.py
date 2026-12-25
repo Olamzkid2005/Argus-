@@ -323,6 +323,7 @@ def investigate_coverage_strategies(
     intelligence: Any = None,
     reset_lab_between_items: bool = False,
     lab_reset_path: str = "/api/reset",
+    finding_repo: Any = None,
 ) -> dict[str, Any]:
     """Plan and execute a bounded set of observed, authorized strategies."""
 
@@ -638,6 +639,7 @@ def investigate_coverage_strategies(
         source_repo=source_repo,
         source_allowed_roots=list(source_allowed_roots or []),
         data_dir=data_dir,
+        finding_repo=finding_repo,
     )
     executor = InvestigationExecutor(ctx)
     executed: list[dict[str, Any]] = []
@@ -734,12 +736,16 @@ def investigate_coverage_strategies(
             finding_ids=result.get("finding_ids", []),
             negative_control_status=result.get("negative_control_status"),
         )
+        result_record = result.get("record") or {}
         if result.get("coverage_status") != "verified":
+            continue
+        if str(result_record.get("verification_status") or "") != "verified":
             continue
         evidence_file = str(result.get("evidence_file") or "")
         source_tool = str(
             result.get("source_tool") or f"coverage:{strategy.strategy_id}"[:80]
         )
+        result_ids = result_record.get("verification_result_ids") or {}
         for finding_id in result.get("finding_ids") or []:
             finding = next(
                 (
@@ -754,6 +760,17 @@ def investigate_coverage_strategies(
                     engagement_id, strategy, result, str(finding_id), evidence_file
                 )
             else:
+                verification_result_id = str(
+                    finding.get("verification_result_id")
+                    or (
+                        result_ids.get(str(finding_id))
+                        if isinstance(result_ids, dict)
+                        else ""
+                    )
+                    or ""
+                )
+                if not verification_result_id:
+                    continue
                 finding = dict(finding)
                 finding.update(
                     {
@@ -779,8 +796,7 @@ def investigate_coverage_strategies(
                             "verification_timestamp", ""
                         ),
                         "real_http": finding.get("real_http") is True,
-                        "proof_status": finding.get("proof_status")
-                        or "reproduced",
+                        "proof_status": finding.get("proof_status", ""),
                         "proof_evidence_refs": list(
                             finding.get("proof_evidence_refs") or []
                         ),
@@ -791,12 +807,10 @@ def investigate_coverage_strategies(
                         "verification_result": "reproduced",
                         "status": "CONFIRMED",
                         "status_authoritative": True,
-                        "verification_result_id": finding.get(
-                            "verification_result_id", ""
-                        ),
+                        "verification_result_id": verification_result_id,
                         "negative_control_status": result.get("negative_control_status", ""),
                         "evidence_refs": list(
-                            (result.get("record", {}).get("request_response_refs") or {}).get("evidence_refs")
+                            (result_record.get("request_response_refs") or {}).get("evidence_refs")
                             or []
                         ),
                     }
@@ -937,8 +951,9 @@ def _finding_from_record(
         "evidence_sha256": result.get("evidence_sha256", ""),
         "negative_control_status": result.get("negative_control_status", ""),
         "source_refs": record.get("source_refs", []),
-        "verification_result_id": record.get("verification_result_id", ""),
     }
+    # Never invent proof for a finding the executor did not map to a
+    # verification row. It stays unverified until a real proof record exists.
     return {
         "record_kind": "finding",
         "id": finding_id,
@@ -953,18 +968,18 @@ def _finding_from_record(
         "strategy_id": strategy.strategy_id,
         "item_id": strategy.item_id,
         "objective_id": strategy.coverage_objective,
-        "verification_contract_id": strategy.verification_contract,
+        "verification_contract_id": "",
         "verification_contract_version": "",
-        "verifier_id": strategy.verifier_id,
+        "verifier_id": "",
         "verifier_version": "",
         "verification_timestamp": "",
         "real_http": False,
-        "proof_status": "reproduced",
-        "verification_status": "CONFIRMED",
-        "verification_result": "reproduced",
-        "status": "CONFIRMED",
-        "status_authoritative": True,
-        "verification_result_id": record.get("verification_result_id", ""),
+        "proof_status": "suspected",
+        "verification_status": "",
+        "verification_result": "",
+        "status": "PENDING",
+        "status_authoritative": False,
+        "verification_result_id": "",
         "evidence_refs": list((record.get("request_response_refs") or {}).get("evidence_refs") or []),
         "evidence": evidence,
         "negative_control_status": result.get("negative_control_status", ""),

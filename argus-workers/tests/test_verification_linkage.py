@@ -217,3 +217,188 @@ def test_verification_agent_records_saved_id_when_id_is_absent():
     )
     assert result_id == "vr-9"
     assert recorded["finding_id"] == "saved-row-11"
+
+
+def test_local_verification_repository_close_is_idempotent(monkeypatch, tmp_path):
+    from database.repositories.verification_repository import VerificationRepository
+
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    monkeypatch.setenv("ARGUS_LOCAL_DB", str(tmp_path / "assessments.db"))
+    repo = VerificationRepository()
+    assert repo._local is not None
+    repo.close()
+    repo.close()
+    assert repo._local is None
+
+
+def test_strategy_verification_links_every_finding_and_closes_repo(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import database.repositories.verification_repository as verification_module
+    from security_verification.common import Verdict
+    from security_verification.coverage_checks import CheckOutcome
+    from security_verification.investigation_executor import (
+        _persist_strategy_verification,
+    )
+    from security_verification.investigation_registry import get_strategy
+    from tools.verification.contracts import contract_by_id
+
+    strategy = get_strategy("VB-BOLA-001")
+    assert strategy is not None
+    contract = contract_by_id(strategy.verification_contract)
+    assert contract is not None
+    target = "http://127.0.0.1:5011"
+    evidence_file = tmp_path / "evidence.json"
+    evidence_file.write_text("{}", encoding="utf-8")
+
+    findings = [
+        {
+            "record_kind": "finding",
+            "id": "row-1",
+            "finding_id": "row-1",
+            "type": "BOLA",
+            "severity": "HIGH",
+            "endpoint": f"{target}/api/accounts/1",
+            "confidence": 0.8,
+            "evidence": {},
+        },
+        {
+            "record_kind": "finding",
+            "id": "row-2",
+            "finding_id": "row-2",
+            "type": "BOLA",
+            "severity": "HIGH",
+            "endpoint": f"{target}/api/accounts/2",
+            "confidence": 0.8,
+            "evidence": {},
+        },
+    ]
+    outcome = CheckOutcome(
+        verdict=Verdict(
+            reproduced=True,
+            completed=True,
+            supported=True,
+            findings=findings,
+        ),
+        negative_control={"status": "passed"},
+        tool_ids=[contract.verifier_id],
+    )
+
+    recorded: list[dict] = []
+    created_repos: list = []
+
+    class FakeVerificationRepo:
+        def __init__(self):
+            self.closed = False
+
+        def record(self, **kwargs):
+            recorded.append(kwargs)
+            return f"vr-{kwargs['finding_id']}"
+
+        def close(self):
+            self.closed = True
+
+    def fake_factory():
+        repo = FakeVerificationRepo()
+        created_repos.append(repo)
+        return repo
+
+    class FakeFindingRepo:
+        def __init__(self):
+            self.rows: list[dict] = []
+
+        def batch_create_or_update_findings(self, engagement_id, rows):
+            self.rows = rows
+            for index, row in enumerate(rows, start=1):
+                row["id"] = f"row-{index}"
+                row["_saved_id"] = f"row-{index}"
+            return len(rows), 0
+
+    monkeypatch.setattr(verification_module, "VerificationRepository", fake_factory)
+    finding_repo = FakeFindingRepo()
+    ctx = SimpleNamespace(
+        engagement_id="eng-multi",
+        target=target,
+        finding_repo=finding_repo,
+    )
+    record = {
+        "finding_refs": ["row-1", "row-2"],
+        "coverage_status": "verified",
+        "verifier_result": "reproduced",
+        "requests_made": 2,
+        "endpoint": target,
+        "controls": ["second-identity", "resource-owner"],
+        "evidence_hashes": [{"path": str(evidence_file), "sha256": "abc"}],
+        "negative_control_status": "passed",
+        "scope_decision": "allowed",
+        "reason": "verified",
+    }
+    _persist_strategy_verification(
+        ctx,
+        strategy,
+        outcome,
+        record,
+        attachment={"evidence_file": ""},
+        source_tool=f"coverage:{strategy.strategy_id}"[:80],
+        evidence_file=evidence_file,
+    )
+
+    assert [item["finding_id"] for item in recorded] == ["row-1", "row-2"]
+    assert all(item["contract"] is contract for item in recorded)
+    assert created_repos[0].closed is True
+    assert record["verification_result_id"] == "vr-row-1"
+    assert record["verification_result_ids"] == {
+        "row-1": "vr-row-1",
+        "row-2": "vr-row-2",
+    }
+    assert record["verification_status"] == "verified"
+    assert findings[0]["verification_result_id"] == "vr-row-1"
+    assert findings[1]["verification_result_id"] == "vr-row-2"
+    assert findings[0]["status"] == "CONFIRMED"
+    assert findings[1]["status"] == "CONFIRMED"
+    assert findings[0]["evidence"]["proof_status"] == "reproduced"
+    assert len(finding_repo.rows) == 2
+    assert (
+        finding_repo.rows[0]["evidence"]["verification_result_id"]
+        == "vr-row-1"
+    )
+    assert (
+        finding_repo.rows[1]["evidence"]["verification_result_id"]
+        == "vr-row-2"
+    )
+
+
+def test_coverage_finding_fallback_stays_unverified():
+    from orchestrator_pkg.planning.coverage_planning import _finding_from_record
+    from security_verification.investigation_registry import get_strategy
+
+    strategy = get_strategy("VB-BOLA-001")
+    assert strategy is not None
+    finding = _finding_from_record(
+        "eng-fallback",
+        strategy,
+        {
+            "evidence_sha256": "abc",
+            "negative_control_status": "passed",
+            "record": {
+                "endpoint": "https://app.example.test/api/accounts/1",
+                "source_refs": [],
+                "request_response_refs": {"evidence_refs": ["ev-1"]},
+                "verification_result_id": "vr-9",
+            },
+        },
+        "row-9",
+        "/tmp/evidence.json",
+    )
+    assert finding["status"] == "PENDING"
+    assert finding["status_authoritative"] is False
+    assert finding["verification_status"] == ""
+    assert finding["verification_result"] == ""
+    assert finding["proof_status"] == "suspected"
+    assert finding["real_http"] is False
+    assert finding["verification_result_id"] == ""
+    assert finding["verification_contract_id"] == ""
+    assert finding["verification_contract_version"] == ""
+    assert finding["verifier_version"] == ""

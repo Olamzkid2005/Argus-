@@ -65,6 +65,7 @@ class InvestigationContext:
     source_repo: str | None = None
     source_allowed_roots: list[str] = field(default_factory=list)
     data_dir: Path | None = None
+    finding_repo: Any = None
     request_count: int = 0
     _strategy_limit: int | None = None
     _lab_approved: bool = False
@@ -639,13 +640,12 @@ def _strategy_control_refs(
     if contract is not None:
         for required in contract.required_controls:
             required_text = str(required).strip()
-            if any(
+            if required_text not in names and any(
                 item.lower() == required_text.lower()
                 or item.lower().replace("_", "-") == required_text.lower().replace("_", "-")
                 for item in available
             ):
-                if required_text not in names:
-                    names.append(required_text)
+                names.append(required_text)
     if not names:
         names = available
     refs: list[str] = []
@@ -748,66 +748,86 @@ def _persist_strategy_verification(
             VerificationRepository,
         )
 
-        verification_result_id = VerificationRepository().record(
-            engagement_id=ctx.engagement_id,
-            finding_id=finding_ids[0],
-            target=str(record.get("endpoint") or ctx.target),
-            contract=contract if verified else contract,
-            proof_status=proof_status,
-            reproduced=outcome.verdict.reproduced,
-            supported=outcome.verdict.supported,
-            completed=outcome.verdict.completed,
-            evidence_refs=evidence_refs,
-            control_refs=control_refs,
-            evidence=package,
-            blocked_reason=str(record.get("reason") or "") if proof_status == "blocked" else "",
-            scope_context={
-                "engagement_id": ctx.engagement_id,
-                "allowed_targets": [ctx.target],
-                "mode": "coverage_strategy",
-            },
-            authorization_context={
-                "authorized": record.get("scope_decision") != "denied",
-                "reason": str(record.get("reason") or ""),
-            },
-        )
+        verification_repo = VerificationRepository()
+        result_ids: dict[str, str] = {}
+        try:
+            for finding_id in finding_ids:
+                verification_result_id = verification_repo.record(
+                    engagement_id=ctx.engagement_id,
+                    finding_id=finding_id,
+                    target=str(record.get("endpoint") or ctx.target),
+                    contract=contract,
+                    proof_status=proof_status,
+                    reproduced=outcome.verdict.reproduced,
+                    supported=outcome.verdict.supported,
+                    completed=outcome.verdict.completed,
+                    evidence_refs=evidence_refs,
+                    control_refs=control_refs,
+                    evidence=package,
+                    blocked_reason=(
+                        str(record.get("reason") or "")
+                        if proof_status == "blocked"
+                        else ""
+                    ),
+                    scope_context={
+                        "engagement_id": ctx.engagement_id,
+                        "allowed_targets": [ctx.target],
+                        "mode": "coverage_strategy",
+                    },
+                    authorization_context={
+                        "authorized": record.get("scope_decision") != "denied",
+                        "reason": str(record.get("reason") or ""),
+                    },
+                )
+                if not verification_result_id:
+                    raise RuntimeError(
+                        "verification result was not written for finding "
+                        f"{finding_id}"
+                    )
+                result_ids[finding_id] = str(verification_result_id)
+        finally:
+            close = getattr(verification_repo, "close", None)
+            if callable(close):
+                close()
     except Exception as exc:  # noqa: BLE001 - recorded, never concealed
         record["verification_persistence_error"] = f"{type(exc).__name__}: {exc}"
         return
-    if not verification_result_id:
-        record["verification_persistence_error"] = (
-            "verification result was not written; the finding stays unverified"
-        )
-        return
-    record["verification_result_id"] = str(verification_result_id)
+    record["verification_result_id"] = result_ids.get(finding_ids[0]) or next(
+        iter(result_ids.values())
+    )
+    record["verification_result_ids"] = dict(result_ids)
     record["verification_status"] = "verified" if verified else "unverified"
     if not verified:
         return
 
-    proof = {
-        "proof_status": "reproduced",
-        "proof_evidence_refs": evidence_refs,
-        "proof_control_refs": control_refs,
-        "verification_contract_id": contract.contract_id,
-        "verification_contract_version": contract.version,
-        "verifier_id": contract.verifier_id,
-        "verifier_version": contract.verifier_version,
-        "verification_timestamp": timestamp,
-        "real_http": True,
-        "verification_result_id": str(verification_result_id),
-        "strategy_evidence_file": str(evidence_file),
-        "strategy_evidence_sha256": str(record.get("evidence_hashes", [{}])[0].get("sha256") or "")
-        if record.get("evidence_hashes")
-        else "",
-        "negative_control_status": record.get("negative_control_status", ""),
-    }
     updates: list[dict[str, Any]] = []
+    updated_findings: list[dict[str, Any]] = []
     for finding in outcome.verdict.findings:
         if not isinstance(finding, dict):
             continue
         finding_id = str(finding.get("finding_id") or "")
         if not finding_id:
             continue
+        verification_result_id = result_ids.get(finding_id)
+        if not verification_result_id:
+            continue
+        proof = {
+            "proof_status": "reproduced",
+            "proof_evidence_refs": evidence_refs,
+            "proof_control_refs": control_refs,
+            "verification_contract_id": contract.contract_id,
+            "verification_contract_version": contract.version,
+            "verifier_id": contract.verifier_id,
+            "verifier_version": contract.verifier_version,
+            "verification_timestamp": timestamp,
+            "real_http": True,
+            "verification_result_id": verification_result_id,
+            "strategy_evidence_file": str(evidence_file),
+            "strategy_evidence_sha256": str(record.get("evidence_hashes", [{}])[0].get("sha256") or "")
+            if record.get("evidence_hashes")
+            else "",
+            "negative_control_status": record.get("negative_control_status", ""),
+        }
         evidence = finding.get("evidence")
         evidence = dict(evidence) if isinstance(evidence, dict) else {}
         evidence.update(proof)
@@ -826,13 +846,14 @@ def _persist_strategy_verification(
                 "verifier_version": contract.verifier_version,
                 "verification_timestamp": timestamp,
                 "real_http": True,
-                "verification_result_id": str(verification_result_id),
+                "verification_result_id": verification_result_id,
                 "proof_status": "reproduced",
                 "proof_evidence_refs": evidence_refs,
                 "proof_control_refs": control_refs,
                 "evidence": evidence,
             }
         )
+        updated_findings.append(finding)
         updates.append(
             {
                 "type": str(finding.get("type") or "UNKNOWN"),
@@ -849,22 +870,28 @@ def _persist_strategy_verification(
     if not updates:
         return
     try:
-        from database.sqlite_backend import SQLiteFindingRepo
-        from tools import run_engagement
+        repo = getattr(ctx, "finding_repo", None)
+        owned_repo = None
+        if repo is None:
+            from database.sqlite_backend import SQLiteFindingRepo
+            from tools import run_engagement
 
-        repo = SQLiteFindingRepo(str(run_engagement.default_db_path()))
+            owned_repo = SQLiteFindingRepo(str(run_engagement.default_db_path()))
+            repo = owned_repo
         try:
             repo.batch_create_or_update_findings(ctx.engagement_id, updates)
         finally:
-            repo.close()
+            if owned_repo is not None:
+                owned_repo.close()
     except Exception as exc:  # noqa: BLE001 - recorded, never concealed
         record["finding_update_error"] = f"{type(exc).__name__}: {exc}"
         return
     # Keep the plan's finding ids aligned with the rows just updated.
-    for finding, update in zip(outcome.verdict.findings, updates, strict=False):
-        if isinstance(finding, dict) and update.get("id"):
-            finding["finding_id"] = str(update["id"])
-            finding["id"] = str(update["id"])
+    for finding, update in zip(updated_findings, updates, strict=False):
+        saved_id = str(update.get("id") or update.get("_saved_id") or "")
+        if saved_id:
+            finding["finding_id"] = saved_id
+            finding["id"] = saved_id
 
 
 def _create_evidence_file(ctx: InvestigationContext, filename: str, payload: dict[str, Any]) -> tuple[Path, str]:
@@ -1091,7 +1118,8 @@ class InvestigationExecutor:
                 if outcome.verdict.reproduced is True
                 else []
             )
-            rows = _finding_rows(attachable)
+            valid_findings = [item for item in attachable if isinstance(item, dict)]
+            rows = _finding_rows(valid_findings)
             for row in rows:
                 row["source_tool"] = source_tool
             if rows:
@@ -1104,17 +1132,37 @@ class InvestigationExecutor:
                         ctx.target,
                         rows,
                     )
-                    finding_ids = [
-                        str(item) for item in attachment.get("finding_ids") or []
+                    # Use the same repository for the finding rows and their
+                    # verification rows. In PostgreSQL mode attach_run writes
+                    # only the local SQLite copy; the orchestrator repository
+                    # owns the ids that the report gate will later look up.
+                    repo = getattr(ctx, "finding_repo", None)
+                    owned_repo = None
+                    if repo is None:
+                        from database.sqlite_backend import SQLiteFindingRepo
+
+                        owned_repo = SQLiteFindingRepo(
+                            str(run_engagement.default_db_path())
+                        )
+                        repo = owned_repo
+                    try:
+                        repo.batch_create_or_update_findings(ctx.engagement_id, rows)
+                    finally:
+                        if owned_repo is not None:
+                            owned_repo.close()
+                    row_ids = [
+                        str(row.get("id") or row.get("_saved_id") or "")
+                        for row in rows
                     ]
+                    finding_ids: list[str] = []
+                    for finding, row_id in zip(valid_findings, row_ids, strict=False):
+                        if not row_id:
+                            continue
+                        finding["finding_id"] = row_id
+                        if row_id not in finding_ids:
+                            finding_ids.append(row_id)
                     if finding_ids:
                         record["finding_refs"] = finding_ids
-                        if len(finding_ids) == len(outcome.verdict.findings):
-                            for finding, finding_id in zip(
-                                outcome.verdict.findings, finding_ids, strict=False
-                            ):
-                                if isinstance(finding, dict):
-                                    finding["finding_id"] = finding_id
                     attach_file = str(attachment.get("evidence_file") or "")
                     if attach_file and Path(attach_file).is_file():
                         record.setdefault("evidence_hashes", []).append(

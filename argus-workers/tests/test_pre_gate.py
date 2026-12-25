@@ -730,3 +730,18 @@ def test_local_mode_verification_history_is_read_from_sqlite(monkeypatch, tmp_pa
     assert len(rows) == 1
     assert rows[0]["finding_id"] == "f-1"
     assert rows[0]["evidence_refs"] == ["ev-1"]
+
+
+def test_local_verification_history_uses_writer_default_path(monkeypatch, tmp_path):
+    import database.connection as connection
+    import database.sqlite_backend as sqlite_backend
+
+    default = tmp_path / "default-assessments.db"
+    monkeypatch.setattr(connection, "local_mode_active", lambda: True)
+    for name in ("ARGUS_SPEC_DB", "ARGUS_CONTINUITY_DB", "ARGUS_LOCAL_DB", "ARGUS_RUN_DB"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sqlite_backend, "local_db_path", lambda: default)
+    repo = sqlite_backend.SQLiteVerificationRepo(str(default))
+    repo.close()
+    assert pre_gate._local_verification_db_path() == str(default)
+    assert pre_gate.default_verifications_reader(ENGAGEMENT) == []

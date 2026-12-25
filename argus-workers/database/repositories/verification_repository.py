@@ -68,6 +68,13 @@ class VerificationRepository(BaseRepository):
 
                 self._local = SQLiteVerificationRepo(str(local_db_path()))
 
+    def close(self) -> None:
+        """Close the local SQLite connection owned by this repository."""
+        local = getattr(self, "_local", None)
+        if local is not None:
+            local.close()
+            self._local = None
+
     def record(
         self,
         *,

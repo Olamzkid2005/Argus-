@@ -905,17 +905,10 @@ def read_sqlite_verifications(
 
 
 def _local_verification_db_path() -> str:
-    """Configured local store path, or an empty string when none is set."""
-    for name in (
-        "ARGUS_SPEC_DB",
-        "ARGUS_CONTINUITY_DB",
-        "ARGUS_LOCAL_DB",
-        "ARGUS_RUN_DB",
-    ):
-        configured = (os.getenv(name) or "").strip()
-        if configured:
-            return configured
-    return ""
+    """Return the local SQLite path, using the same fallback as the writers."""
+    from database.sqlite_backend import local_db_path
+
+    return str(local_db_path())
 
 
 def default_verifications_reader(engagement_id: str) -> list[dict]:
