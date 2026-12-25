@@ -834,20 +834,35 @@ class _FakeJournal:
 
 
 class TestJournalIntegration:
-    def test_default_authority_wires_the_continuity_journal(self, tmp_path):
-        auth = _authority(tmp_path)
-        assert auth.journal is not None
-        root = auth.create_root(
-            "ENG-JOURNAL-DEFAULT",
-            role="Coordinator",
-            objective="root",
-            tool_authorization=["*"],
-        )
-        auth.delegate(root["id"], objective="journal child", reason="x")
-        events = auth.journal.events("ENG-JOURNAL-DEFAULT")
-        kinds = [str((getattr(event, "payload", {}) or {}).get("kind") or "") for event in events]
-        assert any(kind == "collaboration.agent_created" for kind in kinds)
-        assert any(kind == "collaboration.agent_spawned" for kind in kinds)
+    def test_default_authority_wires_the_continuity_journal(self, tmp_path, monkeypatch):
+        # The journal is a process-wide singleton: a test that ran earlier in
+        # this shard with DATABASE_URL set can leave a Postgres journal cached,
+        # which then fails once the URL is gone. Force a fresh SQLite journal
+        # for this test, as the rest of the suite does.
+        from agent.continuity_repository import reset_continuity_journal
+
+        monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "journal.db"))
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_continuity_journal()
+        try:
+            auth = _authority(tmp_path)
+            assert auth.journal is not None
+            root = auth.create_root(
+                "ENG-JOURNAL-DEFAULT",
+                role="Coordinator",
+                objective="root",
+                tool_authorization=["*"],
+            )
+            auth.delegate(root["id"], objective="journal child", reason="x")
+            events = auth.journal.events("ENG-JOURNAL-DEFAULT")
+            kinds = [
+                str((getattr(event, "payload", {}) or {}).get("kind") or "")
+                for event in events
+            ]
+            assert any(kind == "collaboration.agent_created" for kind in kinds)
+            assert any(kind == "collaboration.agent_spawned" for kind in kinds)
+        finally:
+            reset_continuity_journal()
 
     def test_explicit_journal_receives_collaboration_events(self, tmp_path):
         journal = _FakeJournal()
