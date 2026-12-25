@@ -4290,6 +4290,42 @@ Based on these findings, what capabilities should the next phase use?
 
     # ── Offensive investigation engine integration ───────────────────────
 
+    def _offensive_credentials_for(self, identity: str) -> dict[str, Any]:
+        """In-memory credential provider for the offensive identity adapter."""
+        from investigation_intelligence.identity_contract import (
+            identity_credentials,
+        )
+
+        credentials = identity_credentials(identity, self._offensive_context)
+        provider = getattr(self, "_offensive_credential_provider", None)
+        if callable(provider):
+            try:
+                supplied = provider(identity)
+                if isinstance(supplied, dict):
+                    merged = {**credentials, **supplied}
+                    return merged
+            except Exception:
+                pass
+        return credentials
+
+    def _has_valid_identity_session(self, identity: str) -> bool:
+        """Whether this engagement already holds a valid session for identity."""
+        identity = str(identity or "").strip()
+        if not identity or not self.engagement_id:
+            return False
+        try:
+            session = self.auth_sessions.get(self.engagement_id, identity)
+            if session is None or getattr(session, "expired", False):
+                return False
+            context = getattr(session, "context", None)
+            return context is not None and bool(
+                getattr(context, "session", None)
+                or getattr(context, "authorization", "")
+                or getattr(context, "cookie_string", "")
+            )
+        except Exception:
+            return False
+
     def set_offensive_context(self, **values: Any) -> None:
         """Attach authorized engagement context for the investigation engine.
 
@@ -4376,7 +4412,8 @@ Based on these findings, what capabilities should the next phase use?
             from investigation_intelligence.llm_proposer import build_llm_proposer
 
             proposer = build_llm_proposer(
-                llm_client=getattr(self, "llm_client", None)
+                llm_client=getattr(self, "llm_client", None),
+                budget=self.budget,
             )
             canonical_graph = None
             configured_graph = context.get("canonical_graph")
@@ -4423,6 +4460,8 @@ Based on these findings, what capabilities should the next phase use?
                     retry_limit=int(context.get("retry_limit", 2)),
                 ),
                 agent_id="react-agent",
+                auth_sessions=self.auth_sessions,
+                credential_provider=self._offensive_credentials_for,
             )
             self._offensive_engine = engine
             return engine
@@ -6286,7 +6325,22 @@ Based on these findings, what capabilities should the next phase use?
         explicit_identity = str(getattr(action, "_offensive_identity", "") or "")
         if explicit_identity:
             engine = self._get_offensive_engine()
-            engine_context = dict(getattr(engine, "context", {}) or {})
+            if (
+                tool in ("login", "register")
+                and not self._tool_has_identity_parameter(tool)
+                and self._has_valid_identity_session(explicit_identity)
+            ):
+                return AgentResult(
+                    tool=tool,
+                    success=True,
+                    output=json.dumps(
+                        {
+                            "authenticated": True,
+                            "identity": explicit_identity,
+                            "reused_session": True,
+                        }
+                    ),
+                )
             if tool == "http_request" and not self._tool_has_identity_parameter(tool):
                 # Real http_request has no identity parameter: inject only the
                 # selected identity's session headers for this call.
@@ -6307,12 +6361,10 @@ Based on these findings, what capabilities should the next phase use?
                         merged[key] = value
                     args["headers"] = merged
             elif tool in ("login", "register") and not self._tool_has_identity_parameter(tool):
-                from investigation_intelligence.identity_contract import (
-                    identity_credentials,
-                )
-
-                credentials = identity_credentials(
-                    explicit_identity, engine_context
+                credentials = (
+                    engine.credentials_for(explicit_identity)
+                    if engine is not None
+                    else {}
                 )
                 extra_raw = args.get("extra")
                 if isinstance(extra_raw, str) and extra_raw.strip():
@@ -6567,11 +6619,24 @@ Based on these findings, what capabilities should the next phase use?
             self._in_loop_hypotheses = []
             self._in_loop_hypothesis_ids = set()
             self._hypothesis_persisted_ids = set()
-        # Extract and store adaptive plan text from initial context
+        # Extract and store adaptive plan text from initial context. Secret
+        # material is never written into history or prompts.
         if initial_context:
+            from investigation_intelligence.context_safety import (
+                is_sensitive_key,
+                sanitize_value,
+            )
+
             self._adaptive_plan_text = initial_context.get("adaptive_plan", "")
-            # Incorporate remaining initial context into history (sans plan)
-            remaining = {k: v for k, v in initial_context.items() if k != "adaptive_plan"}
+            remaining = {
+                k: sanitize_value(v)
+                for k, v in initial_context.items()
+                if k not in {"adaptive_plan", "recon_context"}
+                and not is_sensitive_key(k)
+            }
+            remaining = {
+                k: v for k, v in remaining.items() if v not in (None, "", [], {})
+            }
             if remaining:
                 self.add_to_history("system", f"Initial context: {remaining}")
         results = []
@@ -6606,6 +6671,11 @@ Based on these findings, what capabilities should the next phase use?
                 "max_path_depth",
                 "max_paths",
                 "max_path_objectives",
+                "objective_lease_seconds",
+                "identity_credentials",
+                "credentials",
+                "identity_config",
+                "authenticated_identities",
             ):
                 value = initial_context.get(key)
                 if value not in (None, "", [], {}):
@@ -6962,12 +7032,10 @@ Based on these findings, what capabilities should the next phase use?
                 if action.tool in ("login", "register") and not self._tool_has_identity_parameter(
                     action.tool
                 ):
-                    from investigation_intelligence.identity_contract import (
-                        identity_credentials,
-                    )
-
-                    credentials = identity_credentials(
-                        explicit_offensive_identity, engine_context
+                    credentials = (
+                        engine.credentials_for(explicit_offensive_identity)
+                        if engine is not None
+                        else {}
                     )
                     has_secret = any(
                         credentials.get(key)
@@ -6980,7 +7048,9 @@ Based on these findings, what capabilities should the next phase use?
                             "bearer",
                         )
                     )
-                    if not has_secret:
+                    if not has_secret and not self._has_valid_identity_session(
+                        explicit_offensive_identity
+                    ):
                         execution_error = (
                             "REQUIRES_OPERATOR_INPUT: no credentials configured "
                             f"for identity {explicit_offensive_identity}"

@@ -15,6 +15,7 @@ denied are not proof of a vulnerability. They stay INCONCLUSIVE.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,6 +37,83 @@ def _path(value: str) -> str:
     if text.startswith("/"):
         return text.split("?", 1)[0]
     return text
+
+
+def _method_of(obs: Mapping[str, Any]) -> str:
+    facts = _facts(obs)
+    method = str(facts.get("method") or "").strip().upper()
+    if method:
+        return method
+    subject = str(obs.get("subject") or "").strip()
+    match = re.match(
+        r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/\S*)$", subject
+    )
+    return match.group(1).upper() if match else ""
+
+
+def _parse_target(value: str) -> dict[str, Any]:
+    """Split one target reference into method and canonical address."""
+    text = str(value or "").strip()
+    method = ""
+    match = re.match(
+        r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)$", text
+    )
+    if match:
+        method, text = match.group(1).upper(), match.group(2)
+    if text.startswith(("http://", "https://")):
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return {"absolute": False, "method": method, "path": text, "raw": text}
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        return {
+            "absolute": True,
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "path": path,
+            "method": method,
+            "raw": text,
+        }
+    if text.startswith("resource:"):
+        return {
+            "absolute": False,
+            "method": method,
+            "path": "",
+            "resource": text.removeprefix("resource:"),
+            "raw": text,
+        }
+    if text.startswith("/"):
+        return {
+            "absolute": False,
+            "method": method,
+            "path": text.split("?", 1)[0],
+            "raw": text,
+        }
+    return {"absolute": False, "method": method, "path": "", "raw": text}
+
+
+def _canonical_matches(obs: dict[str, Any], target: dict[str, Any]) -> bool:
+    """Exact target match including scheme/host/port/path and method."""
+    if target.get("path") and obs.get("path"):
+        if target["path"] != obs["path"]:
+            return False
+    else:
+        return False
+    if target.get("method") and obs.get("method"):
+        if target["method"] != obs["method"]:
+            return False
+    if obs.get("absolute") and target.get("absolute"):
+        return (
+            obs.get("scheme") == target.get("scheme")
+            and obs.get("host") == target.get("host")
+            and obs.get("port") == target.get("port")
+        )
+    # One side is relative: compare the exact path only. Never prefix-match.
+    return True
 
 
 def _norm_identity(value: Any) -> str:
@@ -81,26 +159,34 @@ def _endpoint(obs: Mapping[str, Any]) -> str:
 
 
 def _correlated(obs: Mapping[str, Any], targets: Sequence[str], resource: str) -> bool:
-    obs_path = _path(_endpoint(obs))
+    endpoint = _endpoint(obs)
+    obs_target = _parse_target(endpoint)
+    obs_target["method"] = obs_target.get("method") or _method_of(obs)
     obs_resource = str(
         _facts(obs).get("resource")
         or _facts(obs).get("resource_id")
         or _facts(obs).get("created_resource")
         or ""
     ).strip()
-    if resource and obs_resource and obs_resource == resource:
-        return True
-    path_targets = [_path(item) for item in targets if _path(item)]
-    if obs_path and path_targets and any(
-        obs_path == item or obs_path.startswith(item.rstrip("/") + "/")
-        for item in path_targets
-        if item
-    ):
-        return True
-    if obs_resource and any(
-        str(item).removeprefix("resource:") == obs_resource for item in targets
-    ):
-        return True
+    expected_resources = {
+        str(item).removeprefix("resource:")
+        for item in targets
+        if str(item).startswith("resource:")
+    }
+    if resource:
+        expected_resources.add(resource)
+    if expected_resources and obs_resource and obs_resource not in expected_resources:
+        return False
+    parsed_targets = [
+        _parse_target(item)
+        for item in targets
+        if not str(item).startswith(("identity:", "resource:"))
+    ]
+    endpoint_targets = [item for item in parsed_targets if item.get("path")]
+    if endpoint_targets:
+        return any(_canonical_matches(obs_target, item) for item in endpoint_targets)
+    if expected_resources:
+        return bool(obs_resource and obs_resource in expected_resources)
     if not targets and not resource:
         return True
     return False
@@ -112,6 +198,26 @@ def _exposes_protected(
     facts = _facts(obs)
     if _allowed(obs) is not True:
         return False
+    if allow_state_change:
+        # A state-transition hypothesis needs an observed state change; a
+        # successful response or matching resource alone is not proof.
+        if (
+            facts.get("state_changed") is True
+            or facts.get("state_change_observed") is True
+            or facts.get("unauthorized_state_change") is True
+        ):
+            return True
+        before = facts.get("state_before")
+        if before in (None, ""):
+            before = facts.get("before_state")
+        after = facts.get("state_after")
+        if after in (None, ""):
+            after = facts.get("after_state")
+        return bool(
+            before not in (None, "")
+            and after not in (None, "")
+            and str(before) != str(after)
+        )
     obs_owner = _norm_identity(facts.get("owner") or facts.get("resource_owner"))
     if owner and obs_owner and obs_owner == _norm_identity(owner):
         return True
@@ -123,11 +229,6 @@ def _exposes_protected(
     for key in ("owner_data_exposed", "protected_data_exposed", "unauthorized_state_change"):
         if facts.get(key) is True:
             return True
-    if allow_state_change and (
-        facts.get("state_changed") is True or facts.get("state_after") not in (None, "")
-        or obs.get("kind") == "state_transition"
-    ):
-        return True
     return False
 
 

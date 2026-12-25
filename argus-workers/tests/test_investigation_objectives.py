@@ -699,6 +699,12 @@ class TestPersistenceBackends:
             (
                 migrations_dir / "074_offensive_investigation_strategy_engine.sql"
             ).read_text(),
+            (
+                migrations_dir / "075_offensive_incremental_observation_cursor.sql"
+            ).read_text(),
+            (
+                migrations_dir / "076_offensive_execution_ledger_and_retries.sql"
+            ).read_text(),
         ]
         tables_repo = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA_SQL))
         tables_migration = set().union(

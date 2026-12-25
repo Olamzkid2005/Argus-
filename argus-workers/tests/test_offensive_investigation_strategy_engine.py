@@ -637,6 +637,7 @@ def test_03_capability_resolution_selects_registered_tool_and_preserves_missing(
         registry, max_iterations=2, engagement_id=engagement_id, phase="scan"
     )
     monkeypatch_agent._offensive_repo = repo
+    monkeypatch_agent._offensive_engine = engine
     monkeypatch_agent.set_offensive_context(
         target_url=target.base, identities=[ALICE, BOB]
     )
@@ -944,6 +945,7 @@ def test_05_unexpected_outcome_revises_strategy_meaningfully(tmp_path, target):
         registry, max_iterations=2, engagement_id=engagement_id, phase="scan"
     )
     agent._offensive_repo = repo
+    agent._offensive_engine = engine
     agent.set_offensive_context(target_url=target.base, identities=[ALICE, BOB])
     revised_action = agent.plan_next_action(
         f"scan: {target.base}", "", target=target.base
@@ -1686,6 +1688,15 @@ def test_A_verification_integrity_requires_authoritative_record(
     )
     assert engine.record_verification(objective_id, no_http)["verified"] is False
 
+    _rid, wrong_target = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-A",
+        target=target.base + "/wrong-target",
+    )
+    assert engine.record_verification(objective_id, wrong_target)["verified"] is False
+
     _rid, good = _authoritative_verification(
         monkeypatch,
         tmp_path,
@@ -1693,6 +1704,7 @@ def test_A_verification_integrity_requires_authoritative_record(
         finding_id="finding-A",
         target=target.base + "/good",
         evidence_refs=("evidence/verification/bola-proof.json",),
+        package_overrides={"resource": "res-1", "identity": BOB},
     )
     bad_ref = dict(good)
     bad_ref["evidence_refs"] = ["evidence/not-in-record.json"]
@@ -2395,7 +2407,8 @@ def test_F_concurrent_workers_fencing_recovery_and_idempotency(tmp_path, target)
     assert action_one["claim_token"]
     claimed = repo.get_objective(engagement_id, objective_id)
     assert claimed is not None
-    assert claimed["assigned_agent_id"] == "worker-1"
+    assert claimed["assigned_agent_id"] == worker_one.execution_owner_id
+    assert claimed["assigned_agent_id"].startswith("worker-1:")
     assert claimed["status"] in {"ASSIGNED", "RUNNING"}
 
     busy = worker_two.next_action()
@@ -2425,3 +2438,867 @@ def test_F_concurrent_workers_fencing_recovery_and_idempotency(tmp_path, target)
     replay = worker_two.record_result(recovery, tool_result)
     assert replay.get("duplicate") is True
     assert len(repo.list_observations(engagement_id, limit=1000)) == observations_after
+
+
+# ---------------------------------------------------------------------------
+# Third remediation pass tests (F-10 to F-18)
+# ---------------------------------------------------------------------------
+
+
+def test_F10_execution_owner_identity_is_unique_and_fences_claims(tmp_path, target):
+    repo = _open_repo(tmp_path, "f10.db")
+    engagement_id = "eng-test-F10"
+    registry = ToolRegistry()
+    _register_scenario_tools(registry, target)
+    context = {"target_url": target.base}
+    worker_a = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        registry=registry,
+        identities=[ALICE, BOB],
+        context=context,
+        agent_id="react-agent",
+    )
+    worker_b = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        registry=registry,
+        identities=[ALICE, BOB],
+        context=context,
+        agent_id="react-agent",
+    )
+    assert worker_a.execution_owner_id != worker_b.execution_owner_id
+    assert worker_a.execution_owner_id.startswith("react-agent:")
+    assert worker_b.execution_owner_id.startswith("react-agent:")
+
+    objective = worker_a._insert_objective(
+        objective_type="hypothesis_test",
+        title="Can bob access alice resource?",
+        statement="Test cross-user access.",
+        security_question="Can bob access alice resource res-1?",
+        rationale="Claim ownership test.",
+        target_refs=[target.base + "/api/users/1", "resource:res-1"],
+        canonical_key="F10:claims",
+        supporting_evidence_refs=["evidence/f10.json"],
+        required_capabilities=["http_request", "authorization_test"],
+        priority=0.9,
+        confidence=0.6,
+        provenance={"owner": ALICE, "actor": BOB, "resource": "res-1"},
+        created_by="acceptance-test",
+    )
+    assert objective is not None
+    objective_id = objective["objective_id"]
+    worker_a.prepare_strategy(objective_id)
+    action = worker_a.next_action()
+    assert action["type"] == "tool"
+    claimed = repo.get_objective(engagement_id, objective_id)
+    assert claimed is not None
+    assert claimed["assigned_agent_id"] == worker_a.execution_owner_id
+    assert worker_a._owned_claim_tokens.get(objective_id) == action["claim_token"]
+    # A second worker with the same logical agent name must not heartbeat or
+    # steal the live claim.
+    assert worker_b._owned_claim_tokens.get(objective_id) is None
+    busy = worker_b.next_action()
+    assert busy["type"] == "busy"
+    assert repo.get_objective(engagement_id, objective_id)["assigned_agent_id"] == worker_a.execution_owner_id
+
+
+def test_F11_llm_context_and_proposer_strip_secrets_and_record_budget():
+    from investigation_intelligence.context_safety import project_llm_request
+    from investigation_intelligence.llm_proposer import LLMProposer, build_llm_proposer
+    from runtime.engagement_budget import BudgetUsage, EngagementBudgetLedger
+
+    secret = "super-secret-value-123"
+    request = {
+        "engagement_id": "eng-llm",
+        "observations": [
+            {
+                "observation_id": "obs-1",
+                "kind": "http_response",
+                "status_code": 200,
+                "evidence_ref": "evidence/obs-1.json",
+                "facts": {
+                    "identity": BOB,
+                    "endpoint": "https://target.test/api/users/1",
+                    "authorization": f"Bearer {secret}",
+                    "password": secret,
+                    "headers": {"Cookie": f"sid={secret}"},
+                },
+            }
+        ],
+        "context": {
+            "target_url": "https://target.test",
+            "objective_statement": f"GET /api/users/1 Authorization: Bearer {secret}",
+            "identity_credentials": {BOB: {"password": secret}},
+            "credentials": {"token": secret},
+            "headers": {"Authorization": f"Bearer {secret}"},
+            "password": secret,
+            "identities": [ALICE, BOB],
+        },
+    }
+    projected = project_llm_request(request)
+    projected_text = json.dumps(projected)
+    assert secret not in projected_text
+    assert "identity_credentials" not in projected.get("context", {})
+    assert "headers" not in projected.get("context", {})
+    assert "password" not in projected["observations"][0]["facts"]
+    assert projected["context"]["target_url"] == "https://target.test"
+
+    class FakeLLM:
+        def __init__(self):
+            self.calls = []
+            self.last_input_tokens = 120
+            self.last_output_tokens = 30
+            self.last_cost_usd = 0.002
+
+        def is_available(self):
+            return True
+
+        def chat_json(self, system, user, **kwargs):
+            self.calls.append(user)
+            return {"hypotheses": [{"statement": "probe"}]}
+
+    service = FakeLLM()
+    budget = EngagementBudgetLedger("eng-llm", usage=BudgetUsage("eng-llm"))
+    proposer = LLMProposer(service, budget=budget)
+    result = proposer(request)
+    assert result is not None
+    assert len(service.calls) == 1
+    assert secret not in service.calls[0]
+    assert "identity_credentials" not in service.calls[0]
+    assert "authorization" not in service.calls[0].lower() or "redacted" in service.calls[0].lower()
+    assert budget.usage.llm_calls == 1
+    assert budget.usage.input_tokens == 120
+    assert budget.usage.output_tokens == 30
+    assert budget.usage.cost_usd == pytest.approx(0.002)
+
+    stopped_service = FakeLLM()
+    stopped_budget = EngagementBudgetLedger(
+        "eng-llm-stopped",
+        usage=BudgetUsage("eng-llm-stopped", llm_calls=1),
+        max_llm_calls=1,
+    )
+    stopped = LLMProposer(stopped_service, budget=stopped_budget)
+    assert stopped(request) is None
+    assert stopped_service.calls == []
+    assert stopped_budget.usage.llm_fallbacks == 1
+    assert build_llm_proposer(llm_service=stopped_service, budget=stopped_budget).budget is stopped_budget
+
+
+def test_F12_orchestrator_and_agent_keep_credentials_out_of_context_history(tmp_path):
+    from orchestrator_pkg.orchestrator import Orchestrator
+
+    orchestrator = object.__new__(Orchestrator)
+    orchestrator._assessment_identities = {
+        "bob": {"email": BOB, "password": "assessment-secret"}
+    }
+    auth_config = {"email": BOB, "password": "auth-secret"}
+    dual_auth_config = {
+        "owner": {"username": ALICE, "password": "owner-secret"},
+        "actor": {"identity": BOB, "token": "actor-token-secret"},
+    }
+    labels = Orchestrator._offensive_identities_from_auth(auth_config, dual_auth_config)
+    assert ALICE in labels and BOB in labels
+    assert all("secret" not in label and "token" not in label for label in labels)
+
+    credentials = orchestrator._offensive_credentials_from_auth(auth_config, dual_auth_config)
+    assert credentials[BOB]["password"] == "auth-secret"
+    assert credentials[BOB]["token"] == "actor-token-secret"
+    assert credentials[ALICE]["password"] == "owner-secret"
+
+    agent = ReActAgent(
+        ToolRegistry(), max_iterations=0, engagement_id="eng-test-F12", phase="scan"
+    )
+    agent._offensive_engine_disabled = True
+    agent.set_offensive_context(identity_credentials=credentials)
+    assert agent._offensive_credentials_for(BOB)["password"] == "auth-secret"
+    assert agent._offensive_credentials_for(ALICE)["password"] == "owner-secret"
+
+    history_secret = "history-auth-secret"
+    initial_context = {
+        "target": "http://127.0.0.1:9",
+        "target_url": "http://127.0.0.1:9",
+        "identity_credentials": credentials,
+        "auth_config": {"email": BOB, "password": history_secret},
+    }
+    agent.run(task="scan: http://127.0.0.1:9", initial_context=initial_context)
+    history_text = json.dumps(agent.history)
+    assert "http://127.0.0.1:9" in history_text
+    for secret in (
+        history_secret,
+        "auth-secret",
+        "owner-secret",
+        "actor-token-secret",
+        "assessment-secret",
+    ):
+        assert secret not in history_text
+    assert "identity_credentials" not in history_text
+
+
+def test_F13_execution_ledger_replays_once_and_resumes_after_mid_phase_failure(
+    tmp_path, target
+):
+    repo = _open_repo(tmp_path, "f13.db")
+    engagement_id = "eng-test-F13"
+    registry = ToolRegistry()
+    _register_scenario_tools(registry, target)
+
+    def make_engine() -> OffensiveInvestigationEngine:
+        return OffensiveInvestigationEngine(
+            repo,
+            engagement_id=engagement_id,
+            registry=registry,
+            identities=[ALICE, BOB],
+            context={"target_url": target.base},
+            agent_id="worker",
+        )
+
+    setup = make_engine()
+    objective = setup._insert_objective(
+        objective_type="hypothesis_test",
+        title="Can bob access alice resource?",
+        statement="Test cross-user access to resource res-1.",
+        security_question="Can bob access resource res-1 owned by alice?",
+        rationale="Ledger recovery test.",
+        target_refs=[target.base + "/api/users/1", "resource:res-1"],
+        canonical_key="F13:ledger",
+        supporting_evidence_refs=["evidence/f13.json"],
+        required_capabilities=["http_request", "authorization_test"],
+        priority=0.95,
+        confidence=0.7,
+        provenance={"owner": ALICE, "actor": BOB, "resource": "res-1"},
+        created_by="acceptance-test",
+    )
+    assert objective is not None
+    objective_id = objective["objective_id"]
+    setup.prepare_strategy(objective_id)
+    engine = make_engine()
+    action = engine.next_action()
+    assert action["type"] == "tool"
+    execution_id = action["execution_id"]
+    result = AgentResult(
+        tool=action["tool"],
+        success=True,
+        output=json.dumps(
+            {
+                "authenticated": True,
+                "identity": action.get("identity") or BOB,
+                "status_code": 200,
+                "owner": ALICE,
+                "resource": "res-1",
+                "allowed": True,
+                "endpoint": target.base + "/api/users/1",
+            }
+        ),
+    )
+
+    # A live processing ledger row held by another worker blocks duplicate work.
+    live = repo.claim_execution_result(
+        engagement_id,
+        execution_id,
+        objective_id=objective_id,
+        strategy_id=action["strategy_id"],
+        step_id=action["step_id"],
+        owner_id="other-worker",
+        lease_seconds=60,
+    )
+    assert live and live.get("acquired") is True
+    busy = engine.record_result(action, result)
+    assert busy.get("error") == "execution_in_progress"
+    repo.fail_execution_result(
+        engagement_id,
+        execution_id,
+        claim_token=live["claim_token"],
+        error="released for test",
+    )
+
+    original_update = engine._update_hypotheses_and_objective
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("simulated mid-phase failure")
+
+    engine._update_hypotheses_and_objective = explode
+    with pytest.raises(RuntimeError):
+        engine.record_result(action, result)
+    row = dict(
+        repo._fetchone(
+            "SELECT * FROM investigation_execution_results "
+            "WHERE engagement_id = ? AND execution_id = ?",
+            (engagement_id, execution_id),
+        )
+    )
+    assert row["status"] == "processing"
+    phases = json.loads(row["phases"]) if isinstance(row["phases"], str) else row["phases"]
+    assert phases.get("observations") is True
+    assert phases.get("step_update") is True
+    assert not phases.get("hypotheses_objective")
+    observations_before = len(repo.list_observations(engagement_id, limit=1000))
+
+    # A new worker resumes only unfinished phases; persisted observations are
+    # not duplicated.
+    engine._update_hypotheses_and_objective = original_update
+    recovered = make_engine().record_result(action, result)
+    assert recovered.get("duplicate") is not True
+    assert len(repo.list_observations(engagement_id, limit=1000)) == observations_before
+    completed = dict(
+        repo._fetchone(
+            "SELECT * FROM investigation_execution_results "
+            "WHERE engagement_id = ? AND execution_id = ?",
+            (engagement_id, execution_id),
+        )
+    )
+    assert completed["status"] == "completed"
+    assert int(completed["attempts"]) >= 2
+    replay = make_engine().record_result(action, result)
+    assert replay.get("duplicate") is True
+    assert len(repo.list_observations(engagement_id, limit=1000)) == observations_before
+
+
+def test_F14_evaluator_canonical_target_and_state_change_strictness():
+    from investigation_intelligence.hypothesis_evaluation import assess_evidence
+
+    target_url = "http://127.0.0.1:8080/api/users/1"
+
+    def http_obs(
+        identity: str,
+        *,
+        target: str = target_url,
+        method: str = "GET",
+        status: int = 200,
+        **facts: Any,
+    ) -> dict[str, Any]:
+        return {
+            "observation_id": f"obs-{identity}-{target}-{method}",
+            "kind": "http_response",
+            "subject": f"{method} /api/users/1",
+            "target": target,
+            "status_code": status,
+            "evidence_ref": "evidence/f14.json",
+            "facts": {
+                "method": method,
+                "identity": identity,
+                "owner": ALICE,
+                "resource": "res-1",
+                "allowed": status < 400,
+                **facts,
+            },
+        }
+
+    owner = http_obs(ALICE)
+    prefix_actor = http_obs(BOB, target="http://127.0.0.1:8080/api/users/10")
+    prefix = assess_evidence(
+        question="Can bob access owner resource?",
+        observations=[owner, prefix_actor],
+        targets=[f"GET {target_url}"],
+        owner=ALICE,
+        actor=BOB,
+        resource="res-1",
+    )
+    assert prefix["status"] == "INCONCLUSIVE"
+
+    wrong_host = http_obs(BOB, target="http://127.0.0.1:8081/api/users/1")
+    host_result = assess_evidence(
+        question="Can bob access owner resource?",
+        observations=[owner, wrong_host],
+        targets=[f"GET {target_url}"],
+        owner=ALICE,
+        actor=BOB,
+        resource="res-1",
+    )
+    assert host_result["status"] == "INCONCLUSIVE"
+
+    wrong_method = http_obs(BOB, method="POST")
+    method_result = assess_evidence(
+        question="Can bob access owner resource?",
+        observations=[owner, wrong_method],
+        targets=[f"GET {target_url}"],
+        owner=ALICE,
+        actor=BOB,
+        resource="res-1",
+    )
+    assert method_result["status"] == "INCONCLUSIVE"
+
+    state_without_change = assess_evidence(
+        question="Did a workflow state transition occur?",
+        observations=[owner, http_obs(BOB)],
+        targets=[f"GET {target_url}"],
+        owner=ALICE,
+        actor=BOB,
+        resource="res-1",
+    )
+    assert state_without_change["status"] == "INCONCLUSIVE"
+    state_with_flag = assess_evidence(
+        question="Did a workflow state transition occur?",
+        observations=[owner, http_obs(BOB, state_changed=True)],
+        targets=[f"GET {target_url}"],
+        owner=ALICE,
+        actor=BOB,
+        resource="res-1",
+    )
+    assert state_with_flag["status"] == "SUPPORTED"
+    state_before_after = assess_evidence(
+        question="Did a workflow state transition occur?",
+        observations=[owner, http_obs(BOB, state_before="pending", state_after="approved")],
+        targets=[f"GET {target_url}"],
+        owner=ALICE,
+        actor=BOB,
+        resource="res-1",
+    )
+    assert state_before_after["status"] == "SUPPORTED"
+
+
+def test_F15_failed_hypothesis_writes_queue_retry_and_keep_cursor_safe(
+    tmp_path, monkeypatch
+):
+    import investigation_intelligence.offensive_engine as offensive_engine_module
+
+    repo = _open_repo(tmp_path, "f15.db")
+    engagement_id = "eng-test-F15"
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": "http://127.0.0.1:9"},
+    )
+    observation = _observation(
+        engagement_id,
+        target="http://127.0.0.1:9/api/users/1",
+        evidence_ref="evidence/f15.json",
+    )
+    real_generate = offensive_engine_module.generate_hypotheses_from_observations
+    attempts = {"n": 0}
+
+    def fail_first(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("simulated hypothesis write failure")
+        return real_generate(*args, **kwargs)
+
+    monkeypatch.setattr(
+        offensive_engine_module, "generate_hypotheses_from_observations", fail_first
+    )
+    ingest = engine.ingest_observations([observation])
+    assert ingest.get("hypotheses_created") == []
+    retries = repo.list_observation_retries(engagement_id)
+    assert len(retries) == 1
+    assert retries[0]["observation_id"] == observation.observation_id
+
+    # The retry run creates the hypothesis and clears the durable queue entry.
+    created = engine._process_new_observations()
+    assert created
+    assert repo.list_observation_retries(engagement_id) == []
+    assert repo.list_hypotheses(engagement_id)
+    cursor_after = repo.get_observation_cursor(
+        engagement_id, engine.observation_cursor_name
+    )
+    assert cursor_after["observation_id"] == observation.observation_id
+
+    # If even queueing fails, the cursor must stop before the failed
+    # observation instead of advancing past unprocessed evidence.
+    repo2 = _open_repo(tmp_path, "f15-unhandled.db")
+    engagement2 = "eng-test-F15-unhandled"
+    engine2 = OffensiveInvestigationEngine(
+        repo2,
+        engagement_id=engagement2,
+        identities=[ALICE, BOB],
+        context={"target_url": "http://127.0.0.1:9"},
+    )
+    observation2 = _observation(
+        engagement2,
+        target="http://127.0.0.1:9/api/users/1",
+        evidence_ref="evidence/f15-unhandled.json",
+    )
+
+    def always_fail(*args, **kwargs):
+        raise RuntimeError("simulated generation failure")
+
+    def queue_fail(*args, **kwargs):
+        raise RuntimeError("simulated queue failure")
+
+    monkeypatch.setattr(
+        offensive_engine_module, "generate_hypotheses_from_observations", always_fail
+    )
+    monkeypatch.setattr(repo2, "enqueue_observation_retry", queue_fail)
+    engine2.ingest_observations([observation2])
+    cursor2 = repo2.get_observation_cursor(
+        engagement2, engine2.observation_cursor_name
+    )
+    assert str(cursor2.get("observation_id") or "") == ""
+    assert str(cursor2.get("observed_at") or "") == ""
+
+
+class _CanonicalGraph:
+    """Minimal in-memory graph port for canonical dual-graph activation tests."""
+
+    def __init__(self):
+        self.assets: dict[tuple[Any, str, str], dict[str, Any]] = {}
+        self.nodes: dict[str, dict[str, Any]] = {}
+        self.edges: list[dict[str, Any]] = []
+        self.anchors: list[dict[str, Any]] = []
+        self.repository = self
+
+    def ensure_asset(
+        self,
+        canonical_key,
+        asset_type,
+        *,
+        display_value=None,
+        scope_id=None,
+        metadata=None,
+        tenant_id=None,
+    ):
+        key = (scope_id, canonical_key, asset_type)
+        existing = self.assets.get(key)
+        asset_id = existing["id"] if existing else f"asset-{len(self.assets) + 1}"
+        row = {
+            "id": asset_id,
+            "canonical_key": canonical_key,
+            "asset_type": asset_type,
+            "display_value": display_value or canonical_key,
+            "scope_id": scope_id,
+            "metadata": dict(metadata or {}),
+            "tenant_id": tenant_id,
+        }
+        self.assets[key] = row
+        return dict(row)
+
+    def find_asset_by_identity(self, canonical_key, asset_type, *, scope_id=None):
+        for (scope, key, kind), row in self.assets.items():
+            if scope == scope_id and key == canonical_key and kind == asset_type:
+                return dict(row)
+        return None
+
+    def find_assets_for_scope(self, scope_id, limit=1000):
+        return [
+            dict(row)
+            for (scope, _key, _kind), row in self.assets.items()
+            if scope == scope_id
+        ][:limit]
+
+    def create_node(self, engagement_id, kind, *, payload=None, state="open", origin=""):
+        node_id = f"node-{len(self.nodes) + 1}"
+        row = {
+            "id": node_id,
+            "engagement_id": engagement_id,
+            "kind": kind,
+            "state": state,
+            "origin": origin,
+            "payload": dict(payload or {}),
+        }
+        self.nodes[node_id] = row
+        return dict(row)
+
+    def find_nodes_by_engagement(
+        self, engagement_id, *, kind=None, state=None, limit=1000
+    ):
+        return [
+            {**node, "payload": dict(node.get("payload") or {})}
+            for node in self.nodes.values()
+            if node["engagement_id"] == engagement_id
+            and (kind is None or node["kind"] == kind)
+            and (state is None or node["state"] == state)
+        ][:limit]
+
+    def attach_edge(self, engagement_id, source_node_id, target_node_id, *, edge_type="related"):
+        row = {
+            "id": f"edge-{len(self.edges) + 1}",
+            "engagement_id": engagement_id,
+            "source_node_id": source_node_id,
+            "target_node_id": target_node_id,
+            "edge_type": edge_type,
+        }
+        self.edges.append(row)
+        return dict(row)
+
+    def find_edges_for_engagement(
+        self,
+        engagement_id,
+        *,
+        source_node_id=None,
+        target_node_id=None,
+        edge_type=None,
+        limit=2000,
+    ):
+        return [
+            dict(edge)
+            for edge in self.edges
+            if edge["engagement_id"] == engagement_id
+            and (source_node_id is None or edge["source_node_id"] == source_node_id)
+            and (target_node_id is None or edge["target_node_id"] == target_node_id)
+            and (edge_type is None or edge["edge_type"] == edge_type)
+        ][:limit]
+
+    def attach_anchor(self, node_id, asset_id, *, role="related"):
+        row = {"node_id": node_id, "asset_id": asset_id, "role": role}
+        self.anchors.append(row)
+        return row
+
+    def merge_node_payload(self, engagement_id, node_id, payload):
+        node = self.nodes.get(node_id)
+        if node is None or node["engagement_id"] != engagement_id:
+            return None
+        merged = dict(node.get("payload") or {})
+        merged.update(dict(payload or {}))
+        node["payload"] = merged
+        return {**node, "payload": dict(merged)}
+
+
+def test_F16_canonical_relationships_feed_planner_and_links_sync(tmp_path, target):
+    from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
+
+    repo = _open_repo(tmp_path, "f16.db")
+    engagement_id = "eng-test-F16"
+    canonical_graph = _CanonicalGraph()
+    canonical = DualGraphActivator(canonical_graph, engagement_id)
+    endpoint = target.base + "/api/users/1"
+    canonical.record_recon_asset(
+        "endpoint", endpoint, source="recon", evidence_ref="evidence/canon-endpoint.json"
+    )
+    canonical.record_recon_asset(
+        "resource", "res-1", source="recon", evidence_ref="evidence/canon-resource.json"
+    )
+    canonical.record_asset_relationship(
+        endpoint,
+        "endpoint",
+        "res-1",
+        "resource",
+        relationship="contains",
+        evidence_ref="evidence/canon-contains.json",
+    )
+    canonical.record_recon_asset(
+        "identity", BOB, source="recon", evidence_ref="evidence/canon-identity.json"
+    )
+    canonical.record_asset_relationship(
+        BOB,
+        "identity",
+        "res-1",
+        "resource",
+        relationship="can_access",
+        evidence_ref="evidence/canon-access.json",
+    )
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": target.base},
+        canonical_graph=canonical,
+    )
+    analysis = engine.analyze_graph()
+    assert any(
+        item.get("objective_type") == "attack_path_prerequisite"
+        or item.get("objective_id")
+        for item in analysis.get("objectives") or []
+    )
+    local_relationships = engine.graph.list_relationships()
+    assert any(
+        rel.relationship_type == RelationshipType.CAN_ACCESS.value
+        and rel.origin == "canonical_graph"
+        for rel in local_relationships
+    )
+    assert any(
+        rel.relationship_type == RelationshipType.CONTAINS.value
+        and rel.origin == "canonical_graph"
+        for rel in local_relationships
+    )
+
+    ingest = engine.ingest_observations(
+        [
+            _observation(
+                engagement_id,
+                target=endpoint,
+                evidence_ref="evidence/f16-observation.json",
+            )
+        ]
+    )
+    hypotheses = ingest.get("hypotheses_created") or []
+    assert hypotheses
+    objectives = engine.create_objectives_from_hypotheses(hypotheses)
+    assert objectives
+    objective_id = objectives[0]["objective_id"]
+    planner_context = canonical.query_for_planner()
+    hypothesis = next(
+        item
+        for item in planner_context.get("hypotheses") or []
+        if item.get("hypothesis_id") == hypotheses[0]["hypothesis_id"]
+    )
+    assert objective_id in hypothesis.get("suggested_objective_ids") or []
+    assert any(
+        edge.get("edge_type") == "supports"
+        for edge in planner_context.get("investigation_edges") or []
+    )
+
+
+def test_F17_prerequisite_facts_separate_configuration_authentication_and_ownership(
+    tmp_path,
+):
+    repo = _open_repo(tmp_path, "f17.db")
+    engagement_id = "eng-test-F17"
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={
+            "target_url": "http://127.0.0.1:9",
+            "owner_identity": ALICE,
+            "authenticated_identities": [BOB],
+        },
+    )
+    facts = engine._prerequisite_context()["facts"]
+    assert facts.get(f"identity_configured:{ALICE}") is True
+    assert facts.get(f"identity_configured:{BOB}") is True
+    assert facts.get(f"identity_authenticated:{BOB}") is True
+    assert f"identity_authenticated:{ALICE}" not in facts
+    assert "owner_verified" not in facts
+    assert "resource_owner_established" not in facts
+    prerequisites = engine._identity_prerequisites(owner=ALICE, actor=BOB)
+    keys = [item["key"] for item in prerequisites["all"]]
+    assert keys == [
+        f"identity_configured:{ALICE}",
+        f"identity_configured:{BOB}",
+    ]
+    assert all("authenticated" not in key and "verified" not in key for key in keys)
+
+    engine.ingest_observations(
+        [
+            _observation(
+                engagement_id,
+                target="http://127.0.0.1:9/api/users/1",
+                identity=ALICE,
+                owner=ALICE,
+                resource="res-1",
+                status_code=200,
+                allowed=True,
+                evidence_ref="evidence/f17-owner-control.json",
+            )
+        ]
+    )
+    facts_after = engine._prerequisite_context()["facts"]
+    assert facts_after.get(f"owner_verified:{ALICE}") is True
+    assert facts_after.get("owner_verified") is True
+    assert facts_after.get("resource_owner_established:res-1") is True
+    assert facts_after.get("resource_owner_established") is True
+    assert f"identity_authenticated:{ALICE}" not in facts_after
+
+
+def test_F18_verification_binding_and_report_gate(tmp_path, target, monkeypatch):
+    from orchestrator_pkg.orchestrator import Orchestrator
+
+    repo = _open_repo(tmp_path, "f18.db")
+    engagement_id = "eng-test-F18"
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": target.base},
+    )
+    bound = engine._insert_objective(
+        objective_type="hypothesis_test",
+        title="Bound objective",
+        statement="Explicit finding binding.",
+        security_question="Can bob access resource res-1?",
+        rationale="Explicit finding binding test.",
+        target_refs=["resource:res-1"],
+        canonical_key="F18:bound",
+        supporting_evidence_refs=["evidence/f18-bound.json"],
+        required_capabilities=["http_request"],
+        priority=0.9,
+        confidence=0.7,
+        provenance={"finding_id": "finding-bound-1"},
+        created_by="acceptance-test",
+    )
+    assert bound is not None
+    _rid, bound_payload = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-bound-1",
+        target=target.base + "/unrelated-path",
+    )
+    bound_result = engine.record_verification(bound["objective_id"], bound_payload)
+    assert bound_result["verified"] is True
+    assert bound_result["proof"]["objective_binding"]["kind"] == "finding_id"
+    bound_after = repo.get_objective(engagement_id, bound["objective_id"])
+    assert bound_after["provenance"]["finding_id"] == "finding-bound-1"
+
+    question = "Does the export workflow allow an unauthorized state change?"
+    question_objective = engine._insert_objective(
+        objective_type="hypothesis_test",
+        title="Question-bound objective",
+        statement=question,
+        security_question=question,
+        rationale="Security-question binding test.",
+        target_refs=[],
+        canonical_key="F18:question",
+        supporting_evidence_refs=["evidence/f18-question.json"],
+        required_capabilities=["http_request"],
+        priority=0.8,
+        confidence=0.6,
+        provenance={},
+        created_by="acceptance-test",
+    )
+    assert question_objective is not None
+    _rid, mismatch_payload = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-question-wrong",
+        target=target.base + "/wrong-question-target",
+    )
+    assert engine.record_verification(
+        question_objective["objective_id"], mismatch_payload
+    )["verified"] is False
+    _rid, question_payload = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-question-1",
+        target=target.base + "/question-target",
+        package_overrides={"security_question": question},
+    )
+    question_result = engine.record_verification(
+        question_objective["objective_id"], question_payload
+    )
+    assert question_result["verified"] is True
+    assert question_result["proof"]["objective_binding"]["kind"] == "security_question"
+
+    report_objective = engine._insert_objective(
+        objective_type="hypothesis_test",
+        title="Report-bound objective",
+        statement="Report gate test.",
+        security_question="Can bob access resource res-1?",
+        rationale="Report gate test.",
+        target_refs=["resource:res-1"],
+        canonical_key="F18:report",
+        supporting_evidence_refs=["evidence/f18-report.json"],
+        required_capabilities=["http_request"],
+        priority=0.7,
+        confidence=0.6,
+        provenance={"finding_id": "finding-report-1"},
+        created_by="acceptance-test",
+    )
+    assert report_objective is not None
+    orchestrator = object.__new__(Orchestrator)
+    orchestrator.engagement_id = engagement_id
+    orchestrator._offensive_engine_instance = engine
+    orchestrator._offensive_repo = repo
+    _rid, report_payload = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-report-1",
+        target=target.base + "/report-target",
+    )
+    finding = {
+        "id": "finding-report-1",
+        "type": "BOLA",
+        "severity": "HIGH",
+        "endpoint": target.base + "/report-target",
+        "objective_id": report_objective["objective_id"],
+        "evidence_refs": ["evidence/f18-report.json"],
+        "verification": dict(report_payload),
+    }
+    assert orchestrator._notify_offensive_report(finding) is False
+    assert engine.metrics_summary()["counts"].get("verification_to_report", 0) == 0
+    assert orchestrator._notify_offensive_verification(finding) is True
+    assert orchestrator._notify_offensive_report(finding) is True
+    assert engine.metrics_summary()["counts"].get("verification_to_report", 0) == 1

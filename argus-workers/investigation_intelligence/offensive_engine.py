@@ -18,7 +18,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -68,6 +70,7 @@ from investigation_intelligence.strategies import (
     CapabilityResolution,
     CapabilityResolutionStatus,
     CapabilityResolver,
+    OutcomeEvaluation,
     OutcomeInterpreter,
     OutcomeVerdict,
     RevisionBudget,
@@ -209,6 +212,9 @@ class OffensiveInvestigationEngine:
         llm_proposer: Callable[[Mapping[str, Any]], Any] | None = None,
         plan_id: str = "",
         agent_id: str = "react-agent",
+        execution_owner_id: str = "",
+        auth_sessions: Any = None,
+        credential_provider: Callable[[str], Mapping[str, Any]] | None = None,
         clock: Any = None,
         budget: RevisionBudget | None = None,
         canonical_graph: Any = None,
@@ -229,7 +235,18 @@ class OffensiveInvestigationEngine:
         self.observation_cursor_name = observation_cursor_name
         self.context = dict(context or {})
         self.plan_id = plan_id or f"offensive-plan:{self.engagement_id}"
-        self.agent_id = agent_id
+        # agent_id is the logical worker type (for example "react-agent").
+        # execution_owner_id uniquely identifies this engine instance/worker
+        # attempt so two production workers with the same logical type cannot
+        # claim or heartbeat each other's objective.
+        self.agent_id = str(agent_id or "react-agent").strip() or "react-agent"
+        self.execution_owner_id = (
+            str(execution_owner_id or "").strip()
+            or f"{self.agent_id}:{os.getpid()}:{uuid.uuid4().hex[:16]}"
+        )
+        self._owned_claim_tokens: dict[str, str] = {}
+        self.auth_sessions = auth_sessions
+        self.credential_provider = credential_provider
         self.clock = clock
         self.llm_proposer = llm_proposer
         self.objective_service = ObjectiveContractService(repository, clock=clock)
@@ -417,11 +434,50 @@ class OffensiveInvestigationEngine:
     def _process_new_observations(self, *, batch_size: int = 500) -> list[dict[str, Any]]:
         """Incrementally process observations after a persistent keyset cursor.
 
-        A long engagement may hold thousands of observations. Re-reading only
-        the oldest page silently hides new evidence; the cursor guarantees each
-        stored observation is analyzed once and new ones are never skipped.
+        A failed hypothesis write is never treated as processed evidence: its
+        observation is stored in a durable retry queue and retried before the
+        cursor advances. If even queueing fails, the cursor stops before the
+        affected observation so the next pass sees it again.
         """
         created: list[dict[str, Any]] = []
+        now = self.clock() if callable(self.clock) else None
+        # First retry observations whose earlier hypothesis write failed.
+        try:
+            retries = self.repo.list_observation_retries(
+                self.engagement_id, self.observation_cursor_name, limit=500
+            )
+        except Exception:
+            retries = []
+        for retry_row in retries:
+            observation_id = str(retry_row.get("observation_id") or "")
+            if not observation_id:
+                continue
+            observation = self.repo.get_observation(
+                self.engagement_id, observation_id
+            )
+            if observation is None:
+                try:
+                    self.repo.clear_observation_retry(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        observation_id,
+                    )
+                except Exception:
+                    pass
+                continue
+            retry_created, _unhandled, failed_ids = self._persist_observation_hypotheses(
+                [observation], retrying=True
+            )
+            created.extend(retry_created)
+            if observation_id not in failed_ids:
+                try:
+                    self.repo.clear_observation_retry(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        observation_id,
+                    )
+                except Exception:
+                    pass
         cursor = self.repo.get_observation_cursor(
             self.engagement_id, self.observation_cursor_name
         )
@@ -439,7 +495,32 @@ class OffensiveInvestigationEngine:
                 break
             if not page:
                 break
-            created.extend(self._persist_observation_hypotheses(page))
+            page_created, unhandled_ids, _failed = self._persist_observation_hypotheses(
+                page
+            )
+            created.extend(page_created)
+            if unhandled_ids:
+                # Queueing failed too: advance only to the last observation
+                # before the first unhandled failure, never past it.
+                safe_index = len(page) - 1
+                for index, item in enumerate(page):
+                    if str(item.get("observation_id") or "") in unhandled_ids:
+                        safe_index = index - 1
+                        break
+                if safe_index < 0:
+                    break
+                last = page[safe_index]
+                try:
+                    self.repo.set_observation_cursor(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        observed_at=str(last.get("observed_at") or ""),
+                        observation_id=str(last.get("observation_id") or ""),
+                        now=now,
+                    )
+                except Exception:
+                    break
+                break
             last = page[-1]
             observed_at = str(last.get("observed_at") or "")
             observation_id = str(last.get("observation_id") or "")
@@ -449,7 +530,7 @@ class OffensiveInvestigationEngine:
                     self.observation_cursor_name,
                     observed_at=observed_at,
                     observation_id=observation_id,
-                    now=self.clock() if callable(self.clock) else None,
+                    now=now,
                 )
             except Exception:
                 break
@@ -460,18 +541,17 @@ class OffensiveInvestigationEngine:
     def _sync_canonical_graph(
         self, hypotheses: Sequence[Mapping[str, Any]]
     ) -> None:
-        """Mirror new investigation hypotheses into the canonical dual graph.
-
-        Best effort: the canonical graph is owned by the dispatcher/activator
-        and may be unavailable in a local-only run.
-        """
+        """Mirror hypotheses, their objective links and evidence associations."""
         activator = self.canonical_graph
         if activator is None:
             return
         for hypothesis in hypotheses:
+            hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+            if not hypothesis_id:
+                continue
             try:
                 activator.record_hypothesis(
-                    str(hypothesis.get("hypothesis_id") or ""),
+                    hypothesis_id,
                     str(
                         hypothesis.get("statement")
                         or hypothesis.get("security_question")
@@ -484,19 +564,41 @@ class OffensiveInvestigationEngine:
                         hypothesis.get("supporting_evidence_refs") or []
                     ),
                 )
+                recorder = getattr(activator, "record_hypothesis_evidence", None)
+                if callable(recorder):
+                    for ref in hypothesis.get("supporting_evidence_refs") or []:
+                        try:
+                            recorder(hypothesis_id, str(ref), supports=True)
+                        except Exception:
+                            pass
+                    for ref in hypothesis.get("refuting_evidence_refs") or []:
+                        try:
+                            recorder(hypothesis_id, str(ref), supports=False)
+                        except Exception:
+                            pass
                 self.metric(
                     "canonical_graph_hypothesis_synced",
-                    tags={"hypothesis_id": hypothesis.get("hypothesis_id")},
+                    tags={"hypothesis_id": hypothesis_id},
                 )
             except Exception as exc:  # noqa: BLE001 - graph mirror is non-fatal
                 self.metric(
                     "canonical_graph_sync_error",
-                    tags={"hypothesis_id": hypothesis.get("hypothesis_id"), "error": str(exc)[:200]},
+                    tags={"hypothesis_id": hypothesis_id, "error": str(exc)[:200]},
                 )
+
+    def _sync_canonical_hypothesis_link(
+        self, hypothesis: Mapping[str, Any], objective_id: str
+    ) -> None:
+        updated = dict(hypothesis)
+        updated["objective_ids"] = _unique(
+            [*(hypothesis.get("objective_ids") or []), objective_id]
+        )
+        self._sync_canonical_graph([updated])
 
     def _sync_canonical_observation(
         self, observation: Mapping[str, Any]
     ) -> None:
+        """Mirror observation assets, identities and access relationships."""
         activator = self.canonical_graph
         if activator is None:
             return
@@ -504,16 +606,27 @@ class OffensiveInvestigationEngine:
         facts = dict(observation.get("facts") or {})
         evidence_ref = str(observation.get("evidence_ref") or "")
         source = str(observation.get("source_tool") or "observation")
-        if target.startswith(("http://", "https://")):
+        actor = str(
+            facts.get("identity")
+            or facts.get("principal")
+            or observation.get("identity")
+            or ""
+        ).strip()
+        owner = str(facts.get("owner") or facts.get("resource_owner") or "").strip()
+        resource = str(
+            facts.get("resource")
+            or facts.get("resource_id")
+            or facts.get("created_resource")
+            or ""
+        ).strip()
+        endpoint = target if target.startswith(("http://", "https://")) else ""
+        if endpoint:
             try:
                 activator.record_recon_asset(
-                    "endpoint", target, source=source, evidence_ref=evidence_ref
+                    "endpoint", endpoint, source=source, evidence_ref=evidence_ref
                 )
             except Exception:
                 pass
-        resource = str(
-            facts.get("resource") or facts.get("resource_id") or ""
-        ).strip()
         if resource:
             try:
                 activator.record_recon_asset(
@@ -521,52 +634,279 @@ class OffensiveInvestigationEngine:
                 )
             except Exception:
                 pass
+        for identity in _unique([actor, owner]):
+            try:
+                activator.record_recon_asset(
+                    "identity", identity, source=source, evidence_ref=evidence_ref
+                )
+            except Exception:
+                pass
+        record_relationship = getattr(activator, "record_asset_relationship", None)
+        if not callable(record_relationship):
+            return
+
+        def relate(
+            parent: str,
+            parent_type: str,
+            child: str,
+            child_type: str,
+            kind: str,
+        ) -> None:
+            if not parent or not child:
+                return
+            try:
+                record_relationship(
+                    parent,
+                    parent_type,
+                    child,
+                    child_type,
+                    relationship=kind,
+                    evidence_ref=evidence_ref,
+                )
+            except Exception:
+                pass
+
+        if endpoint and resource:
+            relate(endpoint, "endpoint", resource, "resource", "contains")
+        wildcard_allow = facts.get("allowed")
+        if not isinstance(wildcard_allow, bool):
+            status = observation.get("status_code")
+            wildcard_allow = isinstance(status, int) and status < 400
+        if actor and resource and wildcard_allow:
+            relate(actor, "identity", resource, "resource", "can_access")
+        if owner and resource:
+            relate(owner, "identity", resource, "resource", "controls")
+
+    def _import_canonical_graph(self) -> None:
+        """Import canonical asset relationships into the local planning graph.
+
+        The investigation path planner must see relationships recorded through
+        the canonical dual graph, not only relationships observed locally.
+        """
+        activator = self.canonical_graph
+        if activator is None:
+            return
+        query = getattr(activator, "query_for_planner", None)
+        if not callable(query):
+            return
+        try:
+            context = query()
+        except Exception:
+            return
+        if not isinstance(context, Mapping):
+            return
+
+        def local_node(
+            asset_type: str, key: str, metadata: Mapping[str, Any] | None = None
+        ):
+            text = str(key or "").strip()
+            if not text:
+                return None
+            kind = str(asset_type or "").strip().lower()
+            if text.startswith(("http://", "https://")):
+                path_key = _path_of(text)
+                host = _host_of(text) or str(self.context.get("host") or "target")
+                entry = self.graph.add_node(
+                    NodeType.ENTRY_POINT,
+                    f"entry:{host}",
+                    label=f"Entry {host}",
+                    metadata={"host": host},
+                )
+                endpoint = self.graph.add_node(
+                    NodeType.ENDPOINT,
+                    f"endpoint:{path_key}",
+                    label=f"Endpoint {path_key}",
+                    metadata={"url": text, "path": path_key, "host": host},
+                )
+                try:
+                    self.graph.add_relationship(
+                        entry.node_id,
+                        RelationshipType.EXPOSES.value,
+                        endpoint.node_id,
+                        state=RelationshipState.OBSERVED.value,
+                        evidence_refs=[f"canonical:{text}"],
+                        origin="canonical_graph",
+                        confidence=0.7,
+                    )
+                except Exception:
+                    pass
+                return endpoint
+            if kind in {"resource", "resource_id"} or text.startswith("resource:"):
+                resource = text.removeprefix("resource:")
+                meta = dict(metadata or {})
+                return self.graph.add_node(
+                    NodeType.RESOURCE,
+                    f"resource:{resource}",
+                    label=f"Resource {resource}",
+                    metadata=meta,
+                )
+            if kind in {"identity", "user", "account", "principal"} or text.startswith("identity:"):
+                identity = text.removeprefix("identity:")
+                return self.graph.add_node(
+                    NodeType.IDENTITY,
+                    f"identity:{identity}",
+                    label=f"Identity {identity}",
+                )
+            if kind in {"endpoint", "url"} or text.startswith("/"):
+                path_key = text if text.startswith("/") else text
+                return self.graph.add_node(
+                    NodeType.ENDPOINT,
+                    f"endpoint:{path_key}",
+                    label=f"Endpoint {path_key}",
+                    metadata={"path": path_key},
+                )
+            return self.graph.add_node(
+                NodeType.ASSET, f"asset:{text}", label=text
+            )
+
+        for asset in context.get("assets") or []:
+            if not isinstance(asset, Mapping):
+                continue
+            local_node(
+                str(asset.get("asset_type") or ""),
+                str(asset.get("canonical_key") or ""),
+                {
+                    key: value
+                    for key, value in dict(asset.get("metadata") or {}).items()
+                    if key in {"owner", "resource", "resource_id", "engagement_id"}
+                },
+            )
+        valid_types = {item.value for item in RelationshipType}
+        for relation in context.get("asset_relationships") or []:
+            if not isinstance(relation, Mapping):
+                continue
+            source = local_node(
+                str(relation.get("from_type") or ""),
+                str(relation.get("from") or ""),
+            )
+            target = local_node(
+                str(relation.get("to_type") or ""),
+                str(relation.get("to") or ""),
+            )
+            if source is None or target is None or source.node_id == target.node_id:
+                continue
+            rel_type = str(relation.get("type") or "").strip().upper()
+            rel_type = _RELATIONSHIP_ALIASES.get(rel_type, rel_type)
+            if rel_type not in valid_types:
+                continue
+            refs = [str(item) for item in (relation.get("evidence_refs") or []) if str(item)]
+            if not refs:
+                refs = [f"canonical:{relation.get('from')}->{relation.get('to')}"]
+            try:
+                self.graph.add_relationship(
+                    source.node_id,
+                    rel_type,
+                    target.node_id,
+                    state=RelationshipState.OBSERVED.value,
+                    evidence_refs=refs,
+                    origin="canonical_graph",
+                    confidence=0.7,
+                )
+            except Exception:
+                continue
 
     def _persist_observation_hypotheses(
-        self, observations: Sequence[Mapping[str, Any]]
-    ) -> list[dict[str, Any]]:
-        candidates = generate_hypotheses_from_observations(
-            observations,
-            self.engagement_id,
-            context=self._hypothesis_context(),
-            llm_proposer=self.llm_proposer,
-        )
+        self,
+        observations: Sequence[Mapping[str, Any]],
+        *,
+        retrying: bool = False,
+    ) -> tuple[list[dict[str, Any]], set[str], set[str]]:
+        """Persist hypotheses, queue failures and return (created, unhandled, failed)."""
         created: list[dict[str, Any]] = []
-        for candidate in candidates:
-            existing = self.repo.find_hypothesis_by_canonical_key(
-                self.engagement_id, str(candidate.get("canonical_key") or "")
+        failed_ids: set[str] = set()
+        unhandled_ids: set[str] = set()
+        observed_at_by_id = {
+            str(item.get("observation_id") or ""): str(
+                item.get("observed_at") or ""
             )
-            if existing is not None:
-                if str(existing.get("status") or "") in {"REFUTED", "SUPERSEDED"}:
-                    # A rejected hypothesis must not be recreated indefinitely.
+            for item in observations
+        }
+        now = self.clock() if callable(self.clock) else None
+
+        def mark_failed(source_ids: Sequence[str], exc: Exception) -> None:
+            affected = [str(item) for item in source_ids if str(item)] or list(
+                observed_at_by_id
+            )
+            for obs_id in affected:
+                failed_ids.add(obs_id)
+                try:
+                    self.repo.enqueue_observation_retry(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        obs_id,
+                        observed_at=observed_at_by_id.get(obs_id, ""),
+                        error=str(exc)[:500],
+                        now=now,
+                    )
+                    self.metric(
+                        "hypothesis_retry_queued",
+                        tags={"observation_id": obs_id},
+                    )
+                except Exception as queue_exc:  # noqa: BLE001 - keep cursor behind it
+                    unhandled_ids.add(obs_id)
+                    self.metric(
+                        "hypothesis_retry_queue_error",
+                        tags={"observation_id": obs_id, "error": str(queue_exc)[:200]},
+                    )
+            self.metric(
+                "hypothesis_persistence_failed",
+                tags={
+                    "error": str(exc)[:200],
+                    "retrying": bool(retrying),
+                },
+            )
+
+        try:
+            candidates = generate_hypotheses_from_observations(
+                observations,
+                self.engagement_id,
+                context=self._hypothesis_context(),
+                llm_proposer=self.llm_proposer,
+            )
+        except Exception as exc:  # noqa: BLE001 - never advance past failed work
+            mark_failed([], exc)
+            return created, unhandled_ids, failed_ids
+        for candidate in candidates:
+            source_ids = [
+                str(item)
+                for item in (candidate.get("source_observation_ids") or [])
+                if str(item)
+            ]
+            try:
+                existing = self.repo.find_hypothesis_by_canonical_key(
+                    self.engagement_id, str(candidate.get("canonical_key") or "")
+                )
+                if existing is not None:
+                    if str(existing.get("status") or "") in {"REFUTED", "SUPERSEDED"}:
+                        # A rejected hypothesis must not be recreated indefinitely.
+                        self.metric(
+                            "duplicate_investigation_suppressed",
+                            tags={"kind": "hypothesis", "hypothesis_id": existing["hypothesis_id"]},
+                        )
+                        continue
+                    merged = dict(existing)
+                    merged["source_observation_ids"] = _unique(
+                        [*(existing.get("source_observation_ids") or []), *source_ids]
+                    )
+                    merged["supporting_evidence_refs"] = _unique(
+                        [*(existing.get("supporting_evidence_refs") or []), *(candidate.get("supporting_evidence_refs") or [])]
+                    )
+                    merged["target_entities"] = _unique(
+                        [*(existing.get("target_entities") or []), *(candidate.get("target_entities") or [])]
+                    )
+                    if (
+                        merged["source_observation_ids"] != (existing.get("source_observation_ids") or [])
+                        or merged["supporting_evidence_refs"] != (existing.get("supporting_evidence_refs") or [])
+                    ):
+                        self.repo.save_hypothesis(self.engagement_id, merged)
                     self.metric(
                         "duplicate_investigation_suppressed",
                         tags={"kind": "hypothesis", "hypothesis_id": existing["hypothesis_id"]},
                     )
                     continue
-                merged = dict(existing)
-                merged["source_observation_ids"] = _unique(
-                    [*(existing.get("source_observation_ids") or []), *(candidate.get("source_observation_ids") or [])]
-                )
-                merged["supporting_evidence_refs"] = _unique(
-                    [*(existing.get("supporting_evidence_refs") or []), *(candidate.get("supporting_evidence_refs") or [])]
-                )
-                merged["target_entities"] = _unique(
-                    [*(existing.get("target_entities") or []), *(candidate.get("target_entities") or [])]
-                )
-                if (
-                    merged["source_observation_ids"] != (existing.get("source_observation_ids") or [])
-                    or merged["supporting_evidence_refs"] != (existing.get("supporting_evidence_refs") or [])
-                ):
-                    self.repo.save_hypothesis(self.engagement_id, merged)
-                self.metric(
-                    "duplicate_investigation_suppressed",
-                    tags={"kind": "hypothesis", "hypothesis_id": existing["hypothesis_id"]},
-                )
-                continue
-            try:
                 saved = self.repo.save_hypothesis(self.engagement_id, candidate)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - queue durable retry
+                mark_failed(source_ids, exc)
                 continue
             created.append(saved)
             self.metric(
@@ -576,12 +916,51 @@ class OffensiveInvestigationEngine:
                     "family": candidate.get("family") or "",
                 },
             )
-        return created
+        return created, unhandled_ids, failed_ids
 
     def _hypothesis_context(self) -> dict[str, Any]:
-        context = dict(self.context)
+        from investigation_intelligence.context_safety import project_llm_context
+
+        context = project_llm_context(self.context)
         context.setdefault("identities", list(self.identities))
         return context
+
+    def _session_valid(self, identity: str) -> bool:
+        identity = str(identity or "").strip()
+        if not identity or self.auth_sessions is None:
+            return False
+        try:
+            session = self.auth_sessions.get(self.engagement_id, identity)
+            if session is None or getattr(session, "expired", False):
+                return False
+            context = getattr(session, "context", None)
+            return context is not None and bool(
+                getattr(context, "session", None)
+                or getattr(context, "authorization", "")
+                or getattr(context, "cookie_string", "")
+            )
+        except Exception:
+            return False
+
+    def credentials_for(self, identity: str) -> dict[str, Any]:
+        """Resolve runtime credentials for one identity, never persisted."""
+        identity = str(identity or "").strip()
+        if not identity:
+            return {}
+        credentials: dict[str, Any] = {}
+        if self.credential_provider is not None:
+            try:
+                provided = self.credential_provider(identity)
+                if isinstance(provided, Mapping):
+                    credentials.update(dict(provided))
+            except Exception:
+                pass
+        if not credentials:
+            credentials.update(identity_credentials(identity, self.context))
+        else:
+            for key, value in identity_credentials(identity, self.context).items():
+                credentials.setdefault(key, value)
+        return credentials
 
     def _update_graph_from_observations(
         self, observations: Sequence[Mapping[str, Any]]
@@ -997,23 +1376,65 @@ class OffensiveInvestigationEngine:
 
     def _prerequisite_context(self) -> dict[str, Any]:
         facts: dict[str, Any] = {}
+        # Configuration is not authentication and does not establish ownership.
         for identity in self.identities:
-            facts[f"identity:{identity.lower()}"] = True
-        if self.identities:
-            facts["owner_established"] = bool(
-                self.context.get("owner_identity") or self.identities[0]
-            )
+            key = identity.lower()
+            facts[f"identity_configured:{key}"] = True
+            if self._session_valid(identity) or identity in set(
+                _unique(self.context.get("authenticated_identities") or [])
+            ):
+                facts[f"identity_authenticated:{key}"] = True
         owner = str(self.context.get("owner_identity") or "").strip()
         if owner:
-            facts[f"identity:{owner.lower()}"] = True
+            facts[f"identity_configured:{owner.lower()}"] = True
+        # Ownership facts require evidence (an owner control observation) or an
+        # explicit operator assertion; configured identities never imply them.
+        observations: list[dict[str, Any]] = []
+        try:
+            observations = self.repo.list_observations(
+                self.engagement_id, limit=1000
+            )
+        except Exception:
+            observations = []
+        for observation in observations:
+            obs_facts = dict(observation.get("facts") or {})
+            obs_identity = str(
+                obs_facts.get("identity")
+                or obs_facts.get("principal")
+                or observation.get("identity")
+                or ""
+            ).strip()
+            obs_owner = str(
+                obs_facts.get("owner") or obs_facts.get("resource_owner") or ""
+            ).strip()
+            obs_resource = str(
+                obs_facts.get("resource")
+                or obs_facts.get("resource_id")
+                or obs_facts.get("created_resource")
+                or ""
+            ).strip()
+            status = observation.get("status_code")
+            allowed = obs_facts.get("allowed")
+            if not isinstance(allowed, bool):
+                allowed = isinstance(status, int) and status < 400
+            if obs_owner and obs_identity and obs_owner.lower() == obs_identity.lower() and allowed:
+                facts[f"owner_verified:{obs_owner.lower()}"] = True
+                facts["owner_verified"] = True
+                if obs_resource:
+                    facts[f"resource_owner_established:{obs_resource.lower()}"] = True
+                    facts["resource_owner_established"] = True
+            elif obs_owner and obs_resource:
+                # Observing an owner label alone is not a verified owner control.
+                facts.setdefault(f"owner_claimed:{obs_owner.lower()}", True)
+        if self.context.get("owner_verified") is True:
+            facts["owner_verified"] = True
+        if self.context.get("resource_owner_established") is True:
+            facts["resource_owner_established"] = True
         evidence_types: set[str] = set(
             _unique(self.context.get("evidence_types") or [])
         )
-        try:
-            if self.repo.list_observations(self.engagement_id, limit=1):
-                evidence_types.add("observation")
-        except Exception:
-            pass
+        if observations:
+            evidence_types.add("observation")
         completed: list[str] = []
         try:
             completed = [
@@ -1040,12 +1461,11 @@ class OffensiveInvestigationEngine:
         requirements: list[dict[str, Any]] = []
         if owner:
             requirements.append(
-                {"type": "fact", "key": f"identity:{owner.lower()}"}
+                {"type": "fact", "key": f"identity_configured:{owner.lower()}"}
             )
-            requirements.append({"type": "fact", "key": "owner_established"})
         if actor:
             requirements.append(
-                {"type": "fact", "key": f"identity:{actor.lower()}"}
+                {"type": "fact", "key": f"identity_configured:{actor.lower()}"}
             )
         if not requirements:
             return {}
@@ -1216,6 +1636,7 @@ class OffensiveInvestigationEngine:
             self.repo.save_hypothesis(self.engagement_id, updated)
         except Exception:
             pass
+        self._sync_canonical_hypothesis_link(updated, objective_id)
 
     def _node_label(self, node_id: str) -> str:
         node = self.graph.get_node(node_id)
@@ -1225,6 +1646,7 @@ class OffensiveInvestigationEngine:
 
     def analyze_graph(self) -> dict[str, Any]:
         """Run the existing attack-path analysis and create objectives from paths."""
+        self._import_canonical_graph()
         if not self.graph.relationships:
             return {"paths": [], "objectives": []}
         entry_nodes = [
@@ -2147,15 +2569,25 @@ class OffensiveInvestigationEngine:
     def _claim_objective(
         self, objective: Mapping[str, Any]
     ) -> tuple[dict[str, Any] | None, str, str]:
-        """Acquire or reuse the objective claim; never steal a live lease."""
+        """Acquire or reuse the objective claim; never steal a live lease.
+
+        Ownership is decided by the unique execution-owner id plus the exact
+        claim token this engine instance holds. A shared logical agent name is
+        never proof that a claim belongs to this worker.
+        """
         objective_id = str(objective["objective_id"])
         status = str(objective.get("status") or "")
         lease_seconds = int(self.context.get("objective_lease_seconds", 300) or 300)
         now = self.clock() if callable(self.clock) else None
+        owned_token = self._owned_claim_tokens.get(objective_id, "")
         if status in {ObjectiveStatus.ASSIGNED.value, ObjectiveStatus.RUNNING.value}:
             token = str(objective.get("claim_token") or "")
             owner = str(objective.get("assigned_agent_id") or "")
-            if token and owner == self.agent_id:
+            if (
+                token
+                and owner == self.execution_owner_id
+                and owned_token == token
+            ):
                 try:
                     refreshed = self.repo.heartbeat_objective(
                         self.engagement_id,
@@ -2166,8 +2598,11 @@ class OffensiveInvestigationEngine:
                     )
                     return refreshed, token, ""
                 except Exception:
-                    pass
-            if token and owner and owner != self.agent_id:
+                    self._owned_claim_tokens.pop(objective_id, None)
+                    owned_token = ""
+            if token and owner and (
+                owner != self.execution_owner_id or owned_token != token
+            ):
                 lease = str(objective.get("lease_expires_at") or "")
                 now_iso = self._clock_iso()
                 if not lease or not now_iso or lease > now_iso:
@@ -2180,7 +2615,7 @@ class OffensiveInvestigationEngine:
             claimed = self.repo.claim_objective(
                 self.engagement_id,
                 objective_id,
-                self.agent_id,
+                self.execution_owner_id,
                 lease_seconds=lease_seconds,
                 now=now,
             )
@@ -2192,7 +2627,10 @@ class OffensiveInvestigationEngine:
             claimed = None
         if claimed is None:
             return None, "", "objective is claimed by another worker or is not claimable"
-        return claimed, str(claimed.get("claim_token") or ""), ""
+        token = str(claimed.get("claim_token") or "")
+        if token:
+            self._owned_claim_tokens[objective_id] = token
+        return claimed, token, ""
 
     def _block_objective(
         self,
@@ -2219,6 +2657,7 @@ class OffensiveInvestigationEngine:
                     reason=reason,
                     now=now,
                 )
+                self._owned_claim_tokens.pop(str(row.get("objective_id") or ""), None)
             except Exception:
                 refreshed = self.repo.get_objective(
                     self.engagement_id, row["objective_id"]
@@ -2802,7 +3241,7 @@ class OffensiveInvestigationEngine:
     def record_result(
         self, action: Mapping[str, Any], result: Any
     ) -> dict[str, Any]:
-        """Consume an execution result, update evidence state and revise."""
+        """Consume one execution result exactly once through a durable ledger."""
         objective_id = str(action.get("objective_id") or "")
         strategy_id = str(action.get("strategy_id") or "")
         step_id = str(action.get("step_id") or "")
@@ -2820,31 +3259,26 @@ class OffensiveInvestigationEngine:
             ((step.capability_resolution or {}).get("execution") if step else None)
             or {}
         )
+        claim_token = str(action.get("claim_token") or "")
         execution_id = str(
             action.get("execution_id") or stored_execution.get("execution_id") or ""
         )
-        # Idempotent result recording: a retried or replayed result for an
-        # execution already recorded is acknowledged without duplicating
-        # observations, metrics, revisions or state transitions.
-        previous = self._recorded_result_for_execution(execution_id)
-        if previous is not None:
-            tags = previous.get("tags") or {}
-            return {
-                "objective_id": objective_id,
-                "strategy_id": strategy_id,
-                "step_id": step_id,
-                "execution_id": execution_id,
-                "duplicate": True,
-                "objective_status": objective.get("status"),
-                "evaluation": {"verdict": tags.get("verdict")},
-                "reason": "execution result already recorded (idempotent replay)",
-            }
+        if not execution_id:
+            execution_id = _digest(
+                objective_id,
+                strategy_id,
+                step_id,
+                claim_token or "unclaimed",
+                "execution",
+            )
         # Claim fencing: a stale worker must not update an objective after
         # another worker reclaimed it or its lease expired.
-        claim_token = str(action.get("claim_token") or "")
         if claim_token:
-            current_token = str(objective.get("claim_token") or "")
-            lease = str(objective.get("lease_expires_at") or "")
+            current_objective = self.repo.get_objective(
+                self.engagement_id, objective_id
+            ) or objective
+            current_token = str(current_objective.get("claim_token") or "")
+            lease = str(current_objective.get("lease_expires_at") or "")
             now_iso = self._clock_iso()
             lease_expired = bool(lease and now_iso and lease <= now_iso)
             if current_token != claim_token or lease_expired:
@@ -2862,6 +3296,48 @@ class OffensiveInvestigationEngine:
                     "objective_id": objective_id,
                     "objective_status": objective.get("status"),
                 }
+        # Atomically claim the durable execution ledger. A completed row is an
+        # idempotent replay; a live processing row held elsewhere is busy.
+        ledger = self.repo.claim_execution_result(
+            self.engagement_id,
+            execution_id,
+            objective_id=objective_id,
+            strategy_id=strategy_id,
+            step_id=step_id,
+            owner_id=self.execution_owner_id,
+            lease_seconds=int(self.context.get("execution_result_lease_seconds", 120) or 120),
+            now=self.clock() if callable(self.clock) else None,
+        )
+        if ledger is None:
+            return {
+                "error": "execution_result_ledger_unavailable",
+                "objective_id": objective_id,
+                "execution_id": execution_id,
+            }
+        if not ledger.get("acquired"):
+            if str(ledger.get("status") or "") == "completed":
+                stored = dict(ledger.get("result_summary") or {})
+                return {
+                    **stored,
+                    "objective_id": stored.get("objective_id") or objective_id,
+                    "strategy_id": stored.get("strategy_id") or strategy_id,
+                    "step_id": stored.get("step_id") or step_id,
+                    "execution_id": execution_id,
+                    "duplicate": True,
+                    "reason": "execution result already recorded (idempotent replay)",
+                }
+            return {
+                "error": "execution_in_progress",
+                "recovery_required": True,
+                "objective_id": objective_id,
+                "strategy_id": strategy_id,
+                "step_id": step_id,
+                "execution_id": execution_id,
+                "reason": "another worker is recording this execution result",
+            }
+        ledger_token = str(ledger.get("claim_token") or "")
+        ledger_phases = dict(ledger.get("phases") or {})
+        state = dict(ledger.get("phase_data") or {})
         payload = _mapping_result(result)
         success = payload.get("success")
         if success is None:
@@ -2872,210 +3348,351 @@ class OffensiveInvestigationEngine:
         tool = str((action.get("tool") or (step.mapped_tool if step else "")) or "")
         arguments = dict(action.get("arguments") or (step.mapped_arguments if step else {}) or {})
         identity = str(action.get("identity") or (step.identity if step else "") or "")
-        extracted = extract_structured_observations(
-            self.engagement_id,
-            tool,
-            arguments,
-            success=bool(success),
-            summary=output or error,
-            result=result,
-            action_id=str(action.get("step_id") or ""),
-            identity=identity,
-        )
-        ingestion = self.ingest_observations(extracted, generate_hypotheses=True)
-        # Newly observed relationships from strategy execution feed the live
-        # attack-path analysis in the same engagement, so path discovery keeps
-        # producing investigation objectives while the strategy engine runs.
-        graph_analysis: dict[str, Any] = {"paths": [], "objectives": []}
-        try:
-            graph_analysis = self.analyze_graph()
-        except Exception as exc:  # noqa: BLE001 - graph analysis is non-fatal
-            self.metric(
-                "graph_analysis_error",
-                tags={"objective_id": objective_id, "error": str(exc)[:200]},
-            )
-        observation_dicts = [
-            observation_to_dict(item)
-            for item in ingestion.get("observations") or []
-            if observation_to_dict(item) is not None
-        ]
-        observation_ids = [item["observation_id"] for item in observation_dicts]
-        evidence_refs = [item["evidence_ref"] for item in observation_dicts]
-        status_code = next(
-            (
-                item["status_code"]
-                for item in reversed(observation_dicts)
-                if item.get("status_code") is not None
-            ),
-            None,
-        )
-        evaluation = OutcomeInterpreter.evaluate(
-            step or StrategyStep(id=step_id or "step", intent="", description=""),
-            result_success=bool(success),
-            result_error=error,
-            observations=[dict(item) for item in observation_dicts],
-            result_output=output or error,
-            verification=verification if isinstance(verification, Mapping) else None,
-            status_code=status_code,
-        )
-        # Record the governed execution itself.
-        fingerprint = _digest(
-            tool,
-            arguments,
-            identity,
-            (step.expected_observation if step else ""),
-        )
-        self.revisions.record_execution(objective_id, fingerprint)
-        self.metric(
-            "strategy_execution",
-            tags={
-                "objective_id": objective_id,
-                "strategy_id": strategy_id,
-                "step_id": step_id,
-                "tool": tool,
-                "verdict": evaluation.verdict,
-                "fingerprint": fingerprint,
-                "status_code": status_code,
-            },
-        )
-        if step is not None:
-            if bool(success) and evaluation.verdict not in {
-                OutcomeVerdict.FAILED.value,
-                OutcomeVerdict.DISCONFIRMED.value,
-            }:
-                step.execution_status = StepStatus.COMPLETED.value
-            else:
-                step.execution_status = StepStatus.FAILED.value
-            step.result_refs = tuple(_unique([*step.result_refs, *observation_ids]))
-            step.evidence_refs = tuple(_unique([*step.evidence_refs, *evidence_refs]))
-            step.mapped_tool = tool or step.mapped_tool
-            step.mapped_arguments = arguments
-            self.repo.update_strategy_step(
-                self.engagement_id,
-                step.id,
-                {
-                    "execution_status": step.execution_status,
-                    "result_refs": list(step.result_refs),
-                    "evidence_refs": list(step.evidence_refs),
-                    "mapped_tool": step.mapped_tool,
-                    "mapped_arguments": step.mapped_arguments,
-                },
-                now=self.clock() if callable(self.clock) else None,
-            )
-        # Update linked hypotheses / objective from the evidence, not from the
-        # tool's own success flag alone.
-        hypothesis_updates, hypothesis_statuses = self._update_hypotheses_and_objective(
-            objective,
-            observation_dicts,
-            observation_ids=observation_ids,
-            evidence_refs=evidence_refs,
-        )
-        objective = self.repo.get_objective(self.engagement_id, objective_id) or objective
-        if isinstance(verification, Mapping):
-            verification_result = self.record_verification(objective_id, verification)
-        else:
-            verification_result = None
-        # Decide whether the strategy needs a meaningful revision.
-        revision_info: dict[str, Any] | None = None
-        resolved_after = objective.get("status") in RESOLVED_OBJECTIVE_STATUSES
-        all_done = all(
-            item.execution_status
-            in {StepStatus.COMPLETED.value, StepStatus.SKIPPED.value}
-            for item in strategy.steps
-        )
-        if not resolved_after:
-            if self._is_unproductive(objective_id, fingerprint, evaluation):
-                termination = self._terminate_objective(
-                    objective, strategy, "stagnation_detected"
+        now = self.clock() if callable(self.clock) else None
+
+        def run_phase(name: str, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+            nonlocal ledger, ledger_phases, state
+            if ledger_phases.get(name):
+                return {}
+            with self.repo.transaction():
+                data = fn()
+                updated = self.repo.update_execution_result_phase(
+                    self.engagement_id,
+                    execution_id,
+                    claim_token=ledger_token,
+                    phase=name,
+                    data=data,
+                    now=now,
                 )
-                revision_info = {"termination": termination}
-            elif evaluation.verdict in {
-                OutcomeVerdict.UNEXPECTED.value,
-                OutcomeVerdict.DISCONFIRMED.value,
-                OutcomeVerdict.FAILED.value,
-            } or (all_done and evaluation.verdict == OutcomeVerdict.INCONCLUSIVE.value):
-                revisions_used = self._revisions_used(objective_id)
-                linked_hypotheses = [
-                    hypothesis
-                    for hypothesis in (
-                        self.repo.get_hypothesis(self.engagement_id, hypothesis_id)
-                        for hypothesis_id in (objective.get("source_hypothesis_ids") or [])
-                    )
-                    if hypothesis is not None
-                ]
-                revision = self.revisions.decide(
-                    strategy,
-                    objective,
-                    evaluation,
-                    revisions_used=revisions_used,
-                    hypotheses=linked_hypotheses,
-                    observation_ids=observation_ids,
-                    evidence_refs=evidence_refs,
-                    result_observations=[dict(item) for item in observation_dicts],
-                    depth=len(objective.get("candidate_path_refs") or []) if objective.get("provenance", {}).get("source") == "attack_path" else 0,
+            ledger = updated
+            ledger_phases = dict(updated.get("phases") or {})
+            state = dict(updated.get("phase_data") or {})
+            return data
+
+        try:
+            # Phase 1: persist observations. A crash rolls this phase back
+            # atomically with its marker, so replay never duplicates it.
+            def _observations_phase() -> dict[str, Any]:
+                extracted = extract_structured_observations(
+                    self.engagement_id,
+                    tool,
+                    arguments,
+                    success=bool(success),
+                    summary=output or error,
+                    result=result,
+                    action_id=str(action.get("step_id") or ""),
                     identity=identity,
                 )
-                revision_info = self._persist_revision(strategy, objective, revision)
-                if revision.terminate:
-                    reason = revision.trigger or "terminated"
-                    if objective.get("status") not in RESOLVED_OBJECTIVE_STATUSES:
-                        self._transition_objective(
-                            objective, ObjectiveStatus.INCONCLUSIVE, reason=reason
-                        )
-                        self.metric(
-                            "stagnation_detected",
-                            tags={"objective_id": objective_id, "reason": reason, "strategy_id": strategy.id},
-                        )
-            elif all_done:
-                revision_info = {"finished": self._finish_strategy(objective, strategy)}
-        else:
-            if all_done:
-                if objective.get("status") == ObjectiveStatus.SUPPORTED.value:
-                    final_status = StrategyStatus.SUPPORTED.value
-                elif objective.get("status") == ObjectiveStatus.REFUTED.value:
-                    final_status = StrategyStatus.REFUTED.value
-                else:
-                    final_status = StrategyStatus.COMPLETED.value
-                try:
-                    self.repo.update_strategy(
-                        self.engagement_id,
-                        strategy.id,
-                        {"status": final_status},
-                        now=self.clock() if callable(self.clock) else None,
+                ingestion = self.ingest_observations(
+                    extracted, generate_hypotheses=True
+                )
+                observation_dicts = [
+                    item
+                    for item in (
+                        observation_to_dict(obs)
+                        for obs in (ingestion.get("observations") or [])
                     )
-                except Exception:
-                    pass
-        objective = self.repo.get_objective(self.engagement_id, objective_id) or objective
-        self.metric(
-            "strategy_result",
-            tags={
-                "execution_id": execution_id,
+                    if item is not None
+                ]
+                return {
+                    "observation_dicts": observation_dicts,
+                    "hypothesis_ids": [
+                        str(item.get("hypothesis_id") or "")
+                        for item in (ingestion.get("hypotheses_created") or [])
+                        if str(item.get("hypothesis_id") or "")
+                    ],
+                }
+
+            run_phase("observations", _observations_phase)
+            observation_dicts = list(state.get("observation_dicts") or [])
+            observation_ids = [
+                str(item.get("observation_id") or "") for item in observation_dicts
+            ]
+            evidence_refs = [
+                str(item.get("evidence_ref") or "") for item in observation_dicts
+            ]
+            status_code = next(
+                (
+                    item.get("status_code")
+                    for item in reversed(observation_dicts)
+                    if item.get("status_code") is not None
+                ),
+                None,
+            )
+
+            # Phase 2: graph analysis from the newly observed relationships.
+            def _graph_phase() -> dict[str, Any]:
+                graph_analysis: dict[str, Any] = {"paths": [], "objectives": []}
+                try:
+                    graph_analysis = self.analyze_graph()
+                except Exception as exc:  # noqa: BLE001 - graph analysis is non-fatal
+                    self.metric(
+                        "graph_analysis_error",
+                        tags={"objective_id": objective_id, "error": str(exc)[:200]},
+                    )
+                return {
+                    "graph_objectives": [
+                        item.get("objective_id")
+                        for item in (graph_analysis.get("objectives") or [])
+                        if isinstance(item, Mapping)
+                    ]
+                }
+
+            run_phase("graph", _graph_phase)
+
+            # Phase 3: interpret outcome and record the governed execution once.
+            def _evaluation_phase() -> dict[str, Any]:
+                evaluation = OutcomeInterpreter.evaluate(
+                    step or StrategyStep(id=step_id or "step", intent="", description=""),
+                    result_success=bool(success),
+                    result_error=error,
+                    observations=[dict(item) for item in observation_dicts],
+                    result_output=output or error,
+                    verification=verification if isinstance(verification, Mapping) else None,
+                    status_code=status_code,
+                )
+                fingerprint = _digest(
+                    tool,
+                    arguments,
+                    identity,
+                    (step.expected_observation if step else ""),
+                )
+                self.revisions.record_execution(objective_id, fingerprint)
+                self.metric(
+                    "strategy_execution",
+                    tags={
+                        "objective_id": objective_id,
+                        "strategy_id": strategy_id,
+                        "step_id": step_id,
+                        "tool": tool,
+                        "verdict": evaluation.verdict,
+                        "fingerprint": fingerprint,
+                        "status_code": status_code,
+                    },
+                )
+                return {
+                    "evaluation": evaluation.to_dict(),
+                    "fingerprint": fingerprint,
+                }
+
+            run_phase("evaluation", _evaluation_phase)
+            evaluation_data = dict(state.get("evaluation") or {})
+            evaluation = OutcomeEvaluation(
+                verdict=str(evaluation_data.get("verdict") or OutcomeVerdict.INCONCLUSIVE.value),
+                reason=str(evaluation_data.get("reason") or ""),
+                matched=bool(evaluation_data.get("matched")),
+                disconfirmed=bool(evaluation_data.get("disconfirmed")),
+                unexpected=bool(evaluation_data.get("unexpected")),
+                evidence_refs=tuple(evaluation_data.get("evidence_refs") or ()),
+                observation_ids=tuple(evaluation_data.get("observation_ids") or ()),
+                facts=dict(evaluation_data.get("facts") or {}),
+            )
+            fingerprint = str(state.get("fingerprint") or "")
+
+            # Phase 4: update the executed strategy step.
+            def _step_phase() -> dict[str, Any]:
+                if step is not None:
+                    if bool(success) and evaluation.verdict not in {
+                        OutcomeVerdict.FAILED.value,
+                        OutcomeVerdict.DISCONFIRMED.value,
+                    }:
+                        step.execution_status = StepStatus.COMPLETED.value
+                    else:
+                        step.execution_status = StepStatus.FAILED.value
+                    step.result_refs = tuple(_unique([*step.result_refs, *observation_ids]))
+                    step.evidence_refs = tuple(_unique([*step.evidence_refs, *evidence_refs]))
+                    step.mapped_tool = tool or step.mapped_tool
+                    step.mapped_arguments = arguments
+                    self.repo.update_strategy_step(
+                        self.engagement_id,
+                        step.id,
+                        {
+                            "execution_status": step.execution_status,
+                            "result_refs": list(step.result_refs),
+                            "evidence_refs": list(step.evidence_refs),
+                            "mapped_tool": step.mapped_tool,
+                            "mapped_arguments": step.mapped_arguments,
+                        },
+                        now=now,
+                    )
+                return {}
+
+            run_phase("step_update", _step_phase)
+
+            # Phase 5: update linked hypotheses and the objective from evidence.
+            def _evidence_phase() -> dict[str, Any]:
+                current_objective = self.repo.get_objective(
+                    self.engagement_id, objective_id
+                ) or objective
+                _updates, statuses = self._update_hypotheses_and_objective(
+                    current_objective,
+                    observation_dicts,
+                    observation_ids=observation_ids,
+                    evidence_refs=evidence_refs,
+                )
+                return {"hypothesis_statuses": statuses}
+
+            run_phase("hypotheses_objective", _evidence_phase)
+            hypothesis_statuses = state.get("hypothesis_statuses") or []
+
+            # Phase 6: authoritative verification, if supplied.
+            def _verification_phase() -> dict[str, Any]:
+                if isinstance(verification, Mapping):
+                    return {
+                        "verification_result": self.record_verification(
+                            objective_id, verification
+                        )
+                    }
+                return {"verification_result": None}
+
+            run_phase("verification", _verification_phase)
+            verification_result = state.get("verification_result")
+
+            # Phase 7: revision decision / termination / strategy status.
+            def _revision_phase() -> dict[str, Any]:
+                current_objective = self.repo.get_objective(
+                    self.engagement_id, objective_id
+                ) or objective
+                current_strategy = self._strategy_from_row(
+                    self.repo.get_strategy(self.engagement_id, strategy_id)
+                    or strategy_row
+                )
+                revision_info: dict[str, Any] | None = None
+                resolved_after = current_objective.get("status") in RESOLVED_OBJECTIVE_STATUSES
+                all_done = all(
+                    item.execution_status
+                    in {StepStatus.COMPLETED.value, StepStatus.SKIPPED.value}
+                    for item in current_strategy.steps
+                )
+                if not resolved_after:
+                    if self._is_unproductive(objective_id, fingerprint, evaluation):
+                        termination = self._terminate_objective(
+                            current_objective, current_strategy, "stagnation_detected"
+                        )
+                        revision_info = {"termination": termination}
+                    elif evaluation.verdict in {
+                        OutcomeVerdict.UNEXPECTED.value,
+                        OutcomeVerdict.DISCONFIRMED.value,
+                        OutcomeVerdict.FAILED.value,
+                    } or (all_done and evaluation.verdict == OutcomeVerdict.INCONCLUSIVE.value):
+                        revisions_used = self._revisions_used(objective_id)
+                        linked_hypotheses = [
+                            hypothesis
+                            for hypothesis in (
+                                self.repo.get_hypothesis(self.engagement_id, hypothesis_id)
+                                for hypothesis_id in (current_objective.get("source_hypothesis_ids") or [])
+                            )
+                            if hypothesis is not None
+                        ]
+                        revision = self.revisions.decide(
+                            current_strategy,
+                            current_objective,
+                            evaluation,
+                            revisions_used=revisions_used,
+                            hypotheses=linked_hypotheses,
+                            observation_ids=observation_ids,
+                            evidence_refs=evidence_refs,
+                            result_observations=[dict(item) for item in observation_dicts],
+                            depth=len(current_objective.get("candidate_path_refs") or []) if current_objective.get("provenance", {}).get("source") == "attack_path" else 0,
+                            identity=identity,
+                        )
+                        revision_info = self._persist_revision(
+                            current_strategy, current_objective, revision
+                        )
+                        if revision.terminate:
+                            reason = revision.trigger or "terminated"
+                            if current_objective.get("status") not in RESOLVED_OBJECTIVE_STATUSES:
+                                self._transition_objective(
+                                    current_objective, ObjectiveStatus.INCONCLUSIVE, reason=reason
+                                )
+                                self.metric(
+                                    "stagnation_detected",
+                                    tags={"objective_id": objective_id, "reason": reason, "strategy_id": current_strategy.id},
+                                )
+                    elif all_done:
+                        revision_info = {"finished": self._finish_strategy(current_objective, current_strategy)}
+                else:
+                    if all_done:
+                        if current_objective.get("status") == ObjectiveStatus.SUPPORTED.value:
+                            final_status = StrategyStatus.SUPPORTED.value
+                        elif current_objective.get("status") == ObjectiveStatus.REFUTED.value:
+                            final_status = StrategyStatus.REFUTED.value
+                        else:
+                            final_status = StrategyStatus.COMPLETED.value
+                        try:
+                            self.repo.update_strategy(
+                                self.engagement_id,
+                                current_strategy.id,
+                                {"status": final_status},
+                                now=now,
+                            )
+                        except Exception:
+                            pass
+                return {"revision_info": revision_info}
+
+            run_phase("revision", _revision_phase)
+            revision_info = state.get("revision_info")
+
+            final_objective = self.repo.get_objective(
+                self.engagement_id, objective_id
+            ) or objective
+            hypotheses_created = [
+                hypothesis
+                for hypothesis in (
+                    self.repo.get_hypothesis(self.engagement_id, hypothesis_id)
+                    for hypothesis_id in (state.get("hypothesis_ids") or [])
+                )
+                if hypothesis is not None
+            ]
+            summary = {
                 "objective_id": objective_id,
                 "strategy_id": strategy_id,
                 "step_id": step_id,
-                "tool": tool,
-                "verdict": evaluation.verdict,
-                "objective_status": objective.get("status"),
-            },
-        )
-        return {
-            "objective_id": objective_id,
-            "strategy_id": strategy_id,
-            "step_id": step_id,
-            "execution_id": execution_id,
-            "observations": observation_dicts,
-            "hypotheses_created": ingestion.get("hypotheses_created") or [],
-            "hypothesis_statuses": hypothesis_statuses,
-            "evaluation": evaluation.to_dict(),
-            "objective_status": objective.get("status"),
-            "revision": revision_info,
-            "verification": verification_result,
-            "graph_objectives": [
-                item.get("objective_id")
-                for item in (graph_analysis.get("objectives") or [])
-                if isinstance(item, Mapping)
-            ],
-        }
+                "execution_id": execution_id,
+                "observations": observation_dicts,
+                "hypotheses_created": hypotheses_created,
+                "hypothesis_statuses": hypothesis_statuses,
+                "evaluation": evaluation.to_dict(),
+                "objective_status": final_objective.get("status"),
+                "revision": revision_info,
+                "verification": verification_result,
+                "graph_objectives": list(state.get("graph_objectives") or []),
+            }
+            # Final result metric and completion of the durable ledger are one
+            # transaction so a crash cannot record the metric without completion.
+            with self.repo.transaction():
+                self.metric(
+                    "strategy_result",
+                    tags={
+                        "execution_id": execution_id,
+                        "objective_id": objective_id,
+                        "strategy_id": strategy_id,
+                        "step_id": step_id,
+                        "tool": tool,
+                        "verdict": evaluation.verdict,
+                        "objective_status": final_objective.get("status"),
+                    },
+                )
+                self.repo.complete_execution_result(
+                    self.engagement_id,
+                    execution_id,
+                    claim_token=ledger_token,
+                    summary=summary,
+                    now=now,
+                )
+            return {**summary, "duplicate": False}
+        except Exception as exc:
+            try:
+                self.repo.fail_execution_result(
+                    self.engagement_id,
+                    execution_id,
+                    claim_token=ledger_token,
+                    error=str(exc),
+                    now=now,
+                )
+            except Exception:
+                pass
+            raise
 
     def _is_unproductive(
         self,
@@ -3565,6 +4182,208 @@ class OffensiveInvestigationEngine:
         )
         return {"verified": False, "objective_id": objective_id, "reason": reason}
 
+    @staticmethod
+    def _verification_anchor_tokens(value: Any) -> set[str]:
+        text = str(value or "").strip().lower()
+        tokens: set[str] = set()
+        if not text:
+            return tokens
+        if text.startswith(("http://", "https://")):
+            parts = urlsplit(text)
+            path = (parts.path or "/").rstrip("/") or "/"
+            tokens.update({text.rstrip("/"), parts.netloc.lower() + path, path})
+            return tokens
+        for prefix in ("resource:", "identity:", "endpoint:", "asset:"):
+            if text.startswith(prefix):
+                inner = text[len(prefix):].strip()
+                tokens.add(text)
+                if inner:
+                    tokens.add(inner)
+                    tokens.add(prefix + inner)
+                if prefix == "endpoint:":
+                    inner_path = inner.split("?", 1)[0].rstrip("/") or "/"
+                    tokens.add(inner_path)
+                return tokens
+        path_match = re.search(r"(/[^\s?#]+)", text)
+        if path_match:
+            path = path_match.group(1).rstrip("/") or "/"
+            tokens.add(path)
+            tokens.add(text)
+            return tokens
+        tokens.add(text)
+        return tokens
+
+    @staticmethod
+    def _verification_question_tokens(value: Any) -> set[str]:
+        stop = {
+            "can", "could", "does", "the", "this", "that", "with", "from",
+            "access", "resource", "identity", "owned", "have", "into", "over",
+        }
+        words = re.findall(r"[a-z0-9_.@-]{4,}", str(value or "").lower())
+        return {word for word in words if word not in stop}
+
+    def _verification_binding(
+        self,
+        objective: Mapping[str, Any],
+        finding_id: str,
+        record: Mapping[str, Any],
+        payload: Mapping[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        """Bind a verification to an objective without an explicit finding id.
+
+        Matching uses concrete target/resource/identity anchors from objective
+        target refs and linked candidate paths against the persisted record
+        target and evidence package. A mismatching target or resource is
+        rejected; a matching security question also counts when no concrete
+        anchor overlaps.
+        """
+        provenance = dict(objective.get("provenance") or {})
+        explicit_finding = str(
+            provenance.get("finding_id") or provenance.get("source_finding_id") or ""
+        ).strip()
+        if explicit_finding:
+            if explicit_finding != finding_id:
+                return (
+                    "authoritative verification belongs to a different finding than the objective",
+                    {},
+                )
+            return "", {"kind": "finding_id", "finding_id": explicit_finding}
+
+        objective_tokens: set[str] = set()
+        objective_endpoint_tokens: set[str] = set()
+        objective_resource_tokens: set[str] = set()
+        for ref in objective.get("target_refs") or []:
+            text = str(ref or "").strip()
+            if not text:
+                continue
+            tokens = self._verification_anchor_tokens(text)
+            objective_tokens.update(tokens)
+            lowered = text.lower()
+            if lowered.startswith("resource:"):
+                objective_resource_tokens.update(tokens)
+            elif lowered.startswith(("http://", "https://", "/")) or "/" in text:
+                objective_endpoint_tokens.update(tokens)
+        for key in ("target", "endpoint", "url", "resource", "resource_id", "identity"):
+            value = provenance.get(key)
+            if value:
+                tokens = self._verification_anchor_tokens(value)
+                objective_tokens.update(tokens)
+                if key in {"resource", "resource_id"}:
+                    objective_resource_tokens.update(tokens)
+                elif key in {"target", "endpoint", "url"}:
+                    objective_endpoint_tokens.update(tokens)
+        try:
+            for linked_path in self.repo.paths_for_objective(
+                self.engagement_id, str(objective.get("objective_id") or "")
+            ):
+                for node_id in linked_path.get("node_sequence") or []:
+                    node = self.graph.get_node(str(node_id))
+                    if node is None:
+                        continue
+                    for value in (node.node_id, node.canonical_key):
+                        tokens = self._verification_anchor_tokens(value)
+                        objective_tokens.update(tokens)
+                        lowered = str(value or "").lower()
+                        if lowered.startswith("resource:"):
+                            objective_resource_tokens.update(tokens)
+                        elif lowered.startswith("endpoint:"):
+                            objective_endpoint_tokens.update(tokens)
+        except Exception:
+            pass
+
+        evidence = record.get("evidence")
+        if isinstance(evidence, str):
+            try:
+                evidence = json.loads(evidence)
+            except (TypeError, ValueError):
+                evidence = {}
+        if not isinstance(evidence, Mapping):
+            evidence = {}
+        record_values: list[Any] = [record.get("target"), payload.get("target")]
+        record_endpoint_tokens: set[str] = set()
+        for value in (record.get("target"), payload.get("target")):
+            record_endpoint_tokens.update(self._verification_anchor_tokens(value))
+        record_resource_tokens: set[str] = set()
+        record_tokens: set[str] = set()
+
+        def collect(source: Mapping[str, Any]) -> None:
+            for key in (
+                "target", "endpoint", "url", "path", "resource", "resource_id",
+                "resourceId", "created_resource", "identity", "principal",
+                "subject", "actor", "owner", "asset_id", "claim",
+            ):
+                value = source.get(key)
+                if value in (None, "") or isinstance(value, (dict, list, tuple)):
+                    continue
+                record_values.append(value)
+                tokens = self._verification_anchor_tokens(value)
+                record_tokens.update(tokens)
+                if key in {"resource", "resource_id", "resourceId", "created_resource"}:
+                    record_resource_tokens.update(tokens)
+                if key in {"target", "endpoint", "url", "path"}:
+                    record_endpoint_tokens.update(tokens)
+
+        collect(record)
+        collect(payload)
+        collect(evidence)
+        for nested_key in ("request", "response", "proof", "control"):
+            nested = evidence.get(nested_key)
+            if isinstance(nested, Mapping):
+                collect(nested)
+        record_tokens.update(record_resource_tokens)
+        record_tokens.update(record_endpoint_tokens)
+
+        if objective_resource_tokens and record_resource_tokens:
+            if not (objective_resource_tokens & record_resource_tokens):
+                return (
+                    "verified resource does not match the objective resource binding",
+                    {},
+                )
+        if objective_endpoint_tokens and record_endpoint_tokens:
+            if not (objective_endpoint_tokens & record_endpoint_tokens):
+                return (
+                    "verified target does not match the objective target binding",
+                    {},
+                )
+        matched = objective_tokens & record_tokens
+        if matched:
+            return "", {
+                "kind": "target_resource",
+                "matched_anchors": sorted(matched)[:8],
+            }
+        # Fall back to the objective security question when it is explicitly
+        # carried in the verification payload/evidence.
+        objective_question = str(
+            objective.get("security_question")
+            or provenance.get("security_question")
+            or ""
+        ).strip()
+        record_question = ""
+        for source in (payload, record, evidence):
+            for key in ("security_question", "question", "claim"):
+                if source.get(key):
+                    record_question = str(source[key])
+                    break
+            if record_question:
+                break
+        if objective_question and record_question:
+            overlap = self._verification_question_tokens(
+                objective_question
+            ) & self._verification_question_tokens(record_question)
+            if overlap:
+                return "", {
+                    "kind": "security_question",
+                    "matched_anchors": sorted(overlap)[:8],
+                }
+            return (
+                "verified security question does not match the objective",
+                {},
+            )
+        return (
+            "objective has no explicit finding binding and the verification target/resource does not match",
+            {},
+        )
+
     def record_verification(
         self, objective_id: str, verification: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -3677,21 +4496,24 @@ class OffensiveInvestigationEngine:
                 objective_id,
                 "authoritative verification record has no valid freshness timestamp",
             )
-        # The verified finding must be the objective's linked finding when known.
+        # Bind the verification explicitly to the objective finding, or when
+        # no finding id is linked, validate matching target/resource/question.
         objective_provenance = dict(objective.get("provenance") or {})
         objective_finding = str(
             objective_provenance.get("finding_id")
             or objective_provenance.get("source_finding_id")
             or ""
         ).strip()
-        if objective_finding and objective_finding != finding_id:
-            return self._reject_verification(
-                objective_id,
-                "authoritative verification belongs to a different finding than the objective",
-            )
+        binding_error, objective_binding = self._verification_binding(
+            objective, finding_id, record, payload
+        )
+        if binding_error:
+            return self._reject_verification(objective_id, binding_error)
         proof = {
             "verification_result_id": verification_result_id,
             "finding_id": finding_id,
+            "objective_id": objective_id,
+            "objective_binding": objective_binding,
             "verifier_id": str(payload["verifier_id"]),
             "contract_id": str(payload["contract_id"]),
             "contract_version": str(payload["contract_version"]),
@@ -3699,6 +4521,11 @@ class OffensiveInvestigationEngine:
             "proof_status": "reproduced",
             "evidence_refs": evidence_refs,
             "verified_at": str(created_raw),
+        }
+        bound_provenance = {
+            **objective_provenance,
+            "finding_id": objective_finding or finding_id,
+            "verification": proof,
         }
         # Promote only graph relationships that belong to this objective's
         # candidate path(s) or target references. Unrelated edges are never
@@ -3764,7 +4591,7 @@ class OffensiveInvestigationEngine:
                 ObjectiveStatus.AWAITING_VERIFICATION,
                 updates={
                     "supporting_evidence_refs": evidence_refs,
-                    "provenance": {**provenance, "verification": proof},
+                    "provenance": bound_provenance,
                 },
                 reason="authoritative verification record received",
                 prerequisites_satisfied=True,
@@ -3775,7 +4602,7 @@ class OffensiveInvestigationEngine:
                 ObjectiveStatus.SUPPORTED,
                 updates={
                     "supporting_evidence_refs": evidence_refs,
-                    "provenance": {**provenance, "verification": proof},
+                    "provenance": bound_provenance,
                 },
                 reason="persisted verification proves the objective",
             ) or current
@@ -3789,7 +4616,7 @@ class OffensiveInvestigationEngine:
                 completion_verified=True,
                 updates={
                     "supporting_evidence_refs": evidence_refs,
-                    "provenance": {**provenance, "verification": proof},
+                    "provenance": bound_provenance,
                 },
                 reason="authoritative verification completed the objective",
             ) or current
@@ -3854,10 +4681,15 @@ class OffensiveInvestigationEngine:
                 "reason": "objective has no authoritative verification record",
             }
         proof_finding = str(verification.get("finding_id") or "").strip()
-        if finding_id and proof_finding and finding_id != proof_finding:
+        if finding_id and proof_finding != finding_id:
             return {
                 "recorded": False,
                 "reason": "report finding does not match the verified finding",
+            }
+        if not proof_finding:
+            return {
+                "recorded": False,
+                "reason": "objective verification has no bound finding",
             }
         self.metric(
             "verification_to_report",

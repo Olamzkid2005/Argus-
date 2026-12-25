@@ -1041,18 +1041,20 @@ def generate_hypotheses_from_observations(
         return []
     drafts = deterministic_hypotheses(normalized, engagement_id, context=context)
     if llm_proposer is not None:
+        from investigation_intelligence.context_safety import project_llm_request
+
         try:
             proposed = llm_proposer(
-                {
-                    "engagement_id": engagement_id,
-                    "observations": [dict(item) for item in normalized],
-                    "context": dict(context or {}),
-                }
+                project_llm_request(
+                    {
+                        "engagement_id": engagement_id,
+                        "observations": [dict(item) for item in normalized],
+                        "context": dict(context or {}),
+                    }
+                )
             )
         except Exception:
             proposed = None
-        if isinstance(proposed, Mapping):
-            proposed = proposed.get("hypotheses") or []
         if isinstance(proposed, Mapping):
             proposed = proposed.get("hypotheses") or proposed.get("items") or []
         if isinstance(proposed, (list, tuple)):

@@ -1160,32 +1160,36 @@ class StrategyGenerator:
         reasoning_mode = "deterministic"
         used_llm = False
         if self.llm_proposer is not None:
+            from investigation_intelligence.context_safety import project_llm_request
+
             try:
                 proposed = self.llm_proposer(
-                    {
-                        "objective": dict(objective),
-                        "hypotheses": [dict(item) for item in hypotheses],
-                        "template": template_kind,
-                        "identities": identities,
-                        "available_capabilities": list(
-                            _string_list(context.get("available_capabilities"))
-                        ),
-                        "observations": list(context.get("observations") or []),
-                        "previous_outcomes": list(
-                            context.get("previous_outcomes") or []
-                        ),
-                        "context": {
-                            key: value
-                            for key, value in context.items()
-                            if key
-                            in {
-                                "objective_statement",
-                                "owner",
-                                "resource",
-                                "target_url",
-                            }
-                        },
-                    }
+                    project_llm_request(
+                        {
+                            "objective": dict(objective),
+                            "hypotheses": [dict(item) for item in hypotheses],
+                            "template": template_kind,
+                            "identities": identities,
+                            "available_capabilities": list(
+                                _string_list(context.get("available_capabilities"))
+                            ),
+                            "observations": list(context.get("observations") or []),
+                            "previous_outcomes": list(
+                                context.get("previous_outcomes") or []
+                            ),
+                            "context": {
+                                key: value
+                                for key, value in context.items()
+                                if key
+                                in {
+                                    "objective_statement",
+                                    "owner",
+                                    "resource",
+                                    "target_url",
+                                }
+                            },
+                        }
+                    )
                 )
                 llm_steps = self._parse_llm_steps(strategy_id, proposed)
                 if llm_steps:

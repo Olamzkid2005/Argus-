@@ -461,6 +461,39 @@ CREATE TABLE IF NOT EXISTS investigation_observation_cursors (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (engagement_id, cursor_name)
 );
+
+CREATE TABLE IF NOT EXISTS investigation_execution_results (
+    engagement_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL DEFAULT '',
+    strategy_id TEXT NOT NULL DEFAULT '',
+    step_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'processing',
+    phases TEXT NOT NULL DEFAULT '{}',
+    phase_data TEXT NOT NULL DEFAULT '{}',
+    owner_id TEXT NOT NULL DEFAULT '',
+    claim_token TEXT NOT NULL DEFAULT '',
+    lease_expires_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    result_summary TEXT NOT NULL DEFAULT '{}',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, execution_id)
+);
+CREATE INDEX IF NOT EXISTS idx_exec_results_status ON investigation_execution_results(engagement_id, status);
+
+CREATE TABLE IF NOT EXISTS investigation_observation_retries (
+    engagement_id TEXT NOT NULL,
+    cursor_name TEXT NOT NULL,
+    observation_id TEXT NOT NULL,
+    observed_at TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, cursor_name, observation_id)
+);
 """
 
 
@@ -2642,6 +2675,340 @@ class InvestigationRepository:
                     "WHERE engagement_id = ? AND cursor_name = ?",
                     (observed_at, observation_id, now_iso, engagement_id, cursor_name),
                 )
+
+    # ── Execution-result ledger ──────────────────────────────────────────
+
+    @staticmethod
+    def _execution_result_row(row: Any) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        data = dict(row)
+        for key, default in (
+            ("phases", {}),
+            ("phase_data", {}),
+            ("result_summary", {}),
+        ):
+            raw = data.get(key)
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    data[key] = json.loads(raw)
+                except ValueError:
+                    data[key] = default
+            elif not isinstance(raw, dict):
+                data[key] = default
+        return data
+
+    def claim_execution_result(
+        self,
+        engagement_id: str,
+        execution_id: str,
+        *,
+        objective_id: str = "",
+        strategy_id: str = "",
+        step_id: str = "",
+        owner_id: str = "",
+        lease_seconds: int = 120,
+        now: Any = None,
+    ) -> dict[str, Any] | None:
+        """Atomically claim one execution result for processing.
+
+        A completed row is returned with ``acquired=False`` and
+        ``status='completed'``. A live processing row held by another owner is
+        returned with ``acquired=False``. An expired processing row can be
+        taken over to resume only the phases that were not completed.
+        """
+        if not engagement_id or not execution_id:
+            raise RepositoryValidationError(
+                "engagement_id and execution_id are required"
+            )
+        if not owner_id:
+            raise RepositoryValidationError("owner_id is required")
+        if isinstance(lease_seconds, bool) or int(lease_seconds) < 1:
+            raise RepositoryValidationError("lease_seconds must be positive")
+        now_iso = to_iso(now)
+        lease_iso = add_seconds(now_iso, lease_seconds)
+        with self.transaction():
+            current = self._fetchone(
+                "SELECT * FROM investigation_execution_results "
+                "WHERE engagement_id = ? AND execution_id = ?",
+                (engagement_id, execution_id),
+            )
+            if current is None:
+                token = uuid.uuid4().hex
+                inserted = self._execute(
+                    "INSERT INTO investigation_execution_results "
+                    "(engagement_id, execution_id, objective_id, strategy_id, "
+                    "step_id, status, phases, phase_data, owner_id, claim_token, "
+                    "lease_expires_at, attempts, result_summary, last_error, "
+                    "created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'processing', '{}', '{}', ?, ?, ?, 1, '{}', '', ?, ?) "
+                    "ON CONFLICT (engagement_id, execution_id) DO NOTHING",
+                    (
+                        engagement_id,
+                        execution_id,
+                        objective_id,
+                        strategy_id,
+                        step_id,
+                        owner_id,
+                        token,
+                        lease_iso,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                if inserted:
+                    row = self._execution_result_row(
+                        self._fetchone(
+                            "SELECT * FROM investigation_execution_results "
+                            "WHERE engagement_id = ? AND execution_id = ?",
+                            (engagement_id, execution_id),
+                        )
+                    )
+                    assert row is not None
+                    row["acquired"] = True
+                    return row
+                current = self._fetchone(
+                    "SELECT * FROM investigation_execution_results "
+                    "WHERE engagement_id = ? AND execution_id = ?",
+                    (engagement_id, execution_id),
+                )
+                if current is None:
+                    return None
+            if str(current.get("status") or "") == "completed":
+                row = self._execution_result_row(current)
+                assert row is not None
+                row["acquired"] = False
+                return row
+            lease = current.get("lease_expires_at")
+            expired = not lease or to_iso(lease) <= now_iso
+            if expired:
+                token = uuid.uuid4().hex
+                changed = self._execute(
+                    "UPDATE investigation_execution_results SET owner_id = ?, "
+                    "claim_token = ?, lease_expires_at = ?, attempts = attempts + 1, "
+                    "last_error = '', updated_at = ? "
+                    "WHERE engagement_id = ? AND execution_id = ? "
+                    "AND status = 'processing' AND claim_token = ?",
+                    (
+                        owner_id,
+                        token,
+                        lease_iso,
+                        now_iso,
+                        engagement_id,
+                        execution_id,
+                        str(current.get("claim_token") or ""),
+                    ),
+                )
+                row = self._execution_result_row(
+                    self._fetchone(
+                        "SELECT * FROM investigation_execution_results "
+                        "WHERE engagement_id = ? AND execution_id = ?",
+                        (engagement_id, execution_id),
+                    )
+                )
+                assert row is not None
+                row["acquired"] = bool(changed)
+                return row
+            row = self._execution_result_row(current)
+            assert row is not None
+            row["acquired"] = False
+            return row
+
+    def update_execution_result_phase(
+        self,
+        engagement_id: str,
+        execution_id: str,
+        *,
+        claim_token: str,
+        phase: str,
+        data: Mapping[str, Any] | None = None,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        """Durably mark one phase complete for the current ledger holder."""
+        now_iso = to_iso(now)
+        with self.transaction():
+            current = self._fetchone(
+                "SELECT * FROM investigation_execution_results "
+                "WHERE engagement_id = ? AND execution_id = ?",
+                (engagement_id, execution_id),
+            )
+            if current is None:
+                raise NotFoundError(
+                    f"execution result {execution_id!r} not found in engagement {engagement_id!r}"
+                )
+            if (
+                str(current.get("status") or "") != "processing"
+                or str(current.get("claim_token") or "") != str(claim_token)
+            ):
+                raise ClaimLostError(
+                    f"execution result claim for {execution_id!r} is stale"
+                )
+            phases = current.get("phases")
+            if isinstance(phases, str):
+                try:
+                    phases = json.loads(phases or "{}")
+                except ValueError:
+                    phases = {}
+            phases = dict(phases) if isinstance(phases, dict) else {}
+            phases[str(phase)] = True
+            phase_data = current.get("phase_data")
+            if isinstance(phase_data, str):
+                try:
+                    phase_data = json.loads(phase_data or "{}")
+                except ValueError:
+                    phase_data = {}
+            phase_data = dict(phase_data) if isinstance(phase_data, dict) else {}
+            if isinstance(data, Mapping):
+                phase_data.update(dict(data))
+            changed = self._execute(
+                "UPDATE investigation_execution_results SET phases = ?, "
+                "phase_data = ?, updated_at = ? WHERE engagement_id = ? "
+                "AND execution_id = ? AND status = 'processing' AND claim_token = ?",
+                (
+                    _dumps(phases),
+                    _dumps(phase_data),
+                    now_iso,
+                    engagement_id,
+                    execution_id,
+                    str(claim_token),
+                ),
+            )
+            if changed == 0:
+                raise ClaimLostError(
+                    f"execution result claim for {execution_id!r} was lost"
+                )
+            row = self._execution_result_row(
+                self._fetchone(
+                    "SELECT * FROM investigation_execution_results "
+                    "WHERE engagement_id = ? AND execution_id = ?",
+                    (engagement_id, execution_id),
+                )
+            )
+            assert row is not None
+            return row
+
+    def complete_execution_result(
+        self,
+        engagement_id: str,
+        execution_id: str,
+        *,
+        claim_token: str,
+        summary: Mapping[str, Any] | None = None,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        now_iso = to_iso(now)
+        with self.transaction():
+            changed = self._execute(
+                "UPDATE investigation_execution_results SET status = 'completed', "
+                "result_summary = ?, lease_expires_at = NULL, last_error = '', "
+                "updated_at = ? WHERE engagement_id = ? AND execution_id = ? "
+                "AND status = 'processing' AND claim_token = ?",
+                (
+                    _dumps(dict(summary or {})),
+                    now_iso,
+                    engagement_id,
+                    execution_id,
+                    str(claim_token),
+                ),
+            )
+            if changed == 0:
+                raise ClaimLostError(
+                    f"execution result claim for {execution_id!r} is stale"
+                )
+            row = self._execution_result_row(
+                self._fetchone(
+                    "SELECT * FROM investigation_execution_results "
+                    "WHERE engagement_id = ? AND execution_id = ?",
+                    (engagement_id, execution_id),
+                )
+            )
+            assert row is not None
+            return row
+
+    def fail_execution_result(
+        self,
+        engagement_id: str,
+        execution_id: str,
+        *,
+        claim_token: str,
+        error: str = "",
+        now: Any = None,
+    ) -> None:
+        """Release the lease so a later retry can resume unfinished phases."""
+        now_iso = to_iso(now)
+        self._execute(
+            "UPDATE investigation_execution_results SET last_error = ?, "
+            "lease_expires_at = ?, updated_at = ? WHERE engagement_id = ? "
+            "AND execution_id = ? AND status = 'processing' AND claim_token = ?",
+            (
+                str(error)[:1000],
+                now_iso,
+                now_iso,
+                engagement_id,
+                execution_id,
+                str(claim_token),
+            ),
+        )
+
+    def list_observation_retries(
+        self,
+        engagement_id: str,
+        cursor_name: str = "hypothesis_generation",
+        *,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT * FROM investigation_observation_retries "
+            "WHERE engagement_id = ? AND cursor_name = ? "
+            "ORDER BY observed_at ASC, observation_id ASC LIMIT ?",
+            (engagement_id, cursor_name, max(1, min(int(limit), 1000))),
+        )
+        return [dict(row) for row in rows]
+
+    def enqueue_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+        *,
+        observed_at: str = "",
+        error: str = "",
+        now: Any = None,
+    ) -> None:
+        if not engagement_id or not observation_id:
+            raise RepositoryValidationError(
+                "engagement_id and observation_id are required"
+            )
+        now_iso = to_iso(now)
+        self._execute(
+            "INSERT INTO investigation_observation_retries "
+            "(engagement_id, cursor_name, observation_id, observed_at, attempts, "
+            "last_error, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?) "
+            "ON CONFLICT (engagement_id, cursor_name, observation_id) DO UPDATE SET "
+            "observed_at = excluded.observed_at, attempts = attempts + 1, "
+            "last_error = excluded.last_error, updated_at = excluded.updated_at",
+            (
+                engagement_id,
+                cursor_name,
+                observation_id,
+                observed_at,
+                str(error)[:1000],
+                now_iso,
+                now_iso,
+            ),
+        )
+
+    def clear_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+    ) -> None:
+        self._execute(
+            "DELETE FROM investigation_observation_retries "
+            "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ?",
+            (engagement_id, cursor_name, observation_id),
+        )
 
     # ── Observation-driven hypotheses ────────────────────────────────────
 
