@@ -279,7 +279,7 @@ const PER_ENGAGEMENT_TABLE_SQL = [
     status TEXT NOT NULL DEFAULT 'PENDING', dependencies TEXT NOT NULL DEFAULT '[]',
     priority INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0,
     execution_id TEXT, evidence_references TEXT NOT NULL DEFAULT '[]',
-    capabilities TEXT, completion_contract TEXT, dedup_key TEXT NOT NULL,
+    capabilities TEXT, target TEXT, completion_contract TEXT, dedup_key TEXT NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_assessment_tasks_dedup ON assessment_tasks(engagement_id, dedup_key)`,
@@ -288,7 +288,7 @@ const PER_ENGAGEMENT_TABLE_SQL = [
   `CREATE TABLE IF NOT EXISTS task_executions (
     id TEXT PRIMARY KEY, task_id TEXT NOT NULL, engagement_id TEXT NOT NULL,
     idempotency_key TEXT NOT NULL, attempt_number INTEGER NOT NULL,
-    status TEXT NOT NULL, worker_identity TEXT, result_reference TEXT,
+    status TEXT NOT NULL, worker_identity TEXT, side_effecting INTEGER, result_reference TEXT,
     evidence_references TEXT NOT NULL DEFAULT '[]', failure_class TEXT,
     failure_detail TEXT, recovery_decision TEXT, checkpoint_id TEXT,
     started_at INTEGER, completed_at INTEGER, created_at INTEGER NOT NULL
@@ -301,7 +301,8 @@ const PER_ENGAGEMENT_TABLE_SQL = [
 const ORCHESTRATION_ROOT_SQL = `
   CREATE TABLE IF NOT EXISTS engagement_locks (
     engagement_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, pid INTEGER,
-    host TEXT, claimed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+    host TEXT, claimed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    fencing_token INTEGER NOT NULL DEFAULT 0
   )
 `
 
@@ -686,6 +687,7 @@ function toAssessmentTask(row: Record<string, unknown>): AssessmentTask {
     executionId: typeof row.execution_id === "string" ? row.execution_id : undefined,
     evidenceReferences: parseJsonArray(row.evidence_references),
     capabilities,
+    target: typeof row.target === "string" && row.target.length > 0 ? row.target : undefined,
     completionContract,
     dedupKey: String(row.dedup_key),
     createdAt: new Date(Number(row.created_at)).toISOString(),
@@ -702,6 +704,7 @@ function toTaskExecutionRecord(row: Record<string, unknown>): TaskExecutionRecor
     attemptNumber: Number(row.attempt_number),
     status: String(row.status) as TaskExecutionRecord["status"],
     workerIdentity: typeof row.worker_identity === "string" ? row.worker_identity : undefined,
+    sideEffecting: typeof row.side_effecting === "number" ? row.side_effecting === 1 : undefined,
     resultReference: typeof row.result_reference === "string" ? row.result_reference : undefined,
     evidenceReferences: parseJsonArray(row.evidence_references),
     failureClass: typeof row.failure_class === "string" ? (row.failure_class as TaskExecutionRecord["failureClass"]) : undefined,
@@ -1306,6 +1309,7 @@ export class EngagementStore implements IEngagementStore {
     // Migration: owner identity columns for dead-owner-only stale recovery.
     try { this._rootSqlite.exec("ALTER TABLE repair_records ADD COLUMN owner_pid INTEGER") } catch { /* exists */ }
     try { this._rootSqlite.exec("ALTER TABLE repair_records ADD COLUMN owner_host TEXT") } catch { /* exists */ }
+    try { this._rootSqlite.exec("ALTER TABLE engagement_locks ADD COLUMN fencing_token INTEGER NOT NULL DEFAULT 0") } catch { /* exists */ }
     // Phase 4.4.3: Add version column migration (safe to run on existing DBs)
     try {
       this._rootSqlite.exec(ADD_VERSION_COLUMN_SQL)
@@ -1348,6 +1352,8 @@ export class EngagementStore implements IEngagementStore {
     } catch {
       // Column already exists — safe to ignore
     }
+    try { sqlite.exec("ALTER TABLE assessment_tasks ADD COLUMN target TEXT") } catch { /* exists */ }
+    try { sqlite.exec("ALTER TABLE task_executions ADD COLUMN side_effecting INTEGER") } catch { /* exists */ }
     // Phase 12.2: verified evidence must survive a restart.
     try {
       sqlite.exec(ADD_FINDING_VERIFICATION_RESULT_SQL)
@@ -2649,7 +2655,7 @@ export class EngagementStore implements IEngagementStore {
           .query(
             `UPDATE assessment_tasks SET phase_id = ?, objective = ?, source = ?, source_id = ?,
              status = ?, dependencies = ?, priority = ?, attempt_count = ?, execution_id = ?,
-             evidence_references = ?, capabilities = ?, completion_contract = ?, dedup_key = ?, updated_at = ?
+             evidence_references = ?, capabilities = ?, target = ?, completion_contract = ?, dedup_key = ?, updated_at = ?
              WHERE id = ? AND engagement_id = ?`,
           )
           .run(
@@ -2664,6 +2670,7 @@ export class EngagementStore implements IEngagementStore {
             task.executionId ?? null,
             JSON.stringify(task.evidenceReferences ?? []),
             task.capabilities ? JSON.stringify(task.capabilities) : null,
+            task.target ?? null,
             task.completionContract ? JSON.stringify(task.completionContract) : null,
             task.dedupKey,
             Number.isFinite(updatedAt) ? updatedAt : now,
@@ -2681,8 +2688,8 @@ export class EngagementStore implements IEngagementStore {
         .query(
           `INSERT INTO assessment_tasks (id, engagement_id, phase_id, objective, source, source_id,
            status, dependencies, priority, attempt_count, execution_id, evidence_references,
-           capabilities, completion_contract, dedup_key, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           capabilities, target, completion_contract, dedup_key, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           task.taskId,
@@ -2698,6 +2705,7 @@ export class EngagementStore implements IEngagementStore {
           task.executionId ?? null,
           JSON.stringify(task.evidenceReferences ?? []),
           task.capabilities ? JSON.stringify(task.capabilities) : null,
+          task.target ?? null,
           task.completionContract ? JSON.stringify(task.completionContract) : null,
           task.dedupKey,
           Number.isFinite(createdAt) ? createdAt : now,
@@ -2754,9 +2762,9 @@ export class EngagementStore implements IEngagementStore {
     pe.db
       .query(
         `INSERT INTO task_executions (id, task_id, engagement_id, idempotency_key, attempt_number,
-         status, worker_identity, result_reference, evidence_references, failure_class,
+         status, worker_identity, side_effecting, result_reference, evidence_references, failure_class,
          failure_detail, recovery_decision, checkpoint_id, started_at, completed_at, created_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         attempt.executionId,
@@ -2766,6 +2774,7 @@ export class EngagementStore implements IEngagementStore {
         attempt.attemptNumber,
         attempt.status,
         attempt.workerIdentity ?? null,
+        attempt.sideEffecting === undefined ? null : attempt.sideEffecting ? 1 : 0,
         attempt.resultReference ?? null,
         JSON.stringify(attempt.evidenceReferences ?? []),
         attempt.failureClass ?? null,
@@ -2786,11 +2795,63 @@ export class EngagementStore implements IEngagementStore {
     } catch { /* audit is best-effort */ }
   }
 
+  /** Atomically insert an IN_FLIGHT attempt and move its task to RUNNING. */
+  beginTaskExecutionAtomic(attempt: TaskExecutionRecord, task: AssessmentTask): AssessmentTask {
+    const pe = this._ensureEngagementDb(task.engagementId)
+    const now = Date.now()
+    const updatedAt = Date.parse(task.updatedAt)
+    pe.db.transaction(() => {
+      const existing = pe.db
+        .query("SELECT status FROM assessment_tasks WHERE id = ? AND engagement_id = ?")
+        .get(task.taskId, task.engagementId) as { status?: string } | null
+      if (!existing) throw new Error(`Task ${task.taskId} not found for engagement ${task.engagementId}`)
+      let from = existing.status as TaskStatus
+      if (from === "PENDING" || from === "FAILED" || from === "BLOCKED") {
+        const toReady = validateTaskTransition(from, "READY")
+        if (!toReady.ok) throw new Error(`Task ${task.taskId}: ${toReady.reason}`)
+        from = "READY"
+      }
+      const transition = validateTaskTransition(from, task.status)
+      if (!transition.ok) throw new Error(`Task ${task.taskId}: ${transition.reason}`)
+      pe.db
+        .query(
+          `INSERT INTO task_executions (id, task_id, engagement_id, idempotency_key, attempt_number,
+           status, worker_identity, side_effecting, result_reference, evidence_references, failure_class,
+           failure_detail, recovery_decision, checkpoint_id, started_at, completed_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          attempt.executionId, attempt.taskId, attempt.engagementId, attempt.idempotencyKey, attempt.attemptNumber,
+          attempt.status, attempt.workerIdentity ?? null,
+          attempt.sideEffecting === undefined ? null : attempt.sideEffecting ? 1 : 0,
+          attempt.resultReference ?? null, JSON.stringify(attempt.evidenceReferences ?? []),
+          attempt.failureClass ?? null, attempt.failureDetail ?? null, attempt.recoveryDecision ?? null,
+          attempt.checkpointId ?? null, attempt.startedAt ? Date.parse(attempt.startedAt) : null,
+          attempt.completedAt ? Date.parse(attempt.completedAt) : null, Date.parse(attempt.createdAt) || now,
+        )
+      pe.db
+        .query(
+          `UPDATE assessment_tasks SET phase_id = ?, objective = ?, source = ?, source_id = ?,
+           status = ?, dependencies = ?, priority = ?, attempt_count = ?, execution_id = ?,
+           evidence_references = ?, capabilities = ?, target = ?, completion_contract = ?, dedup_key = ?, updated_at = ?
+           WHERE id = ? AND engagement_id = ?`,
+        )
+        .run(
+          task.phaseId ?? null, task.objective, task.source, task.sourceId ?? null, task.status,
+          JSON.stringify(task.dependencies ?? []), task.priority, task.attemptCount, task.executionId ?? null,
+          JSON.stringify(task.evidenceReferences ?? []), task.capabilities ? JSON.stringify(task.capabilities) : null,
+          task.target ?? null, task.completionContract ? JSON.stringify(task.completionContract) : null,
+          task.dedupKey, Number.isFinite(updatedAt) ? updatedAt : now, task.taskId, task.engagementId,
+        )
+    })()
+    return this.getTask(task.engagementId, task.taskId) ?? task
+  }
+
   updateTaskExecution(
     engagementId: string,
     executionId: string,
     patch: Partial<Pick<TaskExecutionRecord,
-      "status" | "workerIdentity" | "resultReference" | "evidenceReferences" |
+      "status" | "workerIdentity" | "sideEffecting" | "resultReference" | "evidenceReferences" |
       "failureClass" | "failureDetail" | "recoveryDecision" | "checkpointId" |
       "startedAt" | "completedAt">>,
   ): void {
@@ -2803,6 +2864,7 @@ export class EngagementStore implements IEngagementStore {
     }
     if (patch.status !== undefined) set("status", patch.status)
     if (patch.workerIdentity !== undefined) set("worker_identity", patch.workerIdentity)
+    if (patch.sideEffecting !== undefined) set("side_effecting", patch.sideEffecting ? 1 : 0)
     if (patch.resultReference !== undefined) set("result_reference", patch.resultReference)
     if (patch.evidenceReferences !== undefined) set("evidence_references", JSON.stringify(patch.evidenceReferences))
     if (patch.failureClass !== undefined) set("failure_class", patch.failureClass)
@@ -2845,6 +2907,7 @@ export class EngagementStore implements IEngagementStore {
       host: typeof row.host === "string" ? row.host : undefined,
       claimedAt: new Date(Number(row.claimed_at)).toISOString(),
       expiresAt: new Date(Number(row.expires_at)).toISOString(),
+      fencingToken: Number(row.fencing_token ?? 0),
     })
     // One atomic statement: insert when unowned, refresh when the caller
     // already owns it, and take over only when the existing lease expired.
@@ -2852,8 +2915,8 @@ export class EngagementStore implements IEngagementStore {
     // failing with a deferred-transaction upgrade error.
     const result = this._rootSqlite
       .query(
-        `INSERT INTO engagement_locks (engagement_id, owner_id, pid, host, claimed_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO engagement_locks (engagement_id, owner_id, pid, host, claimed_at, expires_at, fencing_token)
+         VALUES (?, ?, ?, ?, ?, ?, 1)
          ON CONFLICT(engagement_id) DO UPDATE SET
            owner_id = excluded.owner_id,
            pid = excluded.pid,
@@ -2862,7 +2925,11 @@ export class EngagementStore implements IEngagementStore {
              WHEN engagement_locks.owner_id = excluded.owner_id THEN engagement_locks.claimed_at
              ELSE excluded.claimed_at
            END,
-           expires_at = excluded.expires_at
+           expires_at = excluded.expires_at,
+           fencing_token = CASE
+             WHEN engagement_locks.owner_id = excluded.owner_id THEN engagement_locks.fencing_token
+             ELSE engagement_locks.fencing_token + 1
+           END
          WHERE engagement_locks.owner_id = excluded.owner_id
             OR engagement_locks.expires_at < excluded.claimed_at`,
       )
@@ -2877,9 +2944,43 @@ export class EngagementStore implements IEngagementStore {
     }
   }
 
-  releaseEngagementOwner(engagementId: string, ownerId: string): boolean {
+  renewEngagementOwner(
+    engagementId: string,
+    ownerId: string,
+    fencingToken: number,
+    ttlMs = 15 * 60 * 1000,
+  ): { renewed: boolean; owner: EngagementOwner | null } {
+    const now = Date.now()
+    const expires = now + Math.max(1000, ttlMs)
     const result = this._rootSqlite
-      .query("DELETE FROM engagement_locks WHERE engagement_id = ? AND owner_id = ?")
+      .query(
+        `UPDATE engagement_locks SET expires_at = ?
+         WHERE engagement_id = ? AND owner_id = ? AND fencing_token = ? AND expires_at >= ?`,
+      )
+      .run(expires, engagementId, ownerId, fencingToken, now)
+    const changes = (result as { changes?: number }).changes ?? 0
+    const row = this._rootSqlite
+      .query("SELECT * FROM engagement_locks WHERE engagement_id = ?")
+      .get(engagementId) as Record<string, unknown> | null
+    const owner = row
+      ? {
+          engagementId: String(row.engagement_id),
+          ownerId: String(row.owner_id),
+          pid: typeof row.pid === "number" ? row.pid : undefined,
+          host: typeof row.host === "string" ? row.host : undefined,
+          claimedAt: new Date(Number(row.claimed_at)).toISOString(),
+          expiresAt: new Date(Number(row.expires_at)).toISOString(),
+          fencingToken: Number(row.fencing_token ?? 0),
+        }
+      : null
+    return { renewed: changes > 0, owner }
+  }
+
+  releaseEngagementOwner(engagementId: string, ownerId: string): boolean {
+    // Keep the row with an expired timestamp so the fencing token keeps
+    // increasing across releases and stale owners cannot renew.
+    const result = this._rootSqlite
+      .query("UPDATE engagement_locks SET expires_at = 0 WHERE engagement_id = ? AND owner_id = ?")
       .run(engagementId, ownerId)
     return (result as { changes?: number }).changes ? (result as { changes: number }).changes > 0 : false
   }
@@ -2897,6 +2998,7 @@ export class EngagementStore implements IEngagementStore {
       host: typeof row.host === "string" ? row.host : undefined,
       claimedAt: new Date(Number(row.claimed_at)).toISOString(),
       expiresAt: new Date(Number(row.expires_at)).toISOString(),
+      fencingToken: Number(row.fencing_token ?? 0),
     }
   }
 }

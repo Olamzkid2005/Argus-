@@ -146,25 +146,42 @@ export function beginTaskExecution(
     attemptNumber: decision.attemptNumber,
     status: "IN_FLIGHT",
     workerIdentity: params.workerIdentity,
+    ...(params.sideEffecting !== undefined ? { sideEffecting: params.sideEffecting } : {}),
     evidenceReferences: [],
     startedAt: now,
     createdAt: now,
   }
-  store.recordTaskExecution(record)
   // Move through the declared task lifecycle: PENDING -> READY -> RUNNING.
   // A task re-queued from FAILED or BLOCKED follows the same path.
-  const ready =
+  const readyTask =
     task.status === "READY" || task.status === "RUNNING"
       ? task
-      : store.saveTask({ ...task, status: "READY", updatedAt: now })
-  const nextTask = store.saveTask({
+      : { ...task, status: "READY" as const, updatedAt: now }
+  const nextTask = {
+    ...readyTask,
+    status: "RUNNING" as const,
+    attemptCount: Math.max(task.attemptCount, decision.attemptNumber),
+    executionId: record.executionId,
+    updatedAt: now,
+  }
+  if (typeof store.beginTaskExecutionAtomic === "function") {
+    // One transaction: an attempt cannot exist without its task transition.
+    const committed = store.beginTaskExecutionAtomic(record, nextTask)
+    return { started: true, record, nextTask: committed }
+  }
+  // Fallback for narrow test doubles that do not implement atomic start.
+  store.recordTaskExecution(record)
+  const ready = task.status === "READY" || task.status === "RUNNING" || task.status === "PENDING"
+    ? store.saveTask({ ...task, status: "READY", updatedAt: now })
+    : store.saveTask({ ...task, status: "READY", updatedAt: now }, { allowReexecution: true, reason: "execution start" })
+  const saved = store.saveTask({
     ...ready,
     status: "RUNNING",
     attemptCount: Math.max(task.attemptCount, decision.attemptNumber),
     executionId: record.executionId,
     updatedAt: now,
   })
-  return { started: true, record, nextTask }
+  return { started: true, record, nextTask: saved }
 }
 
 export interface CompleteExecutionParams {

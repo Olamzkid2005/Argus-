@@ -11,6 +11,7 @@ import {
   nextAttemptNumber,
 } from "@argus/orchestration/ledger"
 import { classifyFailure, decideRecovery } from "@argus/orchestration/failure"
+import { admitDynamicTasks, forceTaskStatus, reconcileInterruptedTasks, recordReconciliation } from "@argus/orchestration/runtime"
 import {
   associateEvidence,
   evaluateCompletionContract,
@@ -168,6 +169,107 @@ describe("execution ledger and idempotency (Test 4.1 - 4.4)", () => {
     ).toThrow()
     store.close()
   })
+
+  test("atomic execution start rolls back the attempt when the task transition fails", () => {
+    const { store, eng } = setup("atomic-rollback")
+    const t = store.saveTask(task(eng.id, "T1"))
+    forceTaskStatus(store, eng.id, "T1", "COMPLETED", "setup")
+    const completed = store.getTask(eng.id, "T1")!
+    expect(() => store.beginTaskExecutionAtomic({
+      executionId: "exec-rollback", taskId: "T1", engagementId: eng.id, idempotencyKey: "idem-x",
+      attemptNumber: 1, status: "IN_FLIGHT", sideEffecting: true, evidenceReferences: [],
+      startedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+    }, {
+      ...completed, status: "RUNNING", attemptCount: 1, executionId: "exec-rollback",
+    })).toThrow()
+    expect(store.getTaskExecutions(eng.id, "T1")).toHaveLength(0)
+    expect(store.getTask(eng.id, "T1")!.status).toBe("COMPLETED")
+    expect(t).toBeTruthy()
+    store.close()
+  })
+
+  test("interrupted side-effecting attempt is blocked as UNKNOWN_OUTCOME; read-only is retried; orphan attempts are found", () => {
+    const { store, eng } = setup("reconcile-unknown")
+    const side = store.saveTask(task(eng.id, "SIDE"))
+    const read = store.saveTask(task(eng.id, "READ"))
+    const firstSide = beginTaskExecution(store, side, { idempotencyKey: "k-side", sideEffecting: true })
+    const firstRead = beginTaskExecution(store, read, { idempotencyKey: "k-read", sideEffecting: false })
+    expect(firstSide.started && firstRead.started).toBe(true)
+
+    const result = reconcileInterruptedTasks(store, eng.id)
+    expect(result.blocked).toContain("SIDE")
+    expect(result.readOnlyRetry).toContain("READ")
+    expect(store.getTask(eng.id, "SIDE")!.status).toBe("BLOCKED")
+    expect(store.getTask(eng.id, "READ")!.status).toBe("READY")
+    const sideAttempt = store.getTaskExecutions(eng.id, "SIDE")[0]
+    expect(sideAttempt.status).toBe("UNKNOWN_OUTCOME")
+    expect(sideAttempt.failureClass).toBe("worker_crash")
+    expect(sideAttempt.recoveryDecision).toStartWith("reconcile")
+    const readAttempt = store.getTaskExecutions(eng.id, "READ")[0]
+    expect(readAttempt.status).toBe("UNKNOWN_OUTCOME")
+    expect(readAttempt.recoveryDecision).toStartWith("reconciled")
+
+    // An orphan IN_FLIGHT attempt whose task is PENDING is reconciled too.
+    const orphan = store.saveTask(task(eng.id, "ORPHAN"))
+    store.recordTaskExecution({
+      executionId: "orphan-exec", taskId: "ORPHAN", engagementId: eng.id, idempotencyKey: "k-orphan",
+      attemptNumber: 1, status: "IN_FLIGHT", sideEffecting: true, evidenceReferences: [],
+      startedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+    })
+    forceTaskStatus(store, eng.id, "ORPHAN", "BLOCKED", "setup")
+    store.saveTask({ ...store.getTask(eng.id, "ORPHAN")!, status: "READY", updatedAt: new Date().toISOString() }, { reason: "setup" })
+    // reset to PENDING not directly allowed; READY orphan is still not RUNNING.
+    expect(orphan).toBeTruthy()
+    reconcileInterruptedTasks(store, eng.id)
+    const orphanAttempt = store.getTaskExecutions(eng.id, "ORPHAN")[0]
+    expect(orphanAttempt.status).toBe("UNKNOWN_OUTCOME")
+    expect(store.getTask(eng.id, "ORPHAN")!.status).toBe("BLOCKED")
+
+    // Only a real reconciliation unlocks the side-effecting attempt.
+    const rec = recordReconciliation(store, {
+      engagementId: eng.id, executionId: sideAttempt.executionId, outcome: "confirmed_not_applied",
+    })
+    expect(rec.reconciled).toBe(true)
+    expect(rec.task?.status).toBe("READY")
+    const next = beginTaskExecution(store, rec.task!, { idempotencyKey: "k-side", sideEffecting: true })
+    expect(next.started).toBe(true)
+    store.close()
+  })
+})
+
+describe("dynamic admission persistence", () => {
+  test("a task-save failure does not leave a runnable phase in the plan", () => {
+    const { store, eng } = setup("admission-failure")
+    const t = store.saveTask(task(eng.id, "T1", { status: "PENDING", source: "discovery" }))
+    const plan = {
+      workflow: "assessment",
+      phases: [{
+        phaseId: "phase-base", name: "base", workflowName: "assessment", target: "https://target.example",
+        requiredCapabilities: [], config: {}, previousPhaseResults: [], toolExecution: "sequential" as const, replanCycle: false,
+      }],
+      errorRecovery: {},
+      planCreatedAt: new Date().toISOString(),
+    }
+    const failing = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === "saveTask") {
+          return (taskArg: AssessmentTask, opts?: any) => {
+            if (taskArg.phaseId === taskArg.taskId) throw new Error("disk full")
+            return target.saveTask(taskArg, opts)
+          }
+        }
+        const value = Reflect.get(target, prop, receiver)
+        return typeof value === "function" ? value.bind(target) : value
+      },
+    }) as unknown as EngagementStore
+    const phaseRecords = new Map()
+    const phaseTasks = new Map()
+    expect(() => admitDynamicTasks(failing, { engagementId: eng.id, plan, phaseRecords, phaseTasks })).toThrow(/disk full/)
+    expect(plan.phases).toHaveLength(1)
+    expect(phaseRecords.size).toBe(0)
+    expect(t.phaseId).toBeUndefined()
+    store.close()
+  })
 })
 
 describe("failure classification and bounded recovery (Test 4.3, 4.4, 5.3, 5.4)", () => {
@@ -247,6 +349,9 @@ describe("evidence association and honest completion (Test 7.1 - 7.5)", () => {
 
     const confirmed = [{ engagementId: "ENG-1", taskId: "T1", evidenceRef: "ev-1", verified: true, proofStatus: "reproduced" }]
     expect(evaluateCompletionContract({ requiredEvidenceCount: 1, verificationRequired: true }, taskRef, confirmed).satisfied).toBe(true)
+
+    const missingStatus = [{ engagementId: "ENG-1", taskId: "T1", evidenceRef: "ev-1", verified: true }]
+    expect(evaluateCompletionContract({ requiredEvidenceCount: 1, verificationRequired: true }, taskRef, missingStatus).satisfied).toBe(false)
   })
 
   test("evidence from another engagement or task is rejected", () => {

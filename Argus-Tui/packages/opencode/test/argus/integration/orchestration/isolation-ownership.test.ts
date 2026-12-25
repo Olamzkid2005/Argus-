@@ -133,6 +133,27 @@ describe("execution ownership leases (Test 6.5)", () => {
     second.close()
   })
 
+  test("lease renewal keeps ownership and a stale fencing token cannot renew after takeover", async () => {
+    const store = new EngagementStore(join(dir, "renew.db"))
+    const eng = store.createEngagement("https://target.example", "assessment")
+    const first = store.claimEngagementOwner(eng.id, "owner-a", 1000)
+    expect(first.acquired).toBe(true)
+    const token = first.owner!.fencingToken!
+    expect(token).toBeGreaterThan(0)
+    // Refresh extends the lease beyond its original expiry.
+    expect(store.renewEngagementOwner(eng.id, "owner-a", token, 60_000).renewed).toBe(true)
+    await new Promise((r) => setTimeout(r, 1100))
+    expect(store.getEngagementOwner(eng.id)?.ownerId).toBe("owner-a")
+    // Force expiry by short replacement, then a new owner takes over with a higher token.
+    expect(store.renewEngagementOwner(eng.id, "owner-a", token + 99, 60_000).renewed).toBe(false)
+    store.releaseEngagementOwner(eng.id, "owner-a")
+    const second = store.claimEngagementOwner(eng.id, "owner-b", 60_000)
+    expect(second.acquired).toBe(true)
+    expect(second.owner!.fencingToken!).toBeGreaterThan(token)
+    expect(store.renewEngagementOwner(eng.id, "owner-a", token, 60_000).renewed).toBe(false)
+    store.close()
+  })
+
   test("an expired lease can be taken over by a new owner", async () => {
     const store = new EngagementStore(join(dir, "lease.db"))
     const eng = store.createEngagement("https://target.example", "assessment")

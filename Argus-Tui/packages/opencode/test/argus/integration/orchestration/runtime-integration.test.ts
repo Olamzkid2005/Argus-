@@ -7,18 +7,20 @@
  * authoritative in the real execution path.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "fs"
+import { mkdtempSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { EngagementStore } from "../../../../src/argus/engagement/store"
 import { buildCheckpoint } from "../../../../src/argus/engagement/checkpoint"
 import { scopeEntriesFor } from "../../../../src/argus/browser/scope-guard"
-import { phaseTaskId } from "../../../../src/argus/orchestration/runtime"
+import { phaseTaskId, recordReconciliation } from "../../../../src/argus/orchestration/runtime"
 import { selectSchedulableTasks } from "../../../../src/argus/orchestration/scheduler"
+import { beginTaskExecution, completeTaskExecution } from "../../../../src/argus/orchestration/ledger"
 import { forceTaskStatus } from "../../../../src/argus/orchestration/runtime"
 import type { AssessmentPlan, PhaseExecutionRequest } from "../../../../src/argus/planner/types"
 import type { PhaseRecord } from "../../../../src/argus/engagement/types"
 import { LLMPlannerService } from "../../../../src/argus/planner/llm-service"
+import { resetTargetValidator } from "../../../../src/argus/shared/target-validator"
 
 let dbDir: string
 let priorAutoProvision: string | undefined
@@ -380,7 +382,7 @@ describe("WorkflowRunner runtime orchestration integration", () => {
   test("worker failure leaves a recoverable failed task and failed ledger record", async () => {
     const { WorkflowRunner } = await import("../../../../src/argus/workflow-runner")
     const rawStore = new EngagementStore(join(dbDir, `failure-${Date.now()}.db`))
-    const plan = makePlan([phase("phase-scan", "scan")])
+    const plan = makePlan([phase("phase-scan", "recon")])
     const runner = new WorkflowRunner(
       makeDeps(rawStore, plan, async () => {
         throw new Error("connection reset by peer")
@@ -534,13 +536,46 @@ describe("WorkflowRunner runtime orchestration integration", () => {
       } as any,
     })
 
-    expect(executed).toEqual(["phase-scan"])
+    // A side-effecting execution with unknown outcome is NOT retried: the
+    // task is blocked and awaits a genuine reconciliation.
+    expect(executed).toEqual([])
     const reconAfter = rawStore.getTask(engagement.id, reconTaskId)
     expect(reconAfter?.status).toBe("COMPLETED")
     const reconAttempts = rawStore.getTaskExecutions(engagement.id, reconTaskId)
     expect(reconAttempts).toHaveLength(1)
     expect(reconAttempts[0].status).toBe("COMPLETED")
 
+    const blockedScan = rawStore.getTask(engagement.id, scanTaskId)
+    expect(blockedScan?.status).toBe("BLOCKED")
+    const blockedAttempts = rawStore
+      .getTaskExecutions(engagement.id, scanTaskId)
+      .sort((a, b) => a.attemptNumber - b.attemptNumber)
+    expect(blockedAttempts).toHaveLength(1)
+    expect(blockedAttempts[0].status).toBe("UNKNOWN_OUTCOME")
+    expect(blockedAttempts[0].failureClass).toBe("worker_crash")
+    expect(blockedAttempts[0].recoveryDecision).toStartWith("reconcile")
+
+    // Only an explicit reconciliation unlocks a new side-effecting attempt.
+    const reconciliation = recordReconciliation(rawStore, {
+      engagementId: engagement.id,
+      executionId: blockedAttempts[0].executionId,
+      outcome: "confirmed_not_applied",
+      detail: "verified the target was untouched",
+    })
+    expect(reconciliation.reconciled).toBe(true)
+    expect(reconciliation.task?.status).toBe("READY")
+    // The ledger now permits a new side-effecting attempt for this task.
+    const retry = beginTaskExecution(rawStore, reconciliation.task!, {
+      idempotencyKey: "phase:phase-scan",
+      workerIdentity: "test",
+      sideEffecting: true,
+    })
+    expect(retry.started).toBe(true)
+    if (retry.started) {
+      expect(retry.record.attemptNumber).toBe(2)
+      completeTaskExecution(rawStore, engagement.id, retry.record.executionId, { status: "COMPLETED" })
+      rawStore.transitionTask(engagement.id, scanTaskId, "COMPLETED")
+    }
     const scanAfter = rawStore.getTask(engagement.id, scanTaskId)
     expect(scanAfter?.status).toBe("COMPLETED")
     const scanAttempts = rawStore
@@ -548,11 +583,244 @@ describe("WorkflowRunner runtime orchestration integration", () => {
       .sort((a, b) => a.attemptNumber - b.attemptNumber)
     expect(scanAttempts).toHaveLength(2)
     expect(scanAttempts[0].status).toBe("UNKNOWN_OUTCOME")
-    expect(scanAttempts[0].failureClass).toBe("worker_crash")
     expect(scanAttempts[1].status).toBe("COMPLETED")
     expect(scanAttempts[1].attemptNumber).toBe(2)
-    const scanPhase = rawStore.getPhases(engagement.id).find((p) => p.id === "phase-scan")
-    expect(scanPhase?.status).toBe("COMPLETED")
+    rawStore.close()
+  })
+
+  test("explicit resume retry of completed work uses a new execution identity and executes", async () => {
+    const { EngagementStore: Store } = await import("../../../../src/argus/engagement/store")
+    const rawStore = new Store(join(dbDir, `retry-completed-${Date.now()}.db`))
+    const engagement = rawStore.createEngagement("https://example.com", "test-workflow")
+    rawStore.updateStatus(engagement.id, "INTERRUPTED")
+    const started = new Date(Date.parse(engagement.createdAt) + 1000).toISOString()
+    const runningPhase: PhaseRecord = {
+      id: "phase-recon", engagementId: engagement.id, name: "recon", status: "RUNNING",
+      capabilities: [], executionMode: "sequential", replanCycle: false, startedAt: started,
+    }
+    rawStore.savePhases(engagement.id, [runningPhase])
+    const plan = makePlan([phase("phase-recon", "recon")])
+    rawStore.saveCheckpoint(buildCheckpoint({
+      engagement, plan, phases: [runningPhase], scope: scopeEntriesFor(engagement.target),
+      budgetUsage: { llmCalls: 1, llmFailures: 0, inputTokens: 1, outputTokens: 1, costUsd: 0, costKnown: true, toolCalls: 1, requestCount: 1 },
+      startedAt: started, now: new Date(Date.parse(started) + 3000),
+    }))
+    // Stale phase row claims completion; checkpoint action is read-only and in flight.
+    rawStore.savePhase(engagement.id, { ...runningPhase, status: "COMPLETED", completedAt: started })
+    const taskId = phaseTaskId(engagement.id, "phase-recon")
+    rawStore.saveTask({
+      taskId, engagementId: engagement.id, phaseId: "phase-recon", objective: "recon", source: "plan",
+      status: "PENDING", dependencies: [], priority: 1000, attemptCount: 1, evidenceReferences: [],
+      dedupKey: "plan:phase-recon", createdAt: started, updatedAt: started,
+    })
+    forceTaskStatus(rawStore, engagement.id, taskId, "COMPLETED", "historical completion")
+    rawStore.recordTaskExecution({
+      executionId: "original-exec", taskId, engagementId: engagement.id, idempotencyKey: "phase:phase-recon",
+      attemptNumber: 1, status: "COMPLETED", resultReference: "phase-recon", evidenceReferences: [],
+      startedAt: started, completedAt: started, createdAt: started,
+    })
+
+    const executed: string[] = []
+    const { resumeCommand } = await import("../../../../src/argus/commands/resume")
+    await resumeCommand(engagement.id, {
+      storeOverride: rawStore,
+      bridgeOverride: { connect: async () => {}, disconnect: async () => {} } as any,
+      executorOverride: {
+        loadGates() {}, setOnProgress() {},
+        async execute(p: PhaseExecutionRequest) { executed.push(p.phaseId); return okExecution(p.phaseId) },
+      } as any,
+    })
+    expect(executed).toEqual(["phase-recon"])
+    const attempts = rawStore.getTaskExecutions(engagement.id, taskId)
+    expect(attempts).toHaveLength(2)
+    expect(attempts.some((a) => a.executionId !== "original-exec" && a.status === "COMPLETED")).toBe(true)
+    expect(attempts.some((a) => a.idempotencyKey.startsWith("phase:phase-recon:retry:"))).toBe(true)
+    rawStore.close()
+  })
+
+  test("side-effecting worker failure records UNKNOWN_OUTCOME and blocks the task", async () => {
+    const { WorkflowRunner } = await import("../../../../src/argus/workflow-runner")
+    const rawStore = new EngagementStore(join(dbDir, `unknown-${Date.now()}.db`))
+    const plan = makePlan([phase("phase-scan", "scan")])
+    const runner = new WorkflowRunner(
+      makeDeps(rawStore, plan, async () => {
+        throw new Error("connection reset by peer")
+      }),
+    )
+    const result = await runner.run({ target: "https://example.com" })
+    const task = rawStore.listTasks(result.engagementId)[0]
+    expect(task?.status).toBe("BLOCKED")
+    const executions = rawStore.getTaskExecutions(result.engagementId, task.taskId)
+    expect(executions).toHaveLength(1)
+    expect(executions[0].status).toBe("UNKNOWN_OUTCOME")
+    expect(executions[0].recoveryDecision).toBe("reconcile")
+    rawStore.close()
+  })
+
+  test("autonomous policy rejection stops without retry", async () => {
+    const prior = process.env.ARGUS_AUTONOMOUS
+    const priorMode = process.env.ARGUS_SCOPE_MODE
+    const priorAllowed = process.env.ARGUS_ALLOWED_TARGETS
+    const priorCwd = process.cwd()
+    const autonomousDir = mkdtempSync(join(tmpdir(), "argus-autonomous-"))
+    writeFileSync(join(autonomousDir, "argus.config.yaml"), "security:\n  scope:\n    mode: allowlist\n    allowed_targets:\n      - example.com\n")
+    process.chdir(autonomousDir)
+    process.env.ARGUS_AUTONOMOUS = "1"
+    process.env.ARGUS_SCOPE_MODE = "allowlist"
+    process.env.ARGUS_ALLOWED_TARGETS = "example.com"
+    resetTargetValidator()
+    try {
+      const { WorkflowRunner } = await import("../../../../src/argus/workflow-runner")
+      const rawStore = new EngagementStore(join(dbDir, `policy-${Date.now()}.db`))
+      const plan = makePlan([phase("phase-scan", "recon")])
+      let attempts = 0
+      const runner = new WorkflowRunner(
+        makeDeps(rawStore, plan, async () => {
+          attempts++
+          throw new Error("blocked by policy: destructive action denied")
+        }),
+      )
+      const result = await runner.run({ target: "https://example.com" })
+      expect(attempts).toBe(1)
+      const task = rawStore.listTasks(result.engagementId)[0]
+      expect(task?.status).toBe("FAILED")
+      const execution = rawStore.getTaskExecutions(result.engagementId, task.taskId)[0]
+      expect(execution.failureClass).toBe("policy_rejection")
+      expect(execution.recoveryDecision).toBe("fail")
+      rawStore.close()
+    } finally {
+      if (prior === undefined) delete process.env.ARGUS_AUTONOMOUS
+      else process.env.ARGUS_AUTONOMOUS = prior
+      if (priorMode === undefined) delete process.env.ARGUS_SCOPE_MODE
+      else process.env.ARGUS_SCOPE_MODE = priorMode
+      if (priorAllowed === undefined) delete process.env.ARGUS_ALLOWED_TARGETS
+      else process.env.ARGUS_ALLOWED_TARGETS = priorAllowed
+      process.chdir(priorCwd)
+      resetTargetValidator()
+      rmSync(autonomousDir, { recursive: true, force: true })
+    }
+  })
+
+  test("a competing runner cannot alter the active owner's running task", async () => {
+    const { WorkflowRunner } = await import("../../../../src/argus/workflow-runner")
+    const rawStore = new EngagementStore(join(dbDir, `owner-order-${Date.now()}.db`))
+    const engagement = rawStore.createEngagement("https://example.com", "test-workflow")
+    rawStore.updateStatus(engagement.id, "RUNNING")
+    const plan = makePlan([phase("phase-scan", "scan")])
+    const taskId = phaseTaskId(engagement.id, "phase-scan")
+    rawStore.saveTask({
+      taskId, engagementId: engagement.id, phaseId: "phase-scan", objective: "scan",
+      source: "plan", status: "PENDING", dependencies: [], priority: 1000, attemptCount: 0,
+      evidenceReferences: [], dedupKey: "plan:phase-scan",
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    })
+    forceTaskStatus(rawStore, engagement.id, taskId, "COMPLETED", "setup")
+    rawStore.saveTask(
+      { ...rawStore.getTask(engagement.id, taskId)!, status: "READY", updatedAt: new Date().toISOString() },
+      { allowReexecution: true, reason: "setup" },
+    )
+    rawStore.saveTask({ ...rawStore.getTask(engagement.id, taskId)!, status: "RUNNING", updatedAt: new Date().toISOString() })
+    rawStore.recordTaskExecution({
+      executionId: "active-exec", taskId, engagementId: engagement.id,
+      idempotencyKey: "phase:phase-scan", attemptNumber: 1, status: "IN_FLIGHT",
+      workerIdentity: "active-owner", sideEffecting: true, evidenceReferences: [],
+      startedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+    })
+    expect(rawStore.claimEngagementOwner(engagement.id, "active-owner").acquired).toBe(true)
+
+    const runner = new WorkflowRunner(makeDeps(rawStore, plan, async (p) => okExecution(p.phaseId)))
+    await expect(runner.run({ target: "https://example.com", engagementId: engagement.id })).rejects.toThrow(/already being executed/)
+    expect(rawStore.getTask(engagement.id, taskId)?.status).toBe("RUNNING")
+    const execution = rawStore.getTaskExecutions(engagement.id, taskId)[0]
+    expect(execution.status).toBe("IN_FLIGHT")
+    expect(execution.recoveryDecision).toBeUndefined()
+    rawStore.close()
+  })
+
+  test("dynamic recommendation target is persisted and used by the materialized phase", async () => {
+    const { WorkflowRunner } = await import("../../../../src/argus/workflow-runner")
+    const rawStore = new EngagementStore(join(dbDir, `dynamic-target-${Date.now()}.db`))
+    const plan = makePlan([phase("phase-recon", "recon")])
+    let engagementId = ""
+    let dynamicTarget: string | undefined
+    let recommendationTaskId = ""
+    let runnerRef: any
+    const runner = new WorkflowRunner(
+      makeDeps(rawStore, plan, async (p) => {
+        if (p.phaseId === "phase-recon") {
+          const accepted = await runnerRef.submitRecommendation(engagementId, {
+            engagementId, objective: "Admin follow-up", source: "discovery", sourceId: "target-check",
+            capabilities: ["api_scanning"], target: "https://example.com/admin",
+          })
+          recommendationTaskId = accepted.taskId
+        } else if (p.phaseId === recommendationTaskId) {
+          dynamicTarget = p.target
+        }
+        return okExecution(p.phaseId)
+      }),
+    )
+    runnerRef = runner
+    await runner.run({ target: "https://example.com", onEngagement: (e: { id: string }) => { engagementId = e.id } })
+    expect(rawStore.getTask(engagementId, recommendationTaskId)?.target).toBe("https://example.com/admin")
+    expect(dynamicTarget).toBe("https://example.com/admin")
+    rawStore.close()
+  })
+
+  test("a persistence failure before dispatch stops the run and never calls the executor", async () => {
+    const { WorkflowRunner } = await import("../../../../src/argus/workflow-runner")
+    const rawStore = new EngagementStore(join(dbDir, `fail-closed-${Date.now()}.db`))
+    const failingStore = new Proxy(rawStore, {
+      get(target, prop, receiver) {
+        if (prop === "beginTaskExecutionAtomic") {
+          return () => { throw new Error("database is locked") }
+        }
+        const value = Reflect.get(target, prop, receiver)
+        return typeof value === "function" ? value.bind(target) : value
+      },
+    }) as unknown as EngagementStore
+    const plan = makePlan([phase("phase-scan", "recon")])
+    let calls = 0
+    const runner = new WorkflowRunner(makeDeps(failingStore, plan, async (p) => {
+      calls++
+      return okExecution(p.phaseId)
+    }))
+    const result = await runner.run({ target: "https://example.com" })
+    expect(calls).toBe(0)
+    expect(result.success).toBe(false)
+    expect(result.error).toContain("database is locked")
+    expect(rawStore.getEngagement(result.engagementId)!.status).toBe("FAILED")
+    rawStore.close()
+  })
+
+  test("a degraded LLM-driven skip updates phase and task to SKIPPED", async () => {
+    const { WorkflowRunner } = await import("../../../../src/argus/workflow-runner")
+    const rawStore = new EngagementStore(join(dbDir, `degraded-skip-${Date.now()}.db`))
+    const plan = makePlan([phase("phase-llm", "analysis", { toolExecution: "llm_driven" })])
+    const deps = makeDeps(rawStore, plan, async (p) => okExecution(p.phaseId))
+    deps.bridge.supervisor.degraded = true
+    const runner = new WorkflowRunner(deps)
+    const result = await runner.run({ target: "https://example.com" })
+    const task = rawStore.listTasks(result.engagementId)[0]
+    expect(task?.status).toBe("SKIPPED")
+    const rec = rawStore.getPhases(result.engagementId).find((p) => p.id === "phase-llm")
+    expect(rec?.status).toBe("SKIPPED")
+    rawStore.close()
+  })
+
+  test("a returned skipped phase leaves task and execution skipped, not running", async () => {
+    const { WorkflowRunner } = await import("../../../../src/argus/workflow-runner")
+    const rawStore = new EngagementStore(join(dbDir, `skip-result-${Date.now()}.db`))
+    const plan = makePlan([phase("phase-skip", "recon")])
+    const runner = new WorkflowRunner(makeDeps(rawStore, plan, async (p) => ({
+      ...okExecution(p.phaseId), status: "skipped" as const, errors: ["nothing to do"],
+    })))
+    const result = await runner.run({ target: "https://example.com" })
+    const task = rawStore.listTasks(result.engagementId)[0]
+    expect(task?.status).toBe("SKIPPED")
+    const execution = rawStore.getTaskExecutions(result.engagementId, task.taskId)[0]
+    expect(execution.status).toBe("SKIPPED")
+    const scanPhase = rawStore.getPhases(result.engagementId).find((p) => p.id === "phase-skip")
+    expect(scanPhase?.status).toBe("SKIPPED")
     rawStore.close()
   })
 })

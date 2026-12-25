@@ -198,7 +198,7 @@ const TERMINAL_TASK: ReadonlySet<TaskStatus> = new Set([
 const TASK_TRANSITIONS: Record<TaskStatus, ReadonlySet<TaskStatus>> = {
   PENDING: new Set(["PENDING", "READY", "SKIPPED", "CANCELLED", "BLOCKED"]),
   READY: new Set(["READY", "RUNNING", "PENDING", "SKIPPED", "CANCELLED", "BLOCKED"]),
-  RUNNING: new Set(["RUNNING", "COMPLETED", "FAILED", "BLOCKED", "CANCELLED"]),
+  RUNNING: new Set(["RUNNING", "COMPLETED", "FAILED", "BLOCKED", "CANCELLED", "SKIPPED"]),
   // A failed task may be retried through READY or parked as blocked. It cannot
   // jump straight to COMPLETED: recovery is a recorded transition.
   FAILED: new Set(["FAILED", "READY", "BLOCKED", "CANCELLED"]),

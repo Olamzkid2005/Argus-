@@ -147,32 +147,101 @@ export function queueTaskForExecution(
 export function reconcileInterruptedTasks(
   taskStore: ITaskStore,
   engagementId: string,
-): { reconciled: string[] } {
+): { reconciled: string[]; blocked: string[]; readOnlyRetry: string[] } {
   const reconciled: string[] = []
-  for (const task of taskStore.listTasks(engagementId)) {
-    if (task.status !== "RUNNING") continue
-    const attempts = taskStore.getTaskExecutions(engagementId, task.taskId)
-    for (const attempt of attempts) {
-      if (attempt.status !== "IN_FLIGHT") continue
-      taskStore.updateTaskExecution(engagementId, attempt.executionId, {
-        status: "UNKNOWN_OUTCOME",
-        failureClass: "worker_crash",
-        failureDetail: "the process that owned this execution terminated before recording an outcome",
-        recoveryDecision: "reconciled: reconciled on restart before retrying",
-        completedAt: nowIso(),
-      })
+  const blocked: string[] = []
+  const readOnlyRetry: string[] = []
+  const tasks = taskStore.listTasks(engagementId)
+  const byId = new Map(tasks.map((task) => [task.taskId, task]))
+  // Scan every IN_FLIGHT attempt, including orphans whose task is not RUNNING
+  // (for example after a crash between ledger insert and task transition).
+  for (const attempt of taskStore.getTaskExecutions(engagementId)) {
+    if (attempt.status !== "IN_FLIGHT") continue
+    const task = byId.get(attempt.taskId)
+    const readOnly = attempt.sideEffecting === false
+    taskStore.updateTaskExecution(engagementId, attempt.executionId, {
+      status: "UNKNOWN_OUTCOME",
+      failureClass: "worker_crash",
+      failureDetail: "the process that owned this execution terminated before recording an outcome",
+      // A read-only action has no target side effect to reconcile. Any other
+      // interrupted action stays unresolved until a real reconciliation runs.
+      recoveryDecision: readOnly
+        ? "reconciled: read-only execution has no target side effects; safe to retry"
+        : "reconcile: interrupted execution outcome is unknown",
+      completedAt: nowIso(),
+    })
+    if (!task) continue
+    if (readOnly) {
+      if (task.status === "RUNNING" || task.status === "FAILED" || task.status === "BLOCKED") {
+        let current = task
+        if (current.status === "RUNNING") {
+          current = taskStore.saveTask({ ...current, status: "BLOCKED", updatedAt: nowIso() }, {
+            reason: "interrupted read-only execution awaits restart",
+          })
+        }
+        taskStore.saveTask({ ...current, status: "READY", updatedAt: nowIso() }, {
+          reason: "read-only interrupted execution safely re-queued on restart",
+        })
+      }
+      readOnlyRetry.push(task.taskId)
+    } else {
+      if (task.status === "RUNNING" || task.status === "PENDING" || task.status === "READY") {
+        taskStore.saveTask({ ...task, status: "BLOCKED", updatedAt: nowIso() }, {
+          reason: "interrupted side-effecting execution has an unknown outcome; reconciliation required",
+        })
+      }
+      blocked.push(task.taskId)
     }
-    let current = taskStore.saveTask(
-      { ...task, status: "FAILED", updatedAt: nowIso() },
-      { reason: "execution owner terminated before recording an outcome" },
-    )
-    current = taskStore.saveTask(
-      { ...current, status: "READY", updatedAt: nowIso() },
-      { reason: "reconciled interrupted task re-queued on restart" },
-    )
     reconciled.push(task.taskId)
   }
-  return { reconciled }
+  // A task left RUNNING without any IN_FLIGHT attempt is also unresolved.
+  for (const task of taskStore.listTasks(engagementId)) {
+    if (task.status !== "RUNNING") continue
+    taskStore.saveTask({ ...task, status: "BLOCKED", updatedAt: nowIso() }, {
+      reason: "task was RUNNING without an active execution; reconciliation required",
+    })
+    if (!blocked.includes(task.taskId)) blocked.push(task.taskId)
+    if (!reconciled.includes(task.taskId)) reconciled.push(task.taskId)
+  }
+  return { reconciled, blocked, readOnlyRetry }
+}
+
+/**
+ * Record an explicit, successful reconciliation of an uncertain attempt.
+ * Only after this succeeds may the ledger allow a new side-effecting attempt.
+ */
+export function recordReconciliation(
+  taskStore: ITaskStore,
+  params: {
+    engagementId: string
+    executionId: string
+    outcome: "confirmed_not_applied" | "confirmed_applied" | "confirmed_safe_to_retry"
+    detail?: string
+  },
+): { reconciled: boolean; task: AssessmentTask | null } {
+  const attempts = taskStore.getTaskExecutions(params.engagementId)
+  const attempt = attempts.find((entry) => entry.executionId === params.executionId)
+  if (!attempt) return { reconciled: false, task: null }
+  if (attempt.status !== "UNKNOWN_OUTCOME") return { reconciled: false, task: null }
+  const decision = params.outcome === "confirmed_applied"
+    ? "reconciled: external reconciliation confirmed the operation was applied"
+    : params.outcome === "confirmed_not_applied"
+      ? "reconciled: external reconciliation confirmed the operation was not applied"
+      : "reconciled: reconciliation confirmed a retry is safe"
+  taskStore.updateTaskExecution(params.engagementId, params.executionId, {
+    recoveryDecision: `${decision}${params.detail ? ` (${params.detail})` : ""}`,
+    failureDetail: params.detail ?? attempt.failureDetail,
+    completedAt: attempt.completedAt ?? nowIso(),
+  })
+  const task = taskStore.getTask(params.engagementId, attempt.taskId)
+  if (!task) return { reconciled: true, task: null }
+  let next = task
+  if (next.status === "BLOCKED" || next.status === "FAILED") {
+    next = taskStore.saveTask({ ...next, status: "READY", updatedAt: nowIso() }, {
+      reason: "reconciled uncertain execution may be retried",
+    })
+  }
+  return { reconciled: true, task: next }
 }
 
 /** Build a runnable phase for an accepted dynamic task. */
@@ -184,7 +253,7 @@ export function materializeDynamicPhase(
     phaseId: task.taskId,
     name: task.objective,
     workflowName: plan.workflow,
-    target: plan.phases[0]?.target ?? "",
+    target: task.target || plan.phases[0]?.target || "",
     requiredCapabilities: (task.capabilities ?? []) as PhaseExecutionRequest["requiredCapabilities"],
     config: { engagementId: task.engagementId },
     previousPhaseResults: [],
@@ -209,8 +278,19 @@ export function admitDynamicTasks(
 ): PhaseExecutionRequest[] {
   const admitted: PhaseExecutionRequest[] = []
   const tasks = taskStore.listTasks(params.engagementId)
+  const plannedPhaseIds = new Set(params.plan.phases.map((phase) => phase.phaseId))
   for (const task of tasks) {
-    if (task.phaseId) continue
+    if (task.phaseId) {
+      // A task associated with a phase that is not in the runnable plan would
+      // otherwise stay pending forever. Block it visibly instead of orphaning.
+      if (!plannedPhaseIds.has(task.phaseId) && !params.phaseRecords.has(task.phaseId) &&
+          (task.status === "PENDING" || task.status === "READY")) {
+        taskStore.saveTask({ ...task, status: "BLOCKED", updatedAt: nowIso() }, {
+          reason: `recommendation phase ${task.phaseId} does not exist in the plan`,
+        })
+      }
+      continue
+    }
     if (task.status !== "PENDING" && task.status !== "READY") continue
     if (params.phaseRecords.has(task.taskId)) continue
     // Dependency and capability eligibility is decided by the scheduler when
@@ -218,6 +298,9 @@ export function admitDynamicTasks(
     const phase = materializeDynamicPhase(task, params.plan)
     if (!phase.target) phase.target = params.plan.phases[0]?.target ?? ""
     params.configurePhase?.(phase)
+    // Persist the phase association before mutating the plan: a write failure
+    // must not create a runnable phase whose task cannot be retrieved.
+    const updated = taskStore.saveTask({ ...task, phaseId: phase.phaseId, updatedAt: nowIso() })
     const record: PhaseRecord = {
       id: phase.phaseId,
       engagementId: params.engagementId,
@@ -229,12 +312,6 @@ export function admitDynamicTasks(
     }
     params.plan.phases.push(phase)
     params.phaseRecords.set(phase.phaseId, record)
-    let updated: AssessmentTask
-    try {
-      updated = taskStore.saveTask({ ...task, phaseId: phase.phaseId, updatedAt: nowIso() })
-    } catch {
-      updated = task
-    }
     params.phaseTasks.set(phase.phaseId, updated)
     admitted.push(phase)
   }
@@ -318,7 +395,7 @@ export function forceTaskStatus(
         current = taskStore.saveTask({ ...current, status: "RUNNING", updatedAt: nowIso() }, { reason })
       }
     } else if (step === "SKIP") {
-      if (current.status === "PENDING" || current.status === "READY" || current.status === "BLOCKED") {
+      if (current.status === "PENDING" || current.status === "READY" || current.status === "RUNNING" || current.status === "BLOCKED") {
         current = taskStore.saveTask({ ...current, status: "SKIPPED", updatedAt: nowIso() }, { reason })
       }
     } else {

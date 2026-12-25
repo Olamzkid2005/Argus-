@@ -11,7 +11,13 @@
 import type { AssessmentTask, TaskStatus } from "./types"
 
 export interface CompletionContract {
-  /** Minimum number of evidence references associated with the task. */
+  /**
+   * Minimum number of evidence references associated with the task.
+   * A reference is a retained finding id, a captured evidence package id, or
+   * a verification result id attached to this task. A finding id counts as a
+   * reference to the retained finding record; it does not by itself claim a
+   * captured proof package unless the verification requirement is also met.
+   */
   requiredEvidenceCount?: number
   /** Verification must have confirmed the claimed outcome. */
   verificationRequired?: boolean
@@ -92,10 +98,12 @@ export function evaluateCompletionContract(
   }
 
   if (contract?.verificationRequired) {
+    // Missing proof status is not confirmation: a bare passed flag is suspected proof.
     const verified = associated.some(
       (item) =>
         item.verified === true &&
-        (item.proofStatus === undefined || CONFIRMED_PROOF.has(item.proofStatus.toLowerCase())),
+        typeof item.proofStatus === "string" &&
+        CONFIRMED_PROOF.has(item.proofStatus.toLowerCase()),
     )
     if (!verified) {
       missing.push("verification required but no confirmed proof is associated with the task")

@@ -23,7 +23,10 @@ export type TaskSource =
   | "recovery"
 
 export interface TaskCompletionContract {
-  /** Minimum number of evidence references associated with the task. */
+  /**
+   * Minimum number of evidence references associated with the task (finding
+   * ids, evidence package ids, or verification result ids).
+   */
   requiredEvidenceCount?: number
   /** Verification must have confirmed the claimed outcome. */
   verificationRequired?: boolean
@@ -43,6 +46,8 @@ export interface AssessmentTask {
   executionId?: string
   evidenceReferences: string[]
   capabilities?: string[]
+  /** Scope-validated target for dynamic recommendations; empty means plan target. */
+  target?: string
   /** Evidence/verification requirements enforced before the task may complete. */
   completionContract?: TaskCompletionContract
   /** Stable key used to reject duplicate recommendations. */
@@ -72,6 +77,7 @@ export type ExecutionStatus =
   | "BLOCKED"
   | "CANCELLED"
   | "UNKNOWN_OUTCOME"
+  | "SKIPPED"
 
 export interface TaskExecutionRecord {
   executionId: string
@@ -81,6 +87,8 @@ export interface TaskExecutionRecord {
   attemptNumber: number
   status: ExecutionStatus
   workerIdentity?: string
+  /** Whether the attempt may have changed target or external state. */
+  sideEffecting?: boolean
   resultReference?: string
   evidenceReferences: string[]
   failureClass?: FailureClass
@@ -99,6 +107,8 @@ export interface EngagementOwner {
   host?: string
   claimedAt: string
   expiresAt: string
+  /** Monotonic lease version; renewal requires the current token. */
+  fencingToken?: number
 }
 
 /** Narrow optional interface implemented by EngagementStore. */
@@ -117,7 +127,7 @@ export interface ITaskStore {
     engagementId: string,
     executionId: string,
     patch: Partial<Pick<TaskExecutionRecord,
-      "status" | "workerIdentity" | "resultReference" | "evidenceReferences" |
+      "status" | "workerIdentity" | "sideEffecting" | "resultReference" | "evidenceReferences" |
       "failureClass" | "failureDetail" | "recoveryDecision" | "checkpointId" |
       "startedAt" | "completedAt">>,
   ): void
@@ -129,6 +139,10 @@ export interface ITaskStore {
   ): { acquired: boolean; owner: EngagementOwner | null }
   releaseEngagementOwner(engagementId: string, ownerId: string): boolean
   getEngagementOwner(engagementId: string): EngagementOwner | null
+  /** Optional atomic task+attempt start; stores that support it use one transaction. */
+  beginTaskExecutionAtomic?(attempt: TaskExecutionRecord, task: AssessmentTask): AssessmentTask
+  /** Renew a lease only when ownerId and fencingToken still match. */
+  renewEngagementOwner?(engagementId: string, ownerId: string, fencingToken: number, ttlMs?: number): { renewed: boolean; owner: EngagementOwner | null }
 }
 
 /** Duck-type access so test doubles without orchestration methods still work. */

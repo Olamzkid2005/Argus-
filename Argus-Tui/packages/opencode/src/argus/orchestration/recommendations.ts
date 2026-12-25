@@ -265,11 +265,20 @@ export function validateRecommendation(
     return { ok: false, code: "unknown_dependency", reason: `unknown dependency ${unknownDependency}` }
   }
 
+  const phaseId = typeof rec.phaseId === "string" && rec.phaseId.trim() ? rec.phaseId.trim() : undefined
+  if (phaseId && !ctx.existingTasks.some((task) => task.phaseId === phaseId || task.taskId === phaseId)) {
+    return {
+      ok: false,
+      code: "invalid_phase_association",
+      reason: `recommendation phase ${phaseId} is not an existing task or phase in this engagement`,
+    }
+  }
+  const normalizedTarget = typeof rec.target === "string" && rec.target.trim() ? rec.target.trim() : undefined
   const now = (ctx.now ?? new Date()).toISOString()
   const task: AssessmentTask = {
     taskId: taskIdFor(ctx.engagementId, dedupKey),
     engagementId: ctx.engagementId,
-    phaseId: typeof rec.phaseId === "string" && rec.phaseId.trim() ? rec.phaseId.trim() : undefined,
+    phaseId,
     objective,
     source: source as TaskSource,
     sourceId: rec.sourceId,
@@ -279,6 +288,7 @@ export function validateRecommendation(
     attemptCount: 0,
     evidenceReferences: [...new Set(evidenceReferences)],
     ...(capabilities.length > 0 ? { capabilities: [...new Set(capabilities)] } : {}),
+    ...(normalizedTarget ? { target: normalizedTarget } : {}),
     ...(completionContract ? { completionContract } : {}),
     dedupKey,
     createdAt: now,

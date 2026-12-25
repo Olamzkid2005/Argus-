@@ -121,6 +121,15 @@ describe("dynamic recommendation intake (Test 3.1 - 3.4)", () => {
     if (perObjective.ok) expect(perObjective.duplicate).toBe(true)
   })
 
+  test("valid target is persisted and an unknown phase association is rejected", () => {
+    const accepted = validateRecommendation(rec({ target: "https://target.example/admin" }), context())
+    expect(accepted.ok).toBe(true)
+    if (accepted.ok) expect(accepted.task.target).toBe("https://target.example/admin")
+    const orphan = validateRecommendation(rec({ phaseId: "phase-does-not-exist" }), context())
+    expect(orphan.ok).toBe(false)
+    if (!orphan.ok) expect(orphan.code).toBe("invalid_phase_association")
+  })
+
   test("unknown dependencies are rejected", () => {
     const result = validateRecommendation(rec({ dependencies: ["task-missing"] }), context())
     expect(result.ok).toBe(false)

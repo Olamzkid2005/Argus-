@@ -49,8 +49,9 @@ import {
 } from "../orchestration/runtime"
 import { beginTaskExecution, completeTaskExecution } from "../orchestration/ledger"
 import { classifyFailure, decideRecovery } from "../orchestration/failure"
-import { evaluateCompletionContract } from "../orchestration/completion"
-import { selectSchedulableTasks } from "../orchestration/scheduler"
+import { evaluateCompletionContract, summarizeTaskOutcomes } from "../orchestration/completion"
+import { selectSchedulableTasks, type ScheduleConstraints } from "../orchestration/scheduler"
+import { acquireEngagementLease, type EngagementLease } from "../orchestration/ownership"
 
 /**
  * Authenticated resume requires every `credential:<role>` reference saved in
@@ -110,24 +111,23 @@ export async function resumeCommand(
   // the engagement forever.
   const ownershipStore = asTaskStore(store)
   const ownerId = `resume-${process.pid}-${crypto.randomUUID()}`
-  let ownsEngagement = false
+  let engagementLease: EngagementLease | null = null
   const releaseOwnership = () => {
-    if (!ownsEngagement) return
-    ownsEngagement = false
-    try {
-      ownershipStore?.releaseEngagementOwner(engagementId, ownerId)
-    } catch {
-      // Release is best-effort; the lease expires on its own.
-    }
+    engagementLease?.release()
+    engagementLease = null
   }
   if (ownershipStore) {
-    const claimed = ownershipStore.claimEngagementOwner(engagementId, ownerId)
-    if (!claimed.acquired) {
-      const holder = claimed.owner ? `${claimed.owner.ownerId} (pid ${claimed.owner.pid ?? "?"}, ${claimed.owner.host ?? "unknown host"})` : "another owner"
+    const acquired = acquireEngagementLease(ownershipStore, engagementId, ownerId, {
+      onLost: (holder) => {
+        emit(`⚠ Resume ownership lost to ${holder?.ownerId ?? "another process"} — stopping stale work`)
+      },
+    })
+    if (!acquired.acquired) {
+      const holder = acquired.holder ? `${acquired.holder.ownerId} (pid ${acquired.holder.pid ?? "?"}, ${acquired.holder.host ?? "unknown host"})` : "another owner"
       store.appendAuditLog(engagementId, "RESUME_OWNERSHIP_REFUSED", `Engagement is already owned by ${holder}`)
       return `Engagement ${engagementId} is already being executed by ${holder}. Wait for that run to finish or for its lease to expire before resuming.`
     }
-    ownsEngagement = true
+    engagementLease = acquired.lease
   }
 
   const workflowsDir = options?.workflowsPath ?? join(PROJECT_ROOT, "Argus-Tui/packages/opencode/src/argus/workflows")
@@ -299,6 +299,7 @@ export async function resumeCommand(
   let alreadyCompleted = false
   let allFindings: NormalizedFinding[] = []
   let existingFindings: NormalizedFinding[] = []
+  let runtimeTaskStore: ITaskStore | null = null
   let allPhaseRecords = new Map<string, PhaseRecord>()
   let startIndex = -1
   let persistResumeCheckpoint: ((completedAt?: string) => void) | null = null
@@ -497,7 +498,7 @@ export async function resumeCommand(
     // ── Runtime orchestration: recover the persistent task queue ──
     // Existing tasks keep their completed status; a task left RUNNING by a
     // terminated process is reconciled before any phase can execute again.
-    let runtimeTaskStore: ITaskStore | null = asTaskStore(store)
+    runtimeTaskStore = asTaskStore(store)
     const phaseTasks = new Map<string, AssessmentTask>()
     if (runtimeTaskStore) {
       try {
@@ -548,8 +549,9 @@ export async function resumeCommand(
           }
         }
       } catch (taskErr) {
-        emit(`⚠ Task queue recovery failed: ${(taskErr as Error).message}`)
-        runtimeTaskStore = null
+        emit(`✗ Task queue recovery failed: ${(taskErr as Error).message}`)
+        recordPersistenceFailure("task queue recovery", taskErr)
+        throw taskErr
       }
     }
 
@@ -759,6 +761,7 @@ export async function resumeCommand(
       // Execute phases with replan support
       let i = startIndex
       while (i < plan.phases.length) {
+        if (engagementLease) engagementLease.assertOwned()
         if (runtimeTaskStore) {
           try {
             const admitted = admitDynamicTasks(runtimeTaskStore, {
@@ -842,7 +845,6 @@ export async function resumeCommand(
               }
               if (
                 activeTask.status === "FAILED" ||
-                activeTask.status === "BLOCKED" ||
                 activeTask.status === "SKIPPED" ||
                 activeTask.status === "CANCELLED" ||
                 (activeTask.status === "COMPLETED" && retrying)
@@ -854,9 +856,14 @@ export async function resumeCommand(
                 )
                 phaseTasks.set(phase.phaseId, activeTask)
               }
-              const schedule = selectSchedulableTasks(runtimeTaskStore.listTasks(engagementId), {
+              const resumeTasks = runtimeTaskStore.listTasks(engagementId)
+              const resumeConstraints: ScheduleConstraints = {
                 concurrencyLimit: 1,
-              })
+                maxTasksPerCycle: 1,
+                budgetRemaining: Math.max(1, plan.phases.length - i),
+                starvationAfterMs: 5 * 60 * 1000,
+              }
+              const schedule = selectSchedulableTasks(resumeTasks, resumeConstraints)
               if (!schedule.eligible.some((task) => task.taskId === activeTask!.taskId)) {
                 const reason =
                   schedule.blocked.find((entry) => entry.taskId === activeTask!.taskId)?.reason ??
@@ -874,10 +881,15 @@ export async function resumeCommand(
                 i++
                 continue
               }
+              const sideEffecting = !["web_recon", "recon", "vuln_scan", "auth_detection"].includes(phase.name)
+              // An explicit retry of completed work gets a stable generation
+              // identity tied to the checkpoint that requested it. Replaying
+              // the same request deduplicates; a new request can execute.
+              const retryGeneration = checkpoint.createdAt ?? checkpoint.checkpointAt ?? "retry"
               const begin = beginTaskExecution(runtimeTaskStore, activeTask, {
-                idempotencyKey: `phase:${phase.phaseId}`,
+                idempotencyKey: retrying ? `phase:${phase.phaseId}:retry:${retryGeneration}` : `phase:${phase.phaseId}`,
                 workerIdentity: "resume",
-                sideEffecting: !["web_recon", "recon", "vuln_scan", "auth_detection"].includes(phase.name),
+                sideEffecting,
               })
               if (!begin.started) {
                 if (begin.action === "duplicate") {
@@ -906,6 +918,7 @@ export async function resumeCommand(
             }
           } catch (taskErr) {
             recordPersistenceFailure("task ledger", taskErr)
+            throw taskErr
           }
         }
 
@@ -926,15 +939,17 @@ export async function resumeCommand(
           if (runtimeTaskStore && activeTask && activeExecutionId) {
             try {
               const message = (execErr as Error).message
-              const failureClass = classifyFailure(message)
-              const recovery = decideRecovery(failureClass, { attemptCount: activeTask.attemptCount, maxAttempts: 1 })
+              const sideEffecting = !["web_recon", "recon", "vuln_scan", "auth_detection"].includes(phase.name)
+              const failureClass = classifyFailure({ message, sideEffecting })
+              const recovery = decideRecovery(failureClass, { attemptCount: activeTask.attemptCount, maxAttempts: 1, sideEffecting })
               completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
-                status: "FAILED",
+                status: recovery.decision === "reconcile" ? "UNKNOWN_OUTCOME" : "FAILED",
                 failureClass,
                 failureDetail: message,
                 recoveryDecision: recovery.decision,
               })
-              const failedTask = forceTaskStatus(runtimeTaskStore, engagementId, activeTask.taskId, "FAILED", message)
+              const targetTaskStatus = recovery.decision === "reconcile" || recovery.decision === "block" ? "BLOCKED" : "FAILED"
+              const failedTask = forceTaskStatus(runtimeTaskStore, engagementId, activeTask.taskId, targetTaskStatus, message)
               if (failedTask) phaseTasks.set(phase.phaseId, failedTask)
             } catch (ledgerErr) {
               recordPersistenceFailure("failed execution attempt", ledgerErr)
@@ -1001,7 +1016,7 @@ export async function resumeCommand(
                 updatedAt: new Date().toISOString(),
               })
               completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
-                status: "COMPLETED",
+                status: phaseRecord.status === "SKIPPED" ? "SKIPPED" : "COMPLETED",
                 resultReference: phase.phaseId,
                 evidenceReferences: mergedEvidence,
               })
@@ -1174,7 +1189,7 @@ export async function resumeCommand(
           objective: `substantiate assessment of ${engagement.target}`,
         })
         const accounting = verificationAccounting(allFindings)
-        return decideRunOutcome({
+        const base = decideRunOutcome({
           executionError: executionError !== null,
           persistenceError: persistenceFailed,
           phaseStatuses: Array.from(allPhaseRecords.values()).map((p) => ({ name: p.name, status: p.status })),
@@ -1186,6 +1201,25 @@ export async function resumeCommand(
           findingGoalsProven: ledger.findingGoalsProven,
           assessmentGoal: ledger.assessmentGoal.state,
         })
+        if (!runtimeTaskStore) return base
+        try {
+          const taskSummary = summarizeTaskOutcomes(runtimeTaskStore.listTasks(engagementId))
+          if (taskSummary.gaps.length === 0) return base
+          const gaps = [...base.gaps, ...taskSummary.gaps]
+          if (base.status === "COMPLETED" && taskSummary.status === "FAILED") {
+            return { status: "FAILED" as const, gaps, reasons: [...base.reasons, "task outcome failed"] }
+          }
+          if (base.status === "COMPLETED" && taskSummary.status !== "COMPLETED") {
+            return { status: "PARTIAL" as const, gaps, reasons: [...base.reasons, "task outcome partial"] }
+          }
+          return { ...base, gaps }
+        } catch {
+          return {
+            status: "FAILED" as const,
+            gaps: [...base.gaps, "task outcome summary unavailable"],
+            reasons: [...base.reasons, "task outcome summary failed"],
+          }
+        }
       }
       const auditDetail = (outcome: ReturnType<typeof decideRunOutcome>) => {
         if (outcome.status !== "FAILED") {
