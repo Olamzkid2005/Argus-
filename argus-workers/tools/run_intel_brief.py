@@ -4,9 +4,10 @@
 The conversational TUI path calls native Argus tools directly instead of going
 through the orchestrator, so the model never saw SPEC coverage, the dual-graph
 planner context or the planner's outstanding work. This helper builds one
-bounded, read-mostly JSON brief from those existing services so the
+bounded JSON brief from those existing services so the
 ``argus-intelligence`` native tool can return it to the model and seed the
-session todo list.
+session todo list. It also sweeps persisted verified findings into SPEC
+through the same learner the orchestrator uses.
 
 Planning data only: nothing here authorizes execution, widens scope or turns a
 hypothesis into a verified finding.
@@ -940,6 +941,172 @@ def _spec_recall_block(
         }
 
 
+def _load_verification_row(
+    engagement_id: str, finding_id: str, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    """Read the latest verification_results row for one local finding."""
+    if db_path is None and _postgres_mode():
+        try:
+            from spec.verification_authority import load_verification_for_finding
+
+            return load_verification_for_finding(engagement_id, finding_id)
+        except Exception:  # noqa: BLE001 - unreadable authority means no proof
+            return None
+    path = db_path or _default_db_path()
+    if not path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(str(path))
+        conn.row_factory = sqlite3.Row
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='verification_results'"
+            ).fetchone()
+            if exists is None:
+                return None
+            row = conn.execute(
+                "SELECT * FROM verification_results "
+                "WHERE engagement_id = ? AND finding_id = ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (engagement_id, finding_id),
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - unreadable store is unresolved
+        return None
+    if not row:
+        return None
+    try:
+        from spec.verification_authority import _normalize_local_record
+
+        return _normalize_local_record(dict(row))
+    except Exception:
+        return dict(row)
+
+
+def _hydrate_learning_finding(
+    finding: dict[str, Any], verification: dict[str, Any]
+) -> dict[str, Any]:
+    """Attach a persisted verification row to a local finding for SPEC learning.
+
+    The finding row itself carries no canonical proof block; the learner reads
+    it from the persisted verification_results row, which it re-loads and
+    validates again. This mapping only points it at the row.
+    """
+    evidence = verification.get("evidence")
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except (TypeError, ValueError):
+            evidence = {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+
+    refs: list[str] = []
+    for key in ("evidence_refs", "control_refs", "artifacts"):
+        value = verification.get(key)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                value = []
+        if isinstance(value, dict):
+            value = [value]
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    item = item.get("path") or item.get("ref") or item.get("id")
+                if item not in (None, "") and str(item) not in refs:
+                    refs.append(str(item))
+
+    real_http = evidence.get("real_http")
+    if real_http is None:
+        proof_reference = verification.get("proof_reference")
+        if isinstance(proof_reference, dict):
+            real_http = proof_reference.get("real_http")
+
+    hydrated = dict(finding)
+    hydrated["verification"] = {
+        "status": verification.get("proof_status") or "",
+        "proof_status": verification.get("proof_status") or "",
+        "verification_result_id": verification.get("id")
+        or verification.get("verification_result_id")
+        or "",
+        "contract_id": verification.get("contract_id") or "",
+        "contract_version": verification.get("contract_version") or "",
+        "verifier_id": verification.get("verifier_id") or "",
+        "verifier_version": verification.get("verifier_version") or "",
+        "timestamp": verification.get("created_at")
+        or verification.get("verification_timestamp")
+        or "",
+        "real_http": real_http is True,
+        "evidence_refs": refs,
+        "proof_evidence_refs": refs,
+        "reason": verification.get("error") or "",
+    }
+    return hydrated
+
+
+def _spec_learning_block(
+    runtime: Any,
+    *,
+    engagement_id: str,
+    findings: list[dict[str, Any]],
+    objective: str = "",
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Automatically persist this engagement's verified findings into SPEC.
+
+    The free-form path never runs the orchestrator's verification-close pass,
+    so ``argus-intelligence`` performs it: every local finding is paired with
+    its latest persisted ``verification_results`` row and handed to the same
+    ``EngagementIntelligenceRuntime.record_investigation_outcomes`` learner the
+    orchestrator uses. The learner — not this function — decides whether a
+    result is verified; it re-reads and validates the persisted row and refuses
+    metadata-only proof. Clean/unverified findings and failed verifications
+    become diagnostics, never reusable experience.
+    """
+    try:
+        from spec.service import spec_enabled
+
+        if not spec_enabled():
+            return {"available": False, "reason": "SPEC disabled", "attempted": 0}
+    except Exception as exc:  # noqa: BLE001 - learning must not break the brief
+        return {"available": False, "reason": f"SPEC unavailable: {exc}", "attempted": 0}
+    if not findings:
+        return {
+            "available": True,
+            "attempted": 0,
+            "accepted": 0,
+            "verified_submissions": 0,
+            "diagnostic_submissions": 0,
+            "queued": 0,
+            "reason": "no local findings",
+        }
+    hydrated: list[dict[str, Any]] = []
+    for finding in findings[:200]:
+        if not isinstance(finding, dict):
+            continue
+        finding_id = str(finding.get("id") or finding.get("finding_id") or "").strip()
+        if not finding_id:
+            continue
+        row = _load_verification_row(engagement_id, finding_id, db_path)
+        hydrated.append(
+            _hydrate_learning_finding(finding, row) if row else dict(finding)
+        )
+    try:
+        report = runtime.record_investigation_outcomes(
+            findings=hydrated,
+            objective=str(objective or "").strip(),
+            synchronous=True,
+        )
+        data = report.to_dict() if hasattr(report, "to_dict") else {}
+        return {"available": True, **data}
+    except Exception as exc:  # noqa: BLE001 - learning is off the critical path
+        return {"available": False, "reason": f"SPEC learning failed: {exc}", "attempted": 0}
+
+
 def _planner_todos(runtime: Any, engagement_id: str) -> list[dict[str, str]]:
     activator = getattr(runtime, "activator", None)
     if activator is None:
@@ -1721,6 +1888,16 @@ def build_brief(
             "update": ctf_update,
         }
 
+    # Learn before recalling so a finding verified since the last brief is
+    # already reusable in this one. The learner re-validates the persisted row;
+    # this only supplies the finding/verification pairing.
+    spec_learning_block = _spec_learning_block(
+        runtime,
+        engagement_id=engagement_id,
+        findings=findings,
+        objective=ctf_block.get("objective") or str(objective or ""),
+        db_path=explicit_db_path,
+    )
     spec_recall_block = _spec_recall_block(
         engagement_id,
         objective=ctf_block.get("objective") or str(objective or ""),
@@ -1824,6 +2001,7 @@ def build_brief(
         "spec": spec_block,
         "graph": graph_block,
         "ctf": ctf_block,
+        "spec_learning": spec_learning_block,
         "spec_recall": spec_recall_block,
         "incremental_intelligence": incremental_intelligence_block,
         "application_model": application_model,
@@ -1849,9 +2027,10 @@ def build_brief(
             "SPEC objectives, graph hypotheses and todos are planning data "
             "only: stay in engagement scope, verify before claiming a finding. "
             "Use todowrite to update todo statuses as work advances (this tool "
-            "only seeds them). This brief never writes SPEC: after a confirmed "
-            "finding persist it (verification_agent + submit_deterministic_outcome) "
-            "so later engagements can recall it."
+            "only seeds them). This brief sweeps persisted verified findings "
+            "into SPEC automatically (spec_learning); still persist a confirmed "
+            "finding (verification_agent + submit_deterministic_outcome) so it "
+            "has a canonical verification record to learn from."
         ),
         "authorization": {"grants_execution": False},
     }

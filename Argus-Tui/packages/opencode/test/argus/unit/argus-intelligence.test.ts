@@ -191,6 +191,19 @@ describe("argus-intelligence todo sync", () => {
     ).toBe(0)
   })
 
+  test("advancing both status and priority counts one updated item", () => {
+    const merged = mergeTodos(
+      [{ content: "Check auth", status: "pending", priority: "low" }],
+      [{ content: "Check auth", status: "in_progress", priority: "high" }],
+    )
+    expect(merged.updated).toBe(1)
+    expect(merged.todos[0]).toEqual({
+      content: "Check auth",
+      status: "in_progress",
+      priority: "high",
+    })
+  })
+
   test("syncSuggestedTodos writes only when new work is added and respects sync_todos=false", async () => {
     let stored = [{ content: "Check auth", status: "in_progress", priority: "high" }]
     let updates = 0

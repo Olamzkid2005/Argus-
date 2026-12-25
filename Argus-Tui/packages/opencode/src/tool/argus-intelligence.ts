@@ -5,8 +5,9 @@
  * SPEC objective coverage, the dual-graph planner context or the planner's
  * outstanding work. This native tool exposes one bounded brief built by
  * `argus-workers/tools/run_intel_brief.py` and seeds the session todo list so
- * the model can keep its own progress visible. Planning data only: it never
- * grants execution permission or widens engagement scope.
+ * the model can keep its own progress visible. It also sweeps persisted
+ * verified findings into SPEC via the orchestrator's learner. Planning data
+ * only: it never grants execution permission or widens engagement scope.
  */
 import { execFile } from "child_process"
 import { existsSync } from "fs"
@@ -33,9 +34,11 @@ Returns a bounded JSON brief with:
 - outstanding planner todos and suggested next items
 and, unless sync_todos is false, seeds todowrite with the suggested items.
 This tool seeds todos but does not replace the model's own todowrite updates:
-call todowrite as work advances so statuses move beyond pending. It also never
-writes SPEC — after a confirmed finding, persist it (verification_agent +
-submit_deterministic_outcome) so a later engagement can recall it.
+call todowrite as work advances so statuses move beyond pending. It sweeps the
+engagement's persisted verified findings into SPEC automatically and returns
+spec_learning; still persist a confirmed finding (verification_agent +
+submit_deterministic_outcome) so it has a canonical verification record to
+learn from.
 
 For a CTF, pass ctf_objective and flags_total on first use, then pass
 flag_updates to record each flag separately (flag_id, status, value or
@@ -368,7 +371,6 @@ export function mergeTodos(
       ) {
         next = { ...next, status: suggestedStatus }
         changed = true
-        updated += 1
       }
       const suggestedPriority = String(item?.priority ?? "")
       if (
@@ -377,9 +379,12 @@ export function mergeTodos(
       ) {
         next = { ...next, priority: suggestedPriority }
         changed = true
+      }
+      if (changed) {
+        todos[existingIndex] = next
+        // Count the item once even when status and priority both advanced.
         updated += 1
       }
-      if (changed) todos[existingIndex] = next
       continue
     }
     if (activeCount() >= maxTodos) continue

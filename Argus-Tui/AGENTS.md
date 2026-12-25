@@ -151,3 +151,7 @@ const table = sqliteTable("session", {
   `tools/list` via `collaboration_tool_definitions()` + `mcp_server.get_tools()` and excluded from
   planner-vs-MCP drift by their `collaboration` capability. Blitz's `_collaboration_block` lists
   all 15.
+- **SPEC free-form learning**: `argus-intelligence` (`run_intel_brief.py`) now pairs local
+  findings with their persisted `verification_results` rows and calls
+  `record_investigation_outcomes` (`spec_learning` in the brief) before recall, so free-form
+  sessions write verified experiences automatically (the learner still requires canonical proof).

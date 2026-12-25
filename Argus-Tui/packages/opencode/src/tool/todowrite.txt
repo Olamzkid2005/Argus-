@@ -22,7 +22,8 @@ Skip when:
 - `cancelled` - no longer needed
 
 ## Rules
-- Update status in real time; don't batch completions
+- Always update the list after completing each task/step: mark it `completed` and set the next item `in_progress`
+- Update status in real time; don't batch completions or wait until the end of the session
 - Mark `completed` only after the required work is actually done, including any required verification. Never based on intent.
 - Keep exactly one `in_progress` while work remains
 - If blocked or partial, keep it `in_progress` and add a follow-up todo describing the blocker

@@ -497,3 +497,136 @@ def test_build_brief_reads_postgres_target_and_findings(pg_url_brief, monkeypatc
         assert brief["spec"]["available"] is True
     finally:
         _reset_connection_manager()
+
+
+def test_build_brief_automatically_learns_verified_finding(tmp_path, monkeypatch):
+    """argus-intelligence writes SPEC from persisted verified findings itself.
+
+    A free-form session does not run the orchestrator's verification-close
+    pass, so the brief must sweep the engagement's local findings and their
+    canonical verification_results rows into the same learner. The learner
+    still re-validates the persisted row; this test proves the row is paired
+    and stored as reusable experience without an explicit CLI/tool write.
+    """
+    import json
+
+    from database.sqlite_backend import SQLiteEngagementRepo
+    from spec.service import reset_spec_service
+    from spec.store import _SQLiteSpecStore
+    from tools.verification.contracts import contracts
+
+    db_path = tmp_path / "spec-live.db"
+    monkeypatch.setenv("ARGUS_SPEC_DB", str(db_path))
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    monkeypatch.delenv("ARGUS_CONTINUITY_DB", raising=False)
+    monkeypatch.delenv("ARGUS_LOCAL_DB", raising=False)
+    monkeypatch.delenv("ARGUS_RUN_DB", raising=False)
+
+    tenant = "00000000-0000-0000-0000-00000000a101"
+    created = SQLiteEngagementRepo(str(db_path)).create(
+        {
+            "org_id": tenant,
+            "target": "https://example.com",
+            "target_url": "https://example.com",
+            "status": "running",
+        }
+    )
+    engagement_id = str(created["id"])
+    contract = contracts()[0]
+    evidence_ref = "/tmp/argus-proof-intel.json"
+    result_id = "vr-intel-1"
+
+    findings = SQLiteFindingRepo(str(db_path))
+    try:
+        finding_id = findings.create_finding(
+            engagement_id,
+            "xss",
+            "MEDIUM",
+            "https://example.com/search",
+            {
+                "proof_status": "reproduced",
+                "real_http": True,
+                "proof_evidence_refs": [evidence_ref],
+            },
+            0.9,
+            contract.verifier_id,
+            title="Reflected XSS",
+        )
+    finally:
+        findings.close()
+
+    evidence = {
+        "proof_status": "reproduced",
+        "contract_id": contract.contract_id,
+        "contract_version": contract.version,
+        "verifier_id": contract.verifier_id,
+        "verifier_version": contract.verifier_version,
+        "reproduced": True,
+        "real_http": True,
+        "artifacts": [{"path": evidence_ref, "type": "response"}],
+    }
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """INSERT INTO verification_results (
+                id, engagement_id, finding_id, target, contract_id, contract_version,
+                verifier_id, verifier_version, proof_status, reproduced, supported,
+                completed, evidence_refs, control_refs, artifacts, evidence,
+                blocked_reason, scope_context, authorization_context,
+                payload_digest, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                result_id,
+                engagement_id,
+                finding_id,
+                "https://example.com",
+                contract.contract_id,
+                contract.version,
+                contract.verifier_id,
+                contract.verifier_version,
+                "reproduced",
+                1,
+                1,
+                1,
+                json.dumps([evidence_ref]),
+                json.dumps([]),
+                json.dumps(evidence["artifacts"]),
+                json.dumps(evidence),
+                "",
+                json.dumps({"engagement_id": engagement_id}),
+                json.dumps({"authorized": True}),
+                "test-payload-digest",
+                "2026-12-19T10:00:00+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    reset_spec_service()
+    try:
+        brief = build_brief(
+            engagement_id,
+            objective="reflected xss",
+            db_path=db_path,
+            graph=None,
+            activation=_activation(),
+            max_objectives=2,
+        )
+
+        learning = brief["spec_learning"]
+        assert learning["available"] is True
+        assert learning["attempted"] == 1
+        assert learning["accepted"] == 1
+        assert learning["verified_submissions"] == 1
+
+        store = _SQLiteSpecStore(str(db_path))
+        try:
+            rows = store.list_all(tenant, limit=20)
+            assert any(
+                row.verification_result_id == result_id for row in rows
+            ), "the verified finding was not written to SPEC"
+        finally:
+            store.close()
+    finally:
+        reset_spec_service()

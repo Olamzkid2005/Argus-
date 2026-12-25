@@ -30,12 +30,12 @@ to the module total.
 | `tools` | 158 | `make test-tools` | `group_tools` |
 | `mcp` | 29 | `make test-mcp` | `group_mcp` |
 | `database` | 91 | `make test-database` | `group_database` |
-| `intelligence` | 112 | `make test-intelligence` | `group_intelligence` |
+| `intelligence` | 113 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 89 | `make test-scanning` | `group_scanning` |
 | `security` | 115 | `make test-security` | `group_security` |
 | `reporting` | 38 | `make test-reporting` | `group_reporting` |
-| `continuity` | 67 | `make test-continuity` | `group_continuity` |
+| `continuity` | 68 | `make test-continuity` | `group_continuity` |
 | `integration` | 43 | `make test-integration` | `group_integration` |
 | `e2e` | 15 | `make test-e2e` | `group_e2e` |
 
@@ -766,6 +766,7 @@ to the module total.
 - `tests/test_report_verification_gate.py`
 - `tests/test_root_cause.py`
 - `tests/test_run_engagement.py`
+- `tests/test_run_intel_brief.py`
 - `tests/test_secure_code_intelligence_engine.py`
 - `tests/test_security_coverage_failure_modes.py`
 - `tests/test_shared_intelligence.py`
@@ -1144,6 +1145,7 @@ to the module total.
 - `tests/test_resume_lease_guard.py`
 - `tests/test_resume_scope_authorization.py`
 - `tests/test_run_engagement.py`
+- `tests/test_run_intel_brief.py`
 - `tests/test_session_store.py`
 - `tests/test_snapshot_manager.py`
 - `tests/test_snapshot_service.py`
@@ -1349,7 +1351,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_reproduction_engine.py` — tools
 - `tests/test_response_check.py` — tools
 - `tests/test_run_engagement.py` — continuity, database, intelligence
-- `tests/test_run_intel_brief.py` — database, orchestrator, tools
+- `tests/test_run_intel_brief.py` — continuity, database, intelligence, orchestrator, tools
 - `tests/test_runner.py` — database
 - `tests/test_runtime.py` — tools
 - `tests/test_sandbox.py` — tools
