@@ -1483,6 +1483,62 @@ class MCPServer:
                 payload.setdefault("engagement_id", engagement_id)
             return dispatch_aee_tool(name, payload)
 
+        from agent.collaboration.tools import (
+            COLLABORATION_TOOL_NAMES,
+            dispatch_collaboration_tool,
+        )
+
+        if name in COLLABORATION_TOOL_NAMES:
+            payload = dict(arguments or {})
+            eng = engagement_id or payload.pop("engagement_id", None)
+            if not eng:
+                return MCPToolResult(
+                    success=False,
+                    error="collaboration tools require an engagement_id",
+                    tool=name,
+                ).to_dict()
+            # This MCP boundary has no agent executor: a child record created
+            # here would never run. Refuse execution-requiring delegation
+            # honestly instead of reporting "created" as success.
+            execution_tools = {"delegate_agent", "delegate_agents_parallel", "challenge_discovery"}
+            if name in execution_tools:
+                return MCPToolResult(
+                    success=False,
+                    error=(
+                        f"collaboration tool '{name}' is unavailable over MCP: "
+                        "no agent executor is configured for delegated work. "
+                        "Delegate from an active agent session instead."
+                    ),
+                    tool=name,
+                ).to_dict()
+            try:
+                from agent.collaboration.runtime import CollaborativeRuntime
+
+                runtime = CollaborativeRuntime()
+                session_key = str(payload.pop("session_id", "") or f"mcp:{eng}")
+                handle = runtime.root_for_session(
+                    str(eng),
+                    session_key=session_key,
+                    role="Authority Coordinator",
+                    objective="Free conversation coordination",
+                    execution_mode="conversation",
+                    target=str(payload.get("target", "") or ""),
+                )
+                outcome = dispatch_collaboration_tool(handle, name, payload)
+            except Exception as exc:  # noqa: BLE001 - report the refusal
+                return MCPToolResult(
+                    success=False,
+                    error=str(exc),
+                    tool=name,
+                ).to_dict()
+            return MCPToolResult(
+                success=bool(outcome.get("success")),
+                output=str(outcome.get("output") or ""),
+                error=str(outcome.get("error") or ""),
+                tool=name,
+                data={"structured": outcome.get("findings", [])},
+            ).to_dict()
+
         tool = self._tools.get(name)
         if not tool:
             return MCPToolResult(

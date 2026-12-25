@@ -30,8 +30,11 @@ class SwarmMemory:
         endpoints = memory.get_new_endpoints("idor")
     """
 
-    def __init__(self):
+    def __init__(self, engagement_id: str | None = None, store: Any = None, authority: Any = None):
         self._lock = threading.Lock()
+        self._engagement_id = engagement_id
+        self._store = store
+        self._authority = authority
         # agent_domain -> set of endpoint strings
         self._discovered_endpoints: dict[str, set[str]] = {}
         # agent_domain -> list of tech signals
@@ -277,3 +280,184 @@ class SwarmMemory:
                 ),
                 "completed_agents": list(self._agent_summaries.keys()),
             }
+
+
+    # ── Shared engagement intelligence ────────────────────────────────
+
+    def attach_store(self, engagement_id: str, store: Any, authority: Any = None) -> None:
+        """Bind the in-flight memory to durable engagement storage."""
+        self._engagement_id = engagement_id
+        self._store = store
+        self._authority = authority
+
+    def publish_discovery(
+        self,
+        origin_agent: str,
+        discovery_type: str,
+        summary: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        confidence: float = 0.5,
+        status: str = "observed",
+        evidence_refs: list[str] | None = None,
+        provenance: dict[str, Any] | None = None,
+        engagement_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Publish a durable discovery shared with the engagement's agents."""
+        if self._authority is not None and origin_agent:
+            try:
+                return self._authority.publish_discovery(
+                    origin_agent,
+                    discovery_type,
+                    summary,
+                    payload=payload,
+                    confidence=confidence,
+                    status=status,
+                    evidence_refs=evidence_refs,
+                    provenance=provenance,
+                )
+            except Exception:
+                owner = self._authority.get_agent(origin_agent)
+                if owner is not None:
+                    raise
+        if self._store is not None and (self._engagement_id or engagement_id):
+            from .collaboration.store import new_id, now_iso
+
+            eng = self._engagement_id or engagement_id
+            stamp = now_iso()
+            row = {
+                "id": new_id("disc"),
+                "engagement_id": eng,
+                "origin_agent_id": origin_agent,
+                "discovery_type": discovery_type,
+                "summary": str(summary).strip(),
+                "payload": dict(payload or {}),
+                "confidence": float(confidence),
+                "status": status,
+                "evidence_refs": list(evidence_refs or []),
+                "provenance": {
+                    **dict(provenance or {}),
+                    "origin_agent_id": origin_agent,
+                    "engagement_id": eng,
+                },
+                "fingerprint": "",
+                "content_hash": "",
+                "conflict_of": "",
+                "superseded_by": "",
+                "created_at": stamp,
+                "updated_at": stamp,
+            }
+            with self._store.transaction() as conn:
+                self._store.insert_discovery(conn, row)
+            return {**row, "deduplicated": False, "conflict": False}
+        # In-memory fallback (single process without persistence).
+        with self._lock:
+            self._discoveries = getattr(self, "_discoveries", [])
+            entry = {
+                "id": f"disc-mem-{len(self._discoveries) + 1}",
+                "engagement_id": engagement_id or self._engagement_id or "",
+                "origin_agent_id": origin_agent,
+                "discovery_type": discovery_type,
+                "summary": str(summary).strip(),
+                "payload": dict(payload or {}),
+                "confidence": float(confidence),
+                "status": status,
+                "evidence_refs": list(evidence_refs or []),
+                "provenance": dict(provenance or {}),
+            }
+            self._discoveries.append(entry)
+            return {**entry, "deduplicated": False, "conflict": False}
+
+    def query_discoveries(
+        self,
+        consuming_agent: str,
+        *,
+        query: str = "",
+        discovery_type: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        include_own: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Retrieve relevant discoveries made by peers in the same engagement."""
+        if self._authority is not None and consuming_agent:
+            try:
+                return self._authority.query_discoveries(
+                    consuming_agent,
+                    query=query,
+                    discovery_type=discovery_type,
+                    status=status,
+                    limit=limit,
+                    include_own=include_own,
+                )
+            except Exception:
+                if self._authority.get_agent(consuming_agent) is not None:
+                    raise
+        if self._store is not None and self._engagement_id:
+            rows = self._store.query_discoveries(
+                self._engagement_id, discovery_type=discovery_type, status=status, limit=500
+            )
+            if not include_own:
+                rows = [r for r in rows if r.get("origin_agent_id") != consuming_agent]
+            if query:
+                terms = [t for t in str(query).lower().split() if t]
+                rows = [
+                    r for r in rows
+                    if any(
+                        term in f"{r.get('discovery_type','')} {r.get('summary','')}".lower()
+                        for term in terms
+                    )
+                ]
+            return rows[: max(1, int(limit))]
+        with self._lock:
+            rows = list(getattr(self, "_discoveries", []))
+            if not include_own:
+                rows = [r for r in rows if r.get("origin_agent_id") != consuming_agent]
+            if discovery_type:
+                rows = [r for r in rows if r.get("discovery_type") == discovery_type]
+            if status:
+                rows = [r for r in rows if r.get("status") == status]
+            return rows[: max(1, int(limit))]
+
+    def update_discovery_status(
+        self,
+        discovery_id: str,
+        status: str,
+        *,
+        actor_agent: str,
+        evidence_refs: list[str] | None = None,
+        superseded_by: str = "",
+    ) -> dict[str, Any]:
+        if self._authority is not None:
+            return self._authority.update_discovery_status(
+                discovery_id,
+                status,
+                actor_agent_id=actor_agent,
+                evidence_refs=evidence_refs,
+                superseded_by=superseded_by,
+            )
+        with self._lock:
+            for row in getattr(self, "_discoveries", []):
+                if row.get("id") == discovery_id:
+                    row["status"] = status
+                    if superseded_by:
+                        row["superseded_by"] = superseded_by
+                    if evidence_refs:
+                        row.setdefault("evidence_refs", []).extend(evidence_refs)
+                    return dict(row)
+        raise KeyError(discovery_id)
+
+    def discovery_conflicts(self, consuming_agent: str) -> list[dict[str, Any]]:
+        if self._authority is not None:
+            try:
+                return self._authority.discovery_conflicts(consuming_agent)
+            except Exception:
+                pass
+        rows = self.query_discoveries(consuming_agent, limit=500)
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            groups.setdefault(row.get("fingerprint") or row.get("id", ""), []).append(row)
+        return [
+            {"fingerprint": key, "discoveries": group}
+            for key, group in groups.items()
+            if len({r.get("content_hash") for r in group}) > 1
+        ]

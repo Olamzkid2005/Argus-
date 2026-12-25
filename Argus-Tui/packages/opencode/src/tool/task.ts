@@ -16,6 +16,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
 import * as Log from "@opencode-ai/core/util/log"
 import { recordSubagentResult } from "@/argus/engagement/subagent-results"
+import { callCollaborationLifecycle } from "@/argus/engagement/collaboration-lifecycle"
 import {
   buildProgressSnapshot,
   buildSnapshotFromText,
@@ -280,6 +281,17 @@ export const TaskTool = Tool.define(
     const bridgeBestEffort = (command: string, payload: Record<string, unknown>) =>
       bridge(command, payload).pipe(Effect.catch(() => Effect.succeed(undefined as Record<string, any> | undefined)))
 
+    const callCollaboration = (command: string, payload: Record<string, unknown>) =>
+      Effect.tryPromise({
+        try: () => callCollaborationLifecycle(command, payload),
+        catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+      })
+
+    const collaborationBestEffort = (command: string, payload: Record<string, unknown>) =>
+      callCollaboration(command, payload).pipe(
+        Effect.catch(() => Effect.succeed(undefined as Record<string, any> | undefined)),
+      )
+
     const startMonitor = Effect.fn("TaskTool.startMonitor")(function* (input: {
       taskId: SessionID
       engagementId: string
@@ -299,11 +311,27 @@ export const TaskTool = Tool.define(
             .messages({ sessionID: input.taskId, limit: 40 })
             .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
           const snapshot = buildProgressSnapshot({ messages: msgs, status: "running" })
-          yield* bridgeBestEffort("progress", {
-            engagement_id: input.engagementId,
-            task_id: input.taskId,
-            snapshot,
-          })
+          // Empty heartbeats must not compete with the child's final snapshot:
+          // the store merges lists, but a late or failed empty write can still
+          // hold the database lock while the durable result is being saved.
+          const hasProgress =
+            Boolean(snapshot.summary || snapshot.current_hypothesis || snapshot.next_proposed_action) ||
+            [
+              snapshot.tools_invoked,
+              snapshot.endpoints_examined,
+              snapshot.new_evidence,
+              snapshot.findings,
+              snapshot.hypotheses_rejected,
+              snapshot.blockers,
+              snapshot.flags,
+            ].some((items) => items.length > 0)
+          if (hasProgress) {
+            yield* bridgeBestEffort("progress", {
+              engagement_id: input.engagementId,
+              task_id: input.taskId,
+              snapshot,
+            })
+          }
           const supervised = yield* bridgeBestEffort("supervise", {
             engagement_id: input.engagementId,
             task_id: input.taskId,
@@ -338,6 +366,11 @@ export const TaskTool = Tool.define(
               task_id: input.taskId,
               reason: action === "terminate" ? String(supervised.reason || "hard_runtime_limit") : "stagnation",
               detail: `supervisor action=${action} reason=${String(supervised.reason || "")}`,
+            })
+            yield* collaborationBestEffort("cancelled", {
+              engagement_id: input.engagementId,
+              session_id: input.taskId,
+              reason: action === "terminate" ? String(supervised.reason || "hard_runtime_limit") : "stagnation",
             })
             return
           }
@@ -467,6 +500,11 @@ export const TaskTool = Tool.define(
           reason: String(params.reason ?? "operator_terminated"),
           detail: String(params.detail ?? ""),
         })
+        yield* collaborationBestEffort("cancelled", {
+          engagement_id: engagementId,
+          session_id: taskIdText,
+          reason: String(params.reason ?? "operator_terminated"),
+        })
         return respond(`Subagent terminated: ${taskIdText}`, { checkpoint, termination: result })
       }
       // replace: checkpoint and handover before terminating the old child, then
@@ -515,14 +553,6 @@ export const TaskTool = Tool.define(
         checkpointGraceMs: params.checkpoint_grace_ms,
         hardRuntimeMs: params.hard_runtime_ms,
       })
-      yield* background.cancel(taskIdText).pipe(Effect.ignore)
-      yield* ops.cancel(SessionID.make(taskIdText)).pipe(Effect.ignore)
-      const termination = yield* bridgeBestEffort("terminate", {
-        engagement_id: engagementId,
-        task_id: taskIdText,
-        reason: "replaced",
-        detail: "parent requested replacement after handover",
-      })
       const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
         Effect.provideService(Database.Service, database),
         Effect.orDie,
@@ -564,6 +594,49 @@ export const TaskTool = Tool.define(
         "### Additional parent instruction",
         extraInstruction || "Continue from the handover. Do not repeat completed work.",
       ].join("\n")
+      // Enforce both delegation limits atomically through DelegationAuthority
+      // before stopping the old task. A refused replacement leaves the old
+      // task untouched and removes the unused child session.
+      const registration = yield* callCollaboration("register", {
+        engagement_id: engagementId,
+        session_id: String(newSession.id),
+        parent_session_id: String(ctx.sessionID),
+        objective,
+        role: next.name,
+        reason: description,
+        execution_mode: "tui",
+        agent: next.name,
+        task_type: "tui_task",
+        replace_agent_id: taskIdText,
+      }).pipe(Effect.catch((error) => Effect.succeed({ success: false, error: error.message })))
+      if (registration?.success === false) {
+        const denied = registration as { reason?: string; error?: string }
+        yield* sessions.remove(newSession.id).pipe(Effect.ignore)
+        return respond(
+          `Replacement blocked: ${taskIdText}`,
+          {
+            allowed: false,
+            reason: denied.reason ?? denied.error ?? "delegation limit reached",
+            detail: denied.error ?? "delegation limit reached",
+            old_task_id: taskIdText,
+          },
+          {},
+          "error",
+        )
+      }
+      yield* background.cancel(taskIdText).pipe(Effect.ignore)
+      yield* ops.cancel(SessionID.make(taskIdText)).pipe(Effect.ignore)
+      const termination = yield* bridgeBestEffort("terminate", {
+        engagement_id: engagementId,
+        task_id: taskIdText,
+        reason: "replaced",
+        detail: "parent requested replacement after handover",
+      })
+      yield* collaborationBestEffort("cancelled", {
+        engagement_id: engagementId,
+        session_id: taskIdText,
+        reason: "replaced",
+      })
       yield* bridgeBestEffort("start", {
         engagement_id: engagementId,
         task_id: newSession.id,
@@ -595,6 +668,11 @@ export const TaskTool = Tool.define(
       const startedAt = Date.now()
       let replacementLogged = false
       const runReplacement = Effect.gen(function* () {
+        yield* collaborationBestEffort("running", {
+          engagement_id: engagementId,
+          session_id: String(newSession.id),
+          progress: description,
+        })
         const parts = yield* ops.resolvePromptParts(replacementPrompt)
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),
@@ -617,7 +695,7 @@ export const TaskTool = Tool.define(
         return text
       })
       const runLogged = Effect.onExit(runReplacement, (exit) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           if (replacementLogged) return
           replacementLogged = true
           const status = Exit.isSuccess(exit) ? "completed" : Exit.hasInterrupts(exit) ? "cancelled" : "failed"
@@ -641,6 +719,26 @@ export const TaskTool = Tool.define(
             output: text,
             error: error ?? "",
           })
+          if (status === "completed") {
+            yield* collaborationBestEffort("completed", {
+              engagement_id: engagementId,
+              session_id: String(newSession.id),
+              summary: text.slice(0, 2000),
+              result: { output: text.slice(0, 20000) },
+            })
+          } else if (status === "cancelled") {
+            yield* collaborationBestEffort("cancelled", {
+              engagement_id: engagementId,
+              session_id: String(newSession.id),
+              reason: error ?? "cancelled",
+            })
+          } else {
+            yield* collaborationBestEffort("failed", {
+              engagement_id: engagementId,
+              session_id: String(newSession.id),
+              error: error ?? "task failed",
+            })
+          }
         }),
       )
       const info = yield* background.start({
@@ -837,6 +935,9 @@ export const TaskTool = Tool.define(
       const parentAgent = parent.agent
         ? yield* agent.get(parent.agent).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
         : undefined
+      const engagementId =
+        (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
+        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
       const nextSession =
         session ??
         (yield* sessions.create({
@@ -855,6 +956,25 @@ export const TaskTool = Tool.define(
             })) ?? []),
           ],
         }))
+      if (engagementId) {
+        // Creation/admission is enforced atomically by DelegationAuthority:
+        // depth, direct-child count and record insertion share one transaction.
+        const registration = yield* callCollaboration("register", {
+          engagement_id: engagementId,
+          session_id: String(nextSession.id),
+          parent_session_id: String(ctx.sessionID),
+          objective: description,
+          role: next.name,
+          reason: description,
+          execution_mode: "tui",
+          agent: next.name,
+          task_type: "tui_task",
+        }).pipe(Effect.catch((error) => Effect.succeed({ success: false, error: error.message })))
+        if (registration?.success === false) {
+          if (!session) yield* sessions.remove(nextSession.id).pipe(Effect.ignore)
+          return yield* Effect.fail(new Error(String(registration.error ?? "delegation limit reached")))
+        }
+      }
 
       const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
         Effect.provideService(Database.Service, database),
@@ -866,9 +986,6 @@ export const TaskTool = Tool.define(
         modelID: msg.info.modelID,
         providerID: msg.info.providerID,
       }
-      const engagementId =
-        (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
-        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
       const runId = (process.env.OPENCODE_RUN_ID ?? "").trim() || ctx.sessionID
       const limits = limitsFromParams(params)
       const metadata: TaskMetadata = {
@@ -919,6 +1036,13 @@ export const TaskTool = Tool.define(
       const subagentStartedAt = Date.now()
 
       const runTask = Effect.fn("TaskTool.runTask")(function* () {
+        if (engagementId) {
+          yield* collaborationBestEffort("running", {
+            engagement_id: engagementId,
+            session_id: String(nextSession.id),
+            progress: description,
+          })
+        }
         const parts = yield* ops.resolvePromptParts(promptText)
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),
@@ -967,7 +1091,7 @@ export const TaskTool = Tool.define(
       }
       const logged = (effect: Effect.Effect<string>) =>
         Effect.onExit(effect, (exit) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             const status = Exit.isSuccess(exit) ? "completed" : Exit.hasInterrupts(exit) ? "cancelled" : "failed"
             const error = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined
             const text = Exit.isSuccess(exit) ? exit.value : ""
@@ -982,6 +1106,28 @@ export const TaskTool = Tool.define(
               output: text,
               error: error ?? "",
             })
+            if (engagementId) {
+              if (status === "completed") {
+                yield* collaborationBestEffort("completed", {
+                  engagement_id: engagementId,
+                  session_id: String(nextSession.id),
+                  summary: text.slice(0, 2000),
+                  result: { output: text.slice(0, 20000) },
+                })
+              } else if (status === "cancelled") {
+                yield* collaborationBestEffort("cancelled", {
+                  engagement_id: engagementId,
+                  session_id: String(nextSession.id),
+                  reason: error ?? "cancelled",
+                })
+              } else {
+                yield* collaborationBestEffort("failed", {
+                  engagement_id: engagementId,
+                  session_id: String(nextSession.id),
+                  error: error ?? "task failed",
+                })
+              }
+            }
           }),
         )
 
@@ -1176,9 +1322,17 @@ export const TaskTool = Tool.define(
       return yield* Effect.onExit(launch, (exit) =>
         Exit.isSuccess(exit)
           ? Effect.void
-          : Effect.sync(() => {
+          : Effect.gen(function* () {
               const status = Exit.hasInterrupts(exit) ? "cancelled" : "failed"
-              logTerminal(status, Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined)
+              const error = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined
+              logTerminal(status, error)
+              if (engagementId) {
+                yield* collaborationBestEffort(status === "cancelled" ? "cancelled" : "failed", {
+                  engagement_id: engagementId,
+                  session_id: String(nextSession.id),
+                  ...(status === "cancelled" ? { reason: error ?? "cancelled" } : { error: error ?? "task failed" }),
+                })
+              }
             }),
       )
     })

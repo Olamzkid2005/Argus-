@@ -177,6 +177,8 @@ class BlitzSubAgent:
     #: Shared access-control boundary investigator (created locally when none
     #: is supplied by the supervisor).
     access_control: Any = None
+    #: Collaboration handle bound to this agent's durable hierarchy record.
+    collaboration: Any = None
 
     _executions: list[BlitzToolExecution] = field(default_factory=list)
     _findings: list[dict[str, Any]] = field(default_factory=list)
@@ -246,9 +248,13 @@ class BlitzSubAgent:
     def _permitted_tools(self) -> tuple[str, ...]:
         """Tools actually exposed and executable for this objective."""
         assigned = self._assigned_tools()
-        if self.eligible_tools is None:
-            return assigned
-        return tuple(name for name in assigned if name in self.eligible_tools)
+        if self.eligible_tools is not None:
+            assigned = tuple(name for name in assigned if name in self.eligible_tools)
+        if self.collaboration is not None:
+            assigned = tuple(
+                name for name in assigned if self.collaboration.is_tool_authorized(name)
+            )
+        return assigned
 
     def _render_tools(self) -> str:
         lines: list[str] = []
@@ -347,9 +353,42 @@ class BlitzSubAgent:
                 "",
                 "Findings you have proposed so far: "
                 + str(len(self._findings)),
+                *self._collaboration_block(),
                 "Return the next JSON decision.",
             ]
         )
+
+    def _collaboration_block(self) -> list[str]:
+        if self.collaboration is None:
+            return []
+        try:
+            row = self.collaboration.refresh()
+            depth = row.get("depth", 0)
+            parent = row.get("parent_agent_id") or "none"
+        except Exception:  # noqa: BLE001 - prompt support is advisory
+            depth = 0
+            parent = "unknown"
+        return [
+            "",
+            "Collaboration capabilities (structured actions, not in permitted tools):",
+            f"  agent_id={self.collaboration.agent_id} depth={depth} parent={parent}",
+            "  - delegate_agent {objective, role, reason, deliverables, tool_authorization, wait}: "
+            "launch a child specialist with its own context (bounded by configured depth/children). "
+            "Runs asynchronously unless wait=true; collect later with wait_for_agent.",
+            "  - delegate_agents_parallel {tasks, reason, wait}: launch several specialists concurrently.",
+            "  - wait_for_agent {agent_id, timeout}: collect a delegated child's result.",
+            "  - send_agent_message {recipient_id, message_type, payload, correlation_id, evidence_refs}: "
+            "communicate with a related agent.",
+            "  - read_agent_messages {message_types, limit}: read messages addressed to you.",
+            "  - publish_discovery {discovery_type, summary, payload, confidence, status, evidence_refs}: "
+            "share a discovery with the engagement.",
+            "  - query_discoveries {query, discovery_type, status, limit}: retrieve peer discoveries.",
+            "  - challenge_discovery {discovery_id, reason, wait}: challenge a peer discovery and "
+            "launch an independent verification task.",
+            "  - submit_verification_result {discovery_id, outcome, evidence_refs, notes}: "
+            "record the verdict of your verification task.",
+            "  - collaboration_hierarchy {}: inspect the hierarchy and statuses.",
+        ]
 
     # ── execution ─────────────────────────────────────────────────────────
 
@@ -399,6 +438,14 @@ class BlitzSubAgent:
             )
             self._errors.append(message)
             self._emit("tool_ineligible_refused", tool=tool, error=message)
+            return None
+        if self.collaboration is not None and not self.collaboration.is_tool_authorized(tool):
+            message = (
+                f"refused tool {tool!r}: not authorized by this agent's "
+                "persisted tool grant"
+            )
+            self._errors.append(message)
+            self._emit("tool_authorization_refused", tool=tool, error=message)
             return None
         permitted = self._permitted_tools()
         if tool not in permitted:
@@ -1288,6 +1335,69 @@ class BlitzSubAgent:
         except work_contract.ContractViolation as exc:
             return payload, list(exc.errors)
 
+    # ── collaboration actions ─────────────────────────────────────────────
+
+    def _execute_collaboration(
+        self, tool: str, arguments: dict[str, Any]
+    ) -> BlitzToolExecution | None:
+        from agent.collaboration.tools import (
+            COLLABORATION_TOOL_NAMES,
+            dispatch_collaboration_tool,
+        )
+
+        if tool not in COLLABORATION_TOOL_NAMES or self.collaboration is None:
+            return None
+        execution_id = f"collab-{uuid.uuid4().hex[:12]}"
+        started = time.time()
+        try:
+            outcome = dispatch_collaboration_tool(
+                self.collaboration, tool, dict(arguments or {})
+            )
+        except Exception as exc:  # noqa: BLE001 - child failure must not crash parent
+            outcome = {"success": False, "error": str(exc), "output": ""}
+        output = str(outcome.get("output") or "")
+        success = bool(outcome.get("success", False))
+        error = str(outcome.get("error") or "")
+        record = BlitzToolExecution(
+            execution_id=execution_id,
+            tool=tool,
+            args=(),
+            target=str(arguments.get("target") or self.target),
+            success=success,
+            status="success" if success else "failed",
+            duration_ms=int((time.time() - started) * 1000),
+            findings_count=0,
+            output_snippet=_bounded(output),
+            error=_bounded(error, 400),
+            fingerprint=approach_fingerprint(tool, arguments),
+        )
+        self._executions.append(record)
+        # A child's evidence-backed findings return through the hierarchy.
+        if tool == "delegate_agent" and success:
+            try:
+                payload = json.loads(output) if output else {}
+            except (TypeError, ValueError):
+                payload = {}
+            for finding in payload.get("findings") or []:
+                if (
+                    isinstance(finding, dict)
+                    and finding.get("evidence_refs")
+                    and not any(
+                        str(f.get("title")) == str(finding.get("title"))
+                        for f in self._findings
+                    )
+                ):
+                    self._findings.append(dict(finding))
+        self._emit(
+            "collaboration_action",
+            tool=tool,
+            success=success,
+            execution_id=execution_id,
+            output=_bounded(output, 600),
+            error=_bounded(error, 300),
+        )
+        return record
+
     # ── lifecycle ─────────────────────────────────────────────────────────
 
     def run(self) -> BlitzAgentReport:
@@ -1492,6 +1602,14 @@ class BlitzSubAgent:
                 if not tool:
                     self._errors.append("agent requested an action with no tool name")
                     break
+                from agent.collaboration.tools import COLLABORATION_TOOL_NAMES
+
+                if (
+                    self.collaboration is not None
+                    and tool in COLLABORATION_TOOL_NAMES
+                ):
+                    self._execute_collaboration(tool, arguments)
+                    continue
                 # Access-control stagnation guard: once a boundary has been
                 # observed, equivalent requests are refused and the agent stops
                 # at a safe boundary so the supervisor can replan from evidence.

@@ -5,7 +5,7 @@ import { tmpdir } from "os"
 import { join } from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
-import { Effect, Layer } from "effect"
+import { Effect, Exit, Layer } from "effect"
 import { Agent } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -17,6 +17,8 @@ import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
 import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { ArgusCollaborationTool } from "@/tool/argus-collaboration"
+import { callCollaborationLifecycle } from "@/argus/engagement/collaboration-lifecycle"
 import { Truncate } from "@/tool/truncate"
 import { ToolRegistry } from "@/tool/registry"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -210,6 +212,20 @@ function stubOps(opts?: {
   }
 }
 
+async function waitFor<T>(
+  read: () => T | Promise<T>,
+  accept: (value: T) => boolean,
+  timeoutMs = 30_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  let value = await read()
+  while (!accept(value) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    value = await read()
+  }
+  return value
+}
+
 function ctxFor(chat: SessionID, assistant: MessageID, engagementId: string, ops: TaskPromptOps, extra: Record<string, any> = {}) {
   return {
     sessionID: chat,
@@ -372,6 +388,21 @@ describe("tool.task supervision actions", () => {
         authorization: auth,
         limits: { stagnation_seconds: 9, hard_runtime_seconds: 42, checkpoint_grace_seconds: 3 },
       })
+      const trackedOld = yield* Effect.promise(() =>
+        callCollaborationLifecycle("register", {
+          engagement_id: env.engagementId,
+          session_id: oldTask,
+          parent_session_id: String(chat.id),
+          objective: "Test partner JWT",
+          role: "general",
+          reason: "Tracked replacement test",
+          execution_mode: "tui",
+          agent: "general",
+          task_type: "tui_task",
+        }),
+      )
+      expect(trackedOld.success).toBe(true)
+      expect(trackedOld.status).toBe("created")
       bridge(env.env, "progress", {
         engagement_id: env.engagementId,
         task_id: oldTask,
@@ -425,6 +456,28 @@ describe("tool.task supervision actions", () => {
       const child = yield* sessions.get(newTask as SessionID)
       expect(child.parentID).toBe(chat.id)
 
+      const oldCollab = yield* Effect.promise(() =>
+        waitFor(
+          () =>
+            callCollaborationLifecycle("lookup", {
+              engagement_id: env.engagementId,
+              session_id: oldTask,
+            }),
+          (result) => result.agent?.status === "cancelled",
+        ),
+      )
+      expect(oldCollab.agent?.status).toBe("cancelled")
+      const newCollab = yield* Effect.promise(() =>
+        waitFor(
+          () =>
+            callCollaborationLifecycle("lookup", {
+              engagement_id: env.engagementId,
+              session_id: newTask,
+            }),
+          (result) => result.agent?.status === "completed",
+        ),
+      )
+      expect(newCollab.agent?.status).toBe("completed")
       const oldState = bridge(env.env, "state", { engagement_id: env.engagementId, task_id: oldTask })
       expect(oldState.lifecycle.status).toBe("replaced")
       expect(oldState.lifecycle.replaced_by).toBe(newTask)
@@ -448,7 +501,7 @@ describe("tool.task supervision actions", () => {
       expect(children.filter((item) => item.id === newTask)).toHaveLength(1)
     })
     return Effect.ensuring(body, Effect.sync(() => env.restore()))
-  })
+  }, 240_000)
 
   it.instance("normal task run records supervision start and final progress snapshot", () => {
     const env = setupEnv()
@@ -487,7 +540,15 @@ describe("tool.task supervision actions", () => {
       expect(result.metadata.state).toBe("completed")
       expect(childTask).toBeTruthy()
       expect(String(result.metadata.sessionId)).toBe(childTask)
-      const state = bridge(env.env, "state", { engagement_id: env.engagementId, task_id: childTask })
+      const state = yield* Effect.promise(() =>
+        waitFor(
+          () => bridge(env.env, "state", { engagement_id: env.engagementId, task_id: childTask }),
+          (value) =>
+            value.found === true &&
+            Array.isArray(value.progress?.new_evidence) &&
+            value.progress.new_evidence.includes("partner token has tenant_id"),
+        ),
+      )
       expect(state.found).toBe(true)
       expect(state.progress.new_evidence).toContain("partner token has tenant_id")
       expect(state.progress.findings.some((item: string) => item.includes("JWT confusion"))).toBe(true)
@@ -498,6 +559,281 @@ describe("tool.task supervision actions", () => {
       expect(types.has("subagent.started")).toBe(true)
       expect(types.has("subagent.progress")).toBe(true)
       expect(types.has("subagent.evidence.discovered")).toBe(true)
+      // The native TUI task lifecycle updates the same collaboration agent
+      // record: creation, running and completion stay on the child id.
+      const lifecycle = yield* Effect.promise(() =>
+        waitFor(
+          () =>
+            callCollaborationLifecycle("lookup", {
+              engagement_id: env.engagementId,
+              session_id: childTask,
+            }),
+          (result) => result.agent?.status === "completed",
+        ),
+      )
+      expect(lifecycle.success).toBe(true)
+      expect(lifecycle.agent?.id).toBe(childTask)
+      expect(lifecycle.agent?.status).toBe("completed")
+      expect(lifecycle.agent?.parent_agent_id).toBe(chat.id)
+      yield* sessions.get(chat.id)
+    })
+    return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
+
+  it.instance("records a failed native task on the collaboration agent record", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const failingOps: TaskPromptOps = {
+        cancel: () => Effect.void,
+        resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
+        prompt: () => Effect.die(new Error("simulated child failure")),
+      }
+      const result = yield* def.execute(
+        {
+          description: "Failing child",
+          prompt: "Fail deterministically",
+          subagent_type: "general",
+        },
+        ctxFor(chat.id, assistant.id, env.engagementId, failingOps),
+      )
+      expect(result.metadata.state).toBe("error")
+      const childTask = String(result.metadata.sessionId)
+      const lifecycle = yield* Effect.promise(() =>
+        callCollaborationLifecycle("lookup", {
+          engagement_id: env.engagementId,
+          session_id: childTask,
+        }),
+      )
+      expect(lifecycle.success).toBe(true)
+      expect(lifecycle.agent?.status).toBe("failed")
+    })
+    return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
+
+  it.instance("enforces delegation depth for task creation without leaving an orphan session", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      let prompts = 0
+      const ops = stubOps({
+        onPrompt: () => {
+          prompts += 1
+        },
+      })
+      process.env.ARGUS_DELEGATION_MAX_DEPTH = "0"
+      const exit = yield* Effect.exit(
+        def.execute(
+          {
+            description: "Blocked child",
+            prompt: "Must not run",
+            subagent_type: "general",
+          },
+          ctxFor(chat.id, assistant.id, env.engagementId, ops),
+        ),
+      )
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(prompts).toBe(0)
+      const children = yield* sessions.children(chat.id)
+      expect(children).toHaveLength(0)
+    })
+    return Effect.ensuring(
+      body,
+      Effect.sync(() => {
+        delete process.env.ARGUS_DELEGATION_MAX_DEPTH
+        env.restore()
+      }),
+    )
+  })
+
+  it.instance("blocks replacement at the child limit without killing the old task or leaving an orphan session", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const background = yield* BackgroundJob.Service
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      let oldPrompts = 0
+      let promptStarted!: () => void
+      const promptReady = new Promise<void>((resolve) => {
+        promptStarted = resolve
+      })
+      const cancelled: string[] = []
+      const blockingOps: TaskPromptOps = {
+        cancel: (sessionID) =>
+          Effect.sync(() => {
+            cancelled.push(String(sessionID))
+          }),
+        resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
+        prompt: (input) =>
+          Effect.sync(() => {
+            oldPrompts += 1
+            promptStarted()
+            return reply(input, "old task running")
+          }).pipe(Effect.andThen(Effect.never)),
+      }
+      const started = yield* def.execute(
+        {
+          description: "Long running old child",
+          prompt: "Stay running until replaced or cancelled",
+          subagent_type: "general",
+          background: true,
+        },
+        ctxFor(chat.id, assistant.id, env.engagementId, blockingOps),
+      )
+      expect(started.metadata.background).toBe(true)
+      const oldTask = String(started.metadata.sessionId)
+      yield* Effect.promise(() => promptReady)
+      expect(oldPrompts).toBe(1)
+      // Let the background run record its running lifecycle before the limit
+      // test changes the effective delegation configuration.
+      yield* Effect.sleep("250 millis")
+      process.env.ARGUS_DELEGATION_MAX_DIRECT_CHILDREN = "1"
+      const replacement = yield* def.execute(
+        {
+          action: "replace",
+          task_id: oldTask,
+          subagent_type: "general",
+          description: "Blocked replacement",
+          prompt: "Continue with replacement",
+        },
+        ctxFor(chat.id, assistant.id, env.engagementId, blockingOps),
+      )
+      expect(replacement.metadata.state).toBe("error")
+      const payload = supervisionPayload(replacement.output)
+      expect(payload.allowed).toBe(false)
+      expect(payload.reason).toBe("max_children")
+      expect(payload.old_task_id).toBe(oldTask)
+      const oldJob = yield* background.get(oldTask)
+      expect(oldJob?.status).toBe("running")
+      expect(cancelled).not.toContain(oldTask)
+      const children = yield* sessions.children(chat.id)
+      expect(children.map((item) => String(item.id))).toEqual([oldTask])
+      const lifecycle = yield* Effect.promise(() =>
+        callCollaborationLifecycle("lookup", {
+          engagement_id: env.engagementId,
+          session_id: oldTask,
+        }),
+      )
+      expect(lifecycle.agent?.status).not.toBe("cancelled")
+      expect(oldPrompts).toBe(1)
+      yield* background.cancel(oldTask).pipe(Effect.ignore)
+    })
+    return Effect.ensuring(
+      body,
+      Effect.sync(() => {
+        delete process.env.ARGUS_DELEGATION_MAX_DIRECT_CHILDREN
+        env.restore()
+      }),
+    )
+  })
+
+  it.instance("argus-collaboration waits on and cancels native task jobs", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const background = yield* BackgroundJob.Service
+      const { chat, assistant } = yield* seed()
+      const taskTool = yield* TaskTool
+      const taskDef = yield* taskTool.init()
+      const collaborationTool = yield* ArgusCollaborationTool
+      const collaborationDef = yield* collaborationTool.init()
+      const cancelled: string[] = []
+      const blockingOps: TaskPromptOps = {
+        cancel: (sessionID) =>
+          Effect.sync(() => {
+            cancelled.push(String(sessionID))
+          }),
+        resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
+        prompt: (input) =>
+          Effect.sync(() => reply(input, "native child still running")).pipe(Effect.andThen(Effect.never)),
+      }
+      const started = yield* taskDef.execute(
+        {
+          description: "Native wait child",
+          prompt: "Wait until cancelled",
+          subagent_type: "general",
+          background: true,
+        },
+        ctxFor(chat.id, assistant.id, env.engagementId, blockingOps),
+      )
+      expect(started.metadata.background).toBe(true)
+      const childTask = String(started.metadata.sessionId)
+      const job = yield* background.get(childTask)
+      expect(job?.status).toBe("running")
+
+      const waitResult = yield* collaborationDef.execute(
+        { action: "wait", agent_id: childTask, timeout: 0.05 },
+        ctxFor(chat.id, assistant.id, env.engagementId, blockingOps),
+      )
+      const waitEnvelope = JSON.parse(waitResult.output)
+      expect(waitEnvelope.success).toBe(true)
+      const waitPayload = JSON.parse(waitEnvelope.output)
+      expect(waitPayload.status).toBe("running")
+      expect(waitPayload.timedOut).toBe(true)
+      expect(waitPayload.source).toBe("native_tui_task")
+
+      const cancelResult = yield* collaborationDef.execute(
+        { action: "cancel", agent_id: childTask, reason: "operator stop" },
+        ctxFor(chat.id, assistant.id, env.engagementId, blockingOps),
+      )
+      const cancelEnvelope = JSON.parse(cancelResult.output)
+      expect(cancelEnvelope.success).toBe(true)
+      const cancelPayload = JSON.parse(cancelEnvelope.output)
+      expect(cancelPayload.cancelled).toContain(childTask)
+      expect(cancelPayload.native_cancelled).toContain(childTask)
+      expect(cancelled).toContain(childTask)
+      const cancelledJob = yield* background.get(childTask)
+      expect(cancelledJob?.status).toBe("cancelled")
+      const lifecycle = yield* Effect.promise(() =>
+        waitFor(
+          () =>
+            callCollaborationLifecycle("lookup", {
+              engagement_id: env.engagementId,
+              session_id: childTask,
+            }),
+          (result) => result.agent?.status === "cancelled",
+        ),
+      )
+      expect(lifecycle.agent?.status).toBe("cancelled")
+
+      const waitAfterCancel = yield* collaborationDef.execute(
+        { action: "wait", agent_id: childTask, timeout: 0.05 },
+        ctxFor(chat.id, assistant.id, env.engagementId, blockingOps),
+      )
+      const afterEnvelope = JSON.parse(waitAfterCancel.output)
+      const afterPayload = JSON.parse(afterEnvelope.output)
+      expect(afterPayload.status).toBe("cancelled")
+      expect(afterPayload.source).toBe("native_tui_task")
+
+      // A persisted active collaboration record with no native job must not be
+      // presented as a waitable native task.
+      const orphan = yield* Effect.promise(() =>
+        callCollaborationLifecycle("register", {
+          engagement_id: env.engagementId,
+          session_id: "ses_persisted_orphan",
+          parent_session_id: String(chat.id),
+          objective: "Persisted only child",
+          reason: "no native job",
+          execution_mode: "tui",
+          agent: "general",
+          task_type: "tui_task",
+        }),
+      )
+      expect(orphan.success).toBe(true)
+      const orphanWait = yield* collaborationDef.execute(
+        { action: "wait", agent_id: "ses_persisted_orphan", timeout: 0.05 },
+        ctxFor(chat.id, assistant.id, env.engagementId, blockingOps),
+      )
+      const orphanEnvelope = JSON.parse(orphanWait.output)
+      expect(orphanEnvelope.success).toBe(false)
+      expect(String(orphanEnvelope.error)).toContain("no native TUI task")
       yield* sessions.get(chat.id)
     })
     return Effect.ensuring(body, Effect.sync(() => env.restore()))

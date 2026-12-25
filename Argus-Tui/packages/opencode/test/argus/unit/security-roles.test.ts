@@ -87,7 +87,17 @@ describe("security role tool policy", () => {
     const attacker = new Set(allowList("attacker"))
     // Builtins and inline-only tools are covered by the attacker's `*` wildcard
     // rather than named explicitly, so restrict the check to registry tools.
-    const nonRegistry = new Set(["argus-intelligence", "bash", "read", "grep", "glob", "list", "webfetch", "websearch"])
+    const nonRegistry = new Set([
+      "argus-collaboration",
+      "argus-intelligence",
+      "bash",
+      "read",
+      "grep",
+      "glob",
+      "list",
+      "webfetch",
+      "websearch",
+    ])
     for (const tool of allowList("vuln-scan")) {
       if (nonRegistry.has(tool)) continue
       expect(attacker.has(tool), `attacker must allow ${tool}`).toBe(true)

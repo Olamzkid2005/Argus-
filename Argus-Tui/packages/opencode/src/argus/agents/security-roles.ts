@@ -129,6 +129,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Read-only reconnaissance subagent. Maps the in-scope attack surface with grep/glob/read, in-scope page fetches, and the passive recon tools (httpx, katana, whatweb, ...). Runs no state-modifying bash and never edits files.",
     permission: {
       "*": "deny",
+      "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       grep: "allow",
       glob: "allow",
@@ -146,6 +147,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Vulnerability scanning subagent. Calls the native scanner tools (nuclei, nmap, semgrep, ...) like any other tool, or drives scanner CLIs over bash, and reads their output. Bash is auto-allowed by design (plan Q-1); stay strictly inside the engagement scope and log every command.",
     permission: {
       "*": "deny",
+      "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       // Bash is allowed without an interactive approval for every command
       // pattern (plan Q-1). The native shell does not independently apply the
@@ -174,6 +176,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       // against any future rule-ordering change. argus-intelligence is a
       // native tool outside the registry, so it is listed explicitly.
       "*": "allow",
+      "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       ...classifiedToolAllow(),
     },
@@ -185,6 +188,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Finding verification subagent. Calls the native scanner and verification tools (or re-runs the minimal request or command) behind a candidate finding and reports whether it reproduces. Never marks a finding confirmed without an attached evidence artifact.",
     permission: {
       "*": "deny",
+      "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       // Same qualification as vuln-scan: the shell is not a scope validator.
       // Re-running a command is gated by the engagement prompt, not by the
@@ -206,6 +210,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Report-writing subagent. Turns verified findings into report sections. Writes only under the engagement evidence directory and reports/; every claim must cite an evidence file.",
     permission: {
       "*": "deny",
+      "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       read: "allow",
       grep: "allow",

@@ -1,5 +1,6 @@
 import { PlanExitTool } from "./plan"
 import { Session } from "@/session/session"
+import { SessionRunState } from "@/session/run-state"
 import { QuestionTool } from "./question"
 import { ShellTool } from "./shell"
 import { EditTool } from "./edit"
@@ -10,6 +11,7 @@ import { TaskTool } from "./task"
 import { Database } from "@opencode-ai/core/database/database"
 import { TodoWriteTool } from "./todo"
 import { ArgusIntelligenceTool } from "./argus-intelligence"
+import { ArgusCollaborationTool } from "./argus-collaboration"
 import { WebFetchTool } from "./webfetch"
 import { WriteTool } from "./write"
 import { InvalidTool } from "./invalid"
@@ -106,6 +108,7 @@ export const layer: Layer.Layer<
   | Agent.Service
   | Skill.Service
   | Session.Service
+  | SessionRunState.Service
   | BackgroundJob.Service
   | Provider.Service
   | Reference.Service
@@ -136,6 +139,7 @@ export const layer: Layer.Layer<
     const question = yield* QuestionTool
     const todo = yield* TodoWriteTool
     const argusIntelligence = yield* ArgusIntelligenceTool
+    const argusCollaboration = yield* ArgusCollaborationTool
     const lsptool = yield* LspTool
     const plan = yield* PlanExitTool
     const webfetch = yield* WebFetchTool
@@ -257,6 +261,7 @@ export const layer: Layer.Layer<
           fetch: Tool.init(webfetch),
           todo: Tool.init(todo),
           argusIntelligence: Tool.init(argusIntelligence),
+          argusCollaboration: Tool.init(argusCollaboration),
           search: Tool.init(websearch),
           skill: Tool.init(skilltool),
           patch: Tool.init(patchtool),
@@ -284,7 +289,7 @@ export const layer: Layer.Layer<
             tool.task,
             tool.fetch,
             tool.todo,
-            ...(argusMode ? [tool.argusIntelligence] : []),
+            ...(argusMode ? [tool.argusIntelligence, tool.argusCollaboration] : []),
             tool.search,
             tool.skill,
             tool.patch,
@@ -414,6 +419,7 @@ export const defaultLayer = Layer.suspend(() =>
       Layer.provide(Skill.defaultLayer),
       Layer.provide(Agent.defaultLayer),
       Layer.provide(Session.defaultLayer),
+      Layer.provide(SessionRunState.defaultLayer),
       Layer.provide(BackgroundJob.defaultLayer),
       Layer.provide(Provider.defaultLayer),
       Layer.provide(Reference.defaultLayer),
