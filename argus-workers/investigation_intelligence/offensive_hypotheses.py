@@ -1053,6 +1053,8 @@ def generate_hypotheses_from_observations(
             proposed = None
         if isinstance(proposed, Mapping):
             proposed = proposed.get("hypotheses") or []
+        if isinstance(proposed, Mapping):
+            proposed = proposed.get("hypotheses") or proposed.get("items") or []
         if isinstance(proposed, (list, tuple)):
             for raw in proposed[:10]:
                 if not isinstance(raw, Mapping):

@@ -66,6 +66,25 @@ class _TargetHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/login":
+            self._send(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except Exception:
+            body = {}
+        email = str(body.get("email") or body.get("username") or "")
+        password = str(body.get("password") or "")
+        if not email or self.server.credentials.get(email) != password:
+            self._send(401, {"error": "invalid credentials"})
+            return
+        token = self.server.ensure_session(email)
+        self.server.login_calls.append(email)
+        self._send(200, {"token": token, "identity": email})
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -151,6 +170,7 @@ class _TargetServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _TargetHandler)
         self.requests: list[dict[str, Any]] = []
         self.tokens: dict[str, str] = {}
+        self.credentials: dict[str, str] = {}
         self.login_calls: list[str] = []
         self._counter = 0
 
@@ -359,6 +379,100 @@ def _observation(
         },
         evidence_ref=evidence_ref,
     )
+
+
+def _authoritative_verification(
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    engagement_id: str,
+    finding_id: str,
+    evidence_refs: tuple[str, ...] = ("evidence/verification/bola-proof.json",),
+    target: str = "",
+    contract_id: str = "contract:bola",
+    contract_version: str = "1",
+    verifier_id: str = "independent-verifier",
+    verifier_version: str = "1",
+    proof_status: str = "reproduced",
+    reproduced: bool = True,
+    supported: bool = True,
+    completed: bool = True,
+    real_http: bool = True,
+    authorized: bool = True,
+    blocked_reason: str = "",
+    stale: bool = False,
+    package_overrides: dict[str, Any] | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Persist a real verification_results row in local mode and return payload."""
+    from types import SimpleNamespace
+
+    from database.repositories.verification_repository import VerificationRepository
+
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    db_path = tmp_path / "verification_authority.db"
+    monkeypatch.setenv("ARGUS_SPEC_DB", str(db_path))
+    contract = SimpleNamespace(
+        contract_id=contract_id,
+        version=contract_version,
+        verifier_id=verifier_id,
+        verifier_version=verifier_version,
+    )
+    refs = list(evidence_refs)
+    evidence: dict[str, Any] = {
+        "finding_id": finding_id,
+        "real_http": real_http,
+        "proof_status": proof_status,
+        "contract_id": contract_id,
+        "contract_version": contract_version,
+        "verifier_id": verifier_id,
+        "verifier_version": verifier_version,
+        "reproduced": reproduced,
+        "artifacts": [{"path": ref} for ref in refs],
+    }
+    if package_overrides:
+        evidence.update(package_overrides)
+    repo = VerificationRepository()
+    try:
+        result_id = repo.record(
+            engagement_id=engagement_id,
+            finding_id=finding_id,
+            target=target,
+            contract=contract,
+            proof_status=proof_status,
+            reproduced=reproduced,
+            evidence_refs=refs,
+            evidence=evidence,
+            scope_context={"engagement_id": engagement_id, "mode": "http"},
+            authorization_context={"authorized": authorized},
+            supported=supported,
+            completed=completed,
+            blocked_reason=blocked_reason,
+        )
+    finally:
+        close = getattr(repo, "close", None)
+        if callable(close):
+            close()
+    if stale and result_id:
+        import sqlite3
+
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "UPDATE verification_results SET created_at = ? WHERE id = ?",
+            ("2000-01-01T00:00:00+00:00", result_id),
+        )
+        conn.commit()
+        conn.close()
+    payload = {
+        "verification_result_id": result_id,
+        "finding_id": finding_id,
+        "proof_status": proof_status,
+        "contract_id": contract_id,
+        "contract_version": contract_version,
+        "verifier_id": verifier_id,
+        "verifier_version": verifier_version,
+        "evidence_refs": refs,
+    }
+    return result_id, payload
 
 
 def _seed_authorization_observation(engine: OffensiveInvestigationEngine) -> list[dict[str, Any]]:
@@ -816,7 +930,13 @@ def test_05_unexpected_outcome_revises_strategy_meaningfully(tmp_path, target):
         and row["new_snapshot"]
         for row in history
     )
-    assert outcome2["objective_status"] in {"INVESTIGATING", "SUPPORTED", "INCONCLUSIVE"}
+    assert outcome2["objective_status"] in {
+        "INVESTIGATING",
+        "ASSIGNED",
+        "RUNNING",
+        "SUPPORTED",
+        "INCONCLUSIVE",
+    }
     assert repo.get_objective(engagement_id, objective_id) is not None
 
     # The revised strategy is executable through the governed ReAct path.
@@ -841,7 +961,7 @@ def test_05_unexpected_outcome_revises_strategy_meaningfully(tmp_path, target):
 # ── TEST 6 ───────────────────────────────────────────────────────────────────
 
 
-def test_06_multi_hop_attack_path_reasoning_live_graph(tmp_path, target):
+def test_06_multi_hop_attack_path_reasoning_live_graph(tmp_path, target, monkeypatch):
     repo = _open_repo(tmp_path, "multihop.db")
     engagement_id = "eng-test-06"
     registry = ToolRegistry()
@@ -907,14 +1027,15 @@ def test_06_multi_hop_attack_path_reasoning_live_graph(tmp_path, target):
     metrics_before = engine.metrics_summary()
     assert metrics_before["counts"].get("multi_hop_objective", 0) >= 1
 
+    _result_id, proof_payload = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-multihop-1",
+        target=target.base + "/api/users/1",
+    )
     verification = engine.record_verification(
-        objective["objective_id"],
-        {
-            "verified": True,
-            "proof_status": "reproduced",
-            "verifier_id": "independent-verifier",
-            "evidence_refs": ["evidence/verification/bola-proof.json"],
-        },
+        objective["objective_id"], proof_payload
     )
     assert verification["verified"] is True
     assert verification["objective_status"] == "COMPLETED"
@@ -933,7 +1054,7 @@ def test_06_multi_hop_attack_path_reasoning_live_graph(tmp_path, target):
 # ── TEST 7 ───────────────────────────────────────────────────────────────────
 
 
-def test_07_multi_identity_separate_sessions_and_ownership_boundaries(tmp_path, target):
+def test_07_multi_identity_separate_sessions_and_ownership_boundaries(tmp_path, target, monkeypatch):
     repo = _open_repo(tmp_path, "multiidentity.db")
     engagement_id = "eng-test-07"
     registry = ToolRegistry()
@@ -1007,16 +1128,17 @@ def test_07_multi_identity_separate_sessions_and_ownership_boundaries(tmp_path, 
     final = repo.get_objective(engagement_id, objective_id)
     assert final is not None
     assert final["status"] in {"SUPPORTED", "AWAITING_VERIFICATION"}
-    # Verification promotes to COMPLETED only after an independent record.
-    verified = engine.record_verification(
-        objective_id,
-        {
-            "verified": True,
-            "proof_status": "reproduced",
-            "verifier_id": "independent-verifier",
-            "evidence_refs": ["evidence/verification/multi-identity.json"],
-        },
+    # Verification promotes to COMPLETED only after an independent persisted record.
+    _result_id, proof_payload = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-multi-identity-1",
+        evidence_refs=("evidence/verification/multi-identity.json",),
+        target=target.base + "/api/users/1",
     )
+    verified = engine.record_verification(objective_id, proof_payload)
+    assert verified["verified"] is True
     assert verified["objective_status"] == "COMPLETED"
     repo.close()
 
@@ -1441,6 +1563,13 @@ def test_10_complete_end_to_end_engagement_through_react_and_orchestrator(
     orchestrator.engagement_id = engagement_id
     orchestrator._offensive_engine_instance = engine
     orchestrator._offensive_repo = repo
+    _result_id, proof_payload = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-bola-1",
+        target=target.base + "/api/users/1",
+    )
     finding = {
         "id": "finding-bola-1",
         "type": "BOLA",
@@ -1449,12 +1578,7 @@ def test_10_complete_end_to_end_engagement_through_react_and_orchestrator(
         "objective_id": objective_id,
         "evidence_refs": list(objective["supporting_evidence_refs"]),
         "verification": {
-            "verified": True,
-            "proof_status": "reproduced",
-            "verifier_id": "independent-verifier",
-            "evidence_refs": ["evidence/verification/bola-proof.json"],
-            "contract_id": "contract:bola",
-            "contract_version": "1",
+            **proof_payload,
         },
     }
     orchestrator._notify_offensive_verification(finding)
@@ -1471,3 +1595,833 @@ def test_10_complete_end_to_end_engagement_through_react_and_orchestrator(
     assert verified["supporting_evidence_refs"]
     assert (verified.get("provenance") or {}).get("verification")
     repo.close()
+
+
+# ---------------------------------------------------------------------------
+# Remediation tests A-F (review findings F-01 to F-09)
+# ---------------------------------------------------------------------------
+
+
+def test_A_verification_integrity_requires_authoritative_record(
+    tmp_path, target, monkeypatch
+):
+    repo = _open_repo(tmp_path, "verification-integrity.db")
+    engagement_id = "eng-test-A"
+    registry = ToolRegistry()
+    _register_scenario_tools(registry, target)
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        registry=registry,
+        identities=[ALICE, BOB],
+        context={"target_url": target.base},
+    )
+    observation = _observation(
+        engagement_id,
+        target=target.base + "/api/users/1",
+        status_code=200,
+        allowed=True,
+    )
+    engine.ingest_observations([observation])
+    objective = engine._insert_objective(
+        objective_type="hypothesis_test",
+        title="Can bob@example.com access alice@example.com's resource?",
+        statement="Test cross-user access to resource res-1.",
+        security_question=(
+            "Can bob@example.com access the resource res-1 owned by alice@example.com?"
+        ),
+        rationale="Observed response requires a differential authorization test.",
+        target_refs=["identity:bob@example.com", "resource:res-1"],
+        canonical_key="A:verification-integrity",
+        supporting_evidence_refs=["evidence/initial-response.json"],
+        required_capabilities=["http_request", "authorization_test"],
+        priority=0.9,
+        confidence=0.7,
+        created_by="acceptance-test",
+    )
+    assert objective is not None
+    objective_id = objective["objective_id"]
+
+    assert engine.record_verification(objective_id, {"status": "success"})["verified"] is False
+    assert engine.record_verification(objective_id, {"verified": True})["verified"] is False
+
+    _rid, wrong_finding = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-other",
+        target=target.base + "/wrong-finding",
+    )
+    mismatch = dict(wrong_finding)
+    mismatch["finding_id"] = "finding-A"
+    assert engine.record_verification(objective_id, mismatch)["verified"] is False
+
+    _rid, stale = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-A",
+        target=target.base + "/stale",
+        stale=True,
+    )
+    assert engine.record_verification(objective_id, stale)["verified"] is False
+
+    _rid, incomplete = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-A",
+        target=target.base + "/incomplete",
+        completed=False,
+    )
+    assert engine.record_verification(objective_id, incomplete)["verified"] is False
+
+    _rid, no_http = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-A",
+        target=target.base + "/no-http",
+        real_http=False,
+    )
+    assert engine.record_verification(objective_id, no_http)["verified"] is False
+
+    _rid, good = _authoritative_verification(
+        monkeypatch,
+        tmp_path,
+        engagement_id=engagement_id,
+        finding_id="finding-A",
+        target=target.base + "/good",
+        evidence_refs=("evidence/verification/bola-proof.json",),
+    )
+    bad_ref = dict(good)
+    bad_ref["evidence_refs"] = ["evidence/not-in-record.json"]
+    assert engine.record_verification(objective_id, bad_ref)["verified"] is False
+
+    tampered = dict(good)
+    tampered["verifier_id"] = "invented-verifier"
+    assert engine.record_verification(objective_id, tampered)["verified"] is False
+
+    rejected = repo.get_objective(engagement_id, objective_id)
+    assert rejected is not None and rejected["status"] != "COMPLETED"
+    assert all(
+        rel["state"] != RelationshipState.CONFIRMED.value
+        for rel in repo.list_relationships(engagement_id)
+    )
+
+    accepted = engine.record_verification(objective_id, good)
+    assert accepted["verified"] is True
+    assert accepted["objective_status"] == "COMPLETED"
+    assert accepted["confirmed_edges"]
+
+
+def _register_production_identity_tools(
+    registry: ToolRegistry,
+    scenario: _TargetServer,
+    engagement_id: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Tools with production login/http_request parameter schemas and session use."""
+    from agent.auth_sessions import get_engagement_sessions, persist_auth_context
+    from tool_core.base import ToolContext
+    from tool_core.result import ToolStatus
+    from tools.http_request import HttpRequestTool
+
+    calls: dict[str, list[dict[str, Any]]] = {"login": [], "http_request": []}
+
+    def login(target: str = "", extra: str = "", **kwargs: Any) -> dict[str, Any]:
+        try:
+            payload = json.loads(extra or "{}")
+        except Exception:
+            payload = {}
+        email = str(payload.get("email") or payload.get("username") or "")
+        password = str(payload.get("password") or "")
+        if not email or not password:
+            return {"success": False, "error": "credentials required"}
+        parsed_target = urllib.parse.urlsplit(str(target))
+        login_url = (
+            f"{parsed_target.scheme}://{parsed_target.netloc}/login"
+            if parsed_target.scheme and parsed_target.netloc
+            else str(target).rstrip("/") + "/login"
+        )
+        request = urllib.request.Request(
+            login_url,
+            data=json.dumps({"email": email, "password": password}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return {"success": False, "error": f"login failed HTTP {exc.code}"}
+        token = str(data.get("token") or "")
+        if not token:
+            return {"success": False, "error": "login returned no token"}
+        context = AuthContext(
+            session=object(), authorization=f"Bearer {token}", email=email
+        )
+        persist_auth_context(
+            engagement_id,
+            context,
+            identity=email,
+            sessions=get_engagement_sessions(engagement_id),
+        )
+        calls["login"].append({"email": email, "token": token})
+        return {
+            "success": True,
+            "output": json.dumps({"authenticated": True, "identity": email}),
+        }
+
+    def http_request(
+        target: str = "",
+        method: str = "GET",
+        headers: Any = "",
+        body: Any = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        context = ToolContext(target=target, engagement_id=engagement_id)
+        context._headers = headers
+        context._method = method
+        context._body = body
+        calls["http_request"].append(
+            {"target": target, "method": method, "headers": headers}
+        )
+        result = HttpRequestTool().execute(context)
+        if result.status not in {ToolStatus.SUCCESS, ToolStatus.SUCCESS_EMPTY}:
+            return {
+                "success": False,
+                "error": str(getattr(result, "error_message", "") or result.status),
+            }
+        return {"success": True, "output": result.stdout}
+
+    registry.register(
+        "login",
+        login,
+        _tool_metadata(
+            "login",
+            ["identity_session"],
+            [{"name": "target", "required": True}, {"name": "extra"}],
+        ),
+    )
+    registry.register(
+        "http_request",
+        http_request,
+        _tool_metadata(
+            "http_request",
+            [
+                "http_request",
+                "http_probe",
+                "http_observe",
+                "state_read",
+                "response_compare",
+                "authorization_test",
+                "independent_verification",
+            ],
+            [
+                {"name": "target", "required": True},
+                {"name": "method"},
+                {"name": "headers"},
+                {"name": "body"},
+            ],
+        ),
+    )
+    return calls
+
+
+def test_B_production_identity_separation_and_fail_closed(
+    tmp_path, target, monkeypatch
+):
+    from agent.auth_sessions import clear_engagement_sessions, get_engagement_sessions
+
+    engagement_id = "eng-test-B"
+    target.credentials = {ALICE: "pw-alice", BOB: "pw-bob"}
+    clear_engagement_sessions(engagement_id)
+    repo = _open_repo(tmp_path, "identity.db")
+    registry = ToolRegistry()
+    calls = _register_production_identity_tools(registry, target, engagement_id)
+    credentials = {
+        ALICE: {"email": ALICE, "password": "pw-alice"},
+        BOB: {"email": BOB, "password": "pw-bob"},
+    }
+    context = {
+        "target_url": target.base,
+        "identities": [ALICE, BOB],
+        "identity_credentials": credentials,
+    }
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        registry=registry,
+        identities=[ALICE, BOB],
+        context=context,
+    )
+    objective = engine._insert_objective(
+        objective_type="hypothesis_test",
+        title="Can bob@example.com access alice@example.com's resource?",
+        statement="Test cross-user access to resource res-1.",
+        security_question=(
+            "Can bob@example.com access the resource res-1 owned by alice@example.com?"
+        ),
+        rationale="Need authenticated owner and non-owner probes.",
+        target_refs=[target.base + "/api/users/1", "resource:res-1"],
+        canonical_key="B:identity",
+        supporting_evidence_refs=["evidence/seed.json"],
+        required_capabilities=["http_request", "authorization_test"],
+        priority=0.95,
+        confidence=0.7,
+        provenance={"owner": ALICE, "actor": BOB, "resource": "res-1"},
+        created_by="acceptance-test",
+    )
+    assert objective is not None and objective["status"] == "READY"
+    agent = ReActAgent(
+        registry, max_iterations=8, engagement_id=engagement_id, phase="scan"
+    )
+    agent._offensive_repo = repo
+    agent.set_offensive_context(
+        target_url=target.base,
+        identities=[ALICE, BOB],
+        identity_credentials=credentials,
+    )
+    results = agent.run(
+        task=f"scan: {target.base}", initial_context=context, recon_context=None
+    )
+    assert any(result.success for result in results)
+
+    sessions = get_engagement_sessions(engagement_id)
+    alice_headers = sessions.headers_for(engagement_id, ALICE)
+    bob_headers = sessions.headers_for(engagement_id, BOB)
+    assert alice_headers.get("Authorization")
+    assert bob_headers.get("Authorization")
+    assert alice_headers["Authorization"] != bob_headers["Authorization"]
+    assert ALICE in target.login_calls and BOB in target.login_calls
+
+    seen_identities = set()
+    for request in target.requests:
+        if request["path"] != "/api/users/1":
+            continue
+        header = str(request.get("token") or "")
+        token = header.removeprefix("Bearer ").strip()
+        assert token in target.tokens
+        authenticated = target.tokens[token]
+        assert request["identity"] == authenticated
+        seen_identities.add(authenticated)
+    assert seen_identities == {ALICE, BOB}
+    assert calls["http_request"]
+
+    # Missing secondary identity is required, never silently mapped to the primary.
+    step = StrategyStep(
+        id="s:secondary-probe",
+        step_order=0,
+        intent="probe_cross_identity_access",
+        description="Compare access across identities",
+        required_capabilities=("http_request",),
+        identity="secondary",
+    )
+    missing_identity_engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        registry=registry,
+        identities=[ALICE],
+        context=context,
+    )
+    resolution = missing_identity_engine.resolver.resolve(
+        step, target=target.base + "/api/users/1", identity=""
+    )
+    assert resolution.status == "REQUIRES_OPERATOR_INPUT"
+    identity_resolution = missing_identity_engine._identity_resolution("secondary")
+    assert identity_resolution.status == "REQUIRES_OPERATOR_INPUT"
+    assert identity_resolution.identity == ""
+
+    # Configured secondary identity without credentials fails closed before any tool runs.
+    clear_engagement_sessions("eng-test-B3")
+    repo3 = _open_repo(tmp_path, "identity3.db")
+    registry3 = ToolRegistry()
+    calls3 = _register_production_identity_tools(registry3, target, "eng-test-B3")
+    context3 = {
+        "target_url": target.base,
+        "identities": [ALICE, BOB],
+        "identity_credentials": {ALICE: {"email": ALICE, "password": "pw-alice"}},
+    }
+    engine3 = OffensiveInvestigationEngine(
+        repo3,
+        engagement_id="eng-test-B3",
+        registry=registry3,
+        identities=[ALICE, BOB],
+        context=context3,
+    )
+    objective3 = engine3._insert_objective(
+        objective_type="hypothesis_test",
+        title="Can bob@example.com access alice@example.com's resource?",
+        statement="Test cross-user access to resource res-1.",
+        security_question=(
+            "Can bob@example.com access the resource res-1 owned by alice@example.com?"
+        ),
+        rationale="Need authenticated owner and non-owner probes.",
+        target_refs=[target.base + "/api/users/1", "resource:res-1"],
+        canonical_key="B3:identity",
+        supporting_evidence_refs=["evidence/seed.json"],
+        required_capabilities=["http_request", "authorization_test"],
+        priority=0.95,
+        confidence=0.7,
+        provenance={"owner": ALICE, "actor": BOB, "resource": "res-1"},
+        created_by="acceptance-test",
+    )
+    assert objective3 is not None and objective3["status"] == "READY"
+    agent3 = ReActAgent(
+        registry3, max_iterations=3, engagement_id="eng-test-B3", phase="scan"
+    )
+    agent3._offensive_repo = repo3
+    agent3.set_offensive_context(
+        target_url=target.base,
+        identities=[ALICE, BOB],
+        identity_credentials=context3["identity_credentials"],
+    )
+    login_before = len(target.login_calls)
+    results3 = agent3.run(
+        task=f"scan: {target.base}", initial_context=context3, recon_context=None
+    )
+    assert any("REQUIRES_OPERATOR_INPUT" in str(r.error or "") for r in results3)
+    assert len(target.login_calls) == login_before
+    assert not calls3["http_request"]
+
+
+def _http_observation(
+    index: int,
+    identity: str,
+    *,
+    endpoint: str,
+    status_code: int = 200,
+    allowed: bool = True,
+    owner: str | None = ALICE,
+    resource: str | None = "res-1",
+) -> dict[str, Any]:
+    facts: dict[str, Any] = {
+        "method": "GET",
+        "endpoint": endpoint,
+        "identity": identity,
+        "allowed": allowed,
+    }
+    if owner is not None:
+        facts["owner"] = owner
+    if resource is not None:
+        facts["resource"] = resource
+    return {
+        "observation_id": f"obs-{index}",
+        "engagement_id": "eng-test-C",
+        "kind": "http_response",
+        "summary": f"GET {endpoint} -> HTTP {status_code}",
+        "target": endpoint,
+        "status_code": status_code,
+        "evidence_ref": f"evidence/c-{index}.json",
+        "facts": facts,
+        "source_tool": "http_request",
+    }
+
+
+def test_C_hypothesis_evaluation_correlates_evidence_and_avoids_bogus_bola(tmp_path):
+    repo = _open_repo(tmp_path, "hypothesis-evaluation.db")
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id="eng-test-C",
+        identities=[ALICE, BOB],
+        context={"target_url": "http://target.invalid"},
+    )
+    endpoint_a = "http://target.invalid/api/users/1"
+    endpoint_b = "http://target.invalid/api/users/2"
+    hypothesis = {
+        "statement": "bob@example.com can read alice@example.com's resource",
+        "security_question": (
+            "Can bob@example.com access the resource res-1 owned by alice@example.com?"
+        ),
+        "target_entities": [endpoint_a, "resource:res-1"],
+    }
+
+    def assess(observations: list[dict[str, Any]]) -> dict[str, Any]:
+        return engine._assess_hypothesis_against_observations(
+            hypothesis, observations
+        )
+
+    owner_ok = _http_observation(1, ALICE, endpoint=endpoint_a, allowed=True)
+    actor_ok = _http_observation(2, BOB, endpoint=endpoint_a, allowed=True)
+    actor_denied = _http_observation(3, BOB, endpoint=endpoint_a, status_code=403, allowed=False)
+    owner_denied = _http_observation(4, ALICE, endpoint=endpoint_a, status_code=403, allowed=False)
+    anon_denied = _http_observation(5, "", endpoint=endpoint_a, status_code=401, allowed=False)
+    unrelated_ok = _http_observation(
+        6, BOB, endpoint=endpoint_b, allowed=True, owner="carol@example.com", resource="res-2"
+    )
+    actor_ok_no_owner_facts = _http_observation(
+        7, BOB, endpoint=endpoint_a, allowed=True, owner=None, resource=None
+    )
+
+    assert assess([owner_ok])["status"] == "INCONCLUSIVE"
+    assert assess([owner_ok, unrelated_ok])["status"] == "INCONCLUSIVE"
+    assert assess([owner_ok, actor_ok])["status"] == "SUPPORTED"
+    assert assess([owner_ok, actor_denied])["status"] == "REFUTED"
+    assert assess([owner_denied, actor_denied])["status"] == "INCONCLUSIVE"
+    assert assess([owner_ok, actor_ok_no_owner_facts])["status"] == "INCONCLUSIVE"
+    assert assess([owner_ok, actor_ok, actor_denied])["status"] == "INCONCLUSIVE"
+
+    anonymous_hypothesis = {
+        "statement": "anonymous requests can read the protected resource",
+        "security_question": (
+            "Can an anonymous or unauthenticated request access the protected "
+            "resource at /api/users/1 owned by alice@example.com?"
+        ),
+        "target_entities": [endpoint_a, "resource:res-1"],
+    }
+    anonymous_ok = _http_observation(8, "", endpoint=endpoint_a, allowed=True)
+
+    def assess_anonymous(observations: list[dict[str, Any]]) -> dict[str, Any]:
+        return engine._assess_hypothesis_against_observations(
+            anonymous_hypothesis, observations
+        )
+
+    assert assess_anonymous([owner_ok, anon_denied])["status"] == "REFUTED"
+    assert assess_anonymous([anon_denied])["status"] == "INCONCLUSIVE"
+    assert assess_anonymous([owner_ok, anonymous_ok])["status"] == "SUPPORTED"
+    assert assess_anonymous([anonymous_ok])["status"] == "INCONCLUSIVE"
+    assert assess([owner_ok, actor_ok, actor_denied])["status"] == "INCONCLUSIVE"
+    assert assess([owner_ok, actor_ok, owner_denied])["status"] == "INCONCLUSIVE"
+
+
+def test_D_genuine_llm_reasoning_produces_proposals_outside_templates(tmp_path, target):
+    from investigation_intelligence.llm_proposer import build_llm_proposer
+    from llm_client import LLMResponse
+
+    class _FakeLLMClient:
+        model = "fake-reasoner"
+        api_key = "test-key"
+
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        def is_available(self) -> bool:
+            return True
+
+        def chat_sync(self, *, messages, **kwargs):
+            self.calls.append(messages)
+            payload = json.loads(messages[-1]["content"])
+            if "objective" in payload:
+                result = {
+                    "reasoning": "Compare cached exports across identities.",
+                    "steps": [
+                        {
+                            "intent": "establish_cache_context",
+                            "description": "Request the export endpoint and record cache headers.",
+                            "required_capabilities": ["http_request"],
+                            "expected_observation": "Response includes cache headers.",
+                            "disconfirming_observation": "Response has no cache headers.",
+                            "identity": "primary",
+                            "target_entities": [],
+                        },
+                        {
+                            "intent": "compare_identity_cache",
+                            "description": "Request the same export endpoint as the other identity.",
+                            "required_capabilities": ["http_request", "authorization_test"],
+                            "expected_observation": "Other identity receives the same cached export.",
+                            "disconfirming_observation": "Different export or cache miss.",
+                            "identity": "secondary",
+                            "target_entities": [],
+                        },
+                    ],
+                }
+            else:
+                obs = payload["observations"][-1]
+                subject = str(obs.get("subject") or obs.get("target") or "export")
+                result = {
+                    "hypotheses": [
+                        {
+                            "statement": (
+                                f"Cacheable response for {subject} may leak another "
+                                "identity's export"
+                            ),
+                            "suspected_behavior": "cross-user cache exposure",
+                            "explanation": (
+                                "An unusual public cache header on a per-user export "
+                                "endpoint may create a shared-cache leak."
+                            ),
+                            "security_question": (
+                                f"Does the shared cache for {subject} serve one "
+                                "identity's export to another identity?"
+                            ),
+                            "target_entities": [str(obs.get("target") or subject)],
+                            "source_observation_ids": [obs["observation_id"]],
+                            "supporting_criteria": ["Another identity receives the same cached export."],
+                            "disconfirming_criteria": ["Cache is partitioned by identity."],
+                            "uncertainty": "low confidence",
+                            "confidence": 0.6,
+                        }
+                    ]
+                }
+            return LLMResponse(
+                text=json.dumps(result),
+                cost_usd=0.0,
+                input_tokens=1,
+                output_tokens=1,
+            )
+
+    def build_engine(db_name: str, client: _FakeLLMClient):
+        repo = _open_repo(tmp_path, db_name)
+        registry = ToolRegistry()
+        _register_scenario_tools(registry, target)
+        engine = OffensiveInvestigationEngine(
+            repo,
+            engagement_id="eng-test-D",
+            registry=registry,
+            identities=[ALICE, BOB],
+            context={"target_url": target.base},
+            llm_proposer=build_llm_proposer(llm_client=client),
+        )
+        return repo, registry, engine
+
+    client_one = _FakeLLMClient()
+    repo, registry, engine = build_engine("llm-one.db", client_one)
+    observation_one = Observation(
+        "eng-test-D",
+        "http_response",
+        "GET /api/export -> HTTP 200 cache HIT",
+        source_tool="http_request",
+        subject="GET /api/export",
+        target=target.base + "/api/export",
+        status_code=200,
+        facts={
+            "method": "GET",
+            "endpoint": target.base + "/api/export",
+            "identity": ALICE,
+            "cache_control": "public, max-age=3600",
+            "cache_status": "HIT",
+        },
+        evidence_ref="evidence/cache-export.json",
+    )
+    ingest = engine.ingest_observations([observation_one])
+    llm_hypotheses = [h for h in ingest["hypotheses_created"] if h.get("created_by") == "llm_validated"]
+    assert llm_hypotheses, "LLM proposer must create a validated hypothesis outside templates"
+    assert "Cacheable response for GET /api/export" in llm_hypotheses[0]["statement"]
+    assert observation_one.observation_id in llm_hypotheses[0]["source_observation_ids"]
+    objective = engine.create_objectives_from_hypotheses([llm_hypotheses[0]])[0]
+    assert "Cacheable response for GET /api/export" in objective["statement"]
+    strategy = engine.prepare_strategy(objective["objective_id"])
+    assert strategy is not None
+    assert strategy.get("reasoning_mode") == "llm_validated"
+    step_intents = [step["intent"] for step in strategy["steps"]]
+    assert step_intents == ["establish_cache_context", "compare_identity_cache"]
+    action = engine.next_action()
+    assert action["type"] == "tool"
+    assert action["step_intent"] == "establish_cache_context"
+    assert action["identity"] == ALICE
+
+    # Same observation leads to a different proposal when the observation differs.
+    client_two = _FakeLLMClient()
+    repo2, _registry2, engine2 = build_engine("llm-two.db", client_two)
+    observation_two = Observation(
+        "eng-test-D",
+        "http_response",
+        "POST /api/billing/export -> HTTP 200 cache HIT",
+        source_tool="http_request",
+        subject="POST /api/billing/export",
+        target=target.base + "/api/billing/export",
+        status_code=200,
+        facts={
+            "method": "POST",
+            "endpoint": target.base + "/api/billing/export",
+            "identity": ALICE,
+            "cache_control": "public, max-age=3600",
+            "cache_status": "HIT",
+        },
+        evidence_ref="evidence/cache-billing.json",
+    )
+    ingest_two = engine2.ingest_observations([observation_two])
+    llm_two = [h for h in ingest_two["hypotheses_created"] if h.get("created_by") == "llm_validated"]
+    assert llm_two
+    assert "POST /api/billing/export" in llm_two[0]["statement"]
+    assert llm_two[0]["statement"] != llm_hypotheses[0]["statement"]
+    assert len(client_one.calls) >= 1 and len(client_two.calls) >= 1
+
+    # Invalid evidence references are rejected and never persisted as validated.
+    class _InvalidClient(_FakeLLMClient):
+        def chat_sync(self, *, messages, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            if "objective" in payload:
+                return super().chat_sync(messages=messages, **kwargs)
+            return LLMResponse(
+                text=json.dumps(
+                    {
+                        "hypotheses": [
+                            {
+                                "statement": "Invented finding",
+                                "source_observation_ids": ["obs-does-not-exist"],
+                                "evidence_refs": ["evidence/fake.json"],
+                            }
+                        ]
+                    }
+                ),
+                cost_usd=0.0,
+                input_tokens=1,
+                output_tokens=1,
+            )
+
+    _repo3, _registry3, engine3 = build_engine("llm-invalid.db", _InvalidClient())
+    ingest_three = engine3.ingest_observations([observation_one])
+    assert not [
+        h for h in ingest_three["hypotheses_created"] if h.get("created_by") == "llm_validated"
+    ]
+
+
+def test_E_dynamic_graph_feedback_discovers_and_executes_path_objective(
+    tmp_path, target, monkeypatch
+):
+    monkeypatch.setenv("ARGUS_INVESTIGATION_DB", str(tmp_path / "dynamic.db"))
+    engagement_id = "eng-test-E"
+    registry = ToolRegistry()
+    _register_scenario_tools(registry, target)
+    repo = _open_repo(tmp_path, "dynamic.db")
+    setup = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        registry=registry,
+        identities=[ALICE, BOB],
+        context={"target_url": target.base},
+    )
+    objective = setup._insert_objective(
+        objective_type="hypothesis_test",
+        title="Can bob@example.com access alice@example.com's resource?",
+        statement="Test cross-user access to resource res-1.",
+        security_question=(
+            "Can bob@example.com access the resource res-1 owned by alice@example.com?"
+        ),
+        rationale="Investigate cross-identity access to the resource endpoint.",
+        target_refs=[target.base + "/api/users/1", "resource:res-1"],
+        canonical_key="E:dynamic-root",
+        supporting_evidence_refs=["evidence/dynamic-seed.json"],
+        required_capabilities=["http_request", "authorization_test"],
+        priority=0.9,
+        confidence=0.6,
+        provenance={"source": "manual_seed", "owner": ALICE, "actor": BOB, "resource": "res-1"},
+        created_by="acceptance-test",
+    )
+    assert objective is not None and objective["status"] == "READY"
+    assert not [
+        item
+        for item in repo.list_objectives(engagement_id)
+        if item["objective_type"] == "attack_path_prerequisite"
+    ]
+    setup.prepare_strategy(objective["objective_id"])
+    repo.close()
+
+    agent = ReActAgent(
+        registry, max_iterations=12, engagement_id=engagement_id, phase="scan"
+    )
+    agent.set_offensive_context(target_url=target.base, identities=[ALICE, BOB])
+    results = agent.run(
+        task=f"scan: {target.base}",
+        initial_context={"target_url": target.base, "identities": [ALICE, BOB]},
+        recon_context=None,
+    )
+    assert any(result.success for result in results)
+
+    repo2 = InvestigationRepository(db_path=str(tmp_path / "dynamic.db"))
+    objectives = repo2.list_objectives(engagement_id)
+    path_objectives = [
+        item
+        for item in objectives
+        if item["objective_type"] == "attack_path_prerequisite"
+        and (item.get("provenance") or {}).get("source") == "attack_path"
+    ]
+    assert path_objectives, (
+        "ReAct execution must create a graph-path objective without manual seeding"
+    )
+    executed_path_steps: list[str] = []
+    for path_objective in path_objectives:
+        strategy = repo2.latest_strategy(
+            engagement_id, path_objective["objective_id"]
+        )
+        for step in (strategy or {}).get("steps") or []:
+            if step.get("execution_status") == "COMPLETED" and step.get("evidence_refs"):
+                executed_path_steps.append(step["step_id"])
+    assert executed_path_steps, (
+        "the newly discovered path objective must be executed through the strategy lifecycle"
+    )
+
+
+def test_F_concurrent_workers_fencing_recovery_and_idempotency(tmp_path, target):
+    from datetime import UTC, datetime, timedelta
+
+    repo = _open_repo(tmp_path, "concurrency.db")
+    engagement_id = "eng-test-F"
+    registry = ToolRegistry()
+    _register_scenario_tools(registry, target)
+    clock_now = [datetime(2026, 1, 1, tzinfo=UTC)]
+
+    def clock():
+        return clock_now[0]
+
+    def make_engine(agent_id: str) -> OffensiveInvestigationEngine:
+        return OffensiveInvestigationEngine(
+            repo,
+            engagement_id=engagement_id,
+            registry=registry,
+            identities=[ALICE, BOB],
+            context={"target_url": target.base, "objective_lease_seconds": 5},
+            agent_id=agent_id,
+            clock=clock,
+        )
+
+    setup = make_engine("setup")
+    objective = setup._insert_objective(
+        objective_type="hypothesis_test",
+        title="Can bob@example.com access alice@example.com's resource?",
+        statement="Test cross-user access to resource res-1.",
+        security_question=(
+            "Can bob@example.com access the resource res-1 owned by alice@example.com?"
+        ),
+        rationale="Concurrent workers must not duplicate the same action.",
+        target_refs=[target.base + "/api/users/1", "resource:res-1"],
+        canonical_key="F:claims",
+        supporting_evidence_refs=["evidence/concurrency-seed.json"],
+        required_capabilities=["http_request", "authorization_test"],
+        priority=0.9,
+        confidence=0.6,
+        provenance={"owner": ALICE, "actor": BOB, "resource": "res-1"},
+        created_by="acceptance-test",
+    )
+    assert objective is not None
+    objective_id = objective["objective_id"]
+    setup.prepare_strategy(objective_id)
+
+    worker_one = make_engine("worker-1")
+    worker_two = make_engine("worker-2")
+    action_one = worker_one.next_action()
+    assert action_one["type"] == "tool"
+    assert action_one["claim_token"]
+    claimed = repo.get_objective(engagement_id, objective_id)
+    assert claimed is not None
+    assert claimed["assigned_agent_id"] == "worker-1"
+    assert claimed["status"] in {"ASSIGNED", "RUNNING"}
+
+    busy = worker_two.next_action()
+    assert busy["type"] == "busy"
+
+    # Worker 1 executes the external tool, then terminates before recording the result.
+    tool_result = registry.dispatch(action_one["tool"], action_one["arguments"])
+    assert getattr(tool_result, "success", False) is True
+
+    # Lease expires and worker 2 takes over with a new fenced claim.
+    clock_now[0] = clock_now[0] + timedelta(seconds=30)
+    recovery = worker_two.next_action()
+    assert recovery["type"] == "recovery_required"
+    assert recovery["execution_id"] == action_one["execution_id"]
+    assert recovery["claim_token"]
+
+    stale = worker_one.record_result(action_one, tool_result)
+    assert stale.get("fenced") is True or stale.get("error") == "claim_lost"
+
+    observations_before = len(repo.list_observations(engagement_id, limit=1000))
+    recovered = worker_two.record_result(recovery, tool_result)
+    assert recovered.get("duplicate") is not True
+    assert recovered.get("objective_id") == objective_id
+    observations_after = len(repo.list_observations(engagement_id, limit=1000))
+    assert observations_after > observations_before
+
+    replay = worker_two.record_result(recovery, tool_result)
+    assert replay.get("duplicate") is True
+    assert len(repo.list_observations(engagement_id, limit=1000)) == observations_after

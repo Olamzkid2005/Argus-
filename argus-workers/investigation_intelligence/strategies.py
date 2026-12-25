@@ -775,6 +775,17 @@ class CapabilityResolver:
                 return value
 
             param_type = str(param.get("type") or "").lower()
+            tool_name = str(entry.get("name") or "").lower()
+            if name == "extra" and tool_name in {"login", "register"} and identity:
+                # The real login/register definitions expose a JSON "extra"
+                # parameter, not an identity parameter. Carry the selected
+                # identity's login name here; runtime credentials are added by
+                # the authenticated adapter and never persisted in arguments.
+                credentials: dict[str, Any] = {"email": identity}
+                if "@" not in identity:
+                    credentials = {"username": identity}
+                arguments[name] = json.dumps(credentials, sort_keys=True)
+                continue
             if name in values and values[name] not in (None, "", {}):
                 arguments[name] = _coerce(values[name], param_type)
                 continue
@@ -873,11 +884,30 @@ class CapabilityResolver:
                     required_capabilities=tuple(required),
                     candidates=tuple(entry["name"] for entry in catalog[:20]),
                 )
-            identity_value = identity or str(
-                merged_context.get("identity")
-                or (next(iter(self.available_identities), ""))
-                or ""
+            from investigation_intelligence.identity_contract import (
+                resolve_identity,
             )
+
+            identity_resolution = resolve_identity(
+                identity or step.identity,
+                sorted(self.available_identities),
+                context_identity=str(
+                    identity or merged_context.get("identity") or ""
+                ),
+            )
+            requires_identity_proof = bool(
+                identity
+                or step.identity
+                or any(entry["needs_identity"] for entry in matched)
+            )
+            if not identity_resolution.resolved and requires_identity_proof:
+                return CapabilityResolution(
+                    status=CapabilityResolutionStatus.REQUIRES_OPERATOR_INPUT.value,
+                    reason=identity_resolution.reason,
+                    required_capabilities=tuple(required),
+                    candidates=tuple(entry["name"] for entry in matched),
+                )
+            identity_value = identity_resolution.identity if identity_resolution.resolved else ""
             target_value = str(
                 target
                 or merged_context.get("target_url")
@@ -1137,6 +1167,24 @@ class StrategyGenerator:
                         "hypotheses": [dict(item) for item in hypotheses],
                         "template": template_kind,
                         "identities": identities,
+                        "available_capabilities": list(
+                            _string_list(context.get("available_capabilities"))
+                        ),
+                        "observations": list(context.get("observations") or []),
+                        "previous_outcomes": list(
+                            context.get("previous_outcomes") or []
+                        ),
+                        "context": {
+                            key: value
+                            for key, value in context.items()
+                            if key
+                            in {
+                                "objective_statement",
+                                "owner",
+                                "resource",
+                                "target_url",
+                            }
+                        },
                     }
                 )
                 llm_steps = self._parse_llm_steps(strategy_id, proposed)
@@ -2404,7 +2452,10 @@ class StrategyRevisionEngine:
                 expected=add_step.get("expected_observation", ""),
                 disconfirming=add_step.get("disconfirming_observation", ""),
                 completion=add_step.get("completion_condition", ""),
-                identity=add_step.get("identity", ""),
+                identity=add_step.get("identity")
+                or identity
+                or (current.identity if current is not None else "")
+                or "primary",
                 expected_identity_behavior=add_step.get("expected_identity_behavior", ""),
             )
             entries: list[tuple[StrategyStep, str | None, bool]] = [

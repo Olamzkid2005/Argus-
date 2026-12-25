@@ -25,7 +25,11 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from agent.engagement_observations import extract_structured_observations
-from database.investigation_repository import InvestigationRepository
+from database.investigation_repository import (
+    InvestigationRepository,
+    OptimisticConcurrencyError,
+    RepositoryValidationError,
+)
 from investigation_intelligence.attack_paths import (
     AttackPathAnalysisService,
     FeasibilityState,
@@ -37,6 +41,14 @@ from investigation_intelligence.contracts import (
     ObjectiveContractError,
     ObjectiveStatus,
     canonical_objective_key,
+)
+from investigation_intelligence.hypothesis_evaluation import assess_evidence
+from investigation_intelligence.identity_contract import (
+    IdentityResolution,
+    REQUIRES_OPERATOR_INPUT,
+    configured_identities,
+    identity_credentials,
+    resolve_identity,
 )
 from investigation_intelligence.objective_service import ObjectiveContractService
 from investigation_intelligence.offensive_hypotheses import (
@@ -199,6 +211,9 @@ class OffensiveInvestigationEngine:
         agent_id: str = "react-agent",
         clock: Any = None,
         budget: RevisionBudget | None = None,
+        canonical_graph: Any = None,
+        verification_record_loader: Callable[[str], Mapping[str, Any] | None] | None = None,
+        observation_cursor_name: str = "hypothesis_generation",
     ) -> None:
         if not engagement_id:
             raise ValueError("engagement_id is required")
@@ -208,9 +223,10 @@ class OffensiveInvestigationEngine:
         self.observation_store = observation_store
         self.spec_service = spec_service
         self.incremental_intelligence = incremental_intelligence
-        self.identities = [
-            str(item).strip() for item in (identities or ()) if str(item).strip()
-        ]
+        self.identities = configured_identities(identities)
+        self.canonical_graph = canonical_graph
+        self.verification_record_loader = verification_record_loader
+        self.observation_cursor_name = observation_cursor_name
         self.context = dict(context or {})
         self.plan_id = plan_id or f"offensive-plan:{self.engagement_id}"
         self.agent_id = agent_id
@@ -386,16 +402,125 @@ class OffensiveInvestigationEngine:
                 pass
         if update_graph and stored:
             self._update_graph_from_observations(stored)
+            for observation in stored:
+                self._sync_canonical_observation(observation)
         created_hypotheses: list[dict[str, Any]] = []
         if generate_hypotheses and normalized:
-            all_observations = self.repo.list_observations(
-                self.engagement_id, limit=500
-            )
-            created_hypotheses = self._persist_observation_hypotheses(all_observations)
+            created_hypotheses = self._process_new_observations()
+        if update_graph and created_hypotheses:
+            self._sync_canonical_graph(created_hypotheses)
         return {
             "observations": stored,
             "hypotheses_created": created_hypotheses,
         }
+
+    def _process_new_observations(self, *, batch_size: int = 500) -> list[dict[str, Any]]:
+        """Incrementally process observations after a persistent keyset cursor.
+
+        A long engagement may hold thousands of observations. Re-reading only
+        the oldest page silently hides new evidence; the cursor guarantees each
+        stored observation is analyzed once and new ones are never skipped.
+        """
+        created: list[dict[str, Any]] = []
+        cursor = self.repo.get_observation_cursor(
+            self.engagement_id, self.observation_cursor_name
+        )
+        observed_at = str(cursor.get("observed_at") or "")
+        observation_id = str(cursor.get("observation_id") or "")
+        while True:
+            try:
+                page = self.repo.list_observations_after(
+                    self.engagement_id,
+                    observed_at=observed_at,
+                    observation_id=observation_id,
+                    limit=batch_size,
+                )
+            except Exception:
+                break
+            if not page:
+                break
+            created.extend(self._persist_observation_hypotheses(page))
+            last = page[-1]
+            observed_at = str(last.get("observed_at") or "")
+            observation_id = str(last.get("observation_id") or "")
+            try:
+                self.repo.set_observation_cursor(
+                    self.engagement_id,
+                    self.observation_cursor_name,
+                    observed_at=observed_at,
+                    observation_id=observation_id,
+                    now=self.clock() if callable(self.clock) else None,
+                )
+            except Exception:
+                break
+            if len(page) < batch_size:
+                break
+        return created
+
+    def _sync_canonical_graph(
+        self, hypotheses: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Mirror new investigation hypotheses into the canonical dual graph.
+
+        Best effort: the canonical graph is owned by the dispatcher/activator
+        and may be unavailable in a local-only run.
+        """
+        activator = self.canonical_graph
+        if activator is None:
+            return
+        for hypothesis in hypotheses:
+            try:
+                activator.record_hypothesis(
+                    str(hypothesis.get("hypothesis_id") or ""),
+                    str(
+                        hypothesis.get("statement")
+                        or hypothesis.get("security_question")
+                        or ""
+                    )[:1000],
+                    suggested_objective_ids=list(
+                        hypothesis.get("objective_ids") or []
+                    ),
+                    evidence_refs=list(
+                        hypothesis.get("supporting_evidence_refs") or []
+                    ),
+                )
+                self.metric(
+                    "canonical_graph_hypothesis_synced",
+                    tags={"hypothesis_id": hypothesis.get("hypothesis_id")},
+                )
+            except Exception as exc:  # noqa: BLE001 - graph mirror is non-fatal
+                self.metric(
+                    "canonical_graph_sync_error",
+                    tags={"hypothesis_id": hypothesis.get("hypothesis_id"), "error": str(exc)[:200]},
+                )
+
+    def _sync_canonical_observation(
+        self, observation: Mapping[str, Any]
+    ) -> None:
+        activator = self.canonical_graph
+        if activator is None:
+            return
+        target = str(observation.get("target") or "").strip()
+        facts = dict(observation.get("facts") or {})
+        evidence_ref = str(observation.get("evidence_ref") or "")
+        source = str(observation.get("source_tool") or "observation")
+        if target.startswith(("http://", "https://")):
+            try:
+                activator.record_recon_asset(
+                    "endpoint", target, source=source, evidence_ref=evidence_ref
+                )
+            except Exception:
+                pass
+        resource = str(
+            facts.get("resource") or facts.get("resource_id") or ""
+        ).strip()
+        if resource:
+            try:
+                activator.record_recon_asset(
+                    "resource", resource, source=source, evidence_ref=evidence_ref
+                )
+            except Exception:
+                pass
 
     def _persist_observation_hypotheses(
         self, observations: Sequence[Mapping[str, Any]]
@@ -404,6 +529,7 @@ class OffensiveInvestigationEngine:
             observations,
             self.engagement_id,
             context=self._hypothesis_context(),
+            llm_proposer=self.llm_proposer,
         )
         created: list[dict[str, Any]] = []
         for candidate in candidates:
@@ -736,6 +862,7 @@ class OffensiveInvestigationEngine:
         confidence: float = 0.5,
         provenance: Mapping[str, Any] | None = None,
         candidate_path_refs: Sequence[str] = (),
+        prerequisites: Mapping[str, Any] | None = None,
         created_by: str = "deterministic",
     ) -> dict[str, Any] | None:
         targets = _unique(target_refs)
@@ -753,7 +880,7 @@ class OffensiveInvestigationEngine:
                 "target_refs": targets,
                 "hypothesis_refs": list(_unique(hypothesis_ids)),
                 "dependencies": [],
-                "prerequisites": {},
+                "prerequisites": dict(prerequisites or {}),
                 "required_capabilities": list(_unique(required_capabilities)),
                 "policy_requirements": {},
                 "completion_contract": {
@@ -791,24 +918,178 @@ class OffensiveInvestigationEngine:
         )
         try:
             row = self.objective_service.create(contract)
-        except (ObjectiveContractError, ValueError, Exception):
-            # Duplicate race or invalid proposal: query by key and reuse.
+        except (ObjectiveContractError, RepositoryValidationError, ValueError, OptimisticConcurrencyError) as exc:
+            # Expected proposal conflict/duplicate: reuse an existing objective
+            # for the same canonical key, or record the rejected proposal.
             existing = self.repo.get_objective(self.engagement_id, objective_id)
-            return existing
-        # Proposed -> Ready: the engine has an explicit strategy workflow.
-        try:
-            row = self.objective_service.transition(
-                self.engagement_id,
-                objective_id,
-                ObjectiveStatus.READY,
-                expected_version=row["version"],
-                prerequisites_satisfied=True,
-                reason="observation and evidence linked; ready for strategy generation",
+            if existing is not None:
+                return existing
+            matches = self.repo.find_objectives_by_canonical_key(
+                self.engagement_id, canonical_key
             )
-        except Exception:
+            if matches:
+                return matches[0]
+            self.metric(
+                "objective_proposal_rejected",
+                tags={"canonical_key": canonical_key, "error": str(exc)[:200]},
+            )
+            return None
+        except Exception as exc:  # unexpected persistence failure is never swallowed
+            self.metric(
+                "objective_persistence_error",
+                tags={"canonical_key": canonical_key, "error": str(exc)[:200]},
+            )
+            raise
+        # Proposed -> Ready only when the typed prerequisite evaluator confirms
+        # every declared prerequisite. Otherwise the objective is preserved as
+        # BLOCKED with explicit blockers.
+        blockers = self.objective_service.readiness_blockers(
+            self.engagement_id,
+            objective_id,
+            prerequisite_context=self._prerequisite_context(),
+        )
+        try:
+            if blockers:
+                # Persist blockers but do not skip the prerequisite gate: the
+                # objective stays PROPOSED until the typed evaluator passes.
+                row = self.repo.update_objective(
+                    self.engagement_id,
+                    objective_id,
+                    {"blocking_reasons": blockers},
+                )
+            else:
+                row = self.objective_service.transition(
+                    self.engagement_id,
+                    objective_id,
+                    ObjectiveStatus.READY,
+                    expected_version=row["version"],
+                    prerequisites_satisfied=True,
+                    reason="declared prerequisites evaluated as satisfied; ready for strategy generation",
+                )
+        except Exception as exc:
+            self.metric(
+                "objective_transition_error",
+                tags={"objective_id": objective_id, "error": str(exc)[:200]},
+            )
             refreshed = self.repo.get_objective(self.engagement_id, objective_id)
             row = refreshed or row
         return row
+
+    def _available_capabilities(self) -> list[str]:
+        capabilities: list[str] = []
+        if self.registry is not None:
+            try:
+                for item in self.registry.list_tools() or []:
+                    if not isinstance(item, Mapping):
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    if name:
+                        capabilities.append(name)
+                    declared = item.get("capabilities") or []
+                    if isinstance(declared, str):
+                        declared = [declared]
+                    capabilities.extend(
+                        str(cap) for cap in declared if str(cap).strip()
+                    )
+            except Exception:
+                pass
+        return _unique(capabilities)
+
+    def _prerequisite_context(self) -> dict[str, Any]:
+        facts: dict[str, Any] = {}
+        for identity in self.identities:
+            facts[f"identity:{identity.lower()}"] = True
+        if self.identities:
+            facts["owner_established"] = bool(
+                self.context.get("owner_identity") or self.identities[0]
+            )
+        owner = str(self.context.get("owner_identity") or "").strip()
+        if owner:
+            facts[f"identity:{owner.lower()}"] = True
+        evidence_types: set[str] = set(
+            _unique(self.context.get("evidence_types") or [])
+        )
+        try:
+            if self.repo.list_observations(self.engagement_id, limit=1):
+                evidence_types.add("observation")
+        except Exception:
+            pass
+        completed: list[str] = []
+        try:
+            completed = [
+                str(row.get("objective_id"))
+                for row in self.repo.list_objectives(self.engagement_id)
+                if row.get("status") == ObjectiveStatus.COMPLETED.value
+            ]
+        except Exception:
+            pass
+        conditions = self.context.get("conditions") or {}
+        if not isinstance(conditions, Mapping):
+            conditions = {str(item): True for item in conditions}
+        return {
+            "facts": facts,
+            "evidence_types": sorted(evidence_types),
+            "capabilities": self._available_capabilities(),
+            "completed_objectives": completed,
+            "conditions": dict(conditions),
+            "policy_satisfied": dict(self.context.get("policy_satisfied") or {}),
+        }
+
+    @staticmethod
+    def _identity_prerequisites(owner: str = "", actor: str = "") -> dict[str, Any]:
+        requirements: list[dict[str, Any]] = []
+        if owner:
+            requirements.append(
+                {"type": "fact", "key": f"identity:{owner.lower()}"}
+            )
+            requirements.append({"type": "fact", "key": "owner_established"})
+        if actor:
+            requirements.append(
+                {"type": "fact", "key": f"identity:{actor.lower()}"}
+            )
+        if not requirements:
+            return {}
+        return {"all": requirements}
+
+    def _hypothesis_target_context(
+        self, hypothesis: Mapping[str, Any]
+    ) -> dict[str, str]:
+        """Extract owner/actor/resource that the hypothesis observations name."""
+        owners: list[str] = []
+        actors: list[str] = []
+        resources: list[str] = []
+        for observation_id in hypothesis.get("source_observation_ids") or []:
+            observation = self.repo.get_observation(
+                self.engagement_id, str(observation_id)
+            )
+            if observation is None:
+                continue
+            facts = dict(observation.get("facts") or {})
+            for key in ("owner", "resource_owner"):
+                value = str(facts.get(key) or "").strip()
+                if value:
+                    owners.append(value)
+            for key in ("identity", "principal", "actor"):
+                value = str(facts.get(key) or "").strip()
+                if value:
+                    actors.append(value)
+            for key in ("resource", "resource_id", "created_resource", "referenced_resource"):
+                value = str(facts.get(key) or "").strip()
+                if value:
+                    resources.append(value)
+        owner = owners[0] if owners else ""
+        actor = next((item for item in actors if item != owner), "")
+        if not owner and len(actors) > 1:
+            owner, actor = actors[0], actors[1]
+        if not owner:
+            owner = str(self.context.get("owner_identity") or "").strip()
+        if not actor and self.identities:
+            actor = next((item for item in self.identities if item != owner), "")
+        return {
+            "owner": owner,
+            "actor": actor,
+            "resource": resources[0] if resources else "",
+        }
 
     def create_objectives_from_hypotheses(
         self, hypotheses: Sequence[Mapping[str, Any]] | None = None
@@ -866,6 +1147,7 @@ class OffensiveInvestigationEngine:
                 or hypothesis.get("description")
                 or question
             )
+            target_context = self._hypothesis_target_context(hypothesis)
             row = self._insert_objective(
                 objective_type="hypothesis_test",
                 title=question,
@@ -888,6 +1170,9 @@ class OffensiveInvestigationEngine:
                 required_capabilities=["http_request", "authorization_test"],
                 priority=_clamp(0.45 + 0.35 * _clamp(hypothesis.get("confidence"), 0.5)),
                 confidence=_clamp(hypothesis.get("confidence"), 0.5),
+                prerequisites=self._identity_prerequisites(
+                    target_context["owner"], target_context["actor"]
+                ),
                 provenance={
                     "source": "observation_hypothesis",
                     "hypothesis_id": hypothesis.get("hypothesis_id"),
@@ -895,6 +1180,9 @@ class OffensiveInvestigationEngine:
                     "observation_ids": list(
                         hypothesis.get("source_observation_ids") or []
                     ),
+                    "owner": target_context["owner"],
+                    "actor": target_context["actor"],
+                    "resource": target_context["resource"],
                 },
                 created_by="observation_hypothesis_engine",
             )
@@ -1217,6 +1505,7 @@ class OffensiveInvestigationEngine:
                 + (0.1 if owner and actor else 0.0)
             ),
             confidence=confidence,
+            prerequisites=self._identity_prerequisites(owner, actor),
             provenance=provenance,
             candidate_path_refs=[path_id],
             created_by="graph_reasoning",
@@ -1560,6 +1849,29 @@ class OffensiveInvestigationEngine:
             "prerequisites": learning["prerequisites"],
             "changed": learning["changed"],
         }
+        recent_observations: list[dict[str, Any]] = []
+        try:
+            observation_ids = list(objective.get("source_observation_ids") or [])
+            for observation_id in observation_ids[:20]:
+                row = self.repo.get_observation(self.engagement_id, str(observation_id))
+                if row is not None:
+                    recent_observations.append(row)
+            if not recent_observations:
+                recent_observations = self.repo.list_observations_after(
+                    self.engagement_id, limit=20
+                )
+        except Exception:
+            recent_observations = []
+        previous_outcomes = [
+            {
+                "verdict": (event.get("tags") or {}).get("verdict"),
+                "tool": (event.get("tags") or {}).get("tool"),
+                "status_code": (event.get("tags") or {}).get("status_code"),
+            }
+            for event in self._metrics()
+            if event.get("metric") == "strategy_execution"
+            and str((event.get("tags") or {}).get("objective_id") or "") == objective_id
+        ][-10:]
         if learning["changed"]:
             updates["provenance"] = provenance
         if updates:
@@ -1572,6 +1884,9 @@ class OffensiveInvestigationEngine:
                 "objective_id": objective_id,
                 "objective_statement": objective.get("statement") or "",
                 "identities": list(self.identities),
+                "available_capabilities": self._available_capabilities(),
+                "observations": recent_observations,
+                "previous_outcomes": previous_outcomes,
                 "owner": str(
                     (objective.get("provenance") or {}).get("owner")
                     or self.context.get("owner")
@@ -1742,28 +2057,24 @@ class OffensiveInvestigationEngine:
             return base
         return candidates[0] if candidates else ""
 
-    def _resolved_identity(self, symbolic: str) -> str:
-        value = str(symbolic or "").strip()
-        if not value:
-            return str(self.context.get("identity") or "")
-        lowered = value.lower()
-        if lowered in {"secondary", "actor", "lower", "restricted", "unprivileged"}:
-            return self.identities[1] if len(self.identities) > 1 else (
-                self.identities[0] if self.identities else value
-            )
-        if lowered in {"primary", "owner", "admin", "privileged"}:
-            return self.identities[0] if self.identities else value
-        return value
+    def _identity_resolution(self, symbolic: str) -> IdentityResolution:
+        return resolve_identity(
+            symbolic,
+            self.identities,
+            context_identity=str(self.context.get("identity") or ""),
+        )
 
-    def _objective_for_next_action(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    def _resolved_identity(self, symbolic: str) -> str:
+        resolution = self._identity_resolution(symbolic)
+        return resolution.identity if resolution.resolved else ""
+
+    def _active_objectives_sorted(self) -> list[dict[str, Any]]:
         rows = self.repo.list_objectives(self.engagement_id)
         active = [
             row
             for row in rows
             if row.get("status") in ACTIVE_OBJECTIVE_STATUSES
         ]
-        if not active:
-            return None, None
         active.sort(
             key=lambda row: (
                 -float(row.get("priority") or 0.0),
@@ -1771,39 +2082,168 @@ class OffensiveInvestigationEngine:
                 str(row.get("objective_id") or ""),
             )
         )
+        return active
+
+    def _objective_for_next_action(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        active = self._active_objectives_sorted()
+        if not active:
+            return None, None
         return active[0], None
 
-    def _ensure_ready_for_investigation(self, objective: Mapping[str, Any]) -> dict[str, Any]:
+    def _promote_if_ready(self, objective: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate typed prerequisites and promote PROPOSED/BLOCKED -> READY."""
         row = dict(objective)
-        for target in (
-            ObjectiveStatus.READY,
-            ObjectiveStatus.INVESTIGATING,
-        ):
-            if row["status"] == target.value:
-                continue
-            if row["status"] in RESOLVED_OBJECTIVE_STATUSES:
-                return row
+        if row.get("status") in {
+            ObjectiveStatus.READY.value,
+            ObjectiveStatus.ASSIGNED.value,
+            ObjectiveStatus.RUNNING.value,
+            ObjectiveStatus.INVESTIGATING.value,
+            *RESOLVED_OBJECTIVE_STATUSES,
+        }:
+            return row
+        try:
+            blockers = self.objective_service.readiness_blockers(
+                self.engagement_id,
+                row["objective_id"],
+                prerequisite_context=self._prerequisite_context(),
+            )
+        except Exception:
+            blockers = ["prerequisite evaluation unavailable"]
+        if blockers:
+            if row.get("status") == ObjectiveStatus.PROPOSED.value:
+                try:
+                    row = self.objective_service.transition(
+                        self.engagement_id,
+                        row["objective_id"],
+                        ObjectiveStatus.BLOCKED,
+                        expected_version=row["version"],
+                        updates={"blocking_reasons": blockers},
+                        reason="prerequisites outstanding: " + "; ".join(blockers[:5]),
+                    )
+                except Exception:
+                    refreshed = self.repo.get_objective(
+                        self.engagement_id, row["objective_id"]
+                    )
+                    row = refreshed or row
+            return row
+        try:
+            return self.objective_service.transition(
+                self.engagement_id,
+                row["objective_id"],
+                ObjectiveStatus.READY,
+                expected_version=row["version"],
+                prerequisites_satisfied=True,
+                reason="declared prerequisites evaluated as satisfied",
+            )
+        except Exception:
+            refreshed = self.repo.get_objective(
+                self.engagement_id, row["objective_id"]
+            )
+            return refreshed or row
+
+    def _ensure_ready_for_investigation(self, objective: Mapping[str, Any]) -> dict[str, Any]:
+        return self._promote_if_ready(objective)
+
+    def _claim_objective(
+        self, objective: Mapping[str, Any]
+    ) -> tuple[dict[str, Any] | None, str, str]:
+        """Acquire or reuse the objective claim; never steal a live lease."""
+        objective_id = str(objective["objective_id"])
+        status = str(objective.get("status") or "")
+        lease_seconds = int(self.context.get("objective_lease_seconds", 300) or 300)
+        now = self.clock() if callable(self.clock) else None
+        if status in {ObjectiveStatus.ASSIGNED.value, ObjectiveStatus.RUNNING.value}:
+            token = str(objective.get("claim_token") or "")
+            owner = str(objective.get("assigned_agent_id") or "")
+            if token and owner == self.agent_id:
+                try:
+                    refreshed = self.repo.heartbeat_objective(
+                        self.engagement_id,
+                        objective_id,
+                        claim_token=token,
+                        lease_seconds=lease_seconds,
+                        now=now,
+                    )
+                    return refreshed, token, ""
+                except Exception:
+                    pass
+            if token and owner and owner != self.agent_id:
+                lease = str(objective.get("lease_expires_at") or "")
+                now_iso = self._clock_iso()
+                if not lease or not now_iso or lease > now_iso:
+                    return None, "", f"objective is claimed by another worker ({owner})"
+                # Lease expired: fall through to claim_objective for a fenced
+                # takeover with a new claim token.
+        elif status == ObjectiveStatus.INVESTIGATING.value:
+            return dict(objective), "", ""
+        try:
+            claimed = self.repo.claim_objective(
+                self.engagement_id,
+                objective_id,
+                self.agent_id,
+                lease_seconds=lease_seconds,
+                now=now,
+            )
+        except Exception as exc:
+            self.metric(
+                "objective_claim_error",
+                tags={"objective_id": objective_id, "error": str(exc)[:200]},
+            )
+            claimed = None
+        if claimed is None:
+            return None, "", "objective is claimed by another worker or is not claimable"
+        return claimed, str(claimed.get("claim_token") or ""), ""
+
+    def _block_objective(
+        self,
+        objective: Mapping[str, Any],
+        reason: str,
+        *,
+        claim_token: str = "",
+    ) -> dict[str, Any]:
+        """Preserve an objective as BLOCKED and release its live claim first."""
+        row = self.repo.get_objective(
+            self.engagement_id, str(objective["objective_id"])
+        ) or dict(objective)
+        now = self.clock() if callable(self.clock) else None
+        if row.get("status") in {
+            ObjectiveStatus.ASSIGNED.value,
+            ObjectiveStatus.RUNNING.value,
+        } and claim_token:
             try:
-                row = self.objective_service.transition(
+                row = self.repo.release_objective_claim(
                     self.engagement_id,
                     row["objective_id"],
-                    target,
-                    expected_version=row["version"],
-                    prerequisites_satisfied=True,
+                    claim_token=claim_token,
+                    new_status=ObjectiveStatus.READY,
+                    reason=reason,
+                    now=now,
                 )
             except Exception:
                 refreshed = self.repo.get_objective(
                     self.engagement_id, row["objective_id"]
                 )
-                if refreshed is None:
-                    return row
-                row = refreshed
+                row = refreshed or row
+        if row.get("status") in {ObjectiveStatus.READY.value, ObjectiveStatus.PROPOSED.value}:
+            try:
+                row = self.objective_service.transition(
+                    self.engagement_id,
+                    row["objective_id"],
+                    ObjectiveStatus.BLOCKED,
+                    expected_version=row["version"],
+                    reason=reason,
+                )
+            except Exception:
+                refreshed = self.repo.get_objective(
+                    self.engagement_id, row["objective_id"]
+                )
+                row = refreshed or row
         return row
 
     def next_action(self) -> dict[str, Any]:
-        """Select the next governed action for the highest-priority objective."""
-        objective, _ = self._objective_for_next_action()
-        if objective is None:
+        """Select and claim the next governed action for an objective."""
+        candidates = self._active_objectives_sorted()
+        if not candidates:
             blocked = [
                 row
                 for row in self.repo.list_objectives(self.engagement_id)
@@ -1817,6 +2257,35 @@ class OffensiveInvestigationEngine:
                     "blocking_reasons": list(blocked[0].get("blocking_reasons") or []),
                 }
             return {"type": "idle", "reason": "no active investigation objectives"}
+        objective: dict[str, Any] | None = None
+        claim_token = ""
+        busy_reason = ""
+        blocked_row: dict[str, Any] | None = None
+        for candidate in candidates:
+            promoted = self._promote_if_ready(candidate)
+            if promoted.get("status") in RESOLVED_OBJECTIVE_STATUSES:
+                continue
+            if promoted.get("status") == ObjectiveStatus.BLOCKED.value:
+                blocked_row = promoted
+                continue
+            claimed, token, reason = self._claim_objective(promoted)
+            if claimed is None:
+                busy_reason = reason
+                continue
+            objective = claimed
+            claim_token = token
+            break
+        if objective is None:
+            if busy_reason:
+                return {"type": "busy", "reason": busy_reason}
+            if blocked_row is not None:
+                return {
+                    "type": "blocked",
+                    "objective_id": blocked_row.get("objective_id"),
+                    "reason": "objective preserved but blocked by a missing prerequisite",
+                    "blocking_reasons": list(blocked_row.get("blocking_reasons") or []),
+                }
+            return {"type": "idle", "reason": "no active investigation objectives"}
         objective_id = objective["objective_id"]
         executions = self._metric_count("strategy_execution", objective_id=objective_id)
         if executions >= self.budget.max_executions:
@@ -1825,7 +2294,6 @@ class OffensiveInvestigationEngine:
                 object(),
                 "execution_budget_exhausted",
             )
-        objective = self._ensure_ready_for_investigation(objective)
         if objective["status"] in RESOLVED_OBJECTIVE_STATUSES:
             return self._idle_for_objective(objective)
         strategy_row = self.repo.latest_strategy(self.engagement_id, objective_id)
@@ -1867,14 +2335,79 @@ class OffensiveInvestigationEngine:
         step = strategy.current_step()
         if step is None:
             return self._finish_strategy(objective, strategy)
-        # Resume an already-resolved step without changing its tool.
+        # Resume an already-resolved step without changing its tool. A step
+        # started by another worker is never blindly re-executed: its persisted
+        # execution id and claim fence expose the recovery state.
         if (
             step.mapped_tool
             and step.execution_status
             in {StepStatus.READY.value, StepStatus.IN_PROGRESS.value}
         ):
-            return self._action_payload(objective, strategy, step)
-        identity = self._resolved_identity(step.identity)
+            if step.execution_status == StepStatus.IN_PROGRESS.value:
+                stored = dict((step.capability_resolution or {}).get("execution") or {})
+                stored_claim = str(stored.get("claim_token") or "")
+                if stored_claim and stored_claim != claim_token:
+                    self.metric(
+                        "strategy_step_recovery_required",
+                        tags={
+                            "objective_id": objective_id,
+                            "step_id": step.id,
+                            "execution_id": stored.get("execution_id"),
+                        },
+                    )
+                    return {
+                        "type": "recovery_required",
+                        "objective_id": objective_id,
+                        "strategy_id": strategy.id,
+                        "step_id": step.id,
+                        "execution_id": stored.get("execution_id") or "",
+                        "claim_token": claim_token,
+                        "reason": (
+                            "strategy step was started by a previous worker and its "
+                            "result is not recorded; re-execution requires idempotent "
+                            "recovery instead of a blind duplicate call"
+                        ),
+                    }
+            return self._action_payload(
+                objective, strategy, step, claim_token=claim_token
+            )
+        identity_resolution = self._identity_resolution(step.identity)
+        identity = identity_resolution.identity if identity_resolution.resolved else ""
+        if not identity_resolution.resolved:
+            step.capability_resolution = {**step.capability_resolution, "identity_resolution": identity_resolution.to_dict()}
+            step.execution_status = REQUIRES_OPERATOR_INPUT
+            self.repo.update_strategy_step(
+                self.engagement_id,
+                step.id,
+                {
+                    "capability_resolution": step.capability_resolution,
+                    "execution_status": step.execution_status,
+                },
+                now=self.clock() if callable(self.clock) else None,
+            )
+            self.metric(
+                "identity_resolution_failed",
+                tags={
+                    "objective_id": objective_id,
+                    "strategy_id": strategy.id,
+                    "step_id": step.id,
+                    "reason": identity_resolution.reason,
+                },
+            )
+            objective = self._block_objective(
+                objective,
+                f"identity {REQUIRES_OPERATOR_INPUT}: {identity_resolution.reason}",
+                claim_token=claim_token,
+            )
+            return {
+                "type": "blocked",
+                "objective_id": objective_id,
+                "strategy_id": strategy.id,
+                "step_id": step.id,
+                "reason": identity_resolution.reason,
+                "resolution": identity_resolution.to_dict(),
+                "objective_status": (objective or {}).get("status", "BLOCKED"),
+            }
         target = self._resolved_target(step, objective)
         provenance = dict(objective.get("provenance") or {})
         learning = dict(provenance.get("learning_context") or {})
@@ -1948,7 +2481,9 @@ class OffensiveInvestigationEngine:
                     "required_capabilities": list(resolution.required_capabilities),
                 },
             )
-            return self._action_payload(objective, strategy, step)
+            return self._action_payload(
+                objective, strategy, step, claim_token=claim_token
+            )
 
         # No suitable capability: never invent a tool and never drop the
         # objective. Record the resolution and revise/preserve the strategy.
@@ -1999,16 +2534,11 @@ class OffensiveInvestigationEngine:
         self._persist_revision(strategy, objective, revision)
         # Preserve the objective as BLOCKED with the unresolved capability
         # recorded. It is never silently discarded.
-        try:
-            objective = self.objective_service.transition(
-                self.engagement_id,
-                objective_id,
-                ObjectiveStatus.BLOCKED,
-                expected_version=objective["version"],
-                reason=f"capability {resolution.status}: {resolution.reason}",
-            )
-        except Exception:
-            pass
+        objective = self._block_objective(
+            objective,
+            f"capability {resolution.status}: {resolution.reason}",
+            claim_token=claim_token,
+        )
         return {
             "type": "blocked",
             "objective_id": objective_id,
@@ -2021,9 +2551,47 @@ class OffensiveInvestigationEngine:
         }
 
     def _action_payload(
-        self, objective: Mapping[str, Any], strategy: AttackStrategy, step: StrategyStep
+        self,
+        objective: Mapping[str, Any],
+        strategy: AttackStrategy,
+        step: StrategyStep,
+        *,
+        claim_token: str = "",
     ) -> dict[str, Any]:
-        identity = self._resolved_identity(step.identity)
+        resolution = self._identity_resolution(step.identity)
+        identity = resolution.identity if resolution.resolved else ""
+        execution = dict((step.capability_resolution or {}).get("execution") or {})
+        if not execution.get("execution_id"):
+            execution = {
+                "execution_id": _digest(
+                    objective["objective_id"],
+                    strategy.id,
+                    step.id,
+                    claim_token or "unclaimed",
+                    "execution",
+                ),
+                "claim_token": claim_token,
+                "strategy_id": strategy.id,
+                "started_at": _now_iso(),
+            }
+        if step.execution_status != StepStatus.IN_PROGRESS.value:
+            step.capability_resolution = {
+                **dict(step.capability_resolution or {}),
+                "execution": execution,
+            }
+            step.execution_status = StepStatus.IN_PROGRESS.value
+            try:
+                self.repo.update_strategy_step(
+                    self.engagement_id,
+                    step.id,
+                    {
+                        "capability_resolution": step.capability_resolution,
+                        "execution_status": step.execution_status,
+                    },
+                    now=self.clock() if callable(self.clock) else None,
+                )
+            except Exception:
+                pass
         return {
             "type": "tool",
             "tool": step.mapped_tool,
@@ -2033,6 +2601,8 @@ class OffensiveInvestigationEngine:
             "step_id": step.id,
             "step_intent": step.intent,
             "identity": identity,
+            "claim_token": claim_token,
+            "execution_id": execution.get("execution_id") or "",
             "target": self._resolved_target(step, objective),
             "expected_observation": step.expected_observation,
             "disconfirming_observation": step.disconfirming_observation,
@@ -2145,31 +2715,43 @@ class OffensiveInvestigationEngine:
             return None
         if row["status"] == target_value:
             return row
-        # Walk through READY when required by lifecycle validation.
-        if target_value == ObjectiveStatus.INVESTIGATING.value and row["status"] == ObjectiveStatus.PROPOSED.value:
-            row = self._transition_objective(
-                row, ObjectiveStatus.READY, prerequisites_satisfied=True
-            ) or row
-        if target_value == ObjectiveStatus.INCONCLUSIVE.value and row["status"] in {
-            ObjectiveStatus.READY.value,
-            ObjectiveStatus.PROPOSED.value,
-            ObjectiveStatus.BLOCKED.value,
-            ObjectiveStatus.FAILED.value,
-            ObjectiveStatus.STALLED.value,
-        }:
-            # Only INVESTIGATING states can conclude an investigation.
+        if target_value == ObjectiveStatus.READY.value:
+            return self._promote_if_ready(row)
+        investigating_targets = {
+            ObjectiveStatus.AWAITING_VERIFICATION.value,
+            ObjectiveStatus.SUPPORTED.value,
+            ObjectiveStatus.REFUTED.value,
+            ObjectiveStatus.INCONCLUSIVE.value,
+        }
+        if target_value in investigating_targets:
             if row["status"] in {
                 ObjectiveStatus.PROPOSED.value,
                 ObjectiveStatus.BLOCKED.value,
+                ObjectiveStatus.FAILED.value,
+                ObjectiveStatus.STALLED.value,
             }:
-                row = self._transition_objective(
-                    row,
-                    ObjectiveStatus.READY,
-                    prerequisites_satisfied=True,
-                ) or row
-            row = self._transition_objective(
-                row, ObjectiveStatus.INVESTIGATING, prerequisites_satisfied=True
-            ) or row
+                promoted = self._promote_if_ready(row)
+                if promoted.get("status") != ObjectiveStatus.READY.value:
+                    return promoted
+                row = promoted
+            if row["status"] in {
+                ObjectiveStatus.READY.value,
+                ObjectiveStatus.ASSIGNED.value,
+                ObjectiveStatus.RUNNING.value,
+            }:
+                try:
+                    row = self.objective_service.transition(
+                        self.engagement_id,
+                        row["objective_id"],
+                        ObjectiveStatus.INVESTIGATING,
+                        expected_version=row["version"],
+                        reason="investigation state required for conclusion",
+                    )
+                except Exception:
+                    refreshed = self.repo.get_objective(
+                        self.engagement_id, row["objective_id"]
+                    )
+                    return refreshed or row
         try:
             return self.objective_service.transition(
                 self.engagement_id,
@@ -2181,11 +2763,41 @@ class OffensiveInvestigationEngine:
                 completion_verified=completion_verified,
                 prerequisites_satisfied=prerequisites_satisfied,
             )
-        except Exception:
+        except Exception as exc:
+            self.metric(
+                "objective_transition_error",
+                tags={
+                    "objective_id": row.get("objective_id"),
+                    "target": target_value,
+                    "error": str(exc)[:200],
+                },
+            )
             refreshed = self.repo.get_objective(self.engagement_id, row["objective_id"])
             return refreshed or row
 
     # ── result interpretation and revision ──────────────────────────────
+
+    def _clock_iso(self) -> str:
+        if not callable(self.clock):
+            return ""
+        try:
+            value = self.clock()
+        except Exception:
+            return ""
+        if isinstance(value, datetime):
+            return value.astimezone(UTC).isoformat()
+        return str(value or "")
+
+    def _recorded_result_for_execution(self, execution_id: str) -> dict[str, Any] | None:
+        if not execution_id:
+            return None
+        for event in self._metrics():
+            if event.get("metric") != "strategy_result":
+                continue
+            tags = event.get("tags") or {}
+            if str(tags.get("execution_id") or "") == execution_id:
+                return event
+        return None
 
     def record_result(
         self, action: Mapping[str, Any], result: Any
@@ -2204,6 +2816,52 @@ class OffensiveInvestigationEngine:
             return {"error": "strategy not found"}
         strategy = self._strategy_from_row(strategy_row)
         step = next((item for item in strategy.steps if item.id == step_id), None)
+        stored_execution = dict(
+            ((step.capability_resolution or {}).get("execution") if step else None)
+            or {}
+        )
+        execution_id = str(
+            action.get("execution_id") or stored_execution.get("execution_id") or ""
+        )
+        # Idempotent result recording: a retried or replayed result for an
+        # execution already recorded is acknowledged without duplicating
+        # observations, metrics, revisions or state transitions.
+        previous = self._recorded_result_for_execution(execution_id)
+        if previous is not None:
+            tags = previous.get("tags") or {}
+            return {
+                "objective_id": objective_id,
+                "strategy_id": strategy_id,
+                "step_id": step_id,
+                "execution_id": execution_id,
+                "duplicate": True,
+                "objective_status": objective.get("status"),
+                "evaluation": {"verdict": tags.get("verdict")},
+                "reason": "execution result already recorded (idempotent replay)",
+            }
+        # Claim fencing: a stale worker must not update an objective after
+        # another worker reclaimed it or its lease expired.
+        claim_token = str(action.get("claim_token") or "")
+        if claim_token:
+            current_token = str(objective.get("claim_token") or "")
+            lease = str(objective.get("lease_expires_at") or "")
+            now_iso = self._clock_iso()
+            lease_expired = bool(lease and now_iso and lease <= now_iso)
+            if current_token != claim_token or lease_expired:
+                self.metric(
+                    "strategy_result_fenced",
+                    tags={
+                        "objective_id": objective_id,
+                        "step_id": step_id,
+                        "execution_id": execution_id,
+                    },
+                )
+                return {
+                    "error": "claim_lost",
+                    "fenced": True,
+                    "objective_id": objective_id,
+                    "objective_status": objective.get("status"),
+                }
         payload = _mapping_result(result)
         success = payload.get("success")
         if success is None:
@@ -2225,6 +2883,17 @@ class OffensiveInvestigationEngine:
             identity=identity,
         )
         ingestion = self.ingest_observations(extracted, generate_hypotheses=True)
+        # Newly observed relationships from strategy execution feed the live
+        # attack-path analysis in the same engagement, so path discovery keeps
+        # producing investigation objectives while the strategy engine runs.
+        graph_analysis: dict[str, Any] = {"paths": [], "objectives": []}
+        try:
+            graph_analysis = self.analyze_graph()
+        except Exception as exc:  # noqa: BLE001 - graph analysis is non-fatal
+            self.metric(
+                "graph_analysis_error",
+                tags={"objective_id": objective_id, "error": str(exc)[:200]},
+            )
         observation_dicts = [
             observation_to_dict(item)
             for item in ingestion.get("observations") or []
@@ -2377,10 +3046,23 @@ class OffensiveInvestigationEngine:
                 except Exception:
                     pass
         objective = self.repo.get_objective(self.engagement_id, objective_id) or objective
+        self.metric(
+            "strategy_result",
+            tags={
+                "execution_id": execution_id,
+                "objective_id": objective_id,
+                "strategy_id": strategy_id,
+                "step_id": step_id,
+                "tool": tool,
+                "verdict": evaluation.verdict,
+                "objective_status": objective.get("status"),
+            },
+        )
         return {
             "objective_id": objective_id,
             "strategy_id": strategy_id,
             "step_id": step_id,
+            "execution_id": execution_id,
             "observations": observation_dicts,
             "hypotheses_created": ingestion.get("hypotheses_created") or [],
             "hypothesis_statuses": hypothesis_statuses,
@@ -2388,6 +3070,11 @@ class OffensiveInvestigationEngine:
             "objective_status": objective.get("status"),
             "revision": revision_info,
             "verification": verification_result,
+            "graph_objectives": [
+                item.get("objective_id")
+                for item in (graph_analysis.get("objectives") or [])
+                if isinstance(item, Mapping)
+            ],
         }
 
     def _is_unproductive(
@@ -2509,6 +3196,51 @@ class OffensiveInvestigationEngine:
             "terminate": bool(revision.terminate),
         }
 
+    def _observations_for_objective(
+        self,
+        objective: Mapping[str, Any],
+        current_observations: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Combine the current step's observations with earlier correlated steps.
+
+        An authorization comparison spans the owner baseline (an earlier step)
+        and the non-owner probe (this step). Evaluating only the latest step's
+        observations would hide the owner control and make the result
+        inconclusive.
+        """
+        combined: dict[str, dict[str, Any]] = {
+            str(obs.get("observation_id") or index): dict(obs)
+            for index, obs in enumerate(current_observations)
+        }
+        step_ids: set[str] = set()
+        step_refs: set[str] = set()
+        try:
+            strategy_row = self.repo.latest_strategy(
+                self.engagement_id, str(objective.get("objective_id") or "")
+            )
+            for step in (strategy_row or {}).get("steps") or []:
+                step_ids.add(str(step.get("step_id") or ""))
+                step_refs.update(
+                    str(ref) for ref in (step.get("evidence_refs") or []) if ref
+                )
+        except Exception:
+            pass
+        source_ids = set(str(item) for item in (objective.get("source_observation_ids") or []))
+        try:
+            for row in self.repo.list_observations_after(
+                self.engagement_id, limit=1000
+            ):
+                observation_id = str(row.get("observation_id") or "")
+                if (
+                    observation_id in source_ids
+                    or str(row.get("evidence_ref") or "") in step_refs
+                    or str(row.get("action_id") or "") in step_ids
+                ):
+                    combined.setdefault(observation_id, row)
+        except Exception:
+            pass
+        return list(combined.values())
+
     def _update_hypotheses_and_objective(
         self,
         objective: Mapping[str, Any],
@@ -2519,6 +3251,9 @@ class OffensiveInvestigationEngine:
     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         updates: list[dict[str, Any]] = []
         statuses: dict[str, str] = {}
+        correlated_observations = self._observations_for_objective(
+            objective, observations
+        )
         linked_ids = list(objective.get("source_hypothesis_ids") or [])
         for hypothesis_id in linked_ids:
             hypothesis = self.repo.get_hypothesis(self.engagement_id, hypothesis_id)
@@ -2527,7 +3262,7 @@ class OffensiveInvestigationEngine:
             if hypothesis.get("status") in {"REFUTED", "SUPERSEDED"}:
                 continue
             assessment = self._assess_hypothesis_against_observations(
-                hypothesis, observations
+                hypothesis, correlated_observations
             )
             status = assessment["status"]
             updated = apply_hypothesis_update(
@@ -2572,15 +3307,20 @@ class OffensiveInvestigationEngine:
             # Graph-derived and other hypothesis-less objectives are assessed
             # directly against the observations from their strategy steps.
             assessment = self._assess_objective_against_observations(
-                current, observations
+                current, correlated_observations
             )
             current_status = current.get("status")
             if current_status in RESOLVED_OBJECTIVE_STATUSES:
                 return updates, statuses
+            assessment_refs = (
+                assessment.get("supporting_evidence_refs")
+                if assessment.get("status") == "SUPPORTED"
+                else assessment.get("refuting_evidence_refs")
+            ) or []
             evidence = _unique(
                 [
                     *(current.get("supporting_evidence_refs") or []),
-                    *assessment["evidence_refs"],
+                    *assessment_refs,
                 ]
             )
             if assessment["status"] == "SUPPORTED":
@@ -2645,204 +3385,56 @@ class OffensiveInvestigationEngine:
     def _assess_objective_against_observations(
         self, objective: Mapping[str, Any], observations: Sequence[Mapping[str, Any]]
     ) -> dict[str, Any]:
-        """Assess a hypothesis-less objective from observed authorization facts."""
+        """Assess a hypothesis-less objective with correlated evidence rules."""
         provenance = dict(objective.get("provenance") or {})
-        owner = str(provenance.get("owner") or self.context.get("owner_identity") or (self.identities[0] if self.identities else "") or "")
-        actor = str(provenance.get("actor") or (self.identities[1] if len(self.identities) > 1 else "") or "")
-        actor_key = actor.lower()
-        owner_key = owner.lower()
-        http = [
-            obs
-            for obs in observations
-            if obs.get("kind") in {"http_response", "authorization"}
-        ]
-        if not http:
-            return {
-                "status": "INCONCLUSIVE",
-                "reason": "no structured HTTP observation for the objective",
-                "evidence_refs": [],
-            }
-
-        def _allowed(obs: Mapping[str, Any]) -> bool | None:
-            facts = obs.get("facts") or {}
-            for key in ("allowed", "authorized", "accessible"):
-                if isinstance(facts.get(key), bool):
-                    return bool(facts[key])
-            if isinstance(facts.get("denied"), bool):
-                return not bool(facts["denied"])
-            status = obs.get("status_code")
-            if isinstance(status, int) and not isinstance(status, bool):
-                if status >= 500:
-                    return None
-                return status < 400
-            return None
-
-        actor_obs: list[Mapping[str, Any]] = []
-        other_non_owner: list[Mapping[str, Any]] = []
-        for obs in http:
-            facts = obs.get("facts") or {}
-            identity = str(facts.get("identity") or "").lower()
-            if actor_key and identity == actor_key:
-                actor_obs.append(obs)
-            elif identity and identity != owner_key:
-                other_non_owner.append(obs)
-        if not actor_obs:
-            actor_obs = other_non_owner
-        if not actor_obs:
-            return {
-                "status": "INCONCLUSIVE",
-                "reason": "only owner/control observations were recorded so far",
-                "evidence_refs": [],
-            }
-        decisions = [_allowed(obs) for obs in actor_obs]
-        refs = _unique(
-            [str(obs.get("evidence_ref") or "") for obs in actor_obs if obs.get("evidence_ref")]
+        owner = str(
+            provenance.get("owner")
+            or self.context.get("owner_identity")
+            or ""
         )
-        successes = [obs for obs, decision in zip(actor_obs, decisions) if decision is True]
-        denials = [obs for obs, decision in zip(actor_obs, decisions) if decision is False]
-        if successes and not denials:
-            identity_label = actor or "the tested identity"
-            return {
-                "status": "SUPPORTED",
-                "reason": f"observed a successful response for non-owner identity {identity_label}",
-                "evidence_refs": refs,
-            }
-        if denials and not successes:
-            return {
-                "status": "REFUTED",
-                "reason": "observed an authorization denial for the tested non-owner identity",
-                "evidence_refs": refs,
-            }
-        if successes and denials:
-            return {
-                "status": "INCONCLUSIVE",
-                "reason": "both allowed and denied observations were recorded for the tested identity",
-                "evidence_refs": refs,
-            }
-        return {
-            "status": "INCONCLUSIVE",
-            "reason": "observed responses did not establish an authorization decision",
-            "evidence_refs": refs,
-        }
+        actor = str(provenance.get("actor") or "")
+        resource = str(
+            provenance.get("resource") or self.context.get("resource") or ""
+        )
+        targets = list(objective.get("target_refs") or [])
+        question = str(
+            objective.get("security_question")
+            or objective.get("statement")
+            or objective.get("title")
+            or ""
+        )
+        return assess_evidence(
+            question=question,
+            observations=observations,
+            targets=targets,
+            owner=owner,
+            actor=actor,
+            resource=resource,
+            context=self.context,
+        )
 
     def _assess_hypothesis_against_observations(
         self, hypothesis: Mapping[str, Any], observations: Sequence[Mapping[str, Any]]
     ) -> dict[str, Any]:
-        question = str(
-            hypothesis.get("security_question") or hypothesis.get("statement") or ""
-        ).lower()
-        http = [
-            obs
-            for obs in observations
-            if obs.get("kind") in {"http_response", "authorization"}
-        ]
-        obs_ids = [str(obs.get("observation_id") or "") for obs in http]
-        refs = [str(obs.get("evidence_ref") or "") for obs in http]
-        statuses = [
-            int(obs["status_code"])
-            for obs in http
-            if isinstance(obs.get("status_code"), int)
-            and not isinstance(obs.get("status_code"), bool)
-        ]
-        allowed_facts: list[bool] = []
-        for obs in http:
-            facts = obs.get("facts") or {}
-            for key in ("allowed", "authorized", "accessible"):
-                if isinstance(facts.get(key), bool):
-                    allowed_facts.append(bool(facts[key]))
-            if isinstance(facts.get("denied"), bool):
-                allowed_facts.append(not bool(facts["denied"]))
-        success = any(code < 400 for code in statuses) or (True in allowed_facts)
-        denied = any(code in (401, 403) for code in statuses) or (False in allowed_facts and not success)
-        server_error = any(code >= 500 for code in statuses)
-        state_changed = any(
-            obs.get("kind") == "state_transition"
-            or (obs.get("facts") or {}).get("state_after") not in (None, "")
-            for obs in observations
+        targets = list(hypothesis.get("target_entities") or [])
+        resource = ""
+        for target in targets:
+            text = str(target)
+            if text.startswith("resource:"):
+                resource = text.removeprefix("resource:")
+        return assess_evidence(
+            question=str(
+                hypothesis.get("security_question")
+                or hypothesis.get("statement")
+                or ""
+            ),
+            observations=observations,
+            targets=targets,
+            owner=str(self.context.get("owner_identity") or ""),
+            actor="",
+            resource=resource,
+            context=self.context,
         )
-        base = {
-            "supporting_observation_ids": [],
-            "refuting_observation_ids": [],
-            "supporting_evidence_refs": [],
-            "refuting_evidence_refs": [],
-        }
-        if any(marker in question for marker in ("server error", "unsafe error", "http 5")):
-            if server_error:
-                return {
-                    **base,
-                    "status": "SUPPORTED",
-                    "reason": f"observed server error HTTP {max(statuses)}",
-                    "confidence": 0.65,
-                    "supporting_observation_ids": obs_ids,
-                    "supporting_evidence_refs": refs,
-                }
-            if statuses:
-                return {
-                    **base,
-                    "status": "REFUTED",
-                    "reason": f"observed HTTP {statuses[-1]} rather than a server error",
-                    "confidence": 0.35,
-                    "refuting_observation_ids": obs_ids,
-                    "refuting_evidence_refs": refs,
-                }
-            return {**base, "status": "INCONCLUSIVE", "reason": "no HTTP result observed", "confidence": 0.3}
-        if any(
-            marker in question
-            for marker in (
-                "state transition",
-                "workflow",
-                "combined",
-                "without authentication",
-                "access",
-                "invoke",
-                "restricted operation",
-                "accepted",
-            )
-        ):
-            if success and not denied:
-                if any(marker in question for marker in ("state transition", "workflow")) and not state_changed:
-                    return {
-                        **base,
-                        "status": "INCONCLUSIVE",
-                        "reason": "successful response without an observed state change",
-                        "confidence": 0.4,
-                    }
-                return {
-                    **base,
-                    "status": "SUPPORTED",
-                    "reason": "observed an allowed/successful outcome consistent with the suspected boundary violation",
-                    "confidence": 0.66,
-                    "supporting_observation_ids": obs_ids,
-                    "supporting_evidence_refs": refs,
-                }
-            if denied:
-                return {
-                    **base,
-                    "status": "REFUTED",
-                    "reason": f"observed denial HTTP {statuses[0] if statuses else 403}",
-                    "confidence": 0.72,
-                    "refuting_observation_ids": obs_ids,
-                    "refuting_evidence_refs": refs,
-                }
-            return {
-                **base,
-                "status": "INCONCLUSIVE",
-                "reason": "observed response does not establish authorization behavior",
-                "confidence": 0.35,
-            }
-        if http:
-            return {
-                **base,
-                "status": "INCONCLUSIVE",
-                "reason": "observations recorded but the hypothesis needs a more specific test",
-                "confidence": 0.35,
-            }
-        return {
-            **base,
-            "status": "INCONCLUSIVE",
-            "reason": "no structured result observations",
-            "confidence": 0.3,
-        }
 
     def _terminate_objective(
         self,
@@ -2951,56 +3543,168 @@ class OffensiveInvestigationEngine:
 
     # ── verification and reporting hooks ────────────────────────────────
 
+    def _load_authoritative_verification(self, verification_result_id: str) -> Mapping[str, Any] | None:
+        if self.verification_record_loader is not None:
+            try:
+                return self.verification_record_loader(verification_result_id)
+            except Exception:
+                return None
+        try:
+            from spec.verification_authority import load_verification_record
+
+            return load_verification_record(verification_result_id)
+        except Exception:
+            return None
+
+    def _reject_verification(
+        self, objective_id: str, reason: str, **tags: Any
+    ) -> dict[str, Any]:
+        self.metric(
+            "verification_rejected",
+            tags={"objective_id": objective_id, "reason": reason[:300], **tags},
+        )
+        return {"verified": False, "objective_id": objective_id, "reason": reason}
+
     def record_verification(
         self, objective_id: str, verification: Mapping[str, Any]
     ) -> dict[str, Any]:
-        """Promote a supported objective after independent verification."""
+        """Promote a supported objective only on an authoritative persisted record.
+
+        A caller-supplied assertion (``verified: true``, ``status: success`` or
+        even proof-status-shaped metadata) is never proof. Promotion requires a
+        persisted verification row resolved by id, validated for engagement,
+        finding, contract/verifier provenance, reproduced outcome, authorization,
+        freshness and captured evidence references.
+        """
         objective = self.repo.get_objective(self.engagement_id, objective_id)
         if objective is None:
             return {"verified": False, "reason": "objective not found"}
-        satisfied = (
-            verification.get("satisfied") is True
-            or verification.get("verified") is True
-            or str(verification.get("proof_status") or "").lower()
-            in {"reproduced", "verified", "confirmed"}
+        payload = dict(verification or {}) if isinstance(verification, Mapping) else {}
+        required_fields = (
+            "verification_result_id",
+            "finding_id",
+            "proof_status",
+            "contract_id",
+            "contract_version",
+            "verifier_id",
+            "verifier_version",
         )
-        if not satisfied:
-            return {"verified": False, "reason": "verification did not satisfy the objective"}
-        proof_status = str(
-            verification.get("proof_status")
-            or ("verified" if verification.get("verified") else "reproduced")
-        ).lower()
-        verifier_id = str(
-            verification.get("verifier_id")
-            or verification.get("verified_by")
-            or "independent-verifier"
-        )
-        contract_id = str(
-            verification.get("contract_id")
-            or verification.get("finding_id")
-            or f"contract:{objective_id}"
-        )
-        evidence_refs = list(
-            _unique(
-                [
-                    *(verification.get("evidence_refs") or []),
-                    *(objective.get("supporting_evidence_refs") or []),
-                ]
+        missing = [
+            field
+            for field in required_fields
+            if not str(payload.get(field) or "").strip()
+        ]
+        if missing:
+            return self._reject_verification(
+                objective_id,
+                "authoritative verification fields are missing: " + ", ".join(missing),
+                missing=missing,
             )
+        presentation_status = str(payload.get("proof_status") or "").strip().lower()
+        if presentation_status != "reproduced":
+            return self._reject_verification(
+                objective_id,
+                f"proof_status {presentation_status!r} is not authoritative 'reproduced'",
+            )
+        verification_result_id = str(payload["verification_result_id"]).strip()
+        finding_id = str(payload["finding_id"]).strip()
+        evidence_refs = _unique(payload.get("evidence_refs") or [])
+        if not evidence_refs:
+            return self._reject_verification(
+                objective_id,
+                "verification supplies no evidence references",
+            )
+        record = self._load_authoritative_verification(verification_result_id)
+        if record is None:
+            return self._reject_verification(
+                objective_id,
+                "no authoritative persisted verification record exists for the supplied id",
+                verification_result_id=verification_result_id,
+            )
+        try:
+            from spec.verification_authority import validate_record
+        except Exception as exc:  # authority unavailable fails closed
+            return self._reject_verification(
+                objective_id, f"verification authority unavailable: {exc}"
+            )
+        error = validate_record(
+            dict(record),
+            engagement_id=self.engagement_id,
+            finding_id=finding_id,
+            proof_status=presentation_status,
+            contract_id=str(payload["contract_id"]),
+            contract_version=str(payload["contract_version"]),
+            verifier_id=str(payload["verifier_id"]),
+            verifier_version=str(payload["verifier_version"]),
+            evidence_refs=list(evidence_refs),
+            verification_timestamp=str(payload.get("verification_timestamp") or ""),
         )
+        if error:
+            return self._reject_verification(
+                objective_id,
+                f"authoritative verification record failed validation: {error}",
+                verification_result_id=verification_result_id,
+            )
+        # Freshness: an old record cannot silently promote a new objective.
+        created_raw = record.get("created_at")
+        try:
+            from datetime import datetime as _dt
+
+            if isinstance(created_raw, _dt):
+                created = created_raw if created_raw.tzinfo else created_raw.replace(tzinfo=UTC)
+            else:
+                created = _dt.fromisoformat(str(created_raw).replace("Z", "+00:00"))
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+            max_age = float(self.context.get("max_verification_age_seconds", 30 * 86400))
+            now = (
+                self.clock()
+                if callable(self.clock)
+                else datetime.now(UTC)
+            )
+            if not isinstance(now, datetime):
+                now = datetime.fromisoformat(str(now).replace("Z", "+00:00"))
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=UTC)
+            if max_age > 0 and (now - created).total_seconds() > max_age:
+                return self._reject_verification(
+                    objective_id,
+                    "authoritative verification record is stale",
+                    verification_result_id=verification_result_id,
+                )
+        except Exception:
+            return self._reject_verification(
+                objective_id,
+                "authoritative verification record has no valid freshness timestamp",
+            )
+        # The verified finding must be the objective's linked finding when known.
+        objective_provenance = dict(objective.get("provenance") or {})
+        objective_finding = str(
+            objective_provenance.get("finding_id")
+            or objective_provenance.get("source_finding_id")
+            or ""
+        ).strip()
+        if objective_finding and objective_finding != finding_id:
+            return self._reject_verification(
+                objective_id,
+                "authoritative verification belongs to a different finding than the objective",
+            )
         proof = {
-            "verifier_id": verifier_id,
-            "contract_id": contract_id,
-            "contract_version": str(verification.get("contract_version") or "1"),
-            "proof_status": proof_status,
+            "verification_result_id": verification_result_id,
+            "finding_id": finding_id,
+            "verifier_id": str(payload["verifier_id"]),
+            "contract_id": str(payload["contract_id"]),
+            "contract_version": str(payload["contract_version"]),
+            "verifier_version": str(payload["verifier_version"]),
+            "proof_status": "reproduced",
             "evidence_refs": evidence_refs,
-            "verified_at": str(verification.get("verified_at") or _now_iso()),
+            "verified_at": str(created_raw),
         }
         # Promote only graph relationships that belong to this objective's
         # candidate path(s) or target references. Unrelated edges are never
         # promoted by an unrelated verification.
         confirmed_edges: list[str] = []
-        provenance = dict(objective.get("provenance") or {})
+        provenance = objective_provenance
         allowed_nodes: set[str] = set()
         relevant_keys: set[str] = set(objective.get("target_refs") or [])
         try:
@@ -3052,6 +3756,8 @@ class OffensiveInvestigationEngine:
             ObjectiveStatus.INVESTIGATING.value,
             ObjectiveStatus.READY.value,
             ObjectiveStatus.PROPOSED.value,
+            ObjectiveStatus.ASSIGNED.value,
+            ObjectiveStatus.RUNNING.value,
         }:
             current = self._transition_objective(
                 current,
@@ -3060,7 +3766,7 @@ class OffensiveInvestigationEngine:
                     "supporting_evidence_refs": evidence_refs,
                     "provenance": {**provenance, "verification": proof},
                 },
-                reason="independent verification received",
+                reason="authoritative verification record received",
                 prerequisites_satisfied=True,
             ) or current
         if current.get("status") == ObjectiveStatus.AWAITING_VERIFICATION.value:
@@ -3071,7 +3777,7 @@ class OffensiveInvestigationEngine:
                     "supporting_evidence_refs": evidence_refs,
                     "provenance": {**provenance, "verification": proof},
                 },
-                reason="verification evidence supports the objective",
+                reason="persisted verification proves the objective",
             ) or current
         if current.get("status") in {
             ObjectiveStatus.SUPPORTED.value,
@@ -3085,7 +3791,7 @@ class OffensiveInvestigationEngine:
                     "supporting_evidence_refs": evidence_refs,
                     "provenance": {**provenance, "verification": proof},
                 },
-                reason="independent verification completed the objective",
+                reason="authoritative verification completed the objective",
             ) or current
         for hypothesis_id in objective.get("source_hypothesis_ids") or []:
             hypothesis = self.repo.get_hypothesis(self.engagement_id, hypothesis_id)
@@ -3111,7 +3817,9 @@ class OffensiveInvestigationEngine:
             "verification_completed",
             tags={
                 "objective_id": objective_id,
-                "proof_status": proof_status,
+                "verification_result_id": verification_result_id,
+                "finding_id": finding_id,
+                "proof_status": "reproduced",
                 "confirmed_edges": confirmed_edges,
             },
         )
@@ -3134,7 +3842,23 @@ class OffensiveInvestigationEngine:
     def note_report(self, objective_id: str, *, finding_id: str = "") -> dict[str, Any]:
         objective = self.repo.get_objective(self.engagement_id, objective_id)
         if objective is None:
-            return {"recorded": False}
+            return {"recorded": False, "reason": "objective not found"}
+        verification = (
+            (objective.get("provenance") or {}).get("verification") or {}
+        )
+        if not isinstance(verification, Mapping) or not str(
+            verification.get("verification_result_id") or ""
+        ).strip():
+            return {
+                "recorded": False,
+                "reason": "objective has no authoritative verification record",
+            }
+        proof_finding = str(verification.get("finding_id") or "").strip()
+        if finding_id and proof_finding and finding_id != proof_finding:
+            return {
+                "recorded": False,
+                "reason": "report finding does not match the verified finding",
+            }
         self.metric(
             "verification_to_report",
             tags={"objective_id": objective_id, "finding_id": finding_id},
@@ -3143,6 +3867,7 @@ class OffensiveInvestigationEngine:
             "recorded": True,
             "objective_id": objective_id,
             "finding_id": finding_id,
+            "verification_result_id": str(verification.get("verification_result_id") or ""),
         }
 
 

@@ -3666,28 +3666,47 @@ class Orchestrator:
             logger.debug("Offensive engine unavailable in orchestrator: %s", exc)
             return None
 
+    def _offensive_verification_payload(self, finding: dict) -> dict | None:
+        """Build the verification payload passed to the engine.
+
+        No fallback verifier/contract identity is invented and a raw ``success``
+        status is never accepted as verification. The engine resolves the
+        authoritative persisted verification record by id and validates it; a
+        finding without such an id produces no payload.
+        """
+        verification = finding.get("verification")
+        payload = dict(verification) if isinstance(verification, dict) else {}
+        if not str(payload.get("verification_result_id") or "").strip():
+            result_id = str(finding.get("verification_result_id") or "").strip()
+            if result_id:
+                payload["verification_result_id"] = result_id
+        if not str(payload.get("verification_result_id") or "").strip():
+            return None
+        finding_id = str(finding.get("id") or finding.get("finding_id") or "").strip()
+        if finding_id:
+            payload.setdefault("finding_id", finding_id)
+        # Copy matching top-level provenance fields only when the verification
+        # block omitted them; the engine still validates them against the row.
+        for key in (
+            "proof_status",
+            "contract_id",
+            "contract_version",
+            "verifier_id",
+            "verifier_version",
+            "evidence_refs",
+            "verification_timestamp",
+        ):
+            if payload.get(key) in (None, "", []) and finding.get(key) not in (None, "", []):
+                payload[key] = finding[key]
+        return payload
+
     def _notify_offensive_verification(self, finding: dict) -> None:
         objective_id = str(finding.get("objective_id") or "").strip()
         if not objective_id:
             return
-        verification = finding.get("verification")
-        verified = finding.get("_verified") is True or (
-            isinstance(verification, dict)
-            and verification.get("verified") is True
-        )
-        raw_status = str(
-            finding.get("verification_status") or finding.get("status") or ""
-        ).lower()
-        if not verified and raw_status not in {
-            "confirmed",
-            "verified",
-            "reproduced",
-            "success",
-        }:
+        payload = self._offensive_verification_payload(finding)
+        if payload is None:
             return
-        payload = dict(verification) if isinstance(verification, dict) else {}
-        payload.setdefault("verified", True)
-        payload.setdefault("finding_id", str(finding.get("id") or finding.get("finding_id") or ""))
         engine = self._offensive_engine()
         if engine is None:
             return
@@ -3700,20 +3719,8 @@ class Orchestrator:
         objective_id = str(finding.get("objective_id") or "").strip()
         if not objective_id:
             return
-        verification = finding.get("verification")
-        verified = finding.get("_verified") is True or (
-            isinstance(verification, dict)
-            and verification.get("verified") is True
-        )
-        raw_status = str(
-            finding.get("verification_status") or finding.get("status") or ""
-        ).lower()
-        if not verified and raw_status not in {
-            "confirmed",
-            "verified",
-            "reproduced",
-            "success",
-        }:
+        payload = self._offensive_verification_payload(finding)
+        if payload is None:
             return
         engine = self._offensive_engine()
         if engine is None:

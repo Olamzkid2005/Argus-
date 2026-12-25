@@ -452,6 +452,15 @@ CREATE TABLE IF NOT EXISTS investigation_metric_events (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_inv_metric_events ON investigation_metric_events(engagement_id, metric, created_at);
+
+CREATE TABLE IF NOT EXISTS investigation_observation_cursors (
+    engagement_id TEXT NOT NULL,
+    cursor_name TEXT NOT NULL,
+    observed_at TEXT NOT NULL DEFAULT '',
+    observation_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, cursor_name)
+);
 """
 
 
@@ -2561,6 +2570,78 @@ class InvestigationRepository:
             for row in self._fetchall(sql, params)
             if row is not None
         ]  # type: ignore[misc]
+
+    def list_observations_after(
+        self,
+        engagement_id: str,
+        *,
+        kind: str | None = None,
+        observed_at: str = "",
+        observation_id: str = "",
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Keyset page of observations strictly after one cursor position."""
+        sql = "SELECT * FROM investigation_observations WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        if observed_at or observation_id:
+            sql += " AND (observed_at > ? OR (observed_at = ? AND observation_id > ?))"
+            params.extend([observed_at, observed_at, observation_id])
+        sql += " ORDER BY observed_at ASC, observation_id ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        return [
+            self._observation_row(row)
+            for row in self._fetchall(sql, params)
+            if row is not None
+        ]  # type: ignore[misc]
+
+    def get_observation_cursor(
+        self, engagement_id: str, cursor_name: str = "hypothesis_generation"
+    ) -> dict[str, str]:
+        row = self._fetchone(
+            "SELECT * FROM investigation_observation_cursors "
+            "WHERE engagement_id = ? AND cursor_name = ?",
+            (engagement_id, cursor_name),
+        )
+        if row is None:
+            return {"observed_at": "", "observation_id": ""}
+        return {
+            "observed_at": str(row.get("observed_at") or ""),
+            "observation_id": str(row.get("observation_id") or ""),
+        }
+
+    def set_observation_cursor(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        *,
+        observed_at: str,
+        observation_id: str,
+        now: Any = None,
+    ) -> None:
+        now_iso = to_iso(now)
+        with self.transaction():
+            existing = self._fetchone(
+                "SELECT 1 FROM investigation_observation_cursors "
+                "WHERE engagement_id = ? AND cursor_name = ?",
+                (engagement_id, cursor_name),
+            )
+            if existing is None:
+                self._execute(
+                    "INSERT INTO investigation_observation_cursors "
+                    "(engagement_id, cursor_name, observed_at, observation_id, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (engagement_id, cursor_name, observed_at, observation_id, now_iso),
+                )
+            else:
+                self._execute(
+                    "UPDATE investigation_observation_cursors SET observed_at = ?, "
+                    "observation_id = ?, updated_at = ? "
+                    "WHERE engagement_id = ? AND cursor_name = ?",
+                    (observed_at, observation_id, now_iso, engagement_id, cursor_name),
+                )
 
     # ── Observation-driven hypotheses ────────────────────────────────────
 
