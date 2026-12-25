@@ -18,7 +18,7 @@
   2. Resume had no execution-ownership protection against two concurrent owners.
   3. No durable task abstraction, execution-attempt ledger, idempotency key, failure classification, or recommendation intake interface.
   4. No task-level evidence association / completion contract / honest task outcome summary.
-- Issues deliberately left untouched: planner, executor concurrency model, MCP bridge, Python worker, verification authority, reporting pipeline, SPEC/Incremental Intelligence internals, Offensive Intelligence/Strategy Engine, historical timing-sensitive runner test.
+- Issues deliberately left untouched: planner, executor concurrency model, MCP bridge, Python worker, verification authority, reporting pipeline, SPEC/Incremental Intelligence internals, Offensive Intelligence/Strategy Engine. The historical timing-sensitive runner test was fixed separately in a follow-up commit.
 
 ## C. Implementation summary (source locations)
 
@@ -71,7 +71,7 @@
 
 - New suite: `53 pass, 0 fail, 238 expect() calls` across 6 files.
 - Typecheck: `bun run typecheck` exit 0.
-- Runner/store/checkpoint/resume regression: `214 pass, 1 fail` across 10 files. The single failure is the pre-existing timing-sensitive test `WorkflowRunner > does not wait on the worker ledger before committing the post-replan checkpoint`, which also fails on unmodified `master` when run alone.
+- Runner/store/checkpoint/resume regression: `214 pass, 1 fail` across 10 files before the test fix. The single failure was the pre-existing timing-sensitive test `WorkflowRunner > does not wait on the worker ledger before committing the post-replan checkpoint`, caused by network auto-provisioning delaying phase start past its 2-second timer (it also failed on unmodified `master` alone). Fixed by setting `ARGUS_AUTO_PROVISION_CREDENTIALS=0` only for that test and raising its timer to 10s; the test now passes 3/3 runs with unchanged assertions.
 - Resume finalization/setup/teardown/consistency + lifecycle rerun: `56 pass, 0 fail`.
 - Bridge/supervisor/executor regression: `117 pass, 0 fail`.
 - Execution classes run: real SQLite persistence tests, real two-process ownership race, deterministic scheduler/recovery/evidence tests, existing runner/resume integration tests using test doubles.
@@ -82,7 +82,7 @@
 2. Task completion contracts and evidence association are enforced by explicit service calls; they are not yet automatically invoked for every executor result inside the run loop.
 3. No new end-to-end test kills a live Python worker during a side-effecting tool call. The reconcile-before-retry behaviour is verified at the ledger/decision layer with real SQLite persistence; worker lifecycle relies on existing bridge/supervisor tests.
 4. No per-row optimistic locking on phase/task tables; concurrent writers are prevented by the single-owner lease, not by row version checks.
-5. The pre-existing timing-sensitive runner test remains flaky under load and was not modified (out of scope; fails on master too).
+5. The previously timing-sensitive runner test is now deterministic (network auto-provisioning disabled for that test, timer increased to 10s; verified 3/3). No other timing-sensitive tests were changed.
 6. Existing reports do not yet include task-level outcome summaries; the summary function exists for future reporting integration.
 
 ## G. Final verdict

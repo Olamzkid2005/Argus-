@@ -76,7 +76,7 @@ bun test test/argus/unit/workflow-runner.test.ts \
 Environment notes:
 - Node modules were linked from the main checkout for running tests in the worktree; no dependencies were installed or changed.
 - No Docker used. Tests use local bun:sqlite temporary databases and in-process test doubles.
-- `WorkflowRunner > does not wait on the worker ledger before committing the post-replan checkpoint` is timing-sensitive: it uses a 2-second timer. It passed in the baseline full-file run, later failed under load, and **reproduces on unmodified `master` when run alone** (see validation report).
+- `WorkflowRunner > does not wait on the worker ledger before committing the post-replan checkpoint` is timing-sensitive: it uses a 2-second timer. It passed in the baseline full-file run, later failed under load, and **reproduces on unmodified `master` when run alone**. Root cause: network auto-credential provisioning delays phase start past the timer; fixed in the test by disabling auto-provisioning for that test and increasing the timer (see validation report).
 
 ## Gaps selected for implementation
 

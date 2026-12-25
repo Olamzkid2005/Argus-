@@ -58,7 +58,15 @@ bun test \
 # Failing test: WorkflowRunner > does not wait on the worker ledger before committing the post-replan checkpoint
 ```
 
-That test is timing-sensitive (2-second timer waiting for an inserted phase). It passed in the Stage Zero baseline full-file run, failed in later full runs under load, and **also fails on unmodified `master` when run alone** (verified from `/Users/mac/Documents/Argus-/Argus-Tui/packages/opencode`). It is not caused by this branch's changes. No test was skipped or weakened.
+That test was timing-sensitive (2-second timer waiting for an inserted phase, with network auto-credential provisioning running before phases). It passed in the Stage Zero baseline full-file run, failed in later full runs under load, and **also failed on unmodified `master` when run alone**. It was not caused by this branch. Fixed by isolating the test from network auto-provisioning (`ARGUS_AUTO_PROVISION_CREDENTIALS=0` only for that test) and increasing the timer to 10 seconds without changing its assertion. Verified 3/3 runs:
+
+```bash
+for i in 1 2 3; do bun test test/argus/unit/workflow-runner.test.ts \
+  -t "does not wait on the worker ledger" --timeout 60000; done
+# 3/3 pass, 0 fail
+```
+
+No test was skipped or weakened.
 
 ### Bridge / supervisor / executor regression
 
@@ -120,7 +128,7 @@ bun test \
 | 9.2 Graceful shutdown | Existing `resume-teardown.test.ts`, runner disconnect tests; bridge tests | PASS |
 | 9.3 Worker restart | Existing `worker-supervisor.test.ts` > restart tests | PASS |
 | 9.4 Response attribution | Existing `mcp-client.test.ts` (not modified) | PASS (existing coverage; not re-verified with a new live-worker test) |
-| 10 Regression and compatibility | Commands above | 214/215 (1 pre-existing timing flake), 117/117, 56/56, 53/53 |
+| 10 Regression and compatibility | Commands above | 214/215 before test fix; fixed test passes 3/3; 117/117; 56/56; 53/53 |
 
 ## Acceptance criteria status
 
@@ -137,6 +145,6 @@ bun test \
 ## Skipped tests and limitations
 
 - No test was deliberately skipped.
-- One pre-existing timing-sensitive test (`does not wait on the worker ledger...`) failed in the final full rerun and fails on unmodified `master` alone; it is recorded, not hidden.
+- The previously timing-sensitive test (`does not wait on the worker ledger...`) was fixed by isolating it from network auto-provisioning and giving its timer margin; it passes 3/3 runs.
 - External PostgreSQL/Redis/worker-process integration was not required for the new deterministic tests and was not run; existing local tests were used.
 - Live LLM/provider calls were not made.
