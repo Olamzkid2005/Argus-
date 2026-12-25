@@ -289,6 +289,41 @@ def verifier_proof_shape_error(evidence: dict) -> str | None:
     )
 
 
+def verified_state(
+    status: Any, evidence: Any, *, source_tool: str | None = None
+) -> bool:
+    """Whether *status* plus *evidence* may persist ``findings.verified = true``.
+
+    This is the single rule both finding stores use. ``verified`` is true only
+    for a proof status (``CONFIRMED``/``VERIFIED``) whose evidence passes the
+    verifier-provenance contract. A bare ``CONFIRMED`` from a scanner is not
+    proof, so it stays ``verified = false``; a ``PENDING``/``REJECTED`` verdict
+    is never verified, so a failed run cannot leave a stale verified state.
+    """
+    text = str(status or "").strip().upper()
+    if text not in PROVEN_STATUSES:
+        return False
+    return verifier_provenance_error(evidence, source_tool=source_tool) is None
+
+
+def persistable_verification(
+    status: Any, evidence: Any, *, source_tool: str | None = None
+) -> tuple[Any, bool]:
+    """Return the status and verified flag one write may persist.
+
+    The status is still guarded (an unproven terminal claim becomes
+    ``PENDING``), and the verified flag is computed from the guarded status and
+    the same evidence. The two values therefore cannot disagree.
+    """
+    guarded = guard_persisted_status(status, evidence, source_tool=source_tool)
+    verified = verified_state(guarded, evidence, source_tool=source_tool)
+    if str(guarded or "").strip().upper() in PROVEN_STATUSES and not verified:
+        # Defence in depth: a proof status that the evidence cannot back must
+        # not be stored at all.
+        guarded = "PENDING"
+    return guarded, verified
+
+
 def guard_persisted_status(
     status: Any, evidence: Any, *, source_tool: str | None = None
 ) -> Any:

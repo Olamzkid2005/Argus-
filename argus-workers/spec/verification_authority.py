@@ -28,12 +28,36 @@ class VerificationRecordUnavailable(RuntimeError):
 
 
 def _normalize_local_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Normalise SQLite 0/1 columns to the booleans the validator expects."""
+    """Normalise SQLite 0/1 columns and JSON text to the PostgreSQL shape."""
+    import json
+
     # SQLite has no boolean type; the production driver returns Python bools.
     for key in ("reproduced", "supported", "completed"):
         if record.get(key) in (0, 1):
             record[key] = bool(record[key])
+    for key in (
+        "evidence_refs",
+        "control_refs",
+        "artifacts",
+        "evidence",
+        "scope_context",
+        "authorization_context",
+        "proof_reference",
+    ):
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            try:
+                record[key] = json.loads(value)
+            except (TypeError, ValueError):
+                pass
     return record
+
+
+def _local_path() -> str:
+    """The local SQLite store, using the same resolution as the writers."""
+    from database.sqlite_backend import local_db_path
+
+    return str(local_db_path())
 
 
 def _local_record(verification_result_id: str) -> dict[str, Any] | None:
@@ -44,15 +68,11 @@ def _local_record(verification_result_id: str) -> dict[str, Any] | None:
     database that was provisioned with the PostgreSQL schema, never as a place
     SPEC writes proof.
     """
-    import os
     import sqlite3
+    from pathlib import Path
 
-    path = (
-        os.getenv("ARGUS_SPEC_DB")
-        or os.getenv("ARGUS_CONTINUITY_DB")
-        or os.getenv("ARGUS_LOCAL_DB")
-    )
-    if not path:
+    path = _local_path()
+    if not path or not Path(path).is_file():
         return None
     try:
         conn = sqlite3.connect(path)
@@ -84,15 +104,11 @@ def _local_verification_for_finding(
     engagement_id: str, finding_id: str
 ) -> dict[str, Any] | None:
     """Read the latest local compatibility row for one engagement/finding."""
-    import os
     import sqlite3
+    from pathlib import Path
 
-    path = (
-        os.getenv("ARGUS_SPEC_DB")
-        or os.getenv("ARGUS_CONTINUITY_DB")
-        or os.getenv("ARGUS_LOCAL_DB")
-    )
-    if not path:
+    path = _local_path()
+    if not path or not Path(path).is_file():
         return None
     try:
         conn = sqlite3.connect(path)

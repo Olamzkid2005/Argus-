@@ -75,8 +75,23 @@ class FindingPersistenceService:
         if not findings:
             return 0
 
-        # Phase 0 — normalise heterogeneous inputs to plain dicts
+        # Phase 0 — normalise heterogeneous inputs to plain dicts, then keep
+        # only vulnerability findings. Verification summaries, diagnostics and
+        # strategy bookkeeping stay in their tool evidence artifacts and must
+        # never inflate the findings table or a report.
         findings = self._normalise_inputs(findings)
+        if not findings:
+            return 0
+        from tool_core.finding_records import split_findings
+
+        findings, non_finding_records = split_findings(findings)
+        if non_finding_records:
+            logger.info(
+                "Skipped %d non-finding record(s) for engagement %s (they remain "
+                "in the producing run's evidence artifact)",
+                len(non_finding_records),
+                self.engagement_id,
+            )
         if not findings:
             return 0
 
@@ -430,7 +445,7 @@ class FindingPersistenceService:
                 self.engagement_id,
             )
             for f in non_secret:
-                if f.get("_saved_id"):
+                if self._link_saved_id(f, f.get("_saved_id")):
                     try:
                         finding_emitter.emit_finding(f)
                     except Exception as emit_err:
@@ -452,6 +467,22 @@ class FindingPersistenceService:
                 e,
             )
             return len(non_secret)
+
+    @staticmethod
+    def _link_saved_id(finding: dict, saved_id: Any) -> str:
+        """Record the persisted row id on both keys the pipeline reads.
+
+        Repositories set ``_saved_id`` after a write, while verification and
+        the report gate resolve a finding by ``id``. Keeping the two keys equal
+        closes that link for every save path (batch, secret upsert and the
+        in-memory finding the caller keeps).
+        """
+        text = str(saved_id or "").strip()
+        if not text:
+            return ""
+        finding["_saved_id"] = text
+        finding["id"] = text
+        return text
 
     def _upsert_secrets(
         self,
@@ -475,8 +506,7 @@ class FindingPersistenceService:
                     source_tool=f.get("source_tool", "unknown"),
                     cvss_score=f.get("cvss_score"),
                 )
-                if saved_id:
-                    f["_saved_id"] = saved_id
+                if self._link_saved_id(f, saved_id):
                     try:
                         finding_emitter.emit_finding(f)
                     except Exception as emit_err:

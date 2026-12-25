@@ -28,6 +28,27 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def local_db_path():
+    """The local SQLite store used by the engagement and verification writers.
+
+    The order matches ``tools.run_engagement.default_db_path`` so a finding and
+    its verification result always land in the same file.
+    """
+    import os
+    from pathlib import Path
+
+    for name in (
+        "ARGUS_SPEC_DB",
+        "ARGUS_CONTINUITY_DB",
+        "ARGUS_LOCAL_DB",
+        "ARGUS_RUN_DB",
+    ):
+        configured = (os.getenv(name) or "").strip()
+        if configured:
+            return Path(configured)
+    return Path.home() / ".argus" / "assessments" / "assessments.db"
+
+
 def _merge_stored_threat_intel(
     conn: sqlite3.Connection,
     *,
@@ -197,6 +218,44 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (engagement_id, task_id)
         );
 
+        -- Production-shaped verification store for local mode. Columns and
+        -- the unique digest key mirror the PostgreSQL migration so the same
+        -- VerificationRepository contract can use either backend.
+        CREATE TABLE IF NOT EXISTS verification_results (
+            id TEXT PRIMARY KEY,
+            engagement_id TEXT NOT NULL,
+            finding_id TEXT NOT NULL DEFAULT '',
+            target TEXT NOT NULL DEFAULT '',
+            asset_id TEXT NOT NULL DEFAULT '',
+            contract_id TEXT NOT NULL DEFAULT '',
+            contract_version TEXT NOT NULL DEFAULT '',
+            verifier_id TEXT NOT NULL DEFAULT '',
+            verifier_version TEXT NOT NULL DEFAULT '',
+            proof_status TEXT NOT NULL,
+            reproduced INTEGER,
+            supported INTEGER NOT NULL DEFAULT 1,
+            completed INTEGER NOT NULL DEFAULT 1,
+            evidence_refs TEXT NOT NULL DEFAULT '[]',
+            control_refs TEXT NOT NULL DEFAULT '[]',
+            artifacts TEXT NOT NULL DEFAULT '[]',
+            evidence TEXT NOT NULL DEFAULT '{}',
+            error TEXT,
+            blocked_reason TEXT,
+            scope_context TEXT NOT NULL DEFAULT '{}',
+            authorization_context TEXT NOT NULL DEFAULT '{}',
+            payload_digest TEXT NOT NULL,
+            assessment_pass_id TEXT,
+            objective_id TEXT NOT NULL DEFAULT '',
+            work_item_id TEXT NOT NULL DEFAULT '',
+            producer_agent_id TEXT NOT NULL DEFAULT '',
+            verifier_agent_id TEXT NOT NULL DEFAULT '',
+            proof_state TEXT NOT NULL DEFAULT 'unverified',
+            work_contract_version TEXT NOT NULL DEFAULT 'legacy.v0',
+            proof_reference TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            UNIQUE(engagement_id, finding_id, contract_id, contract_version, payload_digest)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_findings_engagement
             ON findings(engagement_id);
         CREATE INDEX IF NOT EXISTS idx_hypotheses_engagement
@@ -232,6 +291,32 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
             "ALTER TABLE findings ADD COLUMN status TEXT DEFAULT 'UNVERIFIED'"
         )
         logger.info("Migrated SQLite findings table: added 'status' column")
+
+    # A local database may already carry a partial compatibility
+    # verification_results table (created by an older read-only path). Add the
+    # columns the production writer needs. A fresh table already has them.
+    _verification_columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(verification_results)").fetchall()
+    }
+    for column, definition in (
+        ("assessment_pass_id", "TEXT"),
+        ("objective_id", "TEXT NOT NULL DEFAULT ''"),
+        ("work_item_id", "TEXT NOT NULL DEFAULT ''"),
+        ("producer_agent_id", "TEXT NOT NULL DEFAULT ''"),
+        ("verifier_agent_id", "TEXT NOT NULL DEFAULT ''"),
+        ("proof_state", "TEXT NOT NULL DEFAULT 'unverified'"),
+        ("work_contract_version", "TEXT NOT NULL DEFAULT 'legacy.v0'"),
+        ("proof_reference", "TEXT NOT NULL DEFAULT '{}'"),
+    ):
+        if _verification_columns and column not in _verification_columns:
+            conn.execute(
+                f"ALTER TABLE verification_results ADD COLUMN {column} {definition}"
+            )
+            logger.info(
+                "Migrated SQLite verification_results table: added %r column",
+                column,
+            )
 
     # Autonomous investigation supervision tables and additive hypothesis state.
     from supervision.schema import ensure_sqlite_schema
@@ -412,16 +497,21 @@ class SQLiteFindingRepo:
         fp_likelihood: float | None = None,
         title: str = "",
         status: str | None = None,
+        status_authoritative: bool = False,
     ) -> str:
         finding_id = str(uuid.uuid4())
         now = _now()
         # P6/D1: a status is a claim until its evidence records a verification.
         # The same rule as the PostgreSQL store, so local mode cannot persist a
-        # CONFIRMED row the graph would refuse.
-        from database.verification_provenance import guard_persisted_status
+        # CONFIRMED row the graph would refuse. The verified flag is computed
+        # from the same proof rule, never from the status word alone.
+        from database.verification_provenance import persistable_verification
 
-        status = guard_persisted_status(status, evidence, source_tool=source_tool)
-        verified = 1 if str(status or "").strip().upper() in ("CONFIRMED", "VERIFIED") else 0
+        status, verified_flag = persistable_verification(
+            status, evidence, source_tool=source_tool
+        )
+        verified = 1 if verified_flag else 0
+        authoritative = 1 if status_authoritative else 0
         with self._lock:
             # Upsert: try update first, then insert
             cursor = self._conn.execute(
@@ -429,12 +519,13 @@ class SQLiteFindingRepo:
                    cvss_score=?, owasp_category=?, cwe_id=?,
                    title=COALESCE(NULLIF(?, ''), title),
                    status=CASE
+                       WHEN ? = 1 THEN COALESCE(?, status)
                        WHEN status IN ('CONFIRMED', 'VERIFIED') THEN status
                        ELSE COALESCE(?, status)
                    END,
                    verified=CASE
-                       WHEN status IN ('CONFIRMED', 'VERIFIED') THEN 1
-                       WHEN ? IN ('CONFIRMED', 'VERIFIED') THEN 1
+                       WHEN ? = 1 THEN ?
+                       WHEN ? IN ('CONFIRMED', 'VERIFIED') THEN ?
                        ELSE verified
                    END,
                    updated_at=?
@@ -443,7 +534,10 @@ class SQLiteFindingRepo:
                 (
                     severity, confidence, json.dumps(evidence) if isinstance(evidence, dict) else evidence,
                     cvss_score, owasp_category, cwe_id,
-                    title or "", status, status, now,
+                    title or "",
+                    authoritative, status, status,
+                    authoritative, verified, status, verified,
+                    now,
                     engagement_id, endpoint or "", finding_type or "", source_tool or "",
                 ),
             )
@@ -475,7 +569,7 @@ class SQLiteFindingRepo:
         self, engagement_id: str, findings: list[dict],
     ) -> tuple[int, int]:
         now = _now()
-        from database.verification_provenance import guard_persisted_status
+        from database.verification_provenance import persistable_verification
 
         with self._lock:
             if not self._conn.in_transaction:
@@ -500,10 +594,10 @@ class SQLiteFindingRepo:
                     source_tool=f_tool,
                     evidence=f_evidence,
                 )
-                f_status = guard_persisted_status(
+                f_status, f_verified_flag = persistable_verification(
                     f.get("status"), f_evidence, source_tool=f_tool or None
                 )
-                f_verified = 1 if str(f_status or "").strip().upper() in ("CONFIRMED", "VERIFIED") else 0
+                f_verified = 1 if f_verified_flag else 0
                 f_authoritative = 1 if f.get("status_authoritative") else 0
 
                 # Upsert — SQLite doesn't distinguish insert vs update
@@ -552,14 +646,10 @@ class SQLiteFindingRepo:
                                ELSE COALESCE(excluded.status, status)
                            END,
                            verified=CASE
-                               WHEN ? = 1 THEN CASE
-                                   WHEN COALESCE(excluded.status, status) IN ('CONFIRMED', 'VERIFIED') THEN 1 ELSE 0
-                               END
-                               WHEN excluded.status IN ('CONFIRMED', 'VERIFIED') THEN 1
-                               WHEN status IN ('CONFIRMED', 'VERIFIED') THEN 1
-                               ELSE CASE
-                                   WHEN COALESCE(excluded.status, status) IN ('CONFIRMED', 'VERIFIED') THEN 1 ELSE 0
-                               END
+                               WHEN ? = 1 THEN ?
+                               WHEN excluded.status IN ('CONFIRMED', 'VERIFIED') THEN excluded.verified
+                               WHEN status IN ('CONFIRMED', 'VERIFIED') THEN verified
+                               ELSE excluded.verified
                            END,
                            updated_at=excluded.updated_at""",
                     (
@@ -567,9 +657,21 @@ class SQLiteFindingRepo:
                         f_endpoint,
                         json.dumps(f_evidence) if isinstance(f_evidence, dict) else f_evidence,
                         f_tool, f_cvss, f_verified, now, now, f_status,
-                        f_authoritative, f_authoritative,
+                        f_authoritative, f_authoritative, f_verified,
                     ),
                 )
+                saved = self._conn.execute(
+                    "SELECT id FROM findings "
+                    "WHERE engagement_id = ? AND endpoint = ? AND type = ? AND source_tool = ?",
+                    (engagement_id, f_endpoint, f_type, f_tool),
+                ).fetchone()
+                if saved is not None:
+                    saved_id = str(saved["id"])
+                    f["_saved_id"] = saved_id
+                    # Verification and the report gate link by finding id;
+                    # keep it equal to the persisted row id (on conflict, the
+                    # existing row's id, not the freshly generated one).
+                    f["id"] = saved_id
             self._conn.commit()
         # Return (0, len(findings)) — exact counts aren't critical for
         # callers (they only check if failures == total for abort decision)
@@ -694,3 +796,237 @@ class SQLiteFindingRepo:
                 (engagement_id, threshold),
             )
             return [self._to_dict(row) for row in cursor.fetchall()]
+
+
+class SQLiteVerificationRepo:
+    """SQLite implementation of the production ``VerificationRepository`` API.
+
+    It stores the same columns and uses the same payload digest as PostgreSQL,
+    so a local run has the complete verification lifecycle without a server.
+    JSON columns are stored as text and decoded on read; SQLite 0/1 booleans
+    are returned as Python booleans, matching the PostgreSQL driver.
+    """
+
+    _JSON_KEYS = (
+        "evidence_refs",
+        "control_refs",
+        "artifacts",
+        "evidence",
+        "scope_context",
+        "authorization_context",
+        "proof_reference",
+    )
+
+    def __init__(self, db_path: str = ":memory:"):
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._closed = False
+        with self._lock:
+            _ensure_tables(self._conn)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._conn.close()
+            self._closed = True
+
+    @classmethod
+    def _to_dict(cls, row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        record = dict(row)
+        for key in cls._JSON_KEYS:
+            value = record.get(key)
+            if isinstance(value, str) and value.strip():
+                try:
+                    record[key] = json.loads(value)
+                except (json.JSONDecodeError, TypeError):
+                    pass
+        for key in ("reproduced", "supported", "completed"):
+            if record.get(key) in (0, 1):
+                record[key] = bool(record[key])
+        return record
+
+    def record(
+        self,
+        *,
+        engagement_id: str,
+        finding_id: str = "",
+        target: str = "",
+        asset_id: str = "",
+        contract: Any | None = None,
+        proof_status: str,
+        reproduced: bool | None,
+        evidence_refs: list[str] | tuple[str, ...] = (),
+        control_refs: list[str] | tuple[str, ...] = (),
+        evidence: dict[str, Any] | None = None,
+        error: str | None = None,
+        blocked_reason: str = "",
+        scope_context: dict[str, Any] | None = None,
+        authorization_context: dict[str, Any] | None = None,
+        supported: bool | None = None,
+        completed: bool | None = None,
+    ) -> str | None:
+        from database.repositories.verification_repository import (
+            PROOF_STATUSES,
+            _digest,
+        )
+
+        if not engagement_id:
+            return None
+        status = str(proof_status or "").strip().lower()
+        if status not in PROOF_STATUSES:
+            logger.warning(
+                "verification result rejected: unknown proof_status %r", proof_status
+            )
+            return None
+        contract_id = getattr(contract, "contract_id", "") if contract else ""
+        contract_version = getattr(contract, "version", "") if contract else ""
+        verifier_id = getattr(contract, "verifier_id", "") if contract else ""
+        verifier_version = getattr(contract, "verifier_version", "") if contract else ""
+        if status == "reproduced" and not (
+            contract_id and contract_version and verifier_id and verifier_version
+        ):
+            logger.warning(
+                "verification result rejected: a reproduced status requires "
+                "contract and verifier provenance"
+            )
+            return None
+        if supported is None:
+            supported = bool(contract_id)
+        if completed is None:
+            completed = status not in ("inconclusive", "blocked")
+
+        refs = [str(ref) for ref in evidence_refs if ref]
+        controls = [str(ref) for ref in control_refs if ref]
+        package = dict(evidence or {})
+        artifacts = package.get("artifacts") or []
+        digest = _digest(
+            {
+                "engagement_id": engagement_id,
+                "finding_id": finding_id,
+                "target": target,
+                "asset_id": asset_id,
+                "contract_id": contract_id,
+                "contract_version": contract_version,
+                "verifier_id": verifier_id,
+                "verifier_version": verifier_version,
+                "proof_status": status,
+                "reproduced": reproduced,
+                "evidence_refs": refs,
+                "control_refs": controls,
+                "error": error,
+                "blocked_reason": blocked_reason,
+            }
+        )
+        record_id = str(uuid.uuid4())
+        now = _now()
+        try:
+            with self._lock:
+                cursor = self._conn.execute(
+                    """INSERT INTO verification_results (
+                        id, engagement_id, finding_id, target, asset_id,
+                        contract_id, contract_version, verifier_id, verifier_version,
+                        proof_status, reproduced, supported, completed,
+                        evidence_refs, control_refs, artifacts, evidence,
+                        error, blocked_reason, scope_context, authorization_context,
+                        payload_digest, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(engagement_id, finding_id, contract_id, contract_version, payload_digest)
+                    DO UPDATE SET
+                        evidence_refs = excluded.evidence_refs,
+                        control_refs = excluded.control_refs,
+                        artifacts = excluded.artifacts,
+                        evidence = excluded.evidence
+                    RETURNING id""",
+                    (
+                        record_id,
+                        engagement_id,
+                        finding_id,
+                        target,
+                        asset_id,
+                        contract_id,
+                        contract_version,
+                        verifier_id,
+                        verifier_version,
+                        status,
+                        None if reproduced is None else int(bool(reproduced)),
+                        int(bool(supported)),
+                        int(bool(completed)),
+                        json.dumps(refs),
+                        json.dumps(controls),
+                        json.dumps(artifacts),
+                        json.dumps(package),
+                        error,
+                        blocked_reason or None,
+                        json.dumps(dict(scope_context or {})),
+                        json.dumps(dict(authorization_context or {})),
+                        digest,
+                        now,
+                    ),
+                )
+                row = cursor.fetchone()
+                self._conn.commit()
+                return str(row["id"]) if row else None
+        except Exception as exc:
+            logger.warning(
+                "local verification result persistence failed for engagement %s, "
+                "finding %s: %s",
+                engagement_id,
+                finding_id or "unknown",
+                exc,
+            )
+            return None
+
+    def load_by_id(self, verification_result_id: str) -> dict | None:
+        if not verification_result_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM verification_results WHERE id = ?",
+                (verification_result_id,),
+            ).fetchone()
+            return self._to_dict(row)
+
+    def load_for_finding(self, engagement_id: str, finding_id: str) -> list[dict]:
+        if not engagement_id or not finding_id:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM verification_results
+                   WHERE engagement_id = ? AND finding_id = ?
+                   ORDER BY created_at DESC""",
+                (engagement_id, finding_id),
+            ).fetchall()
+            return [self._to_dict(row) or {} for row in rows]
+
+    def latest_for_finding(self, engagement_id: str, finding_id: str) -> dict | None:
+        rows = self.load_for_finding(engagement_id, finding_id)
+        return rows[0] if rows else None
+
+    def load_for_engagement(self, engagement_id: str, *, limit: int = 100) -> list[dict]:
+        if not engagement_id:
+            return []
+        bounded = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM verification_results
+                   WHERE engagement_id = ?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (engagement_id, bounded),
+            ).fetchall()
+            return [self._to_dict(row) or {} for row in rows]
+
+    def count_by_status(self, engagement_id: str) -> dict[str, int]:
+        if not engagement_id:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT proof_status, COUNT(*) AS total
+                   FROM verification_results WHERE engagement_id = ?
+                   GROUP BY proof_status""",
+                (engagement_id,),
+            ).fetchall()
+            return {str(row["proof_status"]): int(row["total"]) for row in rows}

@@ -157,7 +157,13 @@ class VerificationAgent(AbstractTool):
 
             promoted_status = canonical_finding_status(promoted.get("status"))
             normalized = {
-                "id": promoted.get("id") or finding.get("id"),
+                "record_kind": "finding",
+                "id": (
+                    promoted.get("id")
+                    or finding.get("id")
+                    or finding.get("_saved_id")
+                    or finding.get("finding_id")
+                ),
                 "type": promoted.get("type", finding.get("type", "UNKNOWN")),
                 "severity": promoted.get("severity", finding.get("severity", "INFO")),
                 "endpoint": promoted.get(
@@ -198,6 +204,9 @@ class VerificationAgent(AbstractTool):
                 ),
                 "status": promoted_status,
                 "verification_status": promoted_status,
+                # A verifier verdict is authoritative even when it is a
+                # failure: persistence may replace an older CONFIRMED state.
+                "status_authoritative": True,
                 "verification_reason": promoted.get("reason", ""),
                 "goal_node_id": attribution.get("goal_node_id", ""),
                 "proves_goal_ids": attribution.get("proves_goal_ids", []),
@@ -217,7 +226,7 @@ class VerificationAgent(AbstractTool):
         result.findings = verified_findings
         result.findings_count = len(verified_findings)
 
-        builder.info(
+        summary = builder.info(
             "VERIFICATION_SUMMARY",
             ctx.target,
             {
@@ -228,6 +237,10 @@ class VerificationAgent(AbstractTool):
                 "blocked": blocked,
             },
         )
+        # D3: the summary is an execution record, not a vulnerability. The
+        # explicit kind keeps it in the tool result and evidence artifact while
+        # every finding persistence path refuses to insert it.
+        summary["record_kind"] = "verification_summary"
         result.findings.extend(builder.findings)
 
         result.status = ToolStatus.SUCCESS
@@ -256,6 +269,7 @@ class VerificationAgent(AbstractTool):
         proof that does not name this id can never become reusable.
         """
         repo = getattr(ctx, "_verification_repo", None)
+        owns_repo = False
         if repo is None:
             try:
                 from database.repositories.verification_repository import (
@@ -263,13 +277,19 @@ class VerificationAgent(AbstractTool):
                 )
 
                 repo = VerificationRepository()
+                owns_repo = True
             except Exception as exc:  # pragma: no cover - import/config failure
                 logger.debug("Verification persistence unavailable: %s", exc)
                 return ""
         try:
             result_id = repo.record(
                 engagement_id=ctx.engagement_id,
-                finding_id=str(finding.get("id") or ""),
+                finding_id=str(
+                    finding.get("id")
+                    or finding.get("_saved_id")
+                    or finding.get("finding_id")
+                    or ""
+                ),
                 target=ctx.target,
                 asset_id=str(finding.get("asset_id") or ""),
                 contract=contract,
@@ -296,10 +316,15 @@ class VerificationAgent(AbstractTool):
         except Exception as exc:  # never fail a verification over persistence
             logger.warning(
                 "Verification result was not persisted for finding %s: %s",
-                finding.get("id", "unknown"),
+                finding.get("id") or finding.get("_saved_id") or "unknown",
                 exc,
             )
             return ""
+        finally:
+            if owns_repo:
+                close = getattr(repo, "close", None)
+                if callable(close):
+                    close()
 
 
 #: Finding types whose weakness lives in source code rather than in an HTTP

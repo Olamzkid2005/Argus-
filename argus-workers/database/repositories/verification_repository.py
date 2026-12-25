@@ -43,10 +43,37 @@ def _digest(payload: dict[str, Any]) -> str:
 
 
 class VerificationRepository(BaseRepository):
-    """Persistence for verification attempts and their provenance."""
+    """Persistence for verification attempts and their provenance.
+
+    In PostgreSQL mode this uses the production table and driver. In local
+    mode it delegates to the SQLite implementation of the same contract, so
+    the verification pipeline writes and reads the same shape without a
+    server.
+    """
 
     table_name = "verification_results"
     id_column = "id"
+
+    def __init__(self, connection=None):
+        super().__init__(connection)
+        self._local = None
+        if connection is None:
+            from database.connection import local_mode_active
+
+            if local_mode_active():
+                from database.sqlite_backend import (
+                    SQLiteVerificationRepo,
+                    local_db_path,
+                )
+
+                self._local = SQLiteVerificationRepo(str(local_db_path()))
+
+    def close(self) -> None:
+        """Close the local SQLite connection owned by this repository."""
+        local = getattr(self, "_local", None)
+        if local is not None:
+            local.close()
+            self._local = None
 
     def record(
         self,
@@ -93,6 +120,25 @@ class VerificationRepository(BaseRepository):
             The inserted row id, or None on failure (never raises: a scan must
             not fail because its verification history could not be written).
         """
+        if self._local is not None:
+            return self._local.record(
+                engagement_id=engagement_id,
+                finding_id=finding_id,
+                target=target,
+                asset_id=asset_id,
+                contract=contract,
+                proof_status=proof_status,
+                reproduced=reproduced,
+                evidence_refs=evidence_refs,
+                control_refs=control_refs,
+                evidence=evidence,
+                error=error,
+                blocked_reason=blocked_reason,
+                scope_context=scope_context,
+                authorization_context=authorization_context,
+                supported=supported,
+                completed=completed,
+            )
         if not engagement_id:
             return None
         status = str(proof_status or "").strip().lower()
@@ -210,6 +256,8 @@ class VerificationRepository(BaseRepository):
 
     def load_by_id(self, verification_result_id: str) -> dict[str, Any] | None:
         """Load one persisted verification attempt by its authoritative id."""
+        if self._local is not None:
+            return self._local.load_by_id(verification_result_id)
         if not verification_result_id:
             return None
         try:
@@ -232,6 +280,8 @@ class VerificationRepository(BaseRepository):
         self, engagement_id: str, finding_id: str
     ) -> list[dict[str, Any]]:
         """Return the verification attempts recorded for one finding."""
+        if self._local is not None:
+            return self._local.load_for_finding(engagement_id, finding_id)
         if not engagement_id or not finding_id:
             return []
         try:
@@ -264,6 +314,8 @@ class VerificationRepository(BaseRepository):
         self, engagement_id: str, *, limit: int = 100
     ) -> list[dict[str, Any]]:
         """Return recent verification attempts for an engagement."""
+        if self._local is not None:
+            return self._local.load_for_engagement(engagement_id, limit=limit)
         if not engagement_id:
             return []
         bounded = max(1, min(int(limit), 1000))
@@ -289,6 +341,8 @@ class VerificationRepository(BaseRepository):
 
     def count_by_status(self, engagement_id: str) -> dict[str, int]:
         """Count attempts per canonical status for one engagement."""
+        if self._local is not None:
+            return self._local.count_by_status(engagement_id)
         if not engagement_id:
             return {}
         try:

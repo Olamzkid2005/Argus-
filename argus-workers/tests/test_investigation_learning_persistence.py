@@ -96,6 +96,7 @@ def _verification_row(
                 blocked_reason TEXT NOT NULL DEFAULT '',
                 scope_context TEXT NOT NULL DEFAULT '{}',
                 authorization_context TEXT NOT NULL DEFAULT '{}',
+                payload_digest TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )"""
         )
@@ -105,8 +106,8 @@ def _verification_row(
                 verifier_id, verifier_version, proof_status, reproduced,
                 supported, completed, evidence_refs, control_refs, artifacts,
                 evidence, blocked_reason, scope_context,
-                authorization_context, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                authorization_context, payload_digest, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 result_id,
                 engagement_id,
@@ -126,6 +127,7 @@ def _verification_row(
                 "",
                 json.dumps({"engagement_id": engagement_id}),
                 json.dumps({"authorized": True}),
+                "test-payload-digest",
                 "2026-12-19T10:00:00+00:00",
             ),
         )

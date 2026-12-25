@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -86,14 +87,37 @@ def authoritative_verification_lookup(
 
 
 def default_evidence_checker(refs: list[str]) -> list[str]:
-    """Return references whose evidence artifact is missing or unreadable."""
+    """Return filesystem references whose artifact is missing or unreadable.
+
+    Only filesystem references are checked here. Logical control references,
+    database record references, external URLs and content digests are validated
+    by the gate against the authoritative verification record; treating them as
+    paths is the D2 defect. An unknown scheme is reported as unavailable rather
+    than skipped.
+    """
     base = os.getenv("ARGUS_EVIDENCE_DIR", "").strip()
     root = Path(base).expanduser() if base else None
     missing: list[str] = []
     for ref in refs:
-        if not ref or ref.startswith(("http://", "https://", "sha256:")):
+        text = str(ref or "").strip()
+        if not text:
             continue
-        candidate = Path(ref)
+        lowered = text.lower()
+        if lowered.startswith(("http://", "https://")):
+            continue
+        if lowered.startswith("sha256:"):
+            if re.fullmatch(r"sha256:[0-9a-fA-F]{64}", text):
+                continue
+            missing.append(ref)
+            continue
+        if lowered.startswith(("control:", "verification:", "result:")):
+            continue
+        if lowered.startswith("file:"):
+            text = text.split(":", 1)[1].strip()
+        elif _ref_scheme(text):
+            missing.append(ref)
+            continue
+        candidate = Path(text)
         if not candidate.is_absolute() and root is not None:
             candidate = root / candidate
         try:
@@ -136,6 +160,19 @@ def _ref_text(value: Any) -> str:
     return ""
 
 
+_KNOWN_REF_SCHEMES = frozenset(
+    {"file", "control", "verification", "result", "http", "https", "sha256"}
+)
+_CONTROL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_SHA256_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+
+
+def _ref_scheme(ref: str) -> str:
+    """Return the explicit URI scheme of *ref*, or an empty string."""
+    match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", str(ref or "").strip())
+    return match.group(1).lower() if match else ""
+
+
 def _valid_ref(ref: str) -> bool:
     if not ref or len(ref) > 4096:
         return False
@@ -143,6 +180,104 @@ def _valid_ref(ref: str) -> bool:
         return False
     normalized = ref.replace("\\", "/")
     return ".." not in normalized.split("/")
+
+
+def _catalogue_control_names() -> frozenset[str]:
+    """Control names the shared verification catalogue declares."""
+    try:
+        from tools.verification.contracts import contracts
+
+        names: set[str] = set()
+        for contract in contracts():
+            names.update(str(name).strip().lower() for name in contract.required_controls)
+        return frozenset(name for name in names if name)
+    except Exception as exc:  # noqa: BLE001 - a broken catalogue denies control refs
+        logger.warning("verification contract catalogue could not be read: %s", exc)
+        return frozenset()
+
+
+def _record_control_names(record: dict) -> frozenset[str]:
+    """Control references the authoritative verification record actually owns."""
+    names: set[str] = set()
+    for key in ("control_refs", "proof_control_refs"):
+        for item in _sequence(record.get(key)):
+            text = str(item or "").strip().lower()
+            if not text:
+                continue
+            names.add(text)
+            if text.startswith("control:"):
+                names.add(text.split(":", 1)[1].strip())
+    package = record.get("evidence")
+    if isinstance(package, dict):
+        for item in _sequence(package.get("proof_control_refs")):
+            text = str(item or "").strip().lower()
+            if text:
+                names.add(text)
+                if text.startswith("control:"):
+                    names.add(text.split(":", 1)[1].strip())
+    return frozenset(names)
+
+
+def _sequence(value: Any) -> list[Any]:
+    """Read a JSON array column as a list, whatever the driver returned."""
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+        return list(decoded) if isinstance(decoded, (list, tuple)) else []
+    return []
+
+
+def _control_error(
+    ref: str, *, record_controls: frozenset[str], catalogue_controls: frozenset[str]
+) -> tuple[bool, str | None]:
+    """Classify and validate a logical control reference.
+
+    Returns ``(is_control, error)``. A control reference must be syntactically
+    valid and must be owned by the authoritative verification record. A bare
+    name is a control reference only when the catalogue or the record declares
+    it; an arbitrary path is still a filesystem artifact.
+    """
+    text = str(ref or "").strip()
+    lowered = text.lower()
+    if lowered.startswith("control:"):
+        name = text.split(":", 1)[1].strip()
+        if not name or not _CONTROL_NAME_RE.fullmatch(name):
+            return True, f"malformed logical control reference: {text[:120]}"
+        if name.lower() in record_controls or lowered in record_controls:
+            return True, None
+        return True, (
+            "logical control reference is not recorded in the verification "
+            f"result: {text[:120]}"
+        )
+    if lowered in record_controls:
+        return True, None
+    if lowered in catalogue_controls:
+        return True, (
+            "logical control reference is not recorded in the verification "
+            f"result: {text[:120]}"
+        )
+    return False, None
+
+
+def _database_ref_error(ref: str, record: dict | None) -> str | None:
+    """Validate a database record reference against the resolved record."""
+    text = str(ref or "").strip()
+    identifier = text.split(":", 1)[1].strip() if ":" in text else ""
+    if not identifier or not _valid_ref(identifier):
+        return f"malformed database record reference: {text[:120]}"
+    if record is None:
+        return None  # the missing record is already a verification failure
+    record_id = str(record.get("id") or "").strip()
+    if not record_id or identifier != record_id:
+        return (
+            "database record reference does not match the verification "
+            f"result: {text[:120]}"
+        )
+    return None
 
 
 def _collect_refs(finding: dict, evidence: dict) -> tuple[list[str], list[str]]:
@@ -483,9 +618,57 @@ def evaluate_finding_verification(
                         if _valid_ref(ref) and ref not in refs:
                             refs.append(ref)
 
+        # D2: references have types. Resolve logical controls and database
+        # references against the authoritative record; only filesystem
+        # artifacts reach the file checker. Unknown schemes fail closed.
+        record_controls = (
+            _record_control_names(record) if isinstance(record, dict) else frozenset()
+        )
+        catalogue_controls = _catalogue_control_names()
+        file_refs: list[str] = []
+        for ref in refs:
+            is_control, control_error = _control_error(
+                ref,
+                record_controls=record_controls,
+                catalogue_controls=catalogue_controls,
+            )
+            if control_error:
+                reasons.append(control_error)
+                continue
+            if is_control:
+                continue
+            scheme = _ref_scheme(ref)
+            if scheme in ("verification", "result"):
+                database_error = _database_ref_error(ref, record)
+                if database_error:
+                    reasons.append(database_error)
+                continue
+            if scheme in ("http", "https"):
+                from urllib.parse import urlsplit
+
+                try:
+                    parts = urlsplit(ref)
+                except ValueError:
+                    parts = None
+                if parts is None or not parts.scheme or not parts.netloc:
+                    reasons.append(
+                        f"malformed external evidence reference: {ref[:120]}"
+                    )
+                continue
+            if scheme == "sha256":
+                if not _SHA256_RE.fullmatch(ref):
+                    reasons.append(f"malformed content digest: {ref[:120]}")
+                continue
+            if scheme and scheme not in _KNOWN_REF_SCHEMES:
+                reasons.append(f"unknown evidence reference type: {scheme}")
+                continue
+            if scheme == "file":
+                ref = ref.split(":", 1)[1].strip()
+            file_refs.append(ref)
+
         checker = evidence_checker or default_evidence_checker
         try:
-            unavailable = checker(list(refs))
+            unavailable = checker(list(file_refs))
         except Exception as exc:  # noqa: BLE001 - unverifiable evidence denies
             reasons.append(f"verification evidence could not be validated: {exc}")
         else:

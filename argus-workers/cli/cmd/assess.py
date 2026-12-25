@@ -22,7 +22,11 @@ def _set_status(eng_repo, engagement_id: str, status: str) -> bool:
 
 
 def _load_identities(path: str | None) -> dict:
-    """Load deterministic lab identities from JSON (synthetic values only)."""
+    """Load deterministic lab identities from JSON for in-memory use.
+
+    The file may carry runtime credentials for this run. They are never
+    written to engagement metadata; see :func:`_identity_metadata`.
+    """
     if not path:
         return {}
     import json
@@ -42,6 +46,19 @@ def _load_identities(path: str | None) -> dict:
         for role, entry in raw.items()
         if isinstance(entry, (dict, str))
     }
+
+
+def _identity_metadata(identities: dict) -> dict:
+    """Return non-secret identity metadata that is safe to persist.
+
+    Engagement metadata is plaintext JSON/JSONB. Credentials from the
+    identities file (passwords, Authorization/Cookie/API-key headers) stay in
+    memory for the current run and are dropped from what is stored.
+    """
+    from agent.identity_config import persistable_identities
+
+    stored = persistable_identities(identities)
+    return {"assessment_identities": stored} if stored else {}
 
 
 def cmd_assess(args: argparse.Namespace) -> int:
@@ -66,12 +83,18 @@ def cmd_assess(args: argparse.Namespace) -> int:
 
     # Step 1: Create engagement record
     eng_repo, finding_repo = local_mode._setup_local_mode(db_path)
+    identities = _load_identities(getattr(args, "identities_json", None))
     engagement = eng_repo.create({
         "target_url": target,
         "org_id": "local",
         "status": "created",
         "scan_type": "url",
         "created_by": "cli",
+        # Only the non-secret identity projection is stored; credentials stay
+        # in memory for this run. A resumed run re-supplies the identities file
+        # (or authenticates a session) when credentials are needed. Values are
+        # never logged or reported.
+        "metadata": _identity_metadata(identities),
     })
     logger.info("Created engagement %s", engagement.get("id", engagement_id)[:8])
 
@@ -93,9 +116,7 @@ def cmd_assess(args: argparse.Namespace) -> int:
     # Optional lab investigation context for the normal assessment path.
     # Nothing here bypasses scope, approvals, the target governor or budgets.
     orch._lab_operator = getattr(args, "operator", None) or None
-    orch._assessment_identities = _load_identities(
-        getattr(args, "identities_json", None)
-    )
+    orch._assessment_identities = identities
     source_repo = getattr(args, "source_repo", None)
     orch._coverage_source_repo = os.path.abspath(source_repo) if source_repo else None
     allowed_roots = getattr(args, "source_allowed_root", None)
