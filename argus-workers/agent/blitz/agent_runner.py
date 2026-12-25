@@ -1379,12 +1379,15 @@ class BlitzSubAgent:
             except (TypeError, ValueError):
                 payload = {}
             for finding in payload.get("findings") or []:
-                if isinstance(finding, dict) and finding.get("evidence_refs"):
-                    if not any(
+                if (
+                    isinstance(finding, dict)
+                    and finding.get("evidence_refs")
+                    and not any(
                         str(f.get("title")) == str(finding.get("title"))
                         for f in self._findings
-                    ):
-                        self._findings.append(dict(finding))
+                    )
+                ):
+                    self._findings.append(dict(finding))
         self._emit(
             "collaboration_action",
             tool=tool,

@@ -10,7 +10,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
-from .authority import CollaborationError, DelegationAuthority, DelegationDenied
+from .authority import CollaborationError, DelegationAuthority
 from .models import ACTIVE_AGENT_STATUSES, TERMINAL_AGENT_STATUSES
 from .store import CollaborationStore
 
@@ -65,7 +65,7 @@ class CollaborativeRuntime:
         *,
         executor: Executor | None = None,
         executor_factory: ExecutorFactory | None = None,
-    ) -> "AgentHandle":
+    ) -> AgentHandle:
         record = (
             self.authority.get_agent(agent_record)
             if isinstance(agent_record, str)
@@ -104,7 +104,7 @@ class CollaborativeRuntime:
         agent_id: str | None = None,
         executor: Executor | None = None,
         executor_factory: ExecutorFactory | None = None,
-    ) -> "AgentHandle":
+    ) -> AgentHandle:
         record = self.authority.create_root(
             engagement_id,
             role=role,
@@ -139,7 +139,7 @@ class CollaborativeRuntime:
         executor_factory: ExecutorFactory | None = None,
         resume: bool = True,
         reconcile: bool = True,
-    ) -> "AgentHandle":
+    ) -> AgentHandle:
         """Reuse the session's root so resume keeps one durable hierarchy.
 
         A completed root is reopened for continuation instead of starting a
@@ -209,7 +209,7 @@ class CollaborativeRuntime:
         )
 
     # ── worker leases ────────────────────────────────────────────────────
-    def _acquire_lease(self, handle: "AgentHandle") -> None:
+    def _acquire_lease(self, handle: AgentHandle) -> None:
         handle.authority.store.set_lease(
             handle.agent_id,
             handle.engagement_id,
@@ -271,7 +271,7 @@ class CollaborativeRuntime:
             "error": row.get("error", ""),
         }
 
-    def _resolved_terminal(self, child_handle: "AgentHandle") -> dict[str, Any] | None:
+    def _resolved_terminal(self, child_handle: AgentHandle) -> dict[str, Any] | None:
         row = child_handle.refresh()
         if row.get("status") in TERMINAL_AGENT_STATUSES:
             result = self._terminal_result(row)
@@ -281,7 +281,7 @@ class CollaborativeRuntime:
 
     def run_child(
         self,
-        child_handle: "AgentHandle",
+        child_handle: AgentHandle,
         *,
         wait: bool = True,
         executor: Executor | None = None,

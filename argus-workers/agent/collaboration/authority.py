@@ -930,10 +930,8 @@ class DelegationAuthority:
         """Allowed: ancestor/descendant, siblings, or same root in engagement."""
         if sender["engagement_id"] != recipient["engagement_id"]:
             return False
-        if sender.get("root_agent_id") == recipient.get("root_agent_id"):
-            return True
         # Same engagement but separate root: allow only explicit parent chain.
-        return False
+        return sender.get("root_agent_id") == recipient.get("root_agent_id")
 
     def send_message(
         self,

@@ -603,7 +603,6 @@ class PhaseSupervisor:
             self.memory.attach_store(
                 self.engagement_id, authority.store, authority
             )
-        tools = ["*"]
         root = runtime.root_for_session(
             self.engagement_id,
             session_key=f"blitz:{self.phase}",

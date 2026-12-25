@@ -631,7 +631,7 @@ def dispatch_collaboration_tool(
     if func is None:
         return {"success": False, "error": f"Unknown collaboration tool: {name}"}
     try:
-        result = func(**{k: v for k, v in (arguments or {}).items()})
+        result = func(**(arguments or {}))
     except TypeError as exc:
         return {"success": False, "error": f"Invalid arguments: {exc}"}
     except CollaborationError as exc:

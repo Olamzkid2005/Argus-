@@ -321,7 +321,6 @@ class SwarmMemory:
                 if owner is not None:
                     raise
         if self._store is not None and (self._engagement_id or engagement_id):
-            import json as _json
             from .collaboration.store import new_id, now_iso
 
             eng = self._engagement_id or engagement_id

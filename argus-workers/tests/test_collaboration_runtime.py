@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
 import threading
 from pathlib import Path
 
@@ -451,7 +449,6 @@ class TestRecursiveRuntime:
 
         def make_executor():
             def execute(record, handle):
-                objective = record["objective"]
                 if record["role"] == "Specialized Attacker":
                     # The attacker recognizes its own gap and launches recon.
                     child = handle.delegate(
