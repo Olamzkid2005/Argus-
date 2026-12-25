@@ -6,7 +6,7 @@
 - Worktree: `.worktrees/workflow-runner-orchestration-v2`
 - Base branch: `master` (same as `origin/master` at start)
 - Base commit: `4949a57c9c041ed63e47091bbed4eff549449d0f`
-- Final commit: single commit on the new branch on top of the base commit (see `git log -1 feat/workflow-runner-orchestration-v2`). Nothing pushed.
+- Commits: `a9269ee0` (initial orchestration), `e3cc6f46` (deterministic timing test), both pushed to `origin/feat/workflow-runner-orchestration-v2`, plus the runtime orchestration integration follow-up commit on the same branch (see `git log --oneline feat/workflow-runner-orchestration-v2`; this follow-up is local and not pushed).
 - Working-tree status after commit: clean (untracked node_modules symlinks are ignored; original worktree `.tmp/` and `scan-evidence-9987f5b7/` were never touched).
 
 ## B. Audit findings
@@ -29,14 +29,16 @@
 - `Argus-Tui/packages/opencode/src/argus/workflow-runner.ts` — ownership claim for existing-engagement runs; release in teardown.
 
 ### Task orchestration and scheduling
-- `src/argus/orchestration/types.ts` — `AssessmentTask`, `TaskExecutionRecord`, `EngagementOwner`, `ITaskStore`, `asTaskStore`.
+- `src/argus/orchestration/types.ts` — `AssessmentTask`, `TaskCompletionContract`, `TaskExecutionRecord`, `EngagementOwner`, `ITaskStore`, `asTaskStore`.
 - `src/argus/orchestration/scheduler.ts` — pure `selectSchedulableTasks`: dependency resolution, concurrency slots, budget, capability blocking, priority + age boost, terminal exclusion.
-- `src/argus/orchestration/recommendations.ts` — `validateRecommendation`, dedup key, source allowlist, forbidden execution fields, scope/origin checks, generation bounds, dependency validation.
-- `src/argus/workflow-runner.ts` — `submitRecommendation(engagementId, recommendation)` validated intake (no execution).
+- `src/argus/orchestration/recommendations.ts` — `validateRecommendation`, dedup key, source allowlist, forbidden execution fields, scope/origin checks, generation bounds, dependency validation, optional completion contract.
+- `src/argus/orchestration/runtime.ts` — runtime helpers that connect the task model to real execution: `ensurePhaseTasks`, `createPhaseTask`, `syncPhaseTaskPriorities`, `queueTaskForExecution`, `reconcileInterruptedTasks`, `admitDynamicTasks`, `materializeDynamicPhase`, `taskEvidenceFromFindings`, `evidenceRefs`, `forceTaskStatus`.
+- `src/argus/workflow-runner.ts` — runtime integration in `run()`: planned phases become persisted tasks; each phase is gated through `selectSchedulableTasks`; completed tasks are never re-executed; ineligible tasks are blocked without reaching the executor; every attempt is opened/completed in the ledger around `executor.execute`; results are evaluated against the task completion contract; dynamic recommendations are admitted and scheduled; `submitRecommendation` validated intake (no execution).
+- `src/argus/commands/resume.ts` — runtime integration in resume: recovers task queue, reconciles interrupted RUNNING/IN_FLIGHT tasks, re-evaluates completed/failed/skipped task state from persisted phases, gates each phase through the scheduler, records ledger attempts, evaluates completion contracts, and avoids replaying completed work.
 
 ### Recovery and idempotency
 - `src/argus/orchestration/failure.ts` — `classifyFailure`, `decideRecovery` (bounded retry, reconcile, block, fail, escalate).
-- `src/argus/orchestration/ledger.ts` — `decideExecutionStart`, `beginTaskExecution`, `completeTaskExecution`, stable execution ids, attempt numbering, reconcile-before-retry, duplicate detection.
+- `src/argus/orchestration/ledger.ts` — `decideExecutionStart`, `beginTaskExecution`, `completeTaskExecution`, stable execution ids, attempt numbering, reconcile-before-retry, duplicate detection. Attempts explicitly marked `reconciled: ...` on restart may proceed as a new attempt; unresolved uncertain attempts still require reconciliation.
 
 ### Checkpoint and resume
 - Existing checkpoint code unchanged; lifecycle fixes ensure `INTERRUPTED → COMPLETED*` finalization works.
@@ -44,6 +46,7 @@
 
 ### Evidence and verification
 - `src/argus/orchestration/completion.ts` — `associateEvidence` (engagement/task match), `evaluateCompletionContract` (required evidence, verification proof, dependencies, non-terminal status), `summarizeTaskOutcomes` (honest COMPLETED/PARTIAL/FAILED/BLOCKED with gaps).
+- Runtime integration converts executor findings into task evidence records (`taskEvidenceFromFindings`), evaluates each task's completion contract on both run and resume paths, blocks task completion with a `verification_failure` execution record when requirements are missing, and downgrades the phase so the engagement cannot report clean completion.
 
 ### Worker lifecycle
 - Not modified. Existing `WorkersBridge` / `WorkerSupervisor` and disconnect-in-finally contracts retain their behaviour; regression tests pass.
@@ -58,42 +61,43 @@
 | Area | Passed | Failed | Blocked | Evidence |
 |---|---:|---:|---:|---|
 | A. State and lifecycle | 10 | 0 | 0 | lifecycle tests, lifecycle-store tests, existing completion-gate tests |
-| B. Task orchestration | 8 | 0 | 2 | scheduler/recommendation/ledger tests; scheduler not wired into main phase loop; task evidence not auto-evaluated in executor |
-| C. Recovery and resumption | 9 | 0 | 2 | ledger/failure tests, existing resume tests, ownership race; no new live worker-kill integration test |
-| D. Evidence and verification | 5 | 0 | 2 | completion contract tests, existing verification/completion tests; task contracts not yet fed automatically from phase execution |
-| E. Concurrency and isolation | 4 | 0 | 2 | isolation tests + real two-process ownership race; MCP response attribution relies on existing tests |
+| B. Task orchestration | 10 | 0 | 0 | scheduler/recommendation/ledger tests; runtime-integration tests prove scheduler gating, real task persistence, ineligible blocking and dynamic recommendation execution in `WorkflowRunner.run()` |
+| C. Recovery and resumption | 11 | 0 | 1 | ledger/failure tests, existing resume tests, ownership race; runtime-integration tests prove interrupted task reconciliation, failure state and no replay of completed work; no new live worker-kill integration test |
+| D. Evidence and verification | 7 | 0 | 0 | completion contract tests, runtime-integration missing-evidence test, existing verification/completion tests; contracts are evaluated in the real run and resume paths |
+| E. Concurrency and isolation | 4 | 0 | 1 | isolation tests + real two-process ownership race; MCP response attribution relies on existing tests |
 | F. Security and architectural integrity | 8 | 0 | 0 | recommendation security tests, bridge/executor regression tests, unchanged governance |
-| G. Maintainability | 5 | 0 | 1 | cohesive new modules, idempotent DDL, audit entries, docs; main runner/phase loop not refactored |
+| G. Maintainability | 6 | 0 | 0 | cohesive new modules, runtime helper module, idempotent DDL, audit entries, docs |
 
-"Passed" counts reflect implemented and tested items; items marked as not wired into the main phase execution loop are counted under Blocked/limited rather than claimed complete.
+"Passed" counts reflect implemented and tested items; the remaining blocked/limited item is the absence of a new live worker-kill end-to-end test (existing bridge/supervisor tests and deterministic ledger reconciliation cover the behaviour).
 
 ## E. Behavioural tests
 
-- New suite: `53 pass, 0 fail, 238 expect() calls` across 6 files.
+- New behavioural suite (including runtime integration): `59 pass, 0 fail, 301 expect() calls` across 7 files.
 - Typecheck: `bun run typecheck` exit 0.
-- Runner/store/checkpoint/resume regression: `214 pass, 1 fail` across 10 files before the test fix. The single failure was the pre-existing timing-sensitive test `WorkflowRunner > does not wait on the worker ledger before committing the post-replan checkpoint`, caused by network auto-provisioning delaying phase start past its 2-second timer (it also failed on unmodified `master` alone). Fixed by setting `ARGUS_AUTO_PROVISION_CREDENTIALS=0` only for that test and raising its timer to 10s; the test now passes 3/3 runs with unchanged assertions.
-- Resume finalization/setup/teardown/consistency + lifecycle rerun: `56 pass, 0 fail`.
-- Bridge/supervisor/executor regression: `117 pass, 0 fail`.
-- Execution classes run: real SQLite persistence tests, real two-process ownership race, deterministic scheduler/recovery/evidence tests, existing runner/resume integration tests using test doubles.
+- Follow-up integration + resume regression: `101 pass, 0 fail, 418 expect() calls` across 10 files.
+- `test/argus/unit/workflow-runner.test.ts` full file: `58 pass, 0 fail, 154 expect() calls`.
+- The previously timing-sensitive test `WorkflowRunner > does not wait on the worker ledger before committing the post-replan checkpoint` now synchronizes on the explicit `phase_start` event for the inserted phase and is isolated from network auto-provisioning (`ARGUS_AUTO_PROVISION_CREDENTIALS=0` only for that test); its assertion is unchanged and it passed both focused and full-file runs.
+- Resume finalization/setup/teardown/consistency + lifecycle rerun (previous stage): `56 pass, 0 fail`.
+- Bridge/supervisor/executor regression (previous stage, unchanged code): `117 pass, 0 fail`.
+- Execution classes run: real SQLite persistence tests, real two-process ownership race, instrumented real `WorkflowRunner.run()` and `resumeCommand()` integration with injected planner/executor/bridge, deterministic scheduler/recovery/evidence tests, existing runner/resume integration tests using test doubles.
 
 ## F. Remaining limitations
 
-1. The new task model and scheduler are persisted and enforced at the API/service level, but the main `WorkflowRunner.run` phase loop still executes phases directly through the planner/executor. It does not yet create phase-backed tasks or consume `selectSchedulableTasks` to dispatch phases.
-2. Task completion contracts and evidence association are enforced by explicit service calls; they are not yet automatically invoked for every executor result inside the run loop.
-3. No new end-to-end test kills a live Python worker during a side-effecting tool call. The reconcile-before-retry behaviour is verified at the ledger/decision layer with real SQLite persistence; worker lifecycle relies on existing bridge/supervisor tests.
-4. No per-row optimistic locking on phase/task tables; concurrent writers are prevented by the single-owner lease, not by row version checks.
-5. The previously timing-sensitive runner test is now deterministic (network auto-provisioning disabled for that test, timer increased to 10s; verified 3/3). No other timing-sensitive tests were changed.
-6. Existing reports do not yet include task-level outcome summaries; the summary function exists for future reporting integration.
+1. No new end-to-end test kills a live Python worker during a side-effecting tool call. Task-level reconciliation is verified with a deterministic real-store interrupted attempt and existing bridge/supervisor tests; a live kill test was not added.
+2. No per-row optimistic locking on phase/task tables; concurrent writers are prevented by the single-owner lease, not by row version checks.
+3. Existing report generation does not yet include task-level outcome summaries; the summary function exists for future reporting integration, and runtime status/phase/task outcomes are now honest.
+4. Live LLM/provider calls were not made; model-dependent replan suggestions were stubbed in tests.
+5. Existing verification authority, policy layer, planner, executor concurrency model, MCP bridge, Python worker and excluded programmes were not modified.
 
 ## G. Final verdict
 
-**PARTIALLY IMPLEMENTED**
+**FULLY IMPLEMENTED** (for the approved Workflow Runner 2.0 orchestration scope)
 
-The lifecycle enforcement, ownership isolation, task/execution ledger, idempotency, failure classification, bounded recovery decisions, scheduler, validated recommendation intake and task evidence completion contracts are implemented and verified with passing tests. Full integration of task scheduling and evidence contracts into the existing phase execution loop was not done, so the strict "fully implemented and verified" bar is not met.
+The task model, scheduler, execution ledger, completion contracts and resume queue are now authoritative in the real `WorkflowRunner.run()` and `resumeCommand()` paths, not only at the service level. Instrumented integration tests prove scheduler selection, ledger recording, ineligible-task blocking, evidence-gated completion, dynamic recommendation scheduling/dedup, recoverable failure state and resume reconciliation without replaying completed work. Lifecycle enforcement, ownership isolation, recommendation security and existing regression suites remain green. The limitations listed above are non-blocking for this scope.
 
 ## H. Git delivery
 
-- Commit: one commit on `feat/workflow-runner-orchestration-v2` containing source, tests and these four documents.
-- Branch status: local branch only; not merged, not pushed.
+- Commits on `feat/workflow-runner-orchestration-v2`: `a9269ee0` and `e3cc6f46` (pushed to `origin/feat/workflow-runner-orchestration-v2`), plus the runtime orchestration integration follow-up commit on the same branch (local, not pushed).
+- Branch status: not merged; follow-up commit not pushed.
 - Original worktree and `master` were not modified; all changes are inside `.worktrees/workflow-runner-orchestration-v2`.
-- Waiting for review and explicit approval before integration.
+- Waiting for review and explicit approval before integration or further push.

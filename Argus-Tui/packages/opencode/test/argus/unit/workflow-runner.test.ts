@@ -428,13 +428,29 @@ describe("formatFindingsSummary", () => {
     })
 
     const runner = new WorkflowRunner(deps)
-    void runner.run({ target: "https://example.com" })
+    // Isolate the test from network-dependent credential auto-provisioning,
+    // which otherwise delays phase start past the timer below on a slow or
+    // offline machine. The assertion is unchanged: the inserted phase must
+    // run even though the worker ledger RPC never answers.
+    const previousAutoProvision = process.env.ARGUS_AUTO_PROVISION_CREDENTIALS
+    process.env.ARGUS_AUTO_PROVISION_CREDENTIALS = "0"
+    // Deterministic synchronization: resolve on the explicit phase-start event
+    // for the inserted phase (or its executor call), not after a wall-clock
+    // delay. The timer below is only a deadlock guard for the failing case.
+    void runner.run({
+      target: "https://example.com",
+      onProgress: (event) => {
+        if (
+          typeof event !== "string" &&
+          event.type === "phase_start" &&
+          (event as { phaseId?: string }).phaseId === "replan-1-manual"
+        ) {
+          insertedPhaseRan()
+        }
+      },
+    })
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      // Generous limit: run() does a real DNS lookup for example.com first, and
-      // a slow resolver must not be mistaken for the checkpoint waiting on the
-      // worker ledger. A real wait on the unanswered RPC never resolves, so
-      // any finite limit still catches the regression.
       await Promise.race([
         ran,
         new Promise<never>((_, reject) => {
@@ -443,6 +459,8 @@ describe("formatFindingsSummary", () => {
       ])
     } finally {
       if (timer) clearTimeout(timer)
+      if (previousAutoProvision === undefined) delete process.env.ARGUS_AUTO_PROVISION_CREDENTIALS
+      else process.env.ARGUS_AUTO_PROVISION_CREDENTIALS = previousAutoProvision
     }
 
     // The durable record reuses the last ledger snapshot instead of an RPC.

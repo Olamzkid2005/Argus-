@@ -22,6 +22,13 @@ export type TaskSource =
   | "operator"
   | "recovery"
 
+export interface TaskCompletionContract {
+  /** Minimum number of evidence references associated with the task. */
+  requiredEvidenceCount?: number
+  /** Verification must have confirmed the claimed outcome. */
+  verificationRequired?: boolean
+}
+
 export interface AssessmentTask {
   taskId: string
   engagementId: string
@@ -36,6 +43,8 @@ export interface AssessmentTask {
   executionId?: string
   evidenceReferences: string[]
   capabilities?: string[]
+  /** Evidence/verification requirements enforced before the task may complete. */
+  completionContract?: TaskCompletionContract
   /** Stable key used to reject duplicate recommendations. */
   dedupKey: string
   createdAt: string

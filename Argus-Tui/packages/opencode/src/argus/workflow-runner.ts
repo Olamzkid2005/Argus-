@@ -36,9 +36,24 @@ import { detectTargetType, detectAuthState } from "./planner/strategy"
 import { reportInternalFailure } from "./self-maintenance"
 import { synthesizeHypotheses } from "./planner/replan-rules"
 import { collectSkillIds } from "./skills/planner-bridge"
-import { asTaskStore } from "./orchestration/types"
+import { asTaskStore, type AssessmentTask, type ITaskStore } from "./orchestration/types"
 import { validateRecommendation, type TaskRecommendation } from "./orchestration/recommendations"
 import { isTerminalEngagementStatus } from "./engagement/lifecycle"
+import {
+  admitDynamicTasks,
+  createPhaseTask,
+  ensurePhaseTasks,
+  forceTaskStatus,
+  queueTaskForExecution,
+  reconcileInterruptedTasks,
+  syncPhaseTaskPriorities,
+  taskEvidenceFromFindings,
+  evidenceRefs,
+} from "./orchestration/runtime"
+import { beginTaskExecution, completeTaskExecution } from "./orchestration/ledger"
+import { classifyFailure, decideRecovery } from "./orchestration/failure"
+import { evaluateCompletionContract, type TaskEvidenceRecord } from "./orchestration/completion"
+import { selectSchedulableTasks } from "./orchestration/scheduler"
 /**
  * One cheap HEAD/GET to prove the target answers before a probe-heavy phase.
  * Any response (even 4xx/5xx) counts as alive — only transport failure fails.
@@ -1886,6 +1901,23 @@ export class WorkflowRunner {
     }
     store.savePhases(engagementId, Array.from(phaseRecords.values()))
 
+    // ── Runtime orchestration: phase tasks are the authoritative work units ──
+    // Planned phases become persisted tasks. The scheduler, execution ledger
+    // and completion contracts below act on these tasks in the real loop.
+    let runtimeTaskStore: ITaskStore | null = asTaskStore(store)
+    const phaseTasks = new Map<string, AssessmentTask>()
+    if (runtimeTaskStore) {
+      try {
+        reconcileInterruptedTasks(runtimeTaskStore, engagementId)
+        for (const [pid, task] of ensurePhaseTasks(runtimeTaskStore, { engagementId, plan })) {
+          phaseTasks.set(pid, task)
+        }
+      } catch (taskInitErr) {
+        emit(`⚠ Task queue initialization failed: ${(taskInitErr as Error).message}`)
+        runtimeTaskStore = null
+      }
+    }
+
     // ── 5. Connect bridge & execute ──
     const allFindings: NormalizedFinding[] = []
     let executionError: Error | null = null
@@ -2085,8 +2117,78 @@ export class WorkflowRunner {
         phaseProvenance.set(initialPhase.phaseId, plannedPhaseProvenance(initialPhase, "plan"))
       }
 
+      const refreshTaskForPhase = (phaseId: string): AssessmentTask | undefined => {
+        if (!runtimeTaskStore) return undefined
+        const known = phaseTasks.get(phaseId)
+        const current = known ? runtimeTaskStore.getTask(engagementId, known.taskId) : undefined
+        if (current) {
+          phaseTasks.set(phaseId, current)
+          return current
+        }
+        const fallback = runtimeTaskStore.listTasks(engagementId).find((task) => task.phaseId === phaseId)
+        if (fallback) phaseTasks.set(phaseId, fallback)
+        return fallback
+      }
+      const markPhaseTask = (
+        phaseId: string,
+        target: "COMPLETED" | "FAILED" | "SKIPPED" | "BLOCKED",
+        reason: string,
+      ): void => {
+        if (!runtimeTaskStore) return
+        const task = refreshTaskForPhase(phaseId)
+        if (!task) return
+        try {
+          const updated = forceTaskStatus(runtimeTaskStore, engagementId, task.taskId, target, reason)
+          if (updated) phaseTasks.set(phaseId, updated)
+        } catch (taskErr) {
+          try {
+            store.appendAuditLog(engagementId, "TASK_STATUS_ERROR", `${phaseId}: ${(taskErr as Error).message}`)
+          } catch { /* audit is best-effort */ }
+        }
+      }
+
+      const admitPendingDynamicTasks = (): void => {
+        if (!runtimeTaskStore) return
+        try {
+          const admitted = admitDynamicTasks(runtimeTaskStore, {
+            engagementId,
+            plan,
+            phaseRecords,
+            phaseTasks,
+            configurePhase: (dynamicPhase) => {
+              if (defaultCreds) {
+                if (Object.keys(configuredRoles).length > 0) {
+                  dynamicPhase.config.credentialRoles = configuredRoles
+                }
+                dynamicPhase.config.credentials = defaultCreds
+              }
+              dynamicPhase.config.engagementId = engagementId
+              dynamicPhase.config.continuityId = continuityId
+              dynamicPhase.target = dynamicPhase.target || target
+            },
+          })
+          if (admitted.length > 0) {
+            for (const dynamicPhase of admitted) {
+              phaseProvenance.set(dynamicPhase.phaseId, {
+                source: "replan-rule",
+                reason: "accepted dynamic recommendation task",
+                by: "task-intake",
+              })
+            }
+            store.savePhases(engagementId, Array.from(phaseRecords.values()))
+            emit(`⠋ Admitted ${admitted.length} dynamic task(s) into the run plan`)
+          }
+        } catch (admitErr) {
+          emit(`⚠ Dynamic task admission failed: ${(admitErr as Error).message}`)
+        }
+      }
+
       let i = 0
+      admitPendingDynamicTasks()
       while (i < plan.phases.length) {
+        // Admit accepted dynamic recommendations as runnable phases. This is
+        // orchestration of already-validated work, never intelligence reasoning.
+        admitPendingDynamicTasks()
         const phase = plan.phases[i]
         const phaseName = phase.name
 
@@ -2104,6 +2206,7 @@ export class WorkflowRunner {
             pending.status = "SKIPPED"
             pending.completedAt = new Date().toISOString()
             store.savePhase(engagementId, pending)
+            markPhaseTask(plan.phases[j].phaseId, "SKIPPED", "run stopped before phase started")
           }
           break
         }
@@ -2129,6 +2232,7 @@ export class WorkflowRunner {
               rec.error = msg
               store.savePhase(engagementId, rec)
             }
+            markPhaseTask(phase.phaseId, "FAILED", msg)
             recordDegradation("phase-failed", `auth_detection: target unreachable (preflight)`, { phase: "auth_detection" })
             i++
             continue
@@ -2186,6 +2290,7 @@ export class WorkflowRunner {
               skippedRecord.error = reason
               store.savePhase(engagementId, skippedRecord)
             }
+            markPhaseTask(phase.phaseId, "SKIPPED", reason)
             emit({ type: "phase_complete", phaseId: phase.phaseId, name: phaseName, findings: 0, status: "SKIPPED" })
             emit(`○ Phase ${phaseName} skipped — ${reason}`)
             try {
@@ -2197,6 +2302,64 @@ export class WorkflowRunner {
             pushDiag(diagSkipped, `${phaseName}: ${reason}`)
             i++
             continue
+          }
+        }
+
+        // The scheduler decides whether this phase's task may run. A task that
+        // already completed is never re-executed; an ineligible task is blocked
+        // instead of reaching the executor.
+        let activeTask: AssessmentTask | undefined
+        if (runtimeTaskStore) {
+          activeTask = refreshTaskForPhase(phase.phaseId)
+          if (activeTask) {
+            if (activeTask.status === "COMPLETED") {
+              const doneRecord = phaseRecords.get(phase.phaseId)
+              if (doneRecord && doneRecord.status !== "COMPLETED") {
+                doneRecord.status = "COMPLETED"
+                doneRecord.completedAt = doneRecord.completedAt ?? new Date().toISOString()
+                store.savePhase(engagementId, doneRecord)
+              }
+              i++
+              continue
+            }
+            if (
+              activeTask.status === "FAILED" ||
+              activeTask.status === "BLOCKED" ||
+              activeTask.status === "SKIPPED" ||
+              activeTask.status === "CANCELLED"
+            ) {
+              activeTask = queueTaskForExecution(
+                runtimeTaskStore,
+                activeTask,
+                "recovery re-queues a previously failed or skipped task",
+              )
+              phaseTasks.set(phase.phaseId, activeTask)
+            }
+            const schedule = selectSchedulableTasks(runtimeTaskStore.listTasks(engagementId), {
+              concurrencyLimit: 1,
+            })
+            if (!schedule.eligible.some((task) => task.taskId === activeTask!.taskId)) {
+              const reason =
+                schedule.blocked.find((entry) => entry.taskId === activeTask!.taskId)?.reason ??
+                schedule.stoppedReason ??
+                "task is not eligible"
+              try {
+                store.appendAuditLog(engagementId, "TASK_NOT_ELIGIBLE", `${phaseName}: ${reason}`)
+              } catch { /* audit is best-effort */ }
+              emit(`⚠ Task for phase ${phaseName} not eligible: ${reason}`)
+              markPhaseTask(phase.phaseId, "BLOCKED", reason)
+              const blockedRecord = phaseRecords.get(phase.phaseId)
+              if (blockedRecord && blockedRecord.status === "PENDING") {
+                blockedRecord.status = "FAILED"
+                blockedRecord.completedAt = new Date().toISOString()
+                blockedRecord.error = `not scheduled: ${reason}`
+                store.savePhase(engagementId, blockedRecord)
+              }
+              recordDegradation("phase-failed", `${phaseName} not scheduled: ${reason}`, { phase: phaseName })
+              pushDiag(diagErrors, `${phaseName}: not scheduled: ${reason}`)
+              i++
+              continue
+            }
           }
         }
 
@@ -2218,8 +2381,37 @@ export class WorkflowRunner {
         // cancelled, skipped). A "phase started" line with no terminal partner
         // must mean the process died, never that the outcome was mishandled.
         const failures: string[] = []
+        let activeExecutionId: string | undefined
+        let ledgerDuplicate = false
+        let ledgerBlockedReason: string | undefined
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           try {
+            if (runtimeTaskStore && activeTask) {
+              const begin = beginTaskExecution(runtimeTaskStore, activeTask, {
+                idempotencyKey: `phase:${phase.phaseId}`,
+                workerIdentity: "workflow-runner",
+                sideEffecting: !["web_recon", "recon", "vuln_scan", "auth_detection"].includes(phaseName),
+              })
+              if (!begin.started) {
+                if (begin.action === "duplicate") {
+                  ledgerDuplicate = true
+                  result = {
+                    phaseId: phase.phaseId,
+                    status: "completed",
+                    findings: [],
+                    artifacts: [],
+                    errors: [],
+                    durationMs: 0,
+                  }
+                  break
+                }
+                ledgerBlockedReason = begin.reason
+                break
+              }
+              activeTask = begin.nextTask
+              phaseTasks.set(phase.phaseId, activeTask)
+              activeExecutionId = begin.record.executionId
+            }
             Log.Default.info("phase started", {
               engagement: engagementId,
               phase: phase.phaseId,
@@ -2233,6 +2425,35 @@ export class WorkflowRunner {
           } catch (execErr) {
             const message = (execErr as Error).message
             failures.push(message)
+            if (runtimeTaskStore && activeTask && activeExecutionId) {
+              try {
+                const failureClass = classifyFailure(message)
+                const recovery = decideRecovery(failureClass, {
+                  attemptCount: activeTask.attemptCount,
+                  maxAttempts,
+                })
+                completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
+                  status: "FAILED",
+                  failureClass,
+                  failureDetail: message,
+                  recoveryDecision: recovery.decision,
+                })
+                const failedTask = forceTaskStatus(
+                  runtimeTaskStore,
+                  engagementId,
+                  activeTask.taskId,
+                  "FAILED",
+                  message,
+                )
+                if (failedTask) {
+                  activeTask = failedTask
+                  phaseTasks.set(phase.phaseId, activeTask)
+                }
+              } catch (ledgerErr) {
+                emit(`⚠ Could not record failed execution attempt: ${(ledgerErr as Error).message}`)
+              }
+              activeExecutionId = undefined
+            }
             // A phase that threw out of the executor is a candidate internal
             // defect; classification and repair run asynchronously.
             reportInternalFailure({
@@ -2266,7 +2487,16 @@ export class WorkflowRunner {
               retry: willRetry,
               error: message,
             })
-            if (!autonomousRun) throw execErr
+            if (!autonomousRun) {
+              const failedRecord = phaseRecords.get(phase.phaseId)
+              if (failedRecord && failedRecord.status === "RUNNING") {
+                failedRecord.status = "FAILED"
+                failedRecord.completedAt = new Date().toISOString()
+                failedRecord.error = message
+                store.savePhase(engagementId, failedRecord)
+              }
+              throw execErr
+            }
             if (willRetry) {
               emit(
                 `⚠ Phase ${phaseName} failed (${message}) — retrying (attempt ${attempt + 1}/${maxAttempts})`,
@@ -2299,6 +2529,31 @@ export class WorkflowRunner {
           }
         }
         if (!result) {
+          if (ledgerBlockedReason) {
+            const reason = ledgerBlockedReason
+            emit(`⚠ Task for phase ${phaseName} blocked by the execution ledger: ${reason}`)
+            markPhaseTask(phase.phaseId, "BLOCKED", reason)
+            const blockedRecord = phaseRecords.get(phase.phaseId)
+            if (blockedRecord && blockedRecord.status === "RUNNING") {
+              blockedRecord.status = "FAILED"
+              blockedRecord.completedAt = new Date().toISOString()
+              blockedRecord.error = `execution blocked: ${reason}`
+              store.savePhase(engagementId, blockedRecord)
+            }
+            recordDegradation("phase-failed", `${phaseName} blocked: ${reason}`, { phase: phaseName })
+            pushDiag(diagErrors, `${phaseName}: blocked: ${reason}`)
+          } else {
+            const failedRecord = phaseRecords.get(phase.phaseId)
+            if (failedRecord && failedRecord.status === "RUNNING") {
+              failedRecord.status = "FAILED"
+              failedRecord.completedAt = new Date().toISOString()
+              failedRecord.error = failures.at(-1) ?? "execution failed"
+              store.savePhase(engagementId, failedRecord)
+              markPhaseTask(phase.phaseId, "FAILED", failedRecord.error)
+              recordDegradation("phase-failed", `${phaseName} failed: ${failedRecord.error}`, { phase: phaseName })
+              pushDiag(diagErrors, `${phaseName}: ${failedRecord.error}`)
+            }
+          }
           // The reason and the attempt count travel with the skip: "phase
           // skipped" alone cannot answer why, which is the question the log
           // exists to answer.
@@ -2307,7 +2562,7 @@ export class WorkflowRunner {
             phase: phase.phaseId,
             name: phaseName,
             attempts: failures.length,
-            reason: failures.at(-1),
+            reason: ledgerBlockedReason ?? failures.at(-1),
           })
           i++
           continue
@@ -2441,7 +2696,95 @@ export class WorkflowRunner {
           if (mergeFinding(allFindings, { ...finding, confidence: promoted })) newFindingCount++
         }
 
-        const phaseStatus = result.status === "failed" ? "FAILED" : result.status === "partial" ? "PARTIAL" : result.status === "skipped" ? "SKIPPED" : "COMPLETED"
+        let phaseStatus: PhaseRecord["status"] = result.status === "failed" ? "FAILED" : result.status === "partial" ? "PARTIAL" : result.status === "skipped" ? "SKIPPED" : "COMPLETED"
+
+        // Evidence-aware runtime completion: a task with a completion
+        // contract only completes when its evidence and verification
+        // requirements are satisfied. Missing evidence downgrades the phase so
+        // the assessment cannot report clean completion.
+        if (runtimeTaskStore && activeTask && activeExecutionId) {
+          try {
+            const evidenceRecords = taskEvidenceFromFindings(
+              engagementId,
+              activeTask.taskId,
+              activeExecutionId,
+              phaseFindings,
+            )
+            const dependencyStatuses: Record<string, AssessmentTask["status"]> = {}
+            for (const task of runtimeTaskStore.listTasks(engagementId)) {
+              dependencyStatuses[task.taskId] = task.status
+            }
+            const evaluation = evaluateCompletionContract(
+              activeTask.completionContract,
+              { ...activeTask, status: "RUNNING" },
+              evidenceRecords,
+              dependencyStatuses,
+            )
+            const mergedEvidence = [...new Set([
+              ...(activeTask.evidenceReferences ?? []),
+              ...evidenceRefs(evidenceRecords),
+            ])]
+            if (!evaluation.satisfied) {
+              const reason = `completion contract not satisfied: ${evaluation.missing.join("; ")}`
+              if (phaseStatus === "COMPLETED" || phaseStatus === "PARTIAL") phaseStatus = "PARTIAL"
+              result.errors.push(reason)
+              try {
+                store.appendAuditLog(engagementId, "TASK_COMPLETION_BLOCKED", `${phaseName}: ${reason}`)
+              } catch { /* audit is best-effort */ }
+              recordDegradation("phase-partial", `${phaseName}: ${reason}`, { phase: phaseName })
+              completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
+                status: "FAILED",
+                failureClass: "verification_failure",
+                failureDetail: reason,
+                recoveryDecision: "fail",
+                evidenceReferences: mergedEvidence,
+              })
+              const failedTask = forceTaskStatus(
+                runtimeTaskStore,
+                engagementId,
+                activeTask.taskId,
+                "FAILED",
+                reason,
+              )
+              if (failedTask) phaseTasks.set(phase.phaseId, failedTask)
+            } else {
+              activeTask = runtimeTaskStore.saveTask({
+                ...activeTask,
+                evidenceReferences: mergedEvidence,
+                updatedAt: new Date().toISOString(),
+              })
+              phaseTasks.set(phase.phaseId, activeTask)
+              completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
+                status: "COMPLETED",
+                resultReference: phase.phaseId,
+                evidenceReferences: mergedEvidence,
+              })
+              const targetStatus = phaseStatus === "COMPLETED" ? "COMPLETED" : phaseStatus === "SKIPPED" ? "SKIPPED" : "FAILED"
+              const updatedTask = forceTaskStatus(
+                runtimeTaskStore,
+                engagementId,
+                activeTask.taskId,
+                targetStatus,
+                phaseStatus === "COMPLETED" ? "phase completed" : `phase ended ${phaseStatus}`,
+              )
+              if (updatedTask) phaseTasks.set(phase.phaseId, updatedTask)
+            }
+          } catch (taskLedgerErr) {
+            emit(`⚠ Task ledger update failed for ${phaseName}: ${(taskLedgerErr as Error).message}`)
+            recordPersistenceFailure("task ledger", taskLedgerErr)
+          }
+        } else if (runtimeTaskStore && activeTask && ledgerDuplicate) {
+          // The ledger already holds a completed attempt for this task.
+          const updatedTask = forceTaskStatus(
+            runtimeTaskStore,
+            engagementId,
+            activeTask.taskId,
+            "COMPLETED",
+            "execution already completed (idempotency key replay)",
+          )
+          if (updatedTask) phaseTasks.set(phase.phaseId, updatedTask)
+        }
+
         const finalRecord = phaseRecords.get(phase.phaseId)!
         finalRecord.status = phaseStatus
         finalRecord.completedAt = new Date().toISOString()
@@ -2784,6 +3127,17 @@ export class WorkflowRunner {
                 executionMode: rp.toolExecution ?? "sequential",
                 replanCycle: true,
               })
+              if (runtimeTaskStore) {
+                try {
+                  const rpTask = createPhaseTask(runtimeTaskStore, engagementId, rp, i + insertOffset)
+                  phaseTasks.set(rp.phaseId, rpTask)
+                } catch (taskErr) {
+                  emit(`⚠ Could not create task for replanned phase ${rp.name}: ${(taskErr as Error).message}`)
+                }
+              }
+            }
+            if (runtimeTaskStore) {
+              syncPhaseTaskPriorities(runtimeTaskStore, engagementId, plan)
             }
             store.savePhases(engagementId, Array.from(phaseRecords.values()))
 
@@ -2840,6 +3194,7 @@ export class WorkflowRunner {
         })
         ledgerCheckpointedOnce = true
 
+        admitPendingDynamicTasks()
         i++
       }
     } catch (error) {

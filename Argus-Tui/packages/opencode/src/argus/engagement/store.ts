@@ -279,8 +279,8 @@ const PER_ENGAGEMENT_TABLE_SQL = [
     status TEXT NOT NULL DEFAULT 'PENDING', dependencies TEXT NOT NULL DEFAULT '[]',
     priority INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0,
     execution_id TEXT, evidence_references TEXT NOT NULL DEFAULT '[]',
-    capabilities TEXT, dedup_key TEXT NOT NULL, created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    capabilities TEXT, completion_contract TEXT, dedup_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_assessment_tasks_dedup ON assessment_tasks(engagement_id, dedup_key)`,
   `CREATE INDEX IF NOT EXISTS idx_assessment_tasks_engagement ON assessment_tasks(engagement_id)`,
@@ -656,6 +656,22 @@ function toAssessmentTask(row: Record<string, unknown>): AssessmentTask {
       if (Array.isArray(parsed)) capabilities = parsed.filter((v): v is string => typeof v === "string")
     } catch { /* keep undefined */ }
   }
+  let completionContract: AssessmentTask["completionContract"]
+  if (typeof row.completion_contract === "string" && row.completion_contract.length > 0) {
+    try {
+      const parsed = JSON.parse(row.completion_contract) as Record<string, unknown>
+      if (parsed && typeof parsed === "object") {
+        completionContract = {
+          ...(typeof parsed.requiredEvidenceCount === "number"
+            ? { requiredEvidenceCount: parsed.requiredEvidenceCount }
+            : {}),
+          ...(typeof parsed.verificationRequired === "boolean"
+            ? { verificationRequired: parsed.verificationRequired }
+            : {}),
+        }
+      }
+    } catch { /* keep undefined */ }
+  }
   return {
     taskId: String(row.id),
     engagementId: String(row.engagement_id),
@@ -670,6 +686,7 @@ function toAssessmentTask(row: Record<string, unknown>): AssessmentTask {
     executionId: typeof row.execution_id === "string" ? row.execution_id : undefined,
     evidenceReferences: parseJsonArray(row.evidence_references),
     capabilities,
+    completionContract,
     dedupKey: String(row.dedup_key),
     createdAt: new Date(Number(row.created_at)).toISOString(),
     updatedAt: new Date(Number(row.updated_at)).toISOString(),
@@ -1322,6 +1339,12 @@ export class EngagementStore implements IEngagementStore {
     // Migration for engagement DBs created before the continuity id was kept.
     try {
       sqlite.exec(ADD_PHASE_CONTINUITY_COLUMN_SQL)
+    } catch {
+      // Column already exists — safe to ignore
+    }
+    // Migration: tasks created before completion contracts were persisted.
+    try {
+      sqlite.exec("ALTER TABLE assessment_tasks ADD COLUMN completion_contract TEXT")
     } catch {
       // Column already exists — safe to ignore
     }
@@ -2626,7 +2649,7 @@ export class EngagementStore implements IEngagementStore {
           .query(
             `UPDATE assessment_tasks SET phase_id = ?, objective = ?, source = ?, source_id = ?,
              status = ?, dependencies = ?, priority = ?, attempt_count = ?, execution_id = ?,
-             evidence_references = ?, capabilities = ?, dedup_key = ?, updated_at = ?
+             evidence_references = ?, capabilities = ?, completion_contract = ?, dedup_key = ?, updated_at = ?
              WHERE id = ? AND engagement_id = ?`,
           )
           .run(
@@ -2641,6 +2664,7 @@ export class EngagementStore implements IEngagementStore {
             task.executionId ?? null,
             JSON.stringify(task.evidenceReferences ?? []),
             task.capabilities ? JSON.stringify(task.capabilities) : null,
+            task.completionContract ? JSON.stringify(task.completionContract) : null,
             task.dedupKey,
             Number.isFinite(updatedAt) ? updatedAt : now,
             task.taskId,
@@ -2657,8 +2681,8 @@ export class EngagementStore implements IEngagementStore {
         .query(
           `INSERT INTO assessment_tasks (id, engagement_id, phase_id, objective, source, source_id,
            status, dependencies, priority, attempt_count, execution_id, evidence_references,
-           capabilities, dedup_key, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           capabilities, completion_contract, dedup_key, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           task.taskId,
@@ -2674,6 +2698,7 @@ export class EngagementStore implements IEngagementStore {
           task.executionId ?? null,
           JSON.stringify(task.evidenceReferences ?? []),
           task.capabilities ? JSON.stringify(task.capabilities) : null,
+          task.completionContract ? JSON.stringify(task.completionContract) : null,
           task.dedupKey,
           Number.isFinite(createdAt) ? createdAt : now,
           Number.isFinite(updatedAt) ? updatedAt : now,

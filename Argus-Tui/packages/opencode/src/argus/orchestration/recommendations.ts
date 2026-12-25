@@ -10,7 +10,7 @@
  */
 
 import { createHash } from "crypto"
-import type { AssessmentTask, TaskSource } from "./types"
+import type { AssessmentTask, TaskCompletionContract, TaskSource } from "./types"
 
 export interface TaskRecommendation {
   engagementId: string
@@ -28,6 +28,8 @@ export interface TaskRecommendation {
   dependencies?: string[]
   priority?: number
   evidenceReferences?: string[]
+  /** Optional task completion requirements (evidence count / verification). */
+  completion?: TaskCompletionContract
 }
 
 export interface RecommendationScopeValidator {
@@ -196,6 +198,32 @@ export function validateRecommendation(
     }
   }
 
+  let completionContract: TaskCompletionContract | undefined
+  if (rec.completion !== undefined) {
+    if (rec.completion === null || typeof rec.completion !== "object" || Array.isArray(rec.completion)) {
+      return { ok: false, code: "invalid_completion", reason: "completion must be an object" }
+    }
+    const allowed = new Set(["requiredEvidenceCount", "verificationRequired"])
+    if (Object.keys(rec.completion as unknown as Record<string, unknown>).some((key) => !allowed.has(key))) {
+      return { ok: false, code: "invalid_completion", reason: "completion contains an unsupported requirement" }
+    }
+    const requiredEvidenceCount = (rec.completion as TaskCompletionContract).requiredEvidenceCount
+    const verificationRequired = (rec.completion as TaskCompletionContract).verificationRequired
+    if (
+      requiredEvidenceCount !== undefined &&
+      (!Number.isInteger(requiredEvidenceCount) || requiredEvidenceCount < 0 || requiredEvidenceCount > 100)
+    ) {
+      return { ok: false, code: "invalid_completion", reason: "completion.requiredEvidenceCount must be an integer from 0 to 100" }
+    }
+    if (verificationRequired !== undefined && typeof verificationRequired !== "boolean") {
+      return { ok: false, code: "invalid_completion", reason: "completion.verificationRequired must be boolean" }
+    }
+    completionContract = {
+      ...(requiredEvidenceCount !== undefined ? { requiredEvidenceCount } : {}),
+      ...(verificationRequired !== undefined ? { verificationRequired } : {}),
+    }
+  }
+
   const priority = Number.isFinite(rec.priority) ? Math.max(-100, Math.min(100, Math.floor(rec.priority as number))) : 0
   const evidenceReferences = Array.isArray(rec.evidenceReferences)
     ? rec.evidenceReferences.filter((ref): ref is string => typeof ref === "string" && ref.trim().length > 0)
@@ -251,6 +279,7 @@ export function validateRecommendation(
     attemptCount: 0,
     evidenceReferences: [...new Set(evidenceReferences)],
     ...(capabilities.length > 0 ? { capabilities: [...new Set(capabilities)] } : {}),
+    ...(completionContract ? { completionContract } : {}),
     dedupKey,
     createdAt: now,
     updatedAt: now,

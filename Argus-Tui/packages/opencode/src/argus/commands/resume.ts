@@ -35,7 +35,22 @@ import { join } from "path"
 import { PROJECT_ROOT } from "../shared/path"
 import { degradationSummaryLines } from "../assessment/service"
 import { cliProgress } from "./progress"
-import { asTaskStore } from "../orchestration/types"
+import { asTaskStore, type AssessmentTask, type ITaskStore } from "../orchestration/types"
+import {
+  admitDynamicTasks,
+  createPhaseTask,
+  ensurePhaseTasks,
+  evidenceRefs,
+  forceTaskStatus,
+  queueTaskForExecution,
+  reconcileInterruptedTasks,
+  syncPhaseTaskPriorities,
+  taskEvidenceFromFindings,
+} from "../orchestration/runtime"
+import { beginTaskExecution, completeTaskExecution } from "../orchestration/ledger"
+import { classifyFailure, decideRecovery } from "../orchestration/failure"
+import { evaluateCompletionContract } from "../orchestration/completion"
+import { selectSchedulableTasks } from "../orchestration/scheduler"
 
 /**
  * Authenticated resume requires every `credential:<role>` reference saved in
@@ -479,6 +494,65 @@ export async function resumeCommand(
       allPhaseRecords.set(p.phaseId, record)
     }
 
+    // ── Runtime orchestration: recover the persistent task queue ──
+    // Existing tasks keep their completed status; a task left RUNNING by a
+    // terminated process is reconciled before any phase can execute again.
+    let runtimeTaskStore: ITaskStore | null = asTaskStore(store)
+    const phaseTasks = new Map<string, AssessmentTask>()
+    if (runtimeTaskStore) {
+      try {
+        reconcileInterruptedTasks(runtimeTaskStore, engagementId)
+        for (const [pid, task] of ensurePhaseTasks(runtimeTaskStore, { engagementId, plan })) {
+          phaseTasks.set(pid, task)
+        }
+        syncPhaseTaskPriorities(runtimeTaskStore, engagementId, plan)
+        // Bring newly created task rows in line with persisted phase history so
+        // already-completed phases never block the scheduler on resume.
+        for (const [pid, task] of phaseTasks) {
+          const record = allPhaseRecords.get(pid)
+          if (!record) continue
+          const target =
+            record.status === "COMPLETED"
+              ? "COMPLETED"
+              : record.status === "SKIPPED"
+                ? "SKIPPED"
+                : record.status === "FAILED" || record.status === "PARTIAL"
+                  ? "FAILED"
+                  : undefined
+          if (target && task.status !== target) {
+            const reconciledTask = forceTaskStatus(
+              runtimeTaskStore,
+              engagementId,
+              task.taskId,
+              target,
+              "reconciled from persisted phase history",
+            )
+            if (reconciledTask) phaseTasks.set(pid, reconciledTask)
+          }
+        }
+        const admittedBefore = admitDynamicTasks(runtimeTaskStore, {
+          engagementId,
+          plan,
+          phaseRecords: allPhaseRecords,
+          phaseTasks,
+          configurePhase: (dynamicPhase) => {
+            dynamicPhase.config.engagementId = engagementId
+            dynamicPhase.config.continuityId = dynamicPhase.config.continuityId ?? `RUN-${engagementId}`.slice(0, 128)
+            dynamicPhase.target = dynamicPhase.target || engagement.target
+          },
+        })
+        if (admittedBefore.length > 0) {
+          store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
+          if (startIndex === -1) {
+            startIndex = plan.phases.findIndex((p) => p.phaseId === admittedBefore[0].phaseId)
+          }
+        }
+      } catch (taskErr) {
+        emit(`⚠ Task queue recovery failed: ${(taskErr as Error).message}`)
+        runtimeTaskStore = null
+      }
+    }
+
     // Restore the durable degradation history before any new event is added.
     // A resume with no remaining phase must report the same critical fallbacks
     // and optional omissions an ordinary resume would restore.
@@ -685,6 +759,27 @@ export async function resumeCommand(
       // Execute phases with replan support
       let i = startIndex
       while (i < plan.phases.length) {
+        if (runtimeTaskStore) {
+          try {
+            const admitted = admitDynamicTasks(runtimeTaskStore, {
+              engagementId,
+              plan,
+              phaseRecords: allPhaseRecords,
+              phaseTasks,
+              configurePhase: (dynamicPhase) => {
+                dynamicPhase.config.engagementId = engagementId
+                dynamicPhase.config.continuityId = dynamicPhase.config.continuityId ?? `RUN-${engagementId}`.slice(0, 128)
+                dynamicPhase.target = dynamicPhase.target || engagement.target
+              },
+            })
+            if (admitted.length > 0) {
+              store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
+              emit(`⠋ Admitted ${admitted.length} dynamic task(s) into the resumed plan`)
+            }
+          } catch (admitErr) {
+            emit(`⚠ Dynamic task admission failed on resume: ${(admitErr as Error).message}`)
+          }
+        }
         const phase = plan.phases[i]
 
         // Check if phase was already completed; an interrupted read-only action
@@ -731,6 +826,89 @@ export async function resumeCommand(
           previousStatus === "PARTIAL" ||
           previousStatus === "FAILED" ||
           previousStatus === "SKIPPED"
+
+        // Recover this phase's task, enforce scheduler eligibility, and record
+        // the execution attempt in the ledger before the executor runs.
+        let activeTask: AssessmentTask | undefined
+        let activeExecutionId: string | undefined
+        if (runtimeTaskStore) {
+          try {
+            activeTask = runtimeTaskStore.listTasks(engagementId).find((task) => task.phaseId === phase.phaseId)
+            if (activeTask) {
+              if (activeTask.status === "COMPLETED" && !retrying) {
+                phaseTasks.set(phase.phaseId, activeTask)
+                i++
+                continue
+              }
+              if (
+                activeTask.status === "FAILED" ||
+                activeTask.status === "BLOCKED" ||
+                activeTask.status === "SKIPPED" ||
+                activeTask.status === "CANCELLED" ||
+                (activeTask.status === "COMPLETED" && retrying)
+              ) {
+                activeTask = queueTaskForExecution(
+                  runtimeTaskStore,
+                  activeTask,
+                  retrying ? "resume retry re-queues a previously completed task" : "resume re-queues an incomplete task",
+                )
+                phaseTasks.set(phase.phaseId, activeTask)
+              }
+              const schedule = selectSchedulableTasks(runtimeTaskStore.listTasks(engagementId), {
+                concurrencyLimit: 1,
+              })
+              if (!schedule.eligible.some((task) => task.taskId === activeTask!.taskId)) {
+                const reason =
+                  schedule.blocked.find((entry) => entry.taskId === activeTask!.taskId)?.reason ??
+                  schedule.stoppedReason ??
+                  "task is not eligible"
+                store.appendAuditLog(engagementId, "TASK_NOT_ELIGIBLE", `${phase.name}: ${reason}`)
+                emit(`⚠ Task for phase ${phase.name} not eligible: ${reason}`)
+                const blocked = forceTaskStatus(runtimeTaskStore, engagementId, activeTask.taskId, "BLOCKED", reason)
+                if (blocked) phaseTasks.set(phase.phaseId, blocked)
+                phaseRecord.status = "FAILED"
+                phaseRecord.completedAt = new Date().toISOString()
+                phaseRecord.error = `not scheduled: ${reason}`
+                store.savePhase(engagementId, phaseRecord, reexecutes ? { allowReexecution: true, reason } : undefined)
+                recordDegradation("phase-failed", `${phase.name} not scheduled: ${reason}`, { phase: phase.name })
+                i++
+                continue
+              }
+              const begin = beginTaskExecution(runtimeTaskStore, activeTask, {
+                idempotencyKey: `phase:${phase.phaseId}`,
+                workerIdentity: "resume",
+                sideEffecting: !["web_recon", "recon", "vuln_scan", "auth_detection"].includes(phase.name),
+              })
+              if (!begin.started) {
+                if (begin.action === "duplicate") {
+                  phaseRecord.status = "COMPLETED"
+                  phaseRecord.completedAt = phaseRecord.completedAt ?? new Date().toISOString()
+                  store.savePhase(engagementId, phaseRecord, reexecutes ? { allowReexecution: true, reason: "execution already completed" } : undefined)
+                  phaseTasks.set(phase.phaseId, activeTask)
+                  i++
+                  continue
+                }
+                const reason = begin.reason
+                emit(`⚠ Task for phase ${phase.name} blocked by the execution ledger: ${reason}`)
+                const blocked = forceTaskStatus(runtimeTaskStore, engagementId, activeTask.taskId, "BLOCKED", reason)
+                if (blocked) phaseTasks.set(phase.phaseId, blocked)
+                phaseRecord.status = "FAILED"
+                phaseRecord.completedAt = new Date().toISOString()
+                phaseRecord.error = `execution blocked: ${reason}`
+                store.savePhase(engagementId, phaseRecord, reexecutes ? { allowReexecution: true, reason } : undefined)
+                recordDegradation("phase-failed", `${phase.name} blocked: ${reason}`, { phase: phase.name })
+                i++
+                continue
+              }
+              activeTask = begin.nextTask
+              phaseTasks.set(phase.phaseId, activeTask)
+              activeExecutionId = begin.record.executionId
+            }
+          } catch (taskErr) {
+            recordPersistenceFailure("task ledger", taskErr)
+          }
+        }
+
         phaseRecord.status = "RUNNING"
         phaseRecord.startedAt = new Date().toISOString()
         store.savePhase(
@@ -741,7 +919,29 @@ export async function resumeCommand(
             : undefined,
         )
 
-        const result = await executor.execute(phase)
+        let result: Awaited<ReturnType<typeof executor.execute>>
+        try {
+          result = await executor.execute(phase)
+        } catch (execErr) {
+          if (runtimeTaskStore && activeTask && activeExecutionId) {
+            try {
+              const message = (execErr as Error).message
+              const failureClass = classifyFailure(message)
+              const recovery = decideRecovery(failureClass, { attemptCount: activeTask.attemptCount, maxAttempts: 1 })
+              completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
+                status: "FAILED",
+                failureClass,
+                failureDetail: message,
+                recoveryDecision: recovery.decision,
+              })
+              const failedTask = forceTaskStatus(runtimeTaskStore, engagementId, activeTask.taskId, "FAILED", message)
+              if (failedTask) phaseTasks.set(phase.phaseId, failedTask)
+            } catch (ledgerErr) {
+              recordPersistenceFailure("failed execution attempt", ledgerErr)
+            }
+          }
+          throw execErr
+        }
 
         for (const finding of result.findings) {
           const promoted = confidenceEngine.promote(finding)
@@ -752,6 +952,74 @@ export async function resumeCommand(
         }
 
         phaseRecord.status = result.status === "failed" ? "FAILED" : result.status === "partial" ? "PARTIAL" : result.status === "skipped" ? "SKIPPED" : "COMPLETED"
+
+        // Evidence-aware runtime completion on resume: the same completion
+        // contract rules as a fresh run decide whether the task may complete.
+        if (runtimeTaskStore && activeTask && activeExecutionId) {
+          try {
+            const evidenceRecords = taskEvidenceFromFindings(
+              engagementId,
+              activeTask.taskId,
+              activeExecutionId,
+              result.findings,
+            )
+            const dependencyStatuses: Record<string, AssessmentTask["status"]> = {}
+            for (const task of runtimeTaskStore.listTasks(engagementId)) {
+              dependencyStatuses[task.taskId] = task.status
+            }
+            const evaluation = evaluateCompletionContract(
+              activeTask.completionContract,
+              { ...activeTask, status: "RUNNING" },
+              evidenceRecords,
+              dependencyStatuses,
+            )
+            const mergedEvidence = [...new Set([
+              ...(activeTask.evidenceReferences ?? []),
+              ...evidenceRefs(evidenceRecords),
+            ])]
+            if (!evaluation.satisfied) {
+              const reason = `completion contract not satisfied: ${evaluation.missing.join("; ")}`
+              if (phaseRecord.status === "COMPLETED" || phaseRecord.status === "PARTIAL") phaseRecord.status = "PARTIAL"
+              result.errors.push(reason)
+              try {
+                store.appendAuditLog(engagementId, "TASK_COMPLETION_BLOCKED", `${phase.name}: ${reason}`)
+              } catch { /* audit is best-effort */ }
+              recordDegradation("phase-partial", `${phase.name}: ${reason}`, { phase: phase.name })
+              completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
+                status: "FAILED",
+                failureClass: "verification_failure",
+                failureDetail: reason,
+                recoveryDecision: "fail",
+                evidenceReferences: mergedEvidence,
+              })
+              const failedTask = forceTaskStatus(runtimeTaskStore, engagementId, activeTask.taskId, "FAILED", reason)
+              if (failedTask) phaseTasks.set(phase.phaseId, failedTask)
+            } else {
+              activeTask = runtimeTaskStore.saveTask({
+                ...activeTask,
+                evidenceReferences: mergedEvidence,
+                updatedAt: new Date().toISOString(),
+              })
+              completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
+                status: "COMPLETED",
+                resultReference: phase.phaseId,
+                evidenceReferences: mergedEvidence,
+              })
+              const targetStatus = phaseRecord.status === "COMPLETED" ? "COMPLETED" : phaseRecord.status === "SKIPPED" ? "SKIPPED" : "FAILED"
+              const updatedTask = forceTaskStatus(
+                runtimeTaskStore,
+                engagementId,
+                activeTask.taskId,
+                targetStatus,
+                phaseRecord.status === "COMPLETED" ? "phase completed" : `phase ended ${phaseRecord.status}`,
+              )
+              if (updatedTask) phaseTasks.set(phase.phaseId, updatedTask)
+            }
+          } catch (ledgerErr) {
+            recordPersistenceFailure("task ledger", ledgerErr)
+          }
+        }
+
         phaseRecord.completedAt = new Date().toISOString()
         if (result.errors.length > 0) phaseRecord.error = result.errors.join("; ")
         store.savePhase(engagementId, phaseRecord)
@@ -839,6 +1107,17 @@ export async function resumeCommand(
                 executionMode: rp.toolExecution ?? "sequential",
                 replanCycle: true,
               })
+              if (runtimeTaskStore) {
+                try {
+                  const rpTask = createPhaseTask(runtimeTaskStore, engagementId, rp, i + insertOffset)
+                  phaseTasks.set(rp.phaseId, rpTask)
+                } catch (taskErr) {
+                  emit(`⚠ Could not create task for replanned phase ${rp.name}: ${(taskErr as Error).message}`)
+                }
+              }
+            }
+            if (runtimeTaskStore) {
+              syncPhaseTaskPriorities(runtimeTaskStore, engagementId, plan)
             }
             store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
 

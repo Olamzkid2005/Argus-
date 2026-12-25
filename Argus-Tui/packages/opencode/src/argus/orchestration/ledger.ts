@@ -48,11 +48,15 @@ export function decideExecutionStart(input: StartDecisionInput): ExecutionStartD
   const completed = matching.find((attempt) => attempt.status === "COMPLETED")
   if (completed) return { action: "duplicate", attempt: completed }
 
+  // An attempt explicitly reconciled on restart ("reconciled: ...") is no
+  // longer an open uncertainty: the outcome was recorded and the task was
+  // re-queued, so a new attempt may proceed.
   const uncertain = matching.find(
     (attempt) =>
-      attempt.status === "UNKNOWN_OUTCOME" ||
-      attempt.status === "IN_FLIGHT" ||
-      attempt.failureClass === "unknown_outcome",
+      !(typeof attempt.recoveryDecision === "string" && attempt.recoveryDecision.startsWith("reconciled")) &&
+      (attempt.status === "UNKNOWN_OUTCOME" ||
+        attempt.status === "IN_FLIGHT" ||
+        attempt.failureClass === "unknown_outcome"),
   )
   if (uncertain) {
     return {
