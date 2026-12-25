@@ -38,7 +38,7 @@ function _loadDrizzle(): DrizzleFunction {
 }
 import { eq, desc, asc, sql, SQL, type AnyColumn, type SQLWrapper, inArray } from "drizzle-orm"
 import { join, dirname } from "path"
-import { homedir } from "os"
+import { homedir, hostname } from "os"
 import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, rmSync } from "fs"
 import { StoragePaths } from "../storage/paths"
 import { ConfigLoader } from "../config/loader"
@@ -75,6 +75,18 @@ import { EncryptedDbHandle } from "../storage/encrypted-db"
 import { EncryptionManager, keychainAccountName, keychainServiceName } from "../storage/encryption"
 import type { EngagementState, PhaseRecord, EngagementStatus, PhaseStatus, IEngagementStore } from "./types"
 import type { EngagementCheckpoint } from "./checkpoint"
+import {
+  validateEngagementTransition,
+  validatePhaseTransition,
+  validateTaskTransition,
+  type TransitionOptions,
+} from "./lifecycle"
+import type {
+  AssessmentTask,
+  EngagementOwner,
+  TaskExecutionRecord,
+  TaskStatus,
+} from "../orchestration/types"
 import type { ExecutionMode } from "../shared/types"
 import { Severity } from "../shared/types"
 import type { FindingAnalysis, NormalizedFinding } from "../shared/types"
@@ -260,7 +272,39 @@ const PER_ENGAGEMENT_TABLE_SQL = [
     created_at INTEGER NOT NULL, payload TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_engagement_checkpoints_engagement ON engagement_checkpoints(engagement_id)`,
+  // Orchestration records (Workflow Runner v2): tasks, execution attempts.
+  `CREATE TABLE IF NOT EXISTS assessment_tasks (
+    id TEXT PRIMARY KEY, engagement_id TEXT NOT NULL, phase_id TEXT,
+    objective TEXT NOT NULL, source TEXT NOT NULL, source_id TEXT,
+    status TEXT NOT NULL DEFAULT 'PENDING', dependencies TEXT NOT NULL DEFAULT '[]',
+    priority INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0,
+    execution_id TEXT, evidence_references TEXT NOT NULL DEFAULT '[]',
+    capabilities TEXT, target TEXT, completion_contract TEXT, dedup_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_assessment_tasks_dedup ON assessment_tasks(engagement_id, dedup_key)`,
+  `CREATE INDEX IF NOT EXISTS idx_assessment_tasks_engagement ON assessment_tasks(engagement_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_assessment_tasks_status ON assessment_tasks(status)`,
+  `CREATE TABLE IF NOT EXISTS task_executions (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL, engagement_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL, attempt_number INTEGER NOT NULL,
+    status TEXT NOT NULL, worker_identity TEXT, side_effecting INTEGER, result_reference TEXT,
+    evidence_references TEXT NOT NULL DEFAULT '[]', failure_class TEXT,
+    failure_detail TEXT, recovery_decision TEXT, checkpoint_id TEXT,
+    started_at INTEGER, completed_at INTEGER, created_at INTEGER NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_task_executions_idempotency ON task_executions(engagement_id, idempotency_key, attempt_number)`,
+  `CREATE INDEX IF NOT EXISTS idx_task_executions_task ON task_executions(engagement_id, task_id)`,
 ]
+
+/** Root-DB orchestration tables: cross-process engagement ownership leases. */
+const ORCHESTRATION_ROOT_SQL = `
+  CREATE TABLE IF NOT EXISTS engagement_locks (
+    engagement_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, pid INTEGER,
+    host TEXT, claimed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    fencing_token INTEGER NOT NULL DEFAULT 0
+  )
+`
 
 function toEngagementState(row: typeof engagements.$inferSelect): EngagementState {
   return {
@@ -589,6 +633,97 @@ export function mergeDuplicateFindings(records: NormalizedFinding[]): Normalized
   }
 
   return [...untouched, ...merged]
+}
+
+function parseJsonArray(raw: unknown): string[] {
+  if (typeof raw !== "string" || raw.length === 0) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === "string") : []
+  } catch {
+    return []
+  }
+}
+
+function isoOrUndefined(raw: unknown): string | undefined {
+  return typeof raw === "number" ? new Date(raw).toISOString() : undefined
+}
+
+function toAssessmentTask(row: Record<string, unknown>): AssessmentTask {
+  let capabilities: string[] | undefined
+  if (typeof row.capabilities === "string" && row.capabilities.length > 0) {
+    try {
+      const parsed = JSON.parse(row.capabilities)
+      if (Array.isArray(parsed)) capabilities = parsed.filter((v): v is string => typeof v === "string")
+    } catch { /* keep undefined */ }
+  }
+  let completionContract: AssessmentTask["completionContract"]
+  if (typeof row.completion_contract === "string" && row.completion_contract.length > 0) {
+    try {
+      const parsed = JSON.parse(row.completion_contract) as Record<string, unknown>
+      if (parsed && typeof parsed === "object") {
+        completionContract = {
+          ...(typeof parsed.requiredEvidenceCount === "number"
+            ? { requiredEvidenceCount: parsed.requiredEvidenceCount }
+            : {}),
+          ...(typeof parsed.verificationRequired === "boolean"
+            ? { verificationRequired: parsed.verificationRequired }
+            : {}),
+        }
+      }
+    } catch { /* keep undefined */ }
+  }
+  return {
+    taskId: String(row.id),
+    engagementId: String(row.engagement_id),
+    phaseId: typeof row.phase_id === "string" ? row.phase_id : undefined,
+    objective: String(row.objective),
+    source: String(row.source) as AssessmentTask["source"],
+    sourceId: typeof row.source_id === "string" ? row.source_id : undefined,
+    status: String(row.status) as TaskStatus,
+    dependencies: parseJsonArray(row.dependencies),
+    priority: Number(row.priority ?? 0),
+    attemptCount: Number(row.attempt_count ?? 0),
+    executionId: typeof row.execution_id === "string" ? row.execution_id : undefined,
+    evidenceReferences: parseJsonArray(row.evidence_references),
+    capabilities,
+    target: typeof row.target === "string" && row.target.length > 0 ? row.target : undefined,
+    completionContract,
+    dedupKey: String(row.dedup_key),
+    createdAt: new Date(Number(row.created_at)).toISOString(),
+    updatedAt: new Date(Number(row.updated_at)).toISOString(),
+  }
+}
+
+function toTaskExecutionRecord(row: Record<string, unknown>): TaskExecutionRecord {
+  return {
+    executionId: String(row.id),
+    taskId: String(row.task_id),
+    engagementId: String(row.engagement_id),
+    idempotencyKey: String(row.idempotency_key),
+    attemptNumber: Number(row.attempt_number),
+    status: String(row.status) as TaskExecutionRecord["status"],
+    workerIdentity: typeof row.worker_identity === "string" ? row.worker_identity : undefined,
+    sideEffecting: typeof row.side_effecting === "number" ? row.side_effecting === 1 : undefined,
+    resultReference: typeof row.result_reference === "string" ? row.result_reference : undefined,
+    evidenceReferences: parseJsonArray(row.evidence_references),
+    failureClass: typeof row.failure_class === "string" ? (row.failure_class as TaskExecutionRecord["failureClass"]) : undefined,
+    failureDetail: typeof row.failure_detail === "string" ? row.failure_detail : undefined,
+    recoveryDecision: typeof row.recovery_decision === "string" ? row.recovery_decision : undefined,
+    checkpointId: typeof row.checkpoint_id === "string" ? row.checkpoint_id : undefined,
+    startedAt: isoOrUndefined(row.started_at),
+    completedAt: isoOrUndefined(row.completed_at),
+    createdAt: new Date(Number(row.created_at)).toISOString(),
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM"
+  }
 }
 
 export class EngagementStore implements IEngagementStore {
@@ -1179,9 +1314,11 @@ export class EngagementStore implements IEngagementStore {
   private  _ensureRootTables(): void {
     this._rootSqlite.exec(ROOT_TABLE_SQL)
     this._rootSqlite.exec(REPAIR_TABLE_SQL)
+    this._rootSqlite.exec(ORCHESTRATION_ROOT_SQL)
     // Migration: owner identity columns for dead-owner-only stale recovery.
     try { this._rootSqlite.exec("ALTER TABLE repair_records ADD COLUMN owner_pid INTEGER") } catch { /* exists */ }
     try { this._rootSqlite.exec("ALTER TABLE repair_records ADD COLUMN owner_host TEXT") } catch { /* exists */ }
+    try { this._rootSqlite.exec("ALTER TABLE engagement_locks ADD COLUMN fencing_token INTEGER NOT NULL DEFAULT 0") } catch { /* exists */ }
     // Phase 4.4.3: Add version column migration (safe to run on existing DBs)
     try {
       this._rootSqlite.exec(ADD_VERSION_COLUMN_SQL)
@@ -1218,6 +1355,14 @@ export class EngagementStore implements IEngagementStore {
     } catch {
       // Column already exists — safe to ignore
     }
+    // Migration: tasks created before completion contracts were persisted.
+    try {
+      sqlite.exec("ALTER TABLE assessment_tasks ADD COLUMN completion_contract TEXT")
+    } catch {
+      // Column already exists — safe to ignore
+    }
+    try { sqlite.exec("ALTER TABLE assessment_tasks ADD COLUMN target TEXT") } catch { /* exists */ }
+    try { sqlite.exec("ALTER TABLE task_executions ADD COLUMN side_effecting INTEGER") } catch { /* exists */ }
     // Phase 12.2: verified evidence must survive a restart.
     try {
       sqlite.exec(ADD_FINDING_VERIFICATION_RESULT_SQL)
@@ -1310,10 +1455,16 @@ export class EngagementStore implements IEngagementStore {
     }
   }
 
-  updateStatus(id: string, status: EngagementStatus): void {
+  updateStatus(id: string, status: EngagementStatus, options?: TransitionOptions): void {
     const eng = this.getEngagement(id)
     if (!eng) {
       throw new Error(`Engagement ${id} not found`)
+    }
+    // Validated lifecycle transition: a terminal engagement is not reopened and
+    // an invalid status change is rejected before anything is written.
+    const transition = validateEngagementTransition(eng.status, status, options)
+    if (!transition.ok) {
+      throw new Error(`Engagement ${id}: ${transition.reason}`)
     }
     const now = Date.now()
     const newVersion = eng.version + 1
@@ -1332,6 +1483,18 @@ export class EngagementStore implements IEngagementStore {
         `Optimistic lock conflict: engagement ${id} was modified by another process. ` +
         `Expected version ${eng.version}. Reload and retry.`
       )
+    }
+    if (eng.status !== status) {
+      try {
+        this.appendAuditLog(
+          id,
+          "STATUS_TRANSITION",
+          `${eng.status} -> ${status}${options?.reason ? ` (${options.reason})` : ""}`,
+          { from: eng.status, to: status, reason: options?.reason ?? null },
+        )
+      } catch {
+        // Audit is best-effort; the validated status write already succeeded.
+      }
     }
   }
 
@@ -1396,8 +1559,17 @@ export class EngagementStore implements IEngagementStore {
 
   // ── Phases (per-engagement DB with fallback) ──
 
-  savePhases(id: string, records: PhaseRecord[]): void {
+  savePhases(id: string, records: PhaseRecord[], options?: TransitionOptions): void {
     const pe = this._ensureEngagementDb(id)
+    const existing = new Map((this.getPhases(id) ?? []).map((p) => [p.id, p]))
+    for (const record of records) {
+      const previous = existing.get(record.id)
+      if (!previous) continue
+      const transition = validatePhaseTransition(previous.status, record.status, options)
+      if (!transition.ok) {
+        throw new Error(`Phase ${record.id}: ${transition.reason}`)
+      }
+    }
     pe.drizzle.transaction((tx) => {
       for (const record of records) {
         tx.insert(phasesTable).values({
@@ -1425,8 +1597,18 @@ export class EngagementStore implements IEngagementStore {
     })
   }
 
-  savePhase(engagementId: string, record: PhaseRecord): void {
+  savePhase(engagementId: string, record: PhaseRecord, options?: TransitionOptions): void {
     const pe = this._ensureEngagementDb(engagementId)
+    const rows = pe.drizzle.select().from(phasesTable)
+      .where(eq(phasesTable.id, record.id))
+      .all()
+    const previous = rows.length > 0 ? (rows[0].status as PhaseStatus) : null
+    if (previous) {
+      const transition = validatePhaseTransition(previous, record.status, options)
+      if (!transition.ok) {
+        throw new Error(`Phase ${record.id}: ${transition.reason}`)
+      }
+    }
     pe.drizzle.insert(phasesTable).values({
       id: record.id, engagement_id: engagementId, name: record.name, status: record.status,
       capabilities: record.capabilities, execution_mode: record.executionMode,
@@ -1448,6 +1630,18 @@ export class EngagementStore implements IEngagementStore {
         continuity_id: record.continuityId ?? null,
       },
     }).run()
+    if (previous && previous !== record.status) {
+      try {
+        this.appendAuditLog(
+          engagementId,
+          "PHASE_TRANSITION",
+          `${record.name}: ${previous} -> ${record.status}${options?.reason ? ` (${options.reason})` : ""}`,
+          { phaseId: record.id, from: previous, to: record.status, reason: options?.reason ?? null },
+        )
+      } catch {
+        // Audit is best-effort; the validated phase write already succeeded.
+      }
+    }
   }
 
   // ── Checkpoints (Stage 6.2) ──
@@ -2446,6 +2640,397 @@ export class EngagementStore implements IEngagementStore {
       }))
     } catch {
       return []
+    }
+  }
+
+  // ── Orchestration: tasks, execution attempts, ownership leases ──
+
+  saveTask(
+    task: AssessmentTask,
+    options?: TransitionOptions,
+  ): AssessmentTask {
+    const pe = this._ensureEngagementDb(task.engagementId)
+    const now = Date.now()
+    const createdAt = Date.parse(task.createdAt)
+    const updatedAt = Date.parse(task.updatedAt)
+    const audit = pe.db.transaction((): { event: string; message: string } | null => {
+      const existing = pe.db
+        .query("SELECT status FROM assessment_tasks WHERE id = ? AND engagement_id = ?")
+        .get(task.taskId, task.engagementId) as { status?: string } | null
+      if (existing) {
+        const transition = validateTaskTransition(existing.status as TaskStatus, task.status, options)
+        if (!transition.ok) throw new Error(`Task ${task.taskId}: ${transition.reason}`)
+        pe.db
+          .query(
+            `UPDATE assessment_tasks SET phase_id = ?, objective = ?, source = ?, source_id = ?,
+             status = ?, dependencies = ?, priority = ?, attempt_count = ?, execution_id = ?,
+             evidence_references = ?, capabilities = ?, target = ?, completion_contract = ?, dedup_key = ?, updated_at = ?
+             WHERE id = ? AND engagement_id = ?`,
+          )
+          .run(
+            task.phaseId ?? null,
+            task.objective,
+            task.source,
+            task.sourceId ?? null,
+            task.status,
+            JSON.stringify(task.dependencies ?? []),
+            task.priority,
+            task.attemptCount,
+            task.executionId ?? null,
+            JSON.stringify(task.evidenceReferences ?? []),
+            task.capabilities ? JSON.stringify(task.capabilities) : null,
+            task.target ?? null,
+            task.completionContract ? JSON.stringify(task.completionContract) : null,
+            task.dedupKey,
+            Number.isFinite(updatedAt) ? updatedAt : now,
+            task.taskId,
+            task.engagementId,
+          )
+        return existing.status === task.status
+          ? null
+          : {
+              event: "TASK_TRANSITION",
+              message: `${task.taskId}: ${existing.status} -> ${task.status}${options?.reason ? ` (${options.reason})` : ""}`,
+            }
+      }
+      pe.db
+        .query(
+          `INSERT INTO assessment_tasks (id, engagement_id, phase_id, objective, source, source_id,
+           status, dependencies, priority, attempt_count, execution_id, evidence_references,
+           capabilities, target, completion_contract, dedup_key, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          task.taskId,
+          task.engagementId,
+          task.phaseId ?? null,
+          task.objective,
+          task.source,
+          task.sourceId ?? null,
+          task.status,
+          JSON.stringify(task.dependencies ?? []),
+          task.priority,
+          task.attemptCount,
+          task.executionId ?? null,
+          JSON.stringify(task.evidenceReferences ?? []),
+          task.capabilities ? JSON.stringify(task.capabilities) : null,
+          task.target ?? null,
+          task.completionContract ? JSON.stringify(task.completionContract) : null,
+          task.dedupKey,
+          Number.isFinite(createdAt) ? createdAt : now,
+          Number.isFinite(updatedAt) ? updatedAt : now,
+        )
+      return { event: "TASK_CREATED", message: `${task.taskId} (${task.source}): ${task.objective}` }
+    })()
+    if (audit) {
+      try {
+        this.appendAuditLog(task.engagementId, audit.event, audit.message, {
+          taskId: task.taskId,
+          status: task.status,
+          source: task.source,
+          reason: options?.reason ?? null,
+        })
+      } catch { /* audit is best-effort */ }
+    }
+    return this.getTask(task.engagementId, task.taskId) ?? task
+  }
+
+  getTask(engagementId: string, taskId: string): AssessmentTask | null {
+    const pe = this._getEngagementDb(engagementId)
+    if (!pe) return null
+    const row = pe.db
+      .query("SELECT * FROM assessment_tasks WHERE engagement_id = ? AND id = ?")
+      .get(engagementId, taskId) as Record<string, unknown> | null
+    return row ? toAssessmentTask(row) : null
+  }
+
+  listTasks(engagementId: string): AssessmentTask[] {
+    const pe = this._getEngagementDb(engagementId)
+    if (!pe) return []
+    const rows = pe.db
+      .query("SELECT * FROM assessment_tasks WHERE engagement_id = ? ORDER BY priority DESC, created_at ASC, rowid ASC")
+      .all(engagementId) as Array<Record<string, unknown>>
+    return rows.map(toAssessmentTask)
+  }
+
+  transitionTask(
+    engagementId: string,
+    taskId: string,
+    status: TaskStatus,
+    options?: TransitionOptions,
+  ): AssessmentTask {
+    const current = this.getTask(engagementId, taskId)
+    if (!current) throw new Error(`Task ${taskId} not found for engagement ${engagementId}`)
+    const transition = validateTaskTransition(current.status, status, options)
+    if (!transition.ok) throw new Error(`Task ${taskId}: ${transition.reason}`)
+    return this.saveTask({ ...current, status, updatedAt: new Date().toISOString() }, options)
+  }
+
+  recordTaskExecution(attempt: TaskExecutionRecord): void {
+    const pe = this._ensureEngagementDb(attempt.engagementId)
+    pe.db
+      .query(
+        `INSERT INTO task_executions (id, task_id, engagement_id, idempotency_key, attempt_number,
+         status, worker_identity, side_effecting, result_reference, evidence_references, failure_class,
+         failure_detail, recovery_decision, checkpoint_id, started_at, completed_at, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        attempt.executionId,
+        attempt.taskId,
+        attempt.engagementId,
+        attempt.idempotencyKey,
+        attempt.attemptNumber,
+        attempt.status,
+        attempt.workerIdentity ?? null,
+        attempt.sideEffecting === undefined ? null : attempt.sideEffecting ? 1 : 0,
+        attempt.resultReference ?? null,
+        JSON.stringify(attempt.evidenceReferences ?? []),
+        attempt.failureClass ?? null,
+        attempt.failureDetail ?? null,
+        attempt.recoveryDecision ?? null,
+        attempt.checkpointId ?? null,
+        attempt.startedAt ? Date.parse(attempt.startedAt) : null,
+        attempt.completedAt ? Date.parse(attempt.completedAt) : null,
+        Date.parse(attempt.createdAt) || Date.now(),
+      )
+    try {
+      this.appendAuditLog(
+        attempt.engagementId,
+        "TASK_EXECUTION_RECORDED",
+        `${attempt.executionId} task=${attempt.taskId} attempt=${attempt.attemptNumber} status=${attempt.status}${attempt.failureClass ? ` failure=${attempt.failureClass}` : ""}`,
+        { executionId: attempt.executionId, taskId: attempt.taskId, status: attempt.status },
+      )
+    } catch { /* audit is best-effort */ }
+  }
+
+  /** Atomically insert an IN_FLIGHT attempt and move its task to RUNNING. */
+  beginTaskExecutionAtomic(attempt: TaskExecutionRecord, task: AssessmentTask): AssessmentTask {
+    const pe = this._ensureEngagementDb(task.engagementId)
+    const now = Date.now()
+    const updatedAt = Date.parse(task.updatedAt)
+    pe.db.transaction(() => {
+      const existing = pe.db
+        .query("SELECT status FROM assessment_tasks WHERE id = ? AND engagement_id = ?")
+        .get(task.taskId, task.engagementId) as { status?: string } | null
+      if (!existing) throw new Error(`Task ${task.taskId} not found for engagement ${task.engagementId}`)
+      let from = existing.status as TaskStatus
+      if (from === "PENDING" || from === "FAILED" || from === "BLOCKED") {
+        const toReady = validateTaskTransition(from, "READY")
+        if (!toReady.ok) throw new Error(`Task ${task.taskId}: ${toReady.reason}`)
+        from = "READY"
+      }
+      const transition = validateTaskTransition(from, task.status)
+      if (!transition.ok) throw new Error(`Task ${task.taskId}: ${transition.reason}`)
+      pe.db
+        .query(
+          `INSERT INTO task_executions (id, task_id, engagement_id, idempotency_key, attempt_number,
+           status, worker_identity, side_effecting, result_reference, evidence_references, failure_class,
+           failure_detail, recovery_decision, checkpoint_id, started_at, completed_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          attempt.executionId, attempt.taskId, attempt.engagementId, attempt.idempotencyKey, attempt.attemptNumber,
+          attempt.status, attempt.workerIdentity ?? null,
+          attempt.sideEffecting === undefined ? null : attempt.sideEffecting ? 1 : 0,
+          attempt.resultReference ?? null, JSON.stringify(attempt.evidenceReferences ?? []),
+          attempt.failureClass ?? null, attempt.failureDetail ?? null, attempt.recoveryDecision ?? null,
+          attempt.checkpointId ?? null, attempt.startedAt ? Date.parse(attempt.startedAt) : null,
+          attempt.completedAt ? Date.parse(attempt.completedAt) : null, Date.parse(attempt.createdAt) || now,
+        )
+      pe.db
+        .query(
+          `UPDATE assessment_tasks SET phase_id = ?, objective = ?, source = ?, source_id = ?,
+           status = ?, dependencies = ?, priority = ?, attempt_count = ?, execution_id = ?,
+           evidence_references = ?, capabilities = ?, target = ?, completion_contract = ?, dedup_key = ?, updated_at = ?
+           WHERE id = ? AND engagement_id = ?`,
+        )
+        .run(
+          task.phaseId ?? null, task.objective, task.source, task.sourceId ?? null, task.status,
+          JSON.stringify(task.dependencies ?? []), task.priority, task.attemptCount, task.executionId ?? null,
+          JSON.stringify(task.evidenceReferences ?? []), task.capabilities ? JSON.stringify(task.capabilities) : null,
+          task.target ?? null, task.completionContract ? JSON.stringify(task.completionContract) : null,
+          task.dedupKey, Number.isFinite(updatedAt) ? updatedAt : now, task.taskId, task.engagementId,
+        )
+    })()
+    return this.getTask(task.engagementId, task.taskId) ?? task
+  }
+
+  updateTaskExecution(
+    engagementId: string,
+    executionId: string,
+    patch: Partial<Pick<TaskExecutionRecord,
+      "status" | "workerIdentity" | "sideEffecting" | "resultReference" | "evidenceReferences" |
+      "failureClass" | "failureDetail" | "recoveryDecision" | "checkpointId" |
+      "startedAt" | "completedAt">>,
+  ): void {
+    const pe = this._ensureEngagementDb(engagementId)
+    const columns: string[] = []
+    const params: Array<string | number | null> = []
+    const set = (column: string, value: string | number | null) => {
+      columns.push(`${column} = ?`)
+      params.push(value)
+    }
+    if (patch.status !== undefined) set("status", patch.status)
+    if (patch.workerIdentity !== undefined) set("worker_identity", patch.workerIdentity)
+    if (patch.sideEffecting !== undefined) set("side_effecting", patch.sideEffecting ? 1 : 0)
+    if (patch.resultReference !== undefined) set("result_reference", patch.resultReference)
+    if (patch.evidenceReferences !== undefined) set("evidence_references", JSON.stringify(patch.evidenceReferences))
+    if (patch.failureClass !== undefined) set("failure_class", patch.failureClass)
+    if (patch.failureDetail !== undefined) set("failure_detail", patch.failureDetail)
+    if (patch.recoveryDecision !== undefined) set("recovery_decision", patch.recoveryDecision)
+    if (patch.checkpointId !== undefined) set("checkpoint_id", patch.checkpointId)
+    if (patch.startedAt !== undefined) set("started_at", patch.startedAt ? Date.parse(patch.startedAt) : null)
+    if (patch.completedAt !== undefined) set("completed_at", patch.completedAt ? Date.parse(patch.completedAt) : null)
+    if (columns.length === 0) return
+    params.push(executionId, engagementId)
+    pe.db
+      .query(`UPDATE task_executions SET ${columns.join(", ")} WHERE id = ? AND engagement_id = ?`)
+      .run(...params)
+  }
+
+  getTaskExecutions(engagementId: string, taskId?: string): TaskExecutionRecord[] {
+    const pe = this._getEngagementDb(engagementId)
+    if (!pe) return []
+    const rows = taskId
+      ? (pe.db
+          .query("SELECT * FROM task_executions WHERE engagement_id = ? AND task_id = ? ORDER BY created_at ASC, attempt_number ASC, rowid ASC")
+          .all(engagementId, taskId) as Array<Record<string, unknown>>)
+      : (pe.db
+          .query("SELECT * FROM task_executions WHERE engagement_id = ? ORDER BY created_at ASC, attempt_number ASC, rowid ASC")
+          .all(engagementId) as Array<Record<string, unknown>>)
+    return rows.map(toTaskExecutionRecord)
+  }
+
+  claimEngagementOwner(
+    engagementId: string,
+    ownerId: string,
+    ttlMs = 15 * 60 * 1000,
+  ): { acquired: boolean; owner: EngagementOwner | null } {
+    const now = Date.now()
+    const expires = now + Math.max(1000, ttlMs)
+    // A process that dies hard (crash, SIGKILL) leaves its lease behind until
+    // expires_at. On the same host the pid tells us whether the owner still
+    // exists, so a crashed run does not block recovery for the whole TTL.
+    const existing = this._rootSqlite
+      .query("SELECT * FROM engagement_locks WHERE engagement_id = ?")
+      .get(engagementId) as Record<string, unknown> | null
+    if (existing && String(existing.owner_id) !== ownerId) {
+      const holderPid = typeof existing.pid === "number" ? existing.pid : undefined
+      const holderHost = typeof existing.host === "string" ? existing.host : undefined
+      if (
+        holderHost === hostname() &&
+        holderPid !== undefined &&
+        holderPid !== process.pid &&
+        !isProcessAlive(holderPid)
+      ) {
+        this._rootSqlite
+          .query(
+            `UPDATE engagement_locks SET expires_at = ?
+             WHERE engagement_id = ? AND owner_id = ? AND fencing_token = ?`,
+          )
+          .run(now - 1, engagementId, String(existing.owner_id), Number(existing.fencing_token ?? 0))
+      }
+    }
+    const toOwner = (row: Record<string, unknown>): EngagementOwner => ({
+      engagementId: String(row.engagement_id),
+      ownerId: String(row.owner_id),
+      pid: typeof row.pid === "number" ? row.pid : undefined,
+      host: typeof row.host === "string" ? row.host : undefined,
+      claimedAt: new Date(Number(row.claimed_at)).toISOString(),
+      expiresAt: new Date(Number(row.expires_at)).toISOString(),
+      fencingToken: Number(row.fencing_token ?? 0),
+    })
+    // One atomic statement: insert when unowned, refresh when the caller
+    // already owns it, and take over only when the existing lease expired.
+    // Cross-process racers therefore get exactly one winner instead of
+    // failing with a deferred-transaction upgrade error.
+    const result = this._rootSqlite
+      .query(
+        `INSERT INTO engagement_locks (engagement_id, owner_id, pid, host, claimed_at, expires_at, fencing_token)
+         VALUES (?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(engagement_id) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           pid = excluded.pid,
+           host = excluded.host,
+           claimed_at = CASE
+             WHEN engagement_locks.owner_id = excluded.owner_id THEN engagement_locks.claimed_at
+             ELSE excluded.claimed_at
+           END,
+           expires_at = excluded.expires_at,
+           fencing_token = CASE
+             WHEN engagement_locks.owner_id = excluded.owner_id THEN engagement_locks.fencing_token
+             ELSE engagement_locks.fencing_token + 1
+           END
+         WHERE engagement_locks.owner_id = excluded.owner_id
+            OR engagement_locks.expires_at < excluded.claimed_at`,
+      )
+      .run(engagementId, ownerId, process.pid, hostname(), now, expires)
+    const changes = (result as { changes?: number }).changes ?? 0
+    const row = this._rootSqlite
+      .query("SELECT * FROM engagement_locks WHERE engagement_id = ?")
+      .get(engagementId) as Record<string, unknown> | null
+    return {
+      acquired: changes > 0,
+      owner: row ? toOwner(row) : null,
+    }
+  }
+
+  renewEngagementOwner(
+    engagementId: string,
+    ownerId: string,
+    fencingToken: number,
+    ttlMs = 15 * 60 * 1000,
+  ): { renewed: boolean; owner: EngagementOwner | null } {
+    const now = Date.now()
+    const expires = now + Math.max(1000, ttlMs)
+    const result = this._rootSqlite
+      .query(
+        `UPDATE engagement_locks SET expires_at = ?
+         WHERE engagement_id = ? AND owner_id = ? AND fencing_token = ? AND expires_at >= ?`,
+      )
+      .run(expires, engagementId, ownerId, fencingToken, now)
+    const changes = (result as { changes?: number }).changes ?? 0
+    const row = this._rootSqlite
+      .query("SELECT * FROM engagement_locks WHERE engagement_id = ?")
+      .get(engagementId) as Record<string, unknown> | null
+    const owner = row
+      ? {
+          engagementId: String(row.engagement_id),
+          ownerId: String(row.owner_id),
+          pid: typeof row.pid === "number" ? row.pid : undefined,
+          host: typeof row.host === "string" ? row.host : undefined,
+          claimedAt: new Date(Number(row.claimed_at)).toISOString(),
+          expiresAt: new Date(Number(row.expires_at)).toISOString(),
+          fencingToken: Number(row.fencing_token ?? 0),
+        }
+      : null
+    return { renewed: changes > 0, owner }
+  }
+
+  releaseEngagementOwner(engagementId: string, ownerId: string): boolean {
+    // Keep the row with an expired timestamp so the fencing token keeps
+    // increasing across releases and stale owners cannot renew.
+    const result = this._rootSqlite
+      .query("UPDATE engagement_locks SET expires_at = 0 WHERE engagement_id = ? AND owner_id = ?")
+      .run(engagementId, ownerId)
+    return (result as { changes?: number }).changes ? (result as { changes: number }).changes > 0 : false
+  }
+
+  getEngagementOwner(engagementId: string): EngagementOwner | null {
+    const row = this._rootSqlite
+      .query("SELECT * FROM engagement_locks WHERE engagement_id = ?")
+      .get(engagementId) as Record<string, unknown> | null
+    if (!row) return null
+    if (Number(row.expires_at) < Date.now()) return null
+    return {
+      engagementId: String(row.engagement_id),
+      ownerId: String(row.owner_id),
+      pid: typeof row.pid === "number" ? row.pid : undefined,
+      host: typeof row.host === "string" ? row.host : undefined,
+      claimedAt: new Date(Number(row.claimed_at)).toISOString(),
+      expiresAt: new Date(Number(row.expires_at)).toISOString(),
+      fencingToken: Number(row.fencing_token ?? 0),
     }
   }
 }

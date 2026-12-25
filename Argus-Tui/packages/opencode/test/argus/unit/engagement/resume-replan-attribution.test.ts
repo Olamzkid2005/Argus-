@@ -255,7 +255,7 @@ describe("resume replan cycle attribution", () => {
     // plus its own.
     expect(afterFirst).toEqual({ rule: 2, llm: 0 })
 
-    store.updateStatus(engagement.id, "INTERRUPTED")
+    store.updateStatus(engagement.id, "INTERRUPTED", { allowReexecution: true, reason: "simulated second restart" })
     await resumeCommand(engagement.id, options)
     // The invocation already on disk is not charged a second time.
     expect(store.getLatestCheckpoint(engagement.id)!.replanUsage).toEqual(afterFirst)

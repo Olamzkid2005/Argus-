@@ -95,7 +95,7 @@ function plan(): AssessmentPlan {
   })
   return {
     workflow: "test-workflow",
-    phases: [p("phase-recon", "recon"), p("phase-scan", "scan"), p("phase-report", "report")],
+    phases: [p("phase-recon", "recon"), p("phase-scan", "vuln_scan"), p("phase-report", "report")],
     errorRecovery: {},
     planCreatedAt: new Date().toISOString(),
   }
