@@ -15,7 +15,6 @@ only reasons over persisted state and repository-backed graph relationships.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
@@ -49,8 +48,8 @@ from investigation_intelligence.contracts import (
 )
 from investigation_intelligence.hypothesis_evaluation import assess_evidence
 from investigation_intelligence.identity_contract import (
-    IdentityResolution,
     REQUIRES_OPERATOR_INPUT,
+    IdentityResolution,
     configured_identities,
     identity_credentials,
     resolve_identity,
@@ -71,7 +70,6 @@ from investigation_intelligence.relationship_graph import (
 from investigation_intelligence.strategies import (
     AttackStrategy,
     CapabilityResolution,
-    CapabilityResolutionStatus,
     CapabilityResolver,
     OutcomeEvaluation,
     OutcomeInterpreter,
@@ -83,7 +81,6 @@ from investigation_intelligence.strategies import (
     StrategyRevisionEngine,
     StrategyStatus,
     StrategyStep,
-    StrategyValidationError,
     strategy_id_for,
 )
 
@@ -3525,11 +3522,6 @@ class OffensiveInvestigationEngine:
                         inc["preferred_tools"] = preferred_tools
                         inc["prerequisites"] = _unique(prerequisites)
                         inc["preferred_capabilities"] = _unique(preferred_caps)
-                        valid_avoid = [
-                            item
-                            for item in avoid
-                            if getattr(item, "record", None) is not None
-                        ]
                         avoid_tools = _unique(
                             tool
                             for tool in (getattr(retrieval, "ineffective_tools", lambda: [])() or [])
@@ -5223,7 +5215,7 @@ class OffensiveInvestigationEngine:
                 )
         except Exception:
             pass
-        source_ids = set(str(item) for item in (objective.get("source_observation_ids") or []))
+        source_ids = {str(item) for item in (objective.get("source_observation_ids") or [])}
         try:
             for row in self.repo.list_observations_after(
                 self.engagement_id, limit=1000
@@ -5714,18 +5706,24 @@ class OffensiveInvestigationEngine:
         record_tokens.update(record_resource_tokens)
         record_tokens.update(record_endpoint_tokens)
 
-        if objective_resource_tokens and record_resource_tokens:
-            if not (objective_resource_tokens & record_resource_tokens):
-                return (
-                    "verified resource does not match the objective resource binding",
-                    {},
-                )
-        if objective_endpoint_tokens and record_endpoint_tokens:
-            if not (objective_endpoint_tokens & record_endpoint_tokens):
-                return (
-                    "verified target does not match the objective target binding",
-                    {},
-                )
+        if (
+            objective_resource_tokens
+            and record_resource_tokens
+            and not (objective_resource_tokens & record_resource_tokens)
+        ):
+            return (
+                "verified resource does not match the objective resource binding",
+                {},
+            )
+        if (
+            objective_endpoint_tokens
+            and record_endpoint_tokens
+            and not (objective_endpoint_tokens & record_endpoint_tokens)
+        ):
+            return (
+                "verified target does not match the objective target binding",
+                {},
+            )
         matched = objective_tokens & record_tokens
         if matched:
             return "", {
@@ -5912,7 +5910,6 @@ class OffensiveInvestigationEngine:
         # candidate path(s) or target references. Unrelated edges are never
         # promoted by an unrelated verification.
         confirmed_edges: list[str] = []
-        provenance = objective_provenance
         allowed_nodes: set[str] = set()
         relevant_keys: set[str] = set(objective.get("target_refs") or [])
         try:

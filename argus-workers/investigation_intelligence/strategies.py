@@ -551,12 +551,11 @@ def _metadata_capabilities(metadata: Mapping[str, Any]) -> set[str]:
         if isinstance(item, Mapping)
     }
     description = str(metadata.get("description") or "").lower()
-    if {"target", "url", "endpoint"} & param_names:
-        if any(
-            marker in description
-            for marker in ("http", "request", "fetch", "probe", "response", "endpoint", "url")
-        ):
-            caps.add("http_request")
+    if {"target", "url", "endpoint"} & param_names and any(
+        marker in description
+        for marker in ("http", "request", "fetch", "probe", "response", "endpoint", "url")
+    ):
+        caps.add("http_request")
     return caps
 
 
@@ -812,7 +811,6 @@ class CapabilityResolver:
         merged_context.update(dict(context or {}))
         if target:
             merged_context.setdefault("target_url", target)
-        resolver_context = self
         previous_context = self.context
         self.context = merged_context
         try:
@@ -1997,7 +1995,6 @@ class OutcomeInterpreter:
                 "attempt_transition_without_prerequisite",
                 "test_access_boundary",
                 "test_security_question",
-                "attempt_restricted_operation",
             }:
                 return OutcomeEvaluation(
                     verdict=OutcomeVerdict.UNEXPECTED.value,
@@ -2841,7 +2838,6 @@ class StrategyRevisionEngine:
         if evaluation.verdict == OutcomeVerdict.FAILED.value:
             # First failure is a justified retry with a different identity or a
             # prerequisite step; repeated failure extends with a prerequisite.
-            execution_count = 0
             if "denied" in evaluation.reason.lower() or "auth" in evaluation.reason.lower():
                 return (
                     RevisionKind.EXTENSION.value,

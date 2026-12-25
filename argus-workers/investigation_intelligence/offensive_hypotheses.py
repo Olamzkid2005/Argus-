@@ -17,7 +17,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -431,7 +431,7 @@ def _authorization_differentials(
                         "the restricted identity's role is lower than the allowed identity's role",
                     ),
                     disconfirming_criteria=(
-                        f"the differential is fully explained by documented role permissions",
+                        "the differential is fully explained by documented role permissions",
                         f"{actor} is legitimately authorized for the same operation",
                     ),
                     uncertainty=(
@@ -489,41 +489,48 @@ def _authorization_differentials(
                 )
             )
         # 4. Parameters accepted/rejected unexpectedly for a sensitive operation.
-        if configured_identities and statuses and 200 in statuses:
-            if any(key in _normalize_text(subject) for key in ("admin", "internal", "transfer", "delete", "user", "account", "role")):
-                if len(identities) == 1:
-                    actor = next(iter(identities))
-                    source = list(group)
-                    drafts.append(
-                        HypothesisDraft(
-                            family="role_boundary",
-                            statement=(
-                                f"Sensitive behavior at {subject} returned HTTP 200 for identity {actor}."
-                            ),
-                            security_question=(
-                                f"Can the configured identity {actor} invoke the restricted operation at {subject}?"
-                            ),
-                            suspected_behavior="restricted operation accepted for a lower-privilege identity",
-                            explanation=(
-                                f"Identity {actor} received a successful response at {subject}. "
-                                "The endpoint name suggests a restricted operation, so the role "
-                                "boundary needs a control comparison."
-                            ),
-                            target_entities=(subject, _target_for(group[0]), f"identity:{actor}"),
-                            source_observation_ids=tuple(obs["observation_id"] for obs in source),
-                            supporting_evidence_refs=tuple(obs["evidence_ref"] for obs in source),
-                            supporting_criteria=(
-                                f"{actor}'s role should be denied the operation at {subject}",
-                                "a privileged control identity is allowed the same operation",
-                            ),
-                            disconfirming_criteria=(
-                                f"{actor} is legitimately assigned the privileged role",
-                                "the operation performs no restricted state change",
-                            ),
-                            uncertainty="The actor's role and the endpoint's intended authorization are not yet verified.",
-                            confidence=0.45,
-                        )
-                    )
+        if (
+            configured_identities
+            and statuses
+            and 200 in statuses
+            and len(identities) == 1
+            and any(
+                key in _normalize_text(subject)
+                for key in ("admin", "internal", "transfer", "delete", "user", "account", "role")
+            )
+        ):
+            actor = next(iter(identities))
+            source = list(group)
+            drafts.append(
+                HypothesisDraft(
+                    family="role_boundary",
+                    statement=(
+                        f"Sensitive behavior at {subject} returned HTTP 200 for identity {actor}."
+                    ),
+                    security_question=(
+                        f"Can the configured identity {actor} invoke the restricted operation at {subject}?"
+                    ),
+                    suspected_behavior="restricted operation accepted for a lower-privilege identity",
+                    explanation=(
+                        f"Identity {actor} received a successful response at {subject}. "
+                        "The endpoint name suggests a restricted operation, so the role "
+                        "boundary needs a control comparison."
+                    ),
+                    target_entities=(subject, _target_for(group[0]), f"identity:{actor}"),
+                    source_observation_ids=tuple(obs["observation_id"] for obs in source),
+                    supporting_evidence_refs=tuple(obs["evidence_ref"] for obs in source),
+                    supporting_criteria=(
+                        f"{actor}'s role should be denied the operation at {subject}",
+                        "a privileged control identity is allowed the same operation",
+                    ),
+                    disconfirming_criteria=(
+                        f"{actor} is legitimately assigned the privileged role",
+                        "the operation performs no restricted state change",
+                    ),
+                    uncertainty="The actor's role and the endpoint's intended authorization are not yet verified.",
+                    confidence=0.45,
+                )
+            )
     return drafts
 
 

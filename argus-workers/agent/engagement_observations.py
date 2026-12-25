@@ -15,11 +15,11 @@ deliberately ignores credential-looking values.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import threading
 from collections.abc import Iterable, Mapping
-import hashlib
-import json
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any

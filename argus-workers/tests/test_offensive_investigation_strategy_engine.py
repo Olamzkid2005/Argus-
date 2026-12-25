@@ -48,7 +48,7 @@ BOB = "bob@example.com"
 
 
 class _TargetHandler(BaseHTTPRequestHandler):
-    server: "_TargetServer"
+    server: _TargetServer
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -1060,7 +1060,7 @@ def test_07_multi_identity_separate_sessions_and_ownership_boundaries(tmp_path, 
     repo = _open_repo(tmp_path, "multiidentity.db")
     engagement_id = "eng-test-07"
     registry = ToolRegistry()
-    calls = _register_scenario_tools(registry, target)
+    _register_scenario_tools(registry, target)
     engine = OffensiveInvestigationEngine(
         repo,
         engagement_id=engagement_id,
@@ -1260,7 +1260,6 @@ def test_09_spec_and_incremental_intelligence_influence_strategy(tmp_path, monke
         _SQLiteIncrementalIntelligenceStore,
         reset_incremental_store,
     )
-    from spec.models import EnvironmentProfile
     from spec.service import SpecService
     from spec.store import _SQLiteSpecStore, reset_spec_store
     from tests import incremental_support, spec_authority_support
@@ -1604,7 +1603,7 @@ def test_10_complete_end_to_end_engagement_through_react_and_orchestrator(
 # ---------------------------------------------------------------------------
 
 
-def test_A_verification_integrity_requires_authoritative_record(
+def test_a_verification_integrity_requires_authoritative_record(
     tmp_path, target, monkeypatch
 ):
     repo = _open_repo(tmp_path, "verification-integrity.db")
@@ -1840,7 +1839,7 @@ def _register_production_identity_tools(
     return calls
 
 
-def test_B_production_identity_separation_and_fail_closed(
+def test_b_production_identity_separation_and_fail_closed(
     tmp_path, target, monkeypatch
 ):
     from agent.auth_sessions import clear_engagement_sessions, get_engagement_sessions
@@ -2030,7 +2029,7 @@ def _http_observation(
     }
 
 
-def test_C_hypothesis_evaluation_correlates_evidence_and_avoids_bogus_bola(tmp_path):
+def test_c_hypothesis_evaluation_correlates_evidence_and_avoids_bogus_bola(tmp_path):
     repo = _open_repo(tmp_path, "hypothesis-evaluation.db")
     engine = OffensiveInvestigationEngine(
         repo,
@@ -2096,7 +2095,7 @@ def test_C_hypothesis_evaluation_correlates_evidence_and_avoids_bogus_bola(tmp_p
     assert assess([owner_ok, actor_ok, owner_denied])["status"] == "INCONCLUSIVE"
 
 
-def test_D_genuine_llm_reasoning_produces_proposals_outside_templates(tmp_path, target):
+def test_d_genuine_llm_reasoning_produces_proposals_outside_templates(tmp_path, target):
     from investigation_intelligence.llm_proposer import build_llm_proposer
     from llm_client import LLMResponse
 
@@ -2279,7 +2278,7 @@ def test_D_genuine_llm_reasoning_produces_proposals_outside_templates(tmp_path, 
     ]
 
 
-def test_E_dynamic_graph_feedback_discovers_and_executes_path_objective(
+def test_e_dynamic_graph_feedback_discovers_and_executes_path_objective(
     tmp_path, target, monkeypatch
 ):
     monkeypatch.setenv("ARGUS_INVESTIGATION_DB", str(tmp_path / "dynamic.db"))
@@ -2355,7 +2354,7 @@ def test_E_dynamic_graph_feedback_discovers_and_executes_path_objective(
     )
 
 
-def test_F_concurrent_workers_fencing_recovery_and_idempotency(tmp_path, target):
+def test_f_concurrent_workers_fencing_recovery_and_idempotency(tmp_path, target):
     from datetime import UTC, datetime, timedelta
 
     repo = _open_repo(tmp_path, "concurrency.db")
@@ -2445,7 +2444,7 @@ def test_F_concurrent_workers_fencing_recovery_and_idempotency(tmp_path, target)
 # ---------------------------------------------------------------------------
 
 
-def test_F10_execution_owner_identity_is_unique_and_fences_claims(tmp_path, target):
+def test_f10_execution_owner_identity_is_unique_and_fences_claims(tmp_path, target):
     repo = _open_repo(tmp_path, "f10.db")
     engagement_id = "eng-test-F10"
     registry = ToolRegistry()
@@ -2503,7 +2502,7 @@ def test_F10_execution_owner_identity_is_unique_and_fences_claims(tmp_path, targ
     assert repo.get_objective(engagement_id, objective_id)["assigned_agent_id"] == worker_a.execution_owner_id
 
 
-def test_F11_llm_context_and_proposer_strip_secrets_and_record_budget():
+def test_f11_llm_context_and_proposer_strip_secrets_and_record_budget():
     from investigation_intelligence.context_safety import project_llm_request
     from investigation_intelligence.llm_proposer import LLMProposer, build_llm_proposer
     from runtime.engagement_budget import BudgetUsage, EngagementBudgetLedger
@@ -2585,7 +2584,7 @@ def test_F11_llm_context_and_proposer_strip_secrets_and_record_budget():
     assert build_llm_proposer(llm_service=stopped_service, budget=stopped_budget).budget is stopped_budget
 
 
-def test_F12_orchestrator_and_agent_keep_credentials_out_of_context_history(tmp_path):
+def test_f12_orchestrator_and_agent_keep_credentials_out_of_context_history(tmp_path):
     from orchestrator_pkg.orchestrator import Orchestrator
 
     orchestrator = object.__new__(Orchestrator)
@@ -2635,7 +2634,7 @@ def test_F12_orchestrator_and_agent_keep_credentials_out_of_context_history(tmp_
     assert "identity_credentials" not in history_text
 
 
-def test_F13_execution_ledger_replays_once_and_resumes_after_mid_phase_failure(
+def test_f13_execution_ledger_replays_once_and_resumes_after_mid_phase_failure(
     tmp_path, target
 ):
     repo = _open_repo(tmp_path, "f13.db")
@@ -2754,7 +2753,7 @@ def test_F13_execution_ledger_replays_once_and_resumes_after_mid_phase_failure(
     assert len(repo.list_observations(engagement_id, limit=1000)) == observations_before
 
 
-def test_F14_evaluator_canonical_target_and_state_change_strictness():
+def test_f14_evaluator_canonical_target_and_state_change_strictness():
     from investigation_intelligence.hypothesis_evaluation import assess_evidence
 
     target_url = "http://127.0.0.1:8080/api/users/1"
@@ -2847,7 +2846,7 @@ def test_F14_evaluator_canonical_target_and_state_change_strictness():
     assert state_before_after["status"] == "SUPPORTED"
 
 
-def test_F15_failed_hypothesis_writes_queue_retry_and_keep_cursor_safe(
+def test_f15_failed_hypothesis_writes_queue_retry_and_keep_cursor_safe(
     tmp_path, monkeypatch
 ):
     import investigation_intelligence.offensive_engine as offensive_engine_module
@@ -3045,7 +3044,7 @@ class _CanonicalGraph:
         return {**node, "payload": dict(merged)}
 
 
-def test_F16_canonical_relationships_feed_planner_and_links_sync(tmp_path, target):
+def test_f16_canonical_relationships_feed_planner_and_links_sync(tmp_path, target):
     from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
 
     repo = _open_repo(tmp_path, "f16.db")
@@ -3130,7 +3129,7 @@ def test_F16_canonical_relationships_feed_planner_and_links_sync(tmp_path, targe
     )
 
 
-def test_F17_prerequisite_facts_separate_configuration_authentication_and_ownership(
+def test_f17_prerequisite_facts_separate_configuration_authentication_and_ownership(
     tmp_path,
 ):
     repo = _open_repo(tmp_path, "f17.db")
@@ -3182,7 +3181,7 @@ def test_F17_prerequisite_facts_separate_configuration_authentication_and_owners
     assert f"identity_authenticated:{ALICE}" not in facts_after
 
 
-def test_F18_verification_binding_and_report_gate(tmp_path, target, monkeypatch):
+def test_f18_verification_binding_and_report_gate(tmp_path, target, monkeypatch):
     from orchestrator_pkg.orchestrator import Orchestrator
 
     repo = _open_repo(tmp_path, "f18.db")
@@ -3306,9 +3305,10 @@ def test_F18_verification_binding_and_report_gate(tmp_path, target, monkeypatch)
     assert engine.metrics_summary()["counts"].get("verification_to_report", 0) == 1
 
 
-def test_F15_retry_drains_on_restart_without_new_observations(tmp_path, monkeypatch):
-    import investigation_intelligence.offensive_engine as offensive_engine_module
+def test_f15_retry_drains_on_restart_without_new_observations(tmp_path, monkeypatch):
     from datetime import UTC, datetime, timedelta
+
+    import investigation_intelligence.offensive_engine as offensive_engine_module
 
     repo = _open_repo(tmp_path, "f15-restart.db")
     engagement_id = "eng-test-F15-restart"
@@ -3372,7 +3372,7 @@ def test_F15_retry_drains_on_restart_without_new_observations(tmp_path, monkeypa
     assert repo.list_observation_retries(engagement_id) == []
 
 
-def test_F15_independent_worker_recovers_after_temporary_failure(
+def test_f15_independent_worker_recovers_after_temporary_failure(
     tmp_path, monkeypatch
 ):
     import time
@@ -3451,7 +3451,7 @@ def test_F15_independent_worker_recovers_after_temporary_failure(
         engine.stop_retry_worker()
 
 
-def test_F15_expired_lease_is_recovered_after_crash(tmp_path):
+def test_f15_expired_lease_is_recovered_after_crash(tmp_path):
     from datetime import UTC, datetime, timedelta
 
     repo = _open_repo(tmp_path, "f15-lease.db")
@@ -3515,7 +3515,7 @@ def test_F15_expired_lease_is_recovered_after_crash(tmp_path):
     assert repo.list_observation_retries(engagement_id) == []
 
 
-def test_F15_multiple_workers_do_not_process_same_retry(tmp_path, monkeypatch):
+def test_f15_multiple_workers_do_not_process_same_retry(tmp_path, monkeypatch):
     import time
 
     import investigation_intelligence.offensive_engine as offensive_engine_module
@@ -3587,7 +3587,7 @@ def test_F15_multiple_workers_do_not_process_same_retry(tmp_path, monkeypatch):
     assert repo.list_observation_retries(engagement_id) == []
 
 
-def test_F15_exhausted_retries_are_retained_for_inspection(
+def test_f15_exhausted_retries_are_retained_for_inspection(
     tmp_path, monkeypatch
 ):
     import investigation_intelligence.offensive_engine as offensive_engine_module
@@ -3665,7 +3665,7 @@ def _canonical_planner_index(canonical):
     return context, assets, relationships
 
 
-def test_F16_canonical_graph_backfills_records_saved_before_attachment(
+def test_f16_canonical_graph_backfills_records_saved_before_attachment(
     tmp_path, target
 ):
     from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
@@ -3721,7 +3721,7 @@ def test_F16_canonical_graph_backfills_records_saved_before_attachment(
     )
 
 
-def test_F16_crash_after_commit_before_graph_sync_recovers(
+def test_f16_crash_after_commit_before_graph_sync_recovers(
     tmp_path, target, monkeypatch
 ):
     from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
@@ -3785,7 +3785,7 @@ def test_F16_crash_after_commit_before_graph_sync_recovers(
     )
 
 
-def test_F16_mid_sync_failure_replay_is_idempotent(
+def test_f16_mid_sync_failure_replay_is_idempotent(
     tmp_path, target, monkeypatch
 ):
     from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
@@ -3867,7 +3867,7 @@ def test_F16_mid_sync_failure_replay_is_idempotent(
     assert engine.verify_canonical_graph_convergence()["converged"] is True
 
 
-def test_F19_incomplete_database_read_never_reports_convergence(
+def test_f19_incomplete_database_read_never_reports_convergence(
     tmp_path, target, monkeypatch
 ):
     from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
@@ -3948,7 +3948,7 @@ def test_F19_incomplete_database_read_never_reports_convergence(
     assert engine.verify_canonical_graph_convergence()["converged"] is True
 
 
-def test_F20_convergence_requires_evidence_links_and_synced_ledger(
+def test_f20_convergence_requires_evidence_links_and_synced_ledger(
     tmp_path, target, monkeypatch
 ):
     from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
@@ -4017,7 +4017,7 @@ def test_F20_convergence_requires_evidence_links_and_synced_ledger(
     assert sync_row["status"] == "synced"
 
 
-def test_F21_graph_sync_worker_retries_failed_write_while_worker_is_alive(
+def test_f21_graph_sync_worker_retries_failed_write_while_worker_is_alive(
     tmp_path, target, monkeypatch
 ):
     import time
@@ -4107,16 +4107,12 @@ def test_F21_graph_sync_worker_retries_failed_write_while_worker_is_alive(
         engine.stop_retry_worker()
 
 
-def test_F22_observation_retry_lease_renewal_and_stale_owner_fencing(tmp_path):
+def test_f22_observation_retry_lease_renewal_and_stale_owner_fencing(tmp_path):
     from datetime import UTC, datetime, timedelta
 
     repo = _open_repo(tmp_path, "f22-renew.db")
     engagement_id = "eng-test-F22-renew"
     now = {"value": datetime(2026, 1, 1, tzinfo=UTC)}
-    observation = _observation(
-        engagement_id,
-        evidence_ref="evidence/f22-renew.json",
-    )
     engine = OffensiveInvestigationEngine(
         repo,
         engagement_id=engagement_id,
@@ -4221,7 +4217,7 @@ def test_F22_observation_retry_lease_renewal_and_stale_owner_fencing(tmp_path):
     ) is True
 
 
-def test_F22_long_running_retry_renews_lease_and_prevents_takeover(
+def test_f22_long_running_retry_renews_lease_and_prevents_takeover(
     tmp_path, monkeypatch
 ):
     import time

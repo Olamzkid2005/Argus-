@@ -98,14 +98,12 @@ def _parse_target(value: str) -> dict[str, Any]:
 
 def _canonical_matches(obs: dict[str, Any], target: dict[str, Any]) -> bool:
     """Exact target match including scheme/host/port/path and method."""
-    if target.get("path") and obs.get("path"):
-        if target["path"] != obs["path"]:
-            return False
-    else:
+    if not (target.get("path") and obs.get("path")):
         return False
-    if target.get("method") and obs.get("method"):
-        if target["method"] != obs["method"]:
-            return False
+    if target["path"] != obs["path"]:
+        return False
+    if target.get("method") and obs.get("method") and target["method"] != obs["method"]:
+        return False
     if obs.get("absolute") and target.get("absolute"):
         return (
             obs.get("scheme") == target.get("scheme")
@@ -187,9 +185,7 @@ def _correlated(obs: Mapping[str, Any], targets: Sequence[str], resource: str) -
         return any(_canonical_matches(obs_target, item) for item in endpoint_targets)
     if expected_resources:
         return bool(obs_resource and obs_resource in expected_resources)
-    if not targets and not resource:
-        return True
-    return False
+    return not targets and not resource
 
 
 def _exposes_protected(

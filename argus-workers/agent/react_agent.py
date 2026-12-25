@@ -73,7 +73,6 @@ from .auth_sessions import (
     redact_arguments,
 )
 from .engagement_observations import (
-    extract_observations,
     extract_structured_observations,
     get_observation_store,
 )
@@ -4491,9 +4490,12 @@ Based on these findings, what capabilities should the next phase use?
         if engine is None:
             return None
         try:
-            if target and not engine.context.get("target_url"):
-                if str(target).startswith(("http://", "https://")):
-                    engine.context["target_url"] = str(target)
+            if (
+                target
+                and not engine.context.get("target_url")
+                and str(target).startswith(("http://", "https://"))
+            ):
+                engine.context["target_url"] = str(target)
             decision = engine.next_action()
         except Exception as exc:  # noqa: BLE001 - never break the agent loop
             logger.debug("Offensive next_action failed: %s", exc)
@@ -7032,7 +7034,6 @@ Based on these findings, what capabilities should the next phase use?
             execution_error = ""
             if explicit_offensive_identity:
                 engine = self._get_offensive_engine()
-                engine_context = dict(getattr(engine, "context", {}) or {})
                 if action.tool in ("login", "register") and not self._tool_has_identity_parameter(
                     action.tool
                 ):
