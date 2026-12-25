@@ -3865,3 +3865,437 @@ def test_F16_mid_sync_failure_replay_is_idempotent(
     assert len(canonical_graph.nodes) == nodes_before
     assert len(canonical_graph.edges) == edges_before
     assert engine.verify_canonical_graph_convergence()["converged"] is True
+
+
+def test_F19_incomplete_database_read_never_reports_convergence(
+    tmp_path, target, monkeypatch
+):
+    from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
+
+    repo = _open_repo(tmp_path, "f19-read.db")
+    engagement_id = "eng-test-F19-read"
+    canonical_graph = _CanonicalGraph()
+    canonical = DualGraphActivator(canonical_graph, engagement_id)
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": target.base},
+        canonical_graph=canonical,
+        auto_recover=False,
+    )
+    ingest = engine.ingest_observations(
+        [
+            _observation(
+                engagement_id,
+                target=target.base + "/api/users/1",
+                evidence_ref="evidence/f19-read.json",
+            )
+        ]
+    )
+    assert ingest.get("hypotheses_created")
+    engine.create_objectives_from_hypotheses(ingest["hypotheses_created"])
+    reconciled = engine.reconcile_canonical_graph()
+    assert reconciled["converged"] is True, reconciled
+    assert engine.verify_canonical_graph_convergence()["converged"] is True
+
+    real_list_observations = repo.list_observations_after
+
+    def failing_observations(*args, **kwargs):
+        raise RuntimeError("simulated observation read failure")
+
+    monkeypatch.setattr(repo, "list_observations_after", failing_observations)
+    verify = engine.verify_canonical_graph_convergence()
+    assert verify["converged"] is False
+    assert verify["read_errors"]
+    assert any(
+        "observation enumeration failed" in item for item in verify["read_errors"]
+    )
+    assert any(
+        "read_error:" in item for item in verify["missing"]
+    )
+    reconcile = engine.reconcile_canonical_graph()
+    assert reconcile["converged"] is False
+    assert reconcile["read_errors"]
+    monkeypatch.setattr(repo, "list_observations_after", real_list_observations)
+
+    real_list_hypotheses = repo.list_hypotheses
+
+    def failing_hypotheses(*args, **kwargs):
+        raise RuntimeError("simulated hypothesis read failure")
+
+    monkeypatch.setattr(repo, "list_hypotheses", failing_hypotheses)
+    verify = engine.verify_canonical_graph_convergence()
+    assert verify["converged"] is False
+    assert any(
+        "hypothesis enumeration failed" in item for item in verify["read_errors"]
+    )
+    monkeypatch.setattr(repo, "list_hypotheses", real_list_hypotheses)
+
+    real_list_objectives = repo.list_objectives
+
+    def failing_objectives(*args, **kwargs):
+        raise RuntimeError("simulated objective read failure")
+
+    monkeypatch.setattr(repo, "list_objectives", failing_objectives)
+    verify = engine.verify_canonical_graph_convergence()
+    assert verify["converged"] is False
+    assert any(
+        "objective enumeration failed" in item for item in verify["read_errors"]
+    )
+    monkeypatch.setattr(repo, "list_objectives", real_list_objectives)
+
+    assert engine.verify_canonical_graph_convergence()["converged"] is True
+
+
+def test_F20_convergence_requires_evidence_links_and_synced_ledger(
+    tmp_path, target, monkeypatch
+):
+    from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
+
+    repo = _open_repo(tmp_path, "f20-evidence.db")
+    engagement_id = "eng-test-F20-evidence"
+    canonical_graph = _CanonicalGraph()
+    canonical = DualGraphActivator(canonical_graph, engagement_id)
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": target.base},
+        canonical_graph=canonical,
+        auto_recover=False,
+    )
+    real_record_evidence = canonical.record_hypothesis_evidence
+    state = {"fail": True}
+
+    def flaky_record_evidence(*args, **kwargs):
+        if state["fail"]:
+            raise RuntimeError("simulated evidence link failure")
+        return real_record_evidence(*args, **kwargs)
+
+    monkeypatch.setattr(
+        canonical, "record_hypothesis_evidence", flaky_record_evidence
+    )
+    ingest = engine.ingest_observations(
+        [
+            _observation(
+                engagement_id,
+                target=target.base + "/api/users/1",
+                evidence_ref="evidence/f20-evidence.json",
+            )
+        ]
+    )
+    hypotheses = ingest.get("hypotheses_created") or []
+    assert hypotheses
+    hypothesis_id = hypotheses[0]["hypothesis_id"]
+    context = canonical.query_for_planner()
+    assert any(
+        item.get("hypothesis_id") == hypothesis_id
+        for item in context.get("hypotheses") or []
+    )
+    sync_row = repo.get_graph_sync(
+        engagement_id, "hypothesis", hypothesis_id
+    )
+    assert sync_row is not None
+    assert sync_row["status"] == "failed"
+
+    verify = engine.verify_canonical_graph_convergence()
+    assert verify["converged"] is False
+    assert any(
+        "hypothesis" in item or "hypothesis_evidence" in item
+        for item in verify["missing"]
+    )
+
+    state["fail"] = False
+    reconciled = engine.reconcile_canonical_graph()
+    assert reconciled["converged"] is True, reconciled
+    verify = engine.verify_canonical_graph_convergence()
+    assert verify["converged"] is True, verify
+    sync_row = repo.get_graph_sync(
+        engagement_id, "hypothesis", hypothesis_id
+    )
+    assert sync_row["status"] == "synced"
+
+
+def test_F21_graph_sync_worker_retries_failed_write_while_worker_is_alive(
+    tmp_path, target, monkeypatch
+):
+    import time
+
+    from orchestrator_pkg.planning.spec_graph_activation import DualGraphActivator
+
+    repo = _open_repo(tmp_path, "f21-graph-worker.db")
+    engagement_id = "eng-test-F21-graph-worker"
+    endpoint = target.base + "/api/users/1"
+    canonical_graph = _CanonicalGraph()
+    canonical = DualGraphActivator(canonical_graph, engagement_id)
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": target.base},
+        canonical_graph=canonical,
+        retry_base_delay_seconds=0.01,
+        retry_max_delay_seconds=0.05,
+        retry_lease_seconds=1.0,
+        retry_poll_interval_seconds=0.01,
+        auto_recover=False,
+    )
+    real_record_asset = canonical.record_recon_asset
+    state = {"fail": True}
+
+    def flaky_record_asset(*args, **kwargs):
+        if state["fail"]:
+            raise RuntimeError("temporary canonical graph outage")
+        return real_record_asset(*args, **kwargs)
+
+    monkeypatch.setattr(canonical, "record_recon_asset", flaky_record_asset)
+    assert engine.start_retry_worker(poll_interval=0.02) is True
+    try:
+        ingest = engine.ingest_observations(
+            [
+                _observation(
+                    engagement_id,
+                    target=endpoint,
+                    evidence_ref="evidence/f21-graph-worker.json",
+                )
+            ],
+            generate_hypotheses=False,
+        )
+        observation_id = str(ingest["observations"][0]["observation_id"])
+        deadline = time.monotonic() + 3.0
+        row = None
+        while time.monotonic() < deadline:
+            row = repo.get_graph_sync(
+                engagement_id, "observation", observation_id
+            )
+            if (
+                row is not None
+                and row.get("status") == "failed"
+                and int(row.get("attempts") or 0) >= 1
+            ):
+                break
+            time.sleep(0.02)
+        assert row is not None
+        assert row["status"] == "failed"
+        assert row["attempts"] >= 1
+
+        state["fail"] = False
+        deadline = time.monotonic() + 3.0
+        synced = False
+        while time.monotonic() < deadline:
+            row = repo.get_graph_sync(
+                engagement_id, "observation", observation_id
+            )
+            if row is not None and row.get("status") == "synced":
+                synced = True
+                break
+            time.sleep(0.02)
+        assert synced is True
+        convergence = engine.verify_canonical_graph_convergence()
+        assert convergence["converged"] is True, convergence
+        _context, assets, relationships = _canonical_planner_index(canonical)
+        assert ("endpoint", endpoint) in assets
+        assert (
+            endpoint,
+            "endpoint",
+            "res-1",
+            "resource",
+            "contains",
+        ) in relationships
+    finally:
+        engine.stop_retry_worker()
+
+
+def test_F22_observation_retry_lease_renewal_and_stale_owner_fencing(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    repo = _open_repo(tmp_path, "f22-renew.db")
+    engagement_id = "eng-test-F22-renew"
+    now = {"value": datetime(2026, 1, 1, tzinfo=UTC)}
+    observation = _observation(
+        engagement_id,
+        evidence_ref="evidence/f22-renew.json",
+    )
+    engine = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": "http://127.0.0.1:9"},
+        clock=lambda: now["value"],
+        retry_base_delay_seconds=0.0,
+        retry_lease_seconds=30.0,
+        auto_recover=False,
+    )
+    repo.enqueue_observation_retry(
+        engagement_id,
+        engine.observation_cursor_name,
+        "obs-f22-renew",
+        observed_at="2026-01-01T00:00:00+00:00",
+        error="initial failure",
+        next_retry_at=None,
+        now=now["value"],
+    )
+    claimed = repo.claim_due_observation_retries(
+        engagement_id,
+        engine.observation_cursor_name,
+        now=now["value"],
+        lease_owner="worker-a",
+        lease_seconds=30.0,
+    )
+    assert len(claimed) == 1
+    owner_a = claimed[0]["lease_owner"]
+    assert repo.renew_observation_retry_lease(
+        engagement_id,
+        engine.observation_cursor_name,
+        "obs-f22-renew",
+        lease_owner="wrong-owner",
+        lease_seconds=30.0,
+        now=now["value"],
+    ) is False
+
+    # Renewal extends the lease from the current time.
+    now["value"] = now["value"] + timedelta(seconds=20)
+    assert repo.renew_observation_retry_lease(
+        engagement_id,
+        engine.observation_cursor_name,
+        "obs-f22-renew",
+        lease_owner=owner_a,
+        lease_seconds=30.0,
+        now=now["value"],
+    ) is True
+    # Past the original expiry but inside the renewed lease: no takeover.
+    now["value"] = now["value"] + timedelta(seconds=15)
+    assert (
+        repo.claim_due_observation_retries(
+            engagement_id,
+            engine.observation_cursor_name,
+            now=now["value"],
+            lease_owner="worker-b",
+            lease_seconds=30.0,
+        )
+        == []
+    )
+    # Past the renewed expiry: worker-b recovers the retry.
+    now["value"] = now["value"] + timedelta(seconds=20)
+    reclaimed = repo.claim_due_observation_retries(
+        engagement_id,
+        engine.observation_cursor_name,
+        now=now["value"],
+        lease_owner="worker-b",
+        lease_seconds=30.0,
+    )
+    assert len(reclaimed) == 1
+    owner_b = reclaimed[0]["lease_owner"]
+    assert owner_b != owner_a
+    # The stale owner cannot renew, complete or fail the retry any more.
+    assert repo.renew_observation_retry_lease(
+        engagement_id,
+        engine.observation_cursor_name,
+        "obs-f22-renew",
+        lease_owner=owner_a,
+        lease_seconds=30.0,
+        now=now["value"],
+    ) is False
+    assert repo.complete_observation_retry(
+        engagement_id,
+        engine.observation_cursor_name,
+        "obs-f22-renew",
+        lease_owner=owner_a,
+        now=now["value"],
+    ) is False
+    assert repo.fail_observation_retry(
+        engagement_id,
+        engine.observation_cursor_name,
+        "obs-f22-renew",
+        lease_owner=owner_a,
+        error="stale failure",
+        now=now["value"],
+    ) is False
+    assert repo.complete_observation_retry(
+        engagement_id,
+        engine.observation_cursor_name,
+        "obs-f22-renew",
+        lease_owner=owner_b,
+        now=now["value"],
+    ) is True
+
+
+def test_F22_long_running_retry_renews_lease_and_prevents_takeover(
+    tmp_path, monkeypatch
+):
+    import time
+
+    import investigation_intelligence.offensive_engine as offensive_engine_module
+
+    repo = _open_repo(tmp_path, "f22-long.db")
+    engagement_id = "eng-test-F22-long"
+    worker_a = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": "http://127.0.0.1:9"},
+        retry_base_delay_seconds=0.0,
+        retry_lease_seconds=0.15,
+        auto_recover=False,
+    )
+    worker_b = OffensiveInvestigationEngine(
+        repo,
+        engagement_id=engagement_id,
+        identities=[ALICE, BOB],
+        context={"target_url": "http://127.0.0.1:9"},
+        retry_base_delay_seconds=0.0,
+        retry_lease_seconds=0.15,
+        auto_recover=False,
+    )
+    ingest = worker_a.ingest_observations(
+        [
+            _observation(
+                engagement_id,
+                target="http://127.0.0.1:9/api/users/1",
+                evidence_ref="evidence/f22-long.json",
+            )
+        ],
+        generate_hypotheses=False,
+    )
+    stored = ingest["observations"][0]
+    observation_id = str(stored["observation_id"])
+    repo.enqueue_observation_retry(
+        engagement_id,
+        worker_a.observation_cursor_name,
+        observation_id,
+        observed_at=str(stored.get("observed_at") or ""),
+        error="initial failure",
+        next_retry_at=None,
+    )
+    real_generate = offensive_engine_module.generate_hypotheses_from_observations
+    started = threading.Event()
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    def long_generate(*args, **kwargs):
+        with lock:
+            calls["n"] += 1
+        started.set()
+        time.sleep(0.45)
+        return real_generate(*args, **kwargs)
+
+    monkeypatch.setattr(
+        offensive_engine_module,
+        "generate_hypotheses_from_observations",
+        long_generate,
+    )
+    thread_a = threading.Thread(target=worker_a.process_due_retries)
+    thread_a.start()
+    assert started.wait(timeout=2.0)
+    # More than one lease period passes while worker-a is still working.
+    time.sleep(0.25)
+    result_b = worker_b.process_due_retries()
+    assert result_b["claimed"] == 0
+    thread_a.join(timeout=5.0)
+    assert not thread_a.is_alive()
+    assert calls["n"] == 1
+    hypotheses = repo.list_hypotheses(engagement_id)
+    assert hypotheses
+    assert len({item["hypothesis_id"] for item in hypotheses}) == len(hypotheses)
+    assert repo.list_observation_retries(engagement_id) == []

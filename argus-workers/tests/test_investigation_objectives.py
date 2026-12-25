@@ -709,6 +709,10 @@ class TestPersistenceBackends:
                 migrations_dir
                 / "077_offensive_graph_reconciliation_and_retry_lifecycle.sql"
             ).read_text(),
+            (
+                migrations_dir
+                / "078_offensive_graph_sync_retry_lease.sql"
+            ).read_text(),
         ]
         tables_repo = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA_SQL))
         tables_migration = set().union(

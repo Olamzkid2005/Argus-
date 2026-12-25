@@ -228,6 +228,7 @@ class OffensiveInvestigationEngine:
         retry_max_delay_seconds: float = 300.0,
         retry_lease_seconds: float = 60.0,
         retry_poll_interval_seconds: float = 5.0,
+        graph_sync_max_attempts: int | None = None,
         auto_recover: bool = True,
     ) -> None:
         if not engagement_id:
@@ -286,6 +287,14 @@ class OffensiveInvestigationEngine:
         self.retry_lease_seconds = max(0.0, float(retry_lease_seconds))
         self.retry_poll_interval_seconds = max(
             0.0, float(retry_poll_interval_seconds)
+        )
+        self.graph_sync_max_attempts = max(
+            1,
+            int(
+                self.retry_max_attempts
+                if graph_sync_max_attempts is None
+                else graph_sync_max_attempts
+            ),
         )
         self._retry_worker_thread: threading.Thread | None = None
         self._retry_stop = threading.Event()
@@ -376,9 +385,55 @@ class OffensiveInvestigationEngine:
                         self.observation_cursor_name,
                         observation_id,
                         lease_owner=lease_owner,
+                        now=self._clock_value(),
                     )
                 except Exception:
                     pass
+                continue
+            lease_lost = {"value": False}
+
+            def renew_lease() -> bool:
+                if lease_lost["value"]:
+                    return False
+                try:
+                    renewed = self.repo.renew_observation_retry_lease(
+                        self.engagement_id,
+                        self.observation_cursor_name,
+                        observation_id,
+                        lease_owner=lease_owner,
+                        lease_seconds=self.retry_lease_seconds,
+                        now=self._clock_value(),
+                    )
+                except Exception:
+                    renewed = False
+                if not renewed:
+                    lease_lost["value"] = True
+                return renewed
+
+            heartbeat_stop = threading.Event()
+            heartbeat: threading.Thread | None = None
+            if self.retry_lease_seconds > 0:
+                heartbeat_interval = max(0.01, self.retry_lease_seconds / 3.0)
+
+                def heartbeat_loop() -> None:
+                    while not heartbeat_stop.wait(heartbeat_interval):
+                        if not renew_lease():
+                            return
+
+                heartbeat = threading.Thread(
+                    target=heartbeat_loop,
+                    name=f"argus-retry-lease-{observation_id[:24]}",
+                    daemon=True,
+                )
+                heartbeat.start()
+            if not renew_lease():
+                heartbeat_stop.set()
+                if heartbeat is not None and heartbeat.is_alive():
+                    heartbeat.join(timeout=1.0)
+                self.metric(
+                    "hypothesis_retry_lease_lost",
+                    tags={"observation_id": observation_id},
+                )
                 continue
             try:
                 batch_created, _unhandled, failed_ids = (
@@ -386,9 +441,19 @@ class OffensiveInvestigationEngine:
                         [observation],
                         retrying=True,
                         retry_claims={observation_id: lease_owner},
+                        lease_guard=renew_lease,
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - bounded retry failure
+                heartbeat_stop.set()
+                if heartbeat is not None and heartbeat.is_alive():
+                    heartbeat.join(timeout=1.0)
+                if lease_lost["value"]:
+                    self.metric(
+                        "hypothesis_retry_lease_lost",
+                        tags={"observation_id": observation_id},
+                    )
+                    continue
                 terminal = attempts >= self.retry_max_attempts
                 next_at = (
                     None
@@ -407,13 +472,23 @@ class OffensiveInvestigationEngine:
                         error=str(exc),
                         next_retry_at=next_at,
                         terminal=terminal,
-                        now=now,
+                        now=self._clock_value(),
                     )
                 except Exception:
                     pass
                 failed += 1
                 if terminal:
                     exhausted += 1
+                continue
+            finally:
+                heartbeat_stop.set()
+                if heartbeat is not None and heartbeat.is_alive():
+                    heartbeat.join(timeout=1.0)
+            if lease_lost["value"]:
+                self.metric(
+                    "hypothesis_retry_lease_lost",
+                    tags={"observation_id": observation_id},
+                )
                 continue
             created.extend(batch_created)
             if observation_id in failed_ids:
@@ -429,12 +504,19 @@ class OffensiveInvestigationEngine:
                 if current is not None and str(current.get("status") or "") == "failed":
                     exhausted += 1
                 continue
+            if not renew_lease():
+                self.metric(
+                    "hypothesis_retry_lease_lost",
+                    tags={"observation_id": observation_id},
+                )
+                continue
             try:
                 completed = self.repo.complete_observation_retry(
                     self.engagement_id,
                     self.observation_cursor_name,
                     observation_id,
                     lease_owner=lease_owner,
+                    now=self._clock_value(),
                 )
             except Exception:
                 completed = False
@@ -469,6 +551,10 @@ class OffensiveInvestigationEngine:
                     self.process_due_retries()
                 except Exception:
                     pass
+                try:
+                    self.process_due_graph_sync()
+                except Exception:
+                    pass
                 stop_event.wait(interval if interval > 0 else 0.05)
 
         thread = threading.Thread(
@@ -492,6 +578,176 @@ class OffensiveInvestigationEngine:
         ):
             thread.join(timeout=timeout)
         self._retry_worker_thread = None
+
+    def process_due_graph_sync(self, *, limit: int = 100) -> dict[str, Any]:
+        """Retry pending/failed canonical graph writes with bounded backoff."""
+        result = {
+            "claimed": 0,
+            "synced": 0,
+            "failed": 0,
+            "exhausted": 0,
+        }
+        if self.canonical_graph is None:
+            return result
+        now = self._clock_value()
+        try:
+            claimed = self.repo.claim_due_graph_sync(
+                self.engagement_id,
+                now=now,
+                lease_owner=self.execution_owner_id,
+                lease_seconds=self.retry_lease_seconds,
+                limit=limit,
+            )
+        except Exception:
+            claimed = []
+        result["claimed"] = len(claimed)
+        for row in claimed:
+            entity_type = str(row.get("entity_type") or "")
+            entity_id = str(row.get("entity_id") or "")
+            lease_owner = str(row.get("lease_owner") or "")
+            attempts = int(row.get("attempts") or 0)
+            if not entity_type or not entity_id or not lease_owner:
+                continue
+            if attempts > self.graph_sync_max_attempts:
+                try:
+                    self.repo.mark_graph_sync_failed(
+                        self.engagement_id,
+                        entity_type,
+                        entity_id,
+                        fingerprint=str(row.get("fingerprint") or ""),
+                        error="graph sync attempts exhausted after lease recovery",
+                        terminal=True,
+                        lease_owner=lease_owner,
+                        now=now,
+                    )
+                except Exception:
+                    pass
+                result["exhausted"] += 1
+                continue
+            spec = self._graph_sync_entity_spec(entity_type, entity_id)
+            if spec is None:
+                # The underlying record no longer exists. Close the sync row so
+                # it is not retried forever.
+                try:
+                    committed = self.repo.mark_graph_sync_synced(
+                        self.engagement_id,
+                        entity_type,
+                        entity_id,
+                        fingerprint=str(row.get("fingerprint") or ""),
+                        lease_owner=lease_owner,
+                        now=now,
+                    )
+                except Exception:
+                    committed = False
+                if committed:
+                    result["synced"] += 1
+                continue
+            fingerprint, apply = spec
+            if self._sync_entity(
+                entity_type,
+                entity_id,
+                fingerprint,
+                apply,
+                now=now,
+                lease_owner=lease_owner,
+                attempts=attempts,
+            ):
+                result["synced"] += 1
+            else:
+                result["failed"] += 1
+                if attempts >= self.graph_sync_max_attempts:
+                    result["exhausted"] += 1
+        return result
+
+    # Alias that names the purpose of the loop for callers that schedule it.
+    process_graph_sync_retries = process_due_graph_sync
+
+    def _resolve_objective_link_entity(
+        self, entity_id: str
+    ) -> tuple[str, str] | None:
+        marker = ":objective:"
+        if marker in entity_id:
+            hypothesis_id, rest = entity_id.split(marker, 1)
+            return hypothesis_id, "objective:" + rest
+        candidates: list[tuple[str, str]] = []
+        try:
+            for hypothesis in self.repo.list_hypotheses(
+                self.engagement_id, limit=1000, offset=0
+            ):
+                hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+                for objective_id in hypothesis.get("objective_ids") or []:
+                    candidates.append((hypothesis_id, str(objective_id or "")))
+        except Exception:
+            pass
+        try:
+            for objective in self.repo.list_objectives(self.engagement_id):
+                objective_id = str(objective.get("objective_id") or "")
+                for hypothesis_id in [
+                    *(objective.get("hypothesis_refs") or []),
+                    *(objective.get("source_hypothesis_ids") or []),
+                ]:
+                    candidates.append((str(hypothesis_id or ""), objective_id))
+        except Exception:
+            pass
+        for hypothesis_id, objective_id in candidates:
+            if f"{hypothesis_id}:{objective_id}" == entity_id:
+                return hypothesis_id, objective_id
+        return None
+
+    def _graph_sync_entity_spec(
+        self, entity_type: str, entity_id: str
+    ) -> tuple[str, Callable[[], None]] | None:
+        if entity_type == "observation":
+            try:
+                observation = self.repo.get_observation(
+                    self.engagement_id, entity_id
+                )
+            except Exception:
+                observation = None
+            if observation is None:
+                return None
+            return (
+                self._observation_fingerprint(observation),
+                lambda o=observation: self._apply_observation_sync(o),
+            )
+        if entity_type == "hypothesis":
+            try:
+                hypothesis = self.repo.get_hypothesis(
+                    self.engagement_id, entity_id
+                )
+            except Exception:
+                hypothesis = None
+            if hypothesis is None:
+                return None
+            return (
+                self._hypothesis_fingerprint(hypothesis),
+                lambda h=hypothesis: self._apply_hypothesis_sync(h),
+            )
+        if entity_type == "objective":
+            try:
+                objective = self.repo.get_objective(
+                    self.engagement_id, entity_id
+                )
+            except Exception:
+                objective = None
+            if objective is None:
+                return None
+            return (
+                self._objective_fingerprint(objective),
+                lambda o=objective: self._apply_objective_sync(o),
+            )
+        if entity_type == "objective_link":
+            parsed = self._resolve_objective_link_entity(entity_id)
+            if parsed is None:
+                return None
+            hypothesis_id, objective_id = parsed
+            return (
+                self._objective_link_fingerprint(hypothesis_id, objective_id),
+                lambda h=hypothesis_id, o=objective_id: self._apply_objective_link_sync(
+                    h, o
+                ),
+            )
+        return None
 
     # ── metrics ──────────────────────────────────────────────────────────
 
@@ -1029,11 +1285,34 @@ class OffensiveInvestigationEngine:
         *,
         metric_name: str = "",
         now: Any = None,
+        lease_owner: str | None = None,
+        attempts: int | None = None,
     ) -> bool:
         now_value = self._clock_value() if now is None else now
         try:
             apply()
         except Exception as exc:  # noqa: BLE001 - recorded for replay
+            if lease_owner:
+                attempt_number = max(1, int(attempts or 1))
+            else:
+                try:
+                    existing_row = self.repo.get_graph_sync(
+                        self.engagement_id, entity_type, entity_id
+                    )
+                except Exception:
+                    existing_row = None
+                attempt_number = int(
+                    (existing_row or {}).get("attempts") or 0
+                ) + 1
+            terminal = attempt_number >= self.graph_sync_max_attempts
+            next_at = (
+                None
+                if terminal
+                else add_seconds(
+                    to_iso(now_value),
+                    self._retry_delay_seconds(max(1, attempt_number)),
+                )
+            )
             try:
                 self.repo.mark_graph_sync_failed(
                     self.engagement_id,
@@ -1041,6 +1320,9 @@ class OffensiveInvestigationEngine:
                     entity_id,
                     fingerprint=fingerprint,
                     error=str(exc),
+                    next_retry_at=next_at,
+                    terminal=terminal,
+                    lease_owner=lease_owner,
                     now=now_value,
                 )
             except Exception:
@@ -1055,26 +1337,49 @@ class OffensiveInvestigationEngine:
                 },
             )
             return False
-        try:
-            self.repo.mark_graph_sync_synced(
-                self.engagement_id,
-                entity_type,
-                entity_id,
-                fingerprint=fingerprint,
-                now=now_value,
-            )
-        except Exception:
-            pass
+        if lease_owner:
+            try:
+                committed = self.repo.mark_graph_sync_synced(
+                    self.engagement_id,
+                    entity_type,
+                    entity_id,
+                    fingerprint=fingerprint,
+                    lease_owner=lease_owner,
+                    now=now_value,
+                )
+            except Exception:
+                committed = False
+            if not committed:
+                self.metric(
+                    "canonical_graph_sync_lease_lost",
+                    tags={"entity_type": entity_type, "entity_id": entity_id},
+                )
+                return False
+        else:
+            try:
+                self.repo.mark_graph_sync_synced(
+                    self.engagement_id,
+                    entity_type,
+                    entity_id,
+                    fingerprint=fingerprint,
+                    now=now_value,
+                )
+            except Exception:
+                pass
         self.metric(
             metric_name or "canonical_graph_entity_synced",
             tags={"entity_type": entity_type, "entity_id": entity_id},
         )
         return True
 
-    def _list_all_observations(self) -> list[dict[str, Any]]:
+    def _list_all_observations(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         items: list[dict[str, Any]] = []
+        errors: list[str] = []
         observed_at = ""
         observation_id = ""
+        previous_key: tuple[str, str] | None = None
         while True:
             try:
                 page = self.repo.list_observations_after(
@@ -1083,27 +1388,43 @@ class OffensiveInvestigationEngine:
                     observation_id=observation_id,
                     limit=500,
                 )
-            except Exception:
+            except Exception as exc:
+                errors.append(
+                    f"observation enumeration failed: {exc}"
+                )
                 break
             if not page:
                 break
             items.extend(page)
             last = page[-1]
-            observed_at = str(last.get("observed_at") or "")
-            observation_id = str(last.get("observation_id") or "")
+            next_key = (
+                str(last.get("observed_at") or ""),
+                str(last.get("observation_id") or ""),
+            )
+            if next_key == previous_key:
+                errors.append(
+                    "observation enumeration did not advance"
+                )
+                break
+            previous_key = next_key
+            observed_at, observation_id = next_key
             if len(page) < 500:
                 break
-        return items
+        return items, errors
 
-    def _list_all_hypotheses(self) -> list[dict[str, Any]]:
+    def _list_all_hypotheses(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         items: list[dict[str, Any]] = []
+        errors: list[str] = []
         offset = 0
         while True:
             try:
                 page = self.repo.list_hypotheses(
                     self.engagement_id, limit=1000, offset=offset
                 )
-            except Exception:
+            except Exception as exc:
+                errors.append(f"hypothesis enumeration failed: {exc}")
                 break
             if not page:
                 break
@@ -1111,7 +1432,7 @@ class OffensiveInvestigationEngine:
             if len(page) < 1000:
                 break
             offset += len(page)
-        return items
+        return items, errors
 
     def _canonical_entities(
         self,
@@ -1120,12 +1441,15 @@ class OffensiveInvestigationEngine:
         list[dict[str, Any]],
         list[dict[str, Any]],
         list[tuple[str, str]],
+        list[str],
     ]:
-        observations = self._list_all_observations()
-        hypotheses = self._list_all_hypotheses()
+        observations, read_errors = self._list_all_observations()
+        hypotheses, hypothesis_errors = self._list_all_hypotheses()
+        read_errors = list(read_errors) + list(hypothesis_errors)
         try:
             objectives = list(self.repo.list_objectives(self.engagement_id))
-        except Exception:
+        except Exception as exc:
+            read_errors.append(f"objective enumeration failed: {exc}")
             objectives = []
         hypothesis_ids = {
             str(item.get("hypothesis_id") or "") for item in hypotheses
@@ -1157,7 +1481,7 @@ class OffensiveInvestigationEngine:
                 *(objective.get("source_hypothesis_ids") or []),
             ]:
                 add_link(str(hypothesis_id or ""), objective_id)
-        return observations, hypotheses, objectives, links
+        return observations, hypotheses, objectives, links, read_errors
 
     def _canonical_graph_missing(
         self,
@@ -1167,92 +1491,110 @@ class OffensiveInvestigationEngine:
         links: Sequence[tuple[str, str]],
     ) -> list[str]:
         missing: list[str] = []
+
+        def add(item: str) -> None:
+            if item not in missing:
+                missing.append(item)
+
+        # 1. The durable sync ledger must show every expected entity synced
+        # with the same fingerprint as the persisted record.
+        ledger_checks: list[tuple[str, str, str]] = []
+        for observation in observations:
+            observation_id = str(observation.get("observation_id") or "")
+            if observation_id:
+                ledger_checks.append(
+                    (
+                        "observation",
+                        observation_id,
+                        self._observation_fingerprint(observation),
+                    )
+                )
+        for hypothesis in hypotheses:
+            hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+            if hypothesis_id:
+                ledger_checks.append(
+                    (
+                        "hypothesis",
+                        hypothesis_id,
+                        self._hypothesis_fingerprint(hypothesis),
+                    )
+                )
+        for objective in objectives:
+            objective_id = str(objective.get("objective_id") or "")
+            if objective_id:
+                ledger_checks.append(
+                    (
+                        "objective",
+                        objective_id,
+                        self._objective_fingerprint(objective),
+                    )
+                )
+        for hypothesis_id, objective_id in links:
+            ledger_checks.append(
+                (
+                    "objective_link",
+                    f"{hypothesis_id}:{objective_id}",
+                    self._objective_link_fingerprint(hypothesis_id, objective_id),
+                )
+            )
+        for entity_type, entity_id, fingerprint in ledger_checks:
+            try:
+                row = self.repo.get_graph_sync(
+                    self.engagement_id, entity_type, entity_id
+                )
+            except Exception as exc:
+                add(f"graph_sync_read_error:{entity_type}:{entity_id}:{exc}")
+                continue
+            if (
+                row is None
+                or str(row.get("status") or "") != "synced"
+                or str(row.get("fingerprint") or "") != fingerprint
+            ):
+                add(f"{entity_type}:{entity_id}")
+
+        # 2. The actual canonical graph must contain all expected nodes,
+        # metadata and relationships.
         activator = self.canonical_graph
         query = getattr(activator, "query_for_planner", None)
         context: Any = None
         if callable(query):
             try:
                 context = query()
-            except Exception:
+            except Exception as exc:
+                add(f"graph_query_error:{exc}")
                 context = None
+        else:
+            add("graph_query_unavailable")
         if not isinstance(context, Mapping):
-            checks: list[tuple[str, str, str]] = []
-            for observation in observations:
-                observation_id = str(observation.get("observation_id") or "")
-                if observation_id:
-                    checks.append(
-                        (
-                            "observation",
-                            observation_id,
-                            self._observation_fingerprint(observation),
-                        )
-                    )
-            for hypothesis in hypotheses:
-                hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
-                if hypothesis_id:
-                    checks.append(
-                        (
-                            "hypothesis",
-                            hypothesis_id,
-                            self._hypothesis_fingerprint(hypothesis),
-                        )
-                    )
-            for objective in objectives:
-                objective_id = str(objective.get("objective_id") or "")
-                if objective_id:
-                    checks.append(
-                        (
-                            "objective",
-                            objective_id,
-                            self._objective_fingerprint(objective),
-                        )
-                    )
-            for hypothesis_id, objective_id in links:
-                checks.append(
-                    (
-                        "objective_link",
-                        f"{hypothesis_id}:{objective_id}",
-                        self._objective_link_fingerprint(
-                            hypothesis_id, objective_id
-                        ),
-                    )
-                )
-            for entity_type, entity_id, fingerprint in checks:
-                try:
-                    row = self.repo.get_graph_sync(
-                        self.engagement_id, entity_type, entity_id
-                    )
-                except Exception:
-                    row = None
-                if (
-                    row is None
-                    or str(row.get("status") or "") != "synced"
-                    or str(row.get("fingerprint") or "") != fingerprint
-                ):
-                    missing.append(f"{entity_type}:{entity_id}")
+            add("graph_query_unavailable")
             return missing
 
-        asset_keys = set()
+        asset_metadata: dict[tuple[str, str], Mapping[str, Any]] = {}
         for asset in context.get("assets") or []:
             if isinstance(asset, Mapping):
-                asset_keys.add(
-                    (
-                        str(asset.get("asset_type") or ""),
-                        str(asset.get("canonical_key") or ""),
-                    )
+                key = (
+                    str(asset.get("asset_type") or ""),
+                    str(asset.get("canonical_key") or ""),
                 )
-        relationship_keys = set()
+                metadata = asset.get("metadata")
+                asset_metadata[key] = (
+                    metadata if isinstance(metadata, Mapping) else {}
+                )
+        relationship_refs: dict[tuple[str, str, str, str, str], set[str]] = {}
         for relation in context.get("asset_relationships") or []:
-            if isinstance(relation, Mapping):
-                relationship_keys.add(
-                    (
-                        str(relation.get("from") or ""),
-                        str(relation.get("from_type") or ""),
-                        str(relation.get("to") or ""),
-                        str(relation.get("to_type") or ""),
-                        str(relation.get("type") or ""),
-                    )
-                )
+            if not isinstance(relation, Mapping):
+                continue
+            key = (
+                str(relation.get("from") or ""),
+                str(relation.get("from_type") or ""),
+                str(relation.get("to") or ""),
+                str(relation.get("to_type") or ""),
+                str(relation.get("type") or ""),
+            )
+            refs = relationship_refs.setdefault(key, set())
+            for ref in relation.get("evidence_refs") or []:
+                if str(ref):
+                    refs.add(str(ref))
         has_relationship_writer = callable(
             getattr(activator, "record_asset_relationship", None)
         )
@@ -1260,19 +1602,91 @@ class OffensiveInvestigationEngine:
             observation_id = str(observation.get("observation_id") or "")
             if not observation_id:
                 continue
+            evidence_ref = str(observation.get("evidence_ref") or "")
             assets, relationships = self._observation_sync_specs(observation)
             for asset_type, key in assets:
-                if (asset_type, key) not in asset_keys:
-                    missing.append(
+                asset_key = (asset_type, key)
+                if asset_key not in asset_metadata:
+                    add(
                         f"observation_asset:{observation_id}:{asset_type}:{key}"
                     )
+                elif evidence_ref:
+                    metadata = asset_metadata.get(asset_key) or {}
+                    metadata_refs = {
+                        str(ref)
+                        for ref in (metadata.get("evidence_refs") or [])
+                        if str(ref)
+                    }
+                    if evidence_ref not in metadata_refs:
+                        add(
+                            "observation_asset_metadata:"
+                            f"{observation_id}:{asset_type}:{key}"
+                        )
             if has_relationship_writer:
                 for relation in relationships:
-                    if relation not in relationship_keys:
-                        missing.append(
+                    relation_key = (
+                        str(relation[0]),
+                        str(relation[1]),
+                        str(relation[2]),
+                        str(relation[3]),
+                        str(relation[4]),
+                    )
+                    if relation_key not in relationship_refs:
+                        add(
                             "observation_relationship:"
                             f"{observation_id}:{relation[0]}:{relation[4]}:{relation[2]}"
                         )
+                    elif evidence_ref and evidence_ref not in relationship_refs[
+                        relation_key
+                    ]:
+                        add(
+                            "observation_relationship_metadata:"
+                            f"{observation_id}:{relation[0]}:{relation[4]}:{relation[2]}"
+                        )
+
+        nodes_by_id: dict[str, Mapping[str, Any]] = {}
+        fact_nodes_by_ref: dict[str, list[str]] = {}
+        for item in context.get("investigation_nodes") or []:
+            if not isinstance(item, Mapping):
+                continue
+            node_id = str(item.get("id") or "")
+            if not node_id:
+                continue
+            nodes_by_id[node_id] = item
+            payload = item.get("payload")
+            if isinstance(payload, Mapping) and str(
+                payload.get("type") or ""
+            ) == "evidence_link":
+                ref = str(payload.get("evidence_ref") or "").strip()
+                if ref:
+                    fact_nodes_by_ref.setdefault(ref, []).append(node_id)
+        investigation_edges: set[tuple[str, str, str]] = set()
+        for edge in context.get("investigation_edges") or []:
+            if isinstance(edge, Mapping):
+                investigation_edges.add(
+                    (
+                        str(edge.get("source_node_id") or ""),
+                        str(edge.get("target_node_id") or ""),
+                        str(edge.get("edge_type") or ""),
+                    )
+                )
+
+        def node_payload(node_id: str) -> Mapping[str, Any]:
+            payload = (nodes_by_id.get(node_id) or {}).get("payload")
+            return payload if isinstance(payload, Mapping) else {}
+
+        def has_evidence_edge(
+            hypothesis_or_objective_node: str, ref: str, edge_type: str
+        ) -> bool:
+            for fact_id in fact_nodes_by_ref.get(ref) or []:
+                if (
+                    fact_id,
+                    hypothesis_or_objective_node,
+                    edge_type,
+                ) in investigation_edges:
+                    return True
+            return False
+
         graph_hypotheses: dict[str, str] = {}
         for item in context.get("hypotheses") or []:
             if isinstance(item, Mapping):
@@ -1281,8 +1695,62 @@ class OffensiveInvestigationEngine:
                     graph_hypotheses[hypothesis_id] = str(item.get("id") or "")
         for hypothesis in hypotheses:
             hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
-            if hypothesis_id and hypothesis_id not in graph_hypotheses:
-                missing.append(f"hypothesis:{hypothesis_id}")
+            if not hypothesis_id:
+                continue
+            node_id = graph_hypotheses.get(hypothesis_id)
+            if not node_id:
+                add(f"hypothesis:{hypothesis_id}")
+                continue
+            payload = node_payload(node_id)
+            expected_description = str(
+                hypothesis.get("statement")
+                or hypothesis.get("security_question")
+                or ""
+            )[:1000]
+            if str(payload.get("description") or "") != expected_description:
+                add(f"hypothesis_metadata:description:{hypothesis_id}")
+            expected_objectives = {
+                str(item)
+                for item in (hypothesis.get("objective_ids") or [])
+                if str(item)
+            }
+            actual_objectives = {
+                str(item)
+                for item in (payload.get("suggested_objective_ids") or [])
+                if str(item)
+            }
+            if not expected_objectives.issubset(actual_objectives):
+                add(f"hypothesis_metadata:objectives:{hypothesis_id}")
+            supporting_refs = [
+                str(item)
+                for item in (hypothesis.get("supporting_evidence_refs") or [])
+                if str(item)
+            ]
+            refuting_refs = [
+                str(item)
+                for item in (hypothesis.get("refuting_evidence_refs") or [])
+                if str(item)
+            ]
+            actual_refs = {
+                str(item)
+                for item in (payload.get("evidence_refs") or [])
+                if str(item)
+            }
+            if not set(supporting_refs).issubset(actual_refs):
+                add(f"hypothesis_metadata:evidence_refs:{hypothesis_id}")
+            for ref in supporting_refs:
+                if not has_evidence_edge(node_id, ref, "supports"):
+                    add(
+                        "hypothesis_evidence:supports:"
+                        f"{hypothesis_id}:{ref}"
+                    )
+            for ref in refuting_refs:
+                if not has_evidence_edge(node_id, ref, "refutes"):
+                    add(
+                        "hypothesis_evidence:refutes:"
+                        f"{hypothesis_id}:{ref}"
+                    )
+
         graph_objectives: dict[str, str] = {}
         for item in context.get("objectives") or []:
             if isinstance(item, Mapping):
@@ -1292,29 +1760,81 @@ class OffensiveInvestigationEngine:
         if callable(getattr(activator, "record_objective", None)):
             for objective in objectives:
                 objective_id = str(objective.get("objective_id") or "")
-                if objective_id and objective_id not in graph_objectives:
-                    missing.append(f"objective:{objective_id}")
-        if callable(getattr(activator, "link_hypothesis_objective", None)):
-            edges = set()
-            for edge in context.get("investigation_edges") or []:
-                if isinstance(edge, Mapping):
-                    edges.add(
-                        (
-                            str(edge.get("source_node_id") or ""),
-                            str(edge.get("target_node_id") or ""),
-                            str(edge.get("edge_type") or ""),
+                if not objective_id:
+                    continue
+                node_id = graph_objectives.get(objective_id)
+                if not node_id:
+                    add(f"objective:{objective_id}")
+                    continue
+                payload = node_payload(node_id)
+                expected_title = str(
+                    objective.get("title")
+                    or objective.get("security_question")
+                    or objective_id
+                )
+                if str(payload.get("title") or "") != expected_title:
+                    add(f"objective_metadata:title:{objective_id}")
+                for field in (
+                    "statement",
+                    "objective_type",
+                    "status",
+                    "security_question",
+                ):
+                    if str(payload.get(field) or "") != str(
+                        objective.get(field) or ""
+                    ):
+                        add(
+                            f"objective_metadata:{field}:{objective_id}"
                         )
+                expected_hypotheses = {
+                    str(item)
+                    for item in [
+                        *(objective.get("hypothesis_refs") or []),
+                        *(objective.get("source_hypothesis_ids") or []),
+                    ]
+                    if str(item)
+                }
+                actual_hypotheses = {
+                    str(item)
+                    for item in (payload.get("hypothesis_ids") or [])
+                    if str(item)
+                }
+                if not expected_hypotheses.issubset(actual_hypotheses):
+                    add(f"objective_metadata:hypotheses:{objective_id}")
+                objective_refs = [
+                    str(item)
+                    for item in (
+                        objective.get("supporting_evidence_refs") or []
                     )
+                    if str(item)
+                ]
+                actual_objective_refs = {
+                    str(item)
+                    for item in (payload.get("evidence_refs") or [])
+                    if str(item)
+                }
+                if not set(objective_refs).issubset(actual_objective_refs):
+                    add(
+                        f"objective_metadata:evidence_refs:{objective_id}"
+                    )
+                for ref in objective_refs:
+                    if not has_evidence_edge(node_id, ref, "evidenced_by"):
+                        add(
+                            "objective_evidence:"
+                            f"{objective_id}:{ref}"
+                        )
+
+        if callable(getattr(activator, "link_hypothesis_objective", None)):
             for hypothesis_id, objective_id in links:
                 source_node = graph_hypotheses.get(hypothesis_id)
                 target_node = graph_objectives.get(objective_id)
                 if (
-                    source_node
-                    and target_node
-                    and (source_node, target_node, "suggests_objective")
-                    not in edges
+                    not source_node
+                    or not target_node
+                    or (source_node, target_node, "suggests_objective")
+                    not in investigation_edges
                 ):
-                    missing.append(f"objective_link:{hypothesis_id}:{objective_id}")
+                    add(f"objective_link:{hypothesis_id}:{objective_id}")
         return missing
 
     def verify_canonical_graph_convergence(self) -> dict[str, Any]:
@@ -1325,14 +1845,22 @@ class OffensiveInvestigationEngine:
                 "missing": [],
                 "entities": 0,
             }
-        observations, hypotheses, objectives, links = self._canonical_entities()
+        observations, hypotheses, objectives, links, read_errors = (
+            self._canonical_entities()
+        )
         missing = self._canonical_graph_missing(
             observations, hypotheses, objectives, links
         )
+        for error in read_errors:
+            marker = f"read_error:{error}"
+            if marker not in missing:
+                missing.append(marker)
         return {
             "attached": True,
-            "converged": not missing,
+            "converged": not missing and not read_errors,
             "missing": missing,
+            "read_errors": read_errors,
+            "complete": not read_errors,
             "entities": len(observations)
             + len(hypotheses)
             + len(objectives)
@@ -1353,7 +1881,11 @@ class OffensiveInvestigationEngine:
         }
         if activator is None:
             return result
-        observations, hypotheses, objectives, links = self._canonical_entities()
+        observations, hypotheses, objectives, links, read_errors = (
+            self._canonical_entities()
+        )
+        result["read_errors"] = read_errors
+        result["complete"] = not read_errors
         now = self._clock_value()
         failed_entities: list[str] = result["failed_entities"]
 
@@ -1418,8 +1950,14 @@ class OffensiveInvestigationEngine:
         result["missing"] = self._canonical_graph_missing(
             observations, hypotheses, objectives, links
         )
+        for error in read_errors:
+            marker = f"read_error:{error}"
+            if marker not in result["missing"]:
+                result["missing"].append(marker)
         result["converged"] = (
-            result["failed"] == 0 and not result["missing"]
+            result["failed"] == 0
+            and not result["missing"]
+            and not read_errors
         )
         self.metric(
             "canonical_graph_reconciled",
@@ -1428,6 +1966,7 @@ class OffensiveInvestigationEngine:
                 "entities": result["entities"],
                 "failed": result["failed"],
                 "missing": len(result["missing"]),
+                "read_errors": len(read_errors),
             },
         )
         return result
@@ -1566,6 +2105,7 @@ class OffensiveInvestigationEngine:
         *,
         retrying: bool = False,
         retry_claims: Mapping[str, str] | None = None,
+        lease_guard: Callable[[], bool] | None = None,
     ) -> tuple[list[dict[str, Any]], set[str], set[str]]:
         """Persist hypotheses, queue failures and return (created, unhandled, failed)."""
         created: list[dict[str, Any]] = []
@@ -1596,11 +2136,12 @@ class OffensiveInvestigationEngine:
                         ) or {}
                         attempts = int(row.get("attempts") or 0)
                         terminal = attempts >= self.retry_max_attempts
+                        failure_now = self._clock_value()
                         next_at = (
                             None
                             if terminal
                             else add_seconds(
-                                to_iso(now),
+                                to_iso(failure_now),
                                 self._retry_delay_seconds(max(1, attempts)),
                             )
                         )
@@ -1612,7 +2153,7 @@ class OffensiveInvestigationEngine:
                             error=str(exc)[:500],
                             next_retry_at=next_at,
                             terminal=terminal,
-                            now=now,
+                            now=failure_now,
                         )
                         if terminal:
                             self.metric(
@@ -1679,6 +2220,17 @@ class OffensiveInvestigationEngine:
             mark_failed([], exc)
             return created, unhandled_ids, failed_ids
         for candidate in candidates:
+            if lease_guard is not None and not lease_guard():
+                self.metric(
+                    "hypothesis_retry_lease_lost",
+                    tags={
+                        "observation_id": str(
+                            candidate.get("source_observation_ids")
+                            or [""]
+                        )[0]
+                    },
+                )
+                return created, unhandled_ids, failed_ids
             source_ids = [
                 str(item)
                 for item in (candidate.get("source_observation_ids") or [])
