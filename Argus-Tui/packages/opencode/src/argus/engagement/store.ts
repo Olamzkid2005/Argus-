@@ -717,6 +717,15 @@ function toTaskExecutionRecord(row: Record<string, unknown>): TaskExecutionRecor
   }
 }
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
 export class EngagementStore implements IEngagementStore {
   private rootDb: ReturnType<DrizzleFunction>
   private _rootSqlite: InstanceType<BunSqliteDatabaseConstructor>
@@ -2900,6 +2909,29 @@ export class EngagementStore implements IEngagementStore {
   ): { acquired: boolean; owner: EngagementOwner | null } {
     const now = Date.now()
     const expires = now + Math.max(1000, ttlMs)
+    // A process that dies hard (crash, SIGKILL) leaves its lease behind until
+    // expires_at. On the same host the pid tells us whether the owner still
+    // exists, so a crashed run does not block recovery for the whole TTL.
+    const existing = this._rootSqlite
+      .query("SELECT * FROM engagement_locks WHERE engagement_id = ?")
+      .get(engagementId) as Record<string, unknown> | null
+    if (existing && String(existing.owner_id) !== ownerId) {
+      const holderPid = typeof existing.pid === "number" ? existing.pid : undefined
+      const holderHost = typeof existing.host === "string" ? existing.host : undefined
+      if (
+        holderHost === hostname() &&
+        holderPid !== undefined &&
+        holderPid !== process.pid &&
+        !isProcessAlive(holderPid)
+      ) {
+        this._rootSqlite
+          .query(
+            `UPDATE engagement_locks SET expires_at = ?
+             WHERE engagement_id = ? AND owner_id = ? AND fencing_token = ?`,
+          )
+          .run(now - 1, engagementId, String(existing.owner_id), Number(existing.fencing_token ?? 0))
+      }
+    }
     const toOwner = (row: Record<string, unknown>): EngagementOwner => ({
       engagementId: String(row.engagement_id),
       ownerId: String(row.owner_id),

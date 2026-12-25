@@ -177,7 +177,9 @@ describe("execution ownership leases (Test 6.5)", () => {
       const r = s.claimEngagementOwner(${JSON.stringify(eng.id)}, "child-" + process.pid)
       process.stdout.write("RESULT:" + JSON.stringify({ acquired: r.acquired, owner: r.owner?.ownerId ?? null }) + "\\n")
       s.close()
-      process.exit(0)
+      // Stay alive briefly so the lease holder is a live process while the
+      // other racer checks ownership; a dead pid is reclaimable by design.
+      setTimeout(() => process.exit(0), 1500)
     `
     const runChild = () =>
       new Promise<string>((resolvePromise, reject) => {

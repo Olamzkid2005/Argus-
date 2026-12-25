@@ -881,7 +881,7 @@ export async function resumeCommand(
                 i++
                 continue
               }
-              const sideEffecting = !["web_recon", "recon", "vuln_scan", "auth_detection"].includes(phase.name)
+              const sideEffecting = !phase.replanCycle && !["web_recon", "recon", "replan-manual", "vuln_scan", "auth_detection"].includes(phase.name)
               // An explicit retry of completed work gets a stable generation
               // identity tied to the checkpoint that requested it. Replaying
               // the same request deduplicates; a new request can execute.
@@ -939,7 +939,7 @@ export async function resumeCommand(
           if (runtimeTaskStore && activeTask && activeExecutionId) {
             try {
               const message = (execErr as Error).message
-              const sideEffecting = !["web_recon", "recon", "vuln_scan", "auth_detection"].includes(phase.name)
+              const sideEffecting = !phase.replanCycle && !["web_recon", "recon", "replan-manual", "vuln_scan", "auth_detection"].includes(phase.name)
               const failureClass = classifyFailure({ message, sideEffecting })
               const recovery = decideRecovery(failureClass, { attemptCount: activeTask.attemptCount, maxAttempts: 1, sideEffecting })
               completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {

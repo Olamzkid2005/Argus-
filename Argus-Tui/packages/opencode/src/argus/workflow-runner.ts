@@ -2464,7 +2464,7 @@ export class WorkflowRunner {
         let activeExecutionId: string | undefined
         let ledgerDuplicate = false
         let ledgerBlockedReason: string | undefined
-        const sideEffecting = !["web_recon", "recon", "vuln_scan", "auth_detection"].includes(phaseName)
+        const sideEffecting = !phase.replanCycle && !["web_recon", "recon", "replan-manual", "vuln_scan", "auth_detection"].includes(phaseName)
         let planPersistenceFailure = false
         let recoveryResult: ReturnType<typeof decideRecovery> | undefined
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
