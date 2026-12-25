@@ -178,7 +178,19 @@ def test_workflow_a_autonomous_execution_records_decisions_and_findings(engageme
             '{"tool": "__done__", "arguments": {}, "reasoning": "done"}',
         ]
     )
-    llm.chat_sync.side_effect = lambda *_a, **_k: next(decisions)
+    def _reply(*args, **kwargs):
+        # The offensive investigation engine shares this client for its
+        # hypothesis/strategy proposer. Answer that prompt with an empty
+        # proposal so it never consumes a scripted tool pick.
+        messages = kwargs.get("messages") or (args[0] if args else [])
+        system = ""
+        if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+            system = str(messages[0].get("content") or "")
+        if "offensive security" in system.lower():
+            return '{"hypotheses": [], "steps": []}'
+        return next(decisions)
+
+    llm.chat_sync.side_effect = _reply
 
     registry = RecordingRegistry()
     repo = AgentDecisionRepository(os.getenv("DATABASE_URL"))

@@ -3379,7 +3379,8 @@ class InvestigationRepository:
             "VALUES (?, ?, ?, ?, 'synced', 1, '', NULL, '', NULL, ?) "
             "ON CONFLICT (engagement_id, entity_type, entity_id) DO UPDATE SET "
             "fingerprint = excluded.fingerprint, status = 'synced', "
-            "attempts = attempts + 1, last_error = '', next_retry_at = NULL, "
+            "attempts = investigation_graph_sync.attempts + 1, "
+            "last_error = '', next_retry_at = NULL, "
             "lease_owner = '', lease_expires_at = NULL, "
             "updated_at = excluded.updated_at",
             (engagement_id, entity_type, entity_id, fingerprint, now_iso),
@@ -3438,7 +3439,8 @@ class InvestigationRepository:
             "VALUES (?, ?, ?, ?, 'failed', 1, ?, ?, '', NULL, ?) "
             "ON CONFLICT (engagement_id, entity_type, entity_id) DO UPDATE SET "
             "fingerprint = excluded.fingerprint, status = 'failed', "
-            "attempts = attempts + 1, last_error = excluded.last_error, "
+            "attempts = investigation_graph_sync.attempts + 1, "
+            "last_error = excluded.last_error, "
             "next_retry_at = excluded.next_retry_at, lease_owner = '', "
             "lease_expires_at = NULL, updated_at = excluded.updated_at",
             (
