@@ -27,7 +27,7 @@ to the module total.
 | `agent` | 106 | `make test-agent` | `group_agent` |
 | `swarm` | 14 | `make test-swarm` | `group_swarm` |
 | `workers` | 103 | `make test-workers` | `group_workers` |
-| `tools` | 158 | `make test-tools` | `group_tools` |
+| `tools` | 159 | `make test-tools` | `group_tools` |
 | `mcp` | 29 | `make test-mcp` | `group_mcp` |
 | `database` | 92 | `make test-database` | `group_database` |
 | `intelligence` | 114 | `make test-intelligence` | `group_intelligence` |
@@ -481,6 +481,7 @@ to the module total.
 - `tests/test_nmap.py`
 - `tests/test_nmap_parser.py`
 - `tests/test_npm_audit.py`
+- `tests/test_offensive_investigation_strategy_engine.py`
 - `tests/test_parser.py`
 - `tests/test_parsers.py`
 - `tests/test_parsers_base.py`
@@ -1330,7 +1331,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_new_parsers_full.py` — tools
 - `tests/test_nmap.py` — tools
 - `tests/test_normalizer_utils.py` — orchestrator
-- `tests/test_offensive_investigation_strategy_engine.py` — agent, continuity, database, intelligence, orchestrator
+- `tests/test_offensive_investigation_strategy_engine.py` — agent, continuity, database, intelligence, orchestrator, tools
 - `tests/test_parsers.py` — tools
 - `tests/test_parsers_gitleaks.py` — tools
 - `tests/test_parsers_nikto.py` — tools

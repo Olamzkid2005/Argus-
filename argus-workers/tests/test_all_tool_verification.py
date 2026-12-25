@@ -12,6 +12,8 @@ skip with the missing dependency, never as a pass.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from tests.test_generated_tool_verification import (
@@ -26,16 +28,39 @@ from tests.tool_verification_specs import (
 
 pytestmark = pytest.mark.timeout(180)
 
+# The capability levels (integration, end-to-end) run the real tool binaries
+# against live fixtures and targets: they need the network and take minutes per
+# tool. They run in CI; locally they are opt-in with ARGUS_RUN_REAL_SCANNERS=1
+# so a developer's suite stays fast and offline-safe. The generation,
+# registration, schema and execution levels are cheap and always run.
+RUN_REAL_SCANNERS = bool(os.getenv("CI") or os.getenv("GITHUB_ACTIONS")) or (
+    os.getenv("ARGUS_RUN_REAL_SCANNERS") == "1"
+)
+requires_real_scanner = pytest.mark.skipif(
+    not RUN_REAL_SCANNERS,
+    reason=(
+        "real tool verification runs in CI only "
+        "(set ARGUS_RUN_REAL_SCANNERS=1 to run it locally)"
+    ),
+)
+
 _CONTRACTS: dict[str, object] = {}
 
 
 def contract_for(tool_name: str):
-    """Run the full contract once per tool, then reuse it across level tests."""
+    """Run the full contract once per tool, then reuse it across level tests.
+
+    Locally the capability verifier is omitted: its integration and end-to-end
+    levels run the real tool binaries, which is CI's job. The cheap levels
+    still run and still have to be accounted for.
+    """
     if tool_name not in _CONTRACTS:
         suite = VerificationSuite()
         _CONTRACTS[tool_name] = suite.verify_tool(
             tool_name,
-            capability_verifier=build_verifier(TOOL_SPECS[tool_name]),
+            capability_verifier=(
+                build_verifier(TOOL_SPECS[tool_name]) if RUN_REAL_SCANNERS else None
+            ),
         )
     return _CONTRACTS[tool_name]
 
@@ -100,9 +125,11 @@ class TestEveryGeneratedTool:
     def test_execution(self, tool_name: str):
         _assert_level(tool_name, VerificationLevel.EXECUTION)
 
+    @requires_real_scanner
     def test_integration(self, tool_name: str):
         _assert_level(tool_name, VerificationLevel.INTEGRATION)
 
+    @requires_real_scanner
     def test_end_to_end(self, tool_name: str):
         _assert_level(tool_name, VerificationLevel.END_TO_END)
 

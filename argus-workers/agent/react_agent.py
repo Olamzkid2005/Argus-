@@ -4425,18 +4425,22 @@ Based on these findings, what capabilities should the next phase use?
                     "ARGUS_LOCAL_MODE", ""
                 ).lower() not in ("1", "true"):
                     try:
-                        from database.dispatcher_graph import DispatcherGraph
-                        from database.graph_repository import (
-                            ExplorationGraphRepository,
+                        # The graph write surface is dispatcher-owned: build the
+                        # graph through the orchestrator's allow-listed factory
+                        # rather than importing the repository here.
+                        from orchestrator_pkg.planning.engagement_intelligence import (
+                            EngagementIntelligenceRuntime,
                         )
                         from orchestrator_pkg.planning.spec_graph_activation import (
                             DualGraphActivator,
                         )
 
-                        canonical_graph = DualGraphActivator(
-                            DispatcherGraph(ExplorationGraphRepository()),
-                            str(self.engagement_id),
-                        )
+                        graph_obj = EngagementIntelligenceRuntime._default_graph()
+                        if graph_obj is not None:
+                            canonical_graph = DualGraphActivator(
+                                graph_obj,
+                                str(self.engagement_id),
+                            )
                     except Exception:
                         canonical_graph = None
             engine = OffensiveInvestigationEngine(
