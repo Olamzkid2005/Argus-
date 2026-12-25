@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **728**
+- Test modules on disk: **729**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,19 +23,19 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 129 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 105 | `make test-agent` | `group_agent` |
+| `orchestrator` | 130 | `make test-orchestrator` | `group_orchestrator` |
+| `agent` | 106 | `make test-agent` | `group_agent` |
 | `swarm` | 14 | `make test-swarm` | `group_swarm` |
 | `workers` | 103 | `make test-workers` | `group_workers` |
-| `tools` | 158 | `make test-tools` | `group_tools` |
+| `tools` | 159 | `make test-tools` | `group_tools` |
 | `mcp` | 29 | `make test-mcp` | `group_mcp` |
-| `database` | 91 | `make test-database` | `group_database` |
-| `intelligence` | 113 | `make test-intelligence` | `group_intelligence` |
+| `database` | 92 | `make test-database` | `group_database` |
+| `intelligence` | 114 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 89 | `make test-scanning` | `group_scanning` |
 | `security` | 115 | `make test-security` | `group_security` |
 | `reporting` | 38 | `make test-reporting` | `group_reporting` |
-| `continuity` | 68 | `make test-continuity` | `group_continuity` |
+| `continuity` | 69 | `make test-continuity` | `group_continuity` |
 | `integration` | 43 | `make test-integration` | `group_integration` |
 | `e2e` | 15 | `make test-e2e` | `group_e2e` |
 
@@ -126,6 +126,7 @@ to the module total.
 - `tests/test_metrics_feedback.py`
 - `tests/test_model_independence.py`
 - `tests/test_normalizer_utils.py`
+- `tests/test_offensive_investigation_strategy_engine.py`
 - `tests/test_orchestrator.py`
 - `tests/test_orchestrator_deterministic_boundary.py`
 - `tests/test_orchestrator_integration.py`
@@ -249,6 +250,7 @@ to the module total.
 - `tests/test_memory_invalidation.py` — needs PostgreSQL
 - `tests/test_mock_boundary_invariants.py`
 - `tests/test_model_independence.py`
+- `tests/test_offensive_investigation_strategy_engine.py`
 - `tests/test_opencode_agents.py`
 - `tests/test_phase11_cross_redactor_guard.py`
 - `tests/test_phase11_memory_retrieval_guard.py`
@@ -479,6 +481,7 @@ to the module total.
 - `tests/test_nmap.py`
 - `tests/test_nmap_parser.py`
 - `tests/test_npm_audit.py`
+- `tests/test_offensive_investigation_strategy_engine.py`
 - `tests/test_parser.py`
 - `tests/test_parsers.py`
 - `tests/test_parsers_base.py`
@@ -651,6 +654,7 @@ to the module total.
 - `tests/test_migration.py`
 - `tests/test_migration_bootstrap.py`
 - `tests/test_model_independence.py`
+- `tests/test_offensive_investigation_strategy_engine.py`
 - `tests/test_pgvector_repository.py`
 - `tests/test_phase11_pregate_visibility.py`
 - `tests/test_postgres_engagement_resume.py`
@@ -757,6 +761,7 @@ to the module total.
 - `tests/test_models_confidence_scorer.py`
 - `tests/test_normalizer.py`
 - `tests/test_observation_index.py`
+- `tests/test_offensive_investigation_strategy_engine.py`
 - `tests/test_orchestrator_verification.py`
 - `tests/test_phase11_observation_reporting.py`
 - `tests/test_placeholder_verification.py`
@@ -1133,6 +1138,7 @@ to the module total.
 - `tests/test_memory_retention.py`
 - `tests/test_model_independence.py`
 - `tests/test_observation_index.py`
+- `tests/test_offensive_investigation_strategy_engine.py`
 - `tests/test_phase11_durable_emission_dedup.py` — needs PostgreSQL
 - `tests/test_phase11_memory_retrieval_guard.py`
 - `tests/test_phase11_observation_reader.py`
@@ -1325,6 +1331,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_new_parsers_full.py` — tools
 - `tests/test_nmap.py` — tools
 - `tests/test_normalizer_utils.py` — orchestrator
+- `tests/test_offensive_investigation_strategy_engine.py` — agent, continuity, database, intelligence, orchestrator, tools
 - `tests/test_parsers.py` — tools
 - `tests/test_parsers_gitleaks.py` — tools
 - `tests/test_parsers_nikto.py` — tools

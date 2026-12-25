@@ -691,14 +691,36 @@ class TestPersistenceBackends:
 
         from database.investigation_repository import SCHEMA_SQL
 
-        migration = (
-            Path(__file__).resolve().parent.parent
-            / "database"
-            / "migrations"
-            / "065b_investigation_intelligence.sql"
-        ).read_text()
+        migrations_dir = (
+            Path(__file__).resolve().parent.parent / "database" / "migrations"
+        )
+        migrations = [
+            (migrations_dir / "065b_investigation_intelligence.sql").read_text(),
+            (
+                migrations_dir / "074_offensive_investigation_strategy_engine.sql"
+            ).read_text(),
+            (
+                migrations_dir / "075_offensive_incremental_observation_cursor.sql"
+            ).read_text(),
+            (
+                migrations_dir / "076_offensive_execution_ledger_and_retries.sql"
+            ).read_text(),
+            (
+                migrations_dir
+                / "077_offensive_graph_reconciliation_and_retry_lifecycle.sql"
+            ).read_text(),
+            (
+                migrations_dir
+                / "078_offensive_graph_sync_retry_lease.sql"
+            ).read_text(),
+        ]
         tables_repo = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA_SQL))
-        tables_migration = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", migration))
+        tables_migration = set().union(
+            *(
+                set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", migration))
+                for migration in migrations
+            )
+        )
         assert tables_repo == tables_migration
         assert "investigation_intel_objectives" in tables_repo
         assert "objective_attempts" in tables_repo

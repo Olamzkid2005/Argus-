@@ -81,14 +81,31 @@ def contract():
 
 
 def _llm_sequence(*tools: str):
-    """An LLM that picks each tool once, then signals done."""
+    """An LLM that picks each tool once, then signals done.
+
+    The offensive investigation engine shares this client for its hypothesis
+    and strategy proposer, so replies are matched on the system prompt: the
+    proposer gets an empty proposal and never consumes a scripted tool pick.
+    """
     mock = type("FakeLLMClient", (), {})()
     replies = [
         json.dumps({"tool": tool, "arguments": {"target": "http://93.184.216.34"}})
         for tool in tools
     ] + [json.dumps({"tool": "__done__"})]
+
+    def chat_sync(*args, **kwargs):
+        messages = kwargs.get("messages") or (args[0] if args else [])
+        system = ""
+        if isinstance(messages, list) and messages:
+            first = messages[0]
+            if isinstance(first, dict):
+                system = str(first.get("content") or "")
+        if "offensive security" in system.lower():
+            return json.dumps({"hypotheses": [], "steps": []})
+        return replies.pop(0) if replies else json.dumps({"tool": "__done__"})
+
     mock.is_available = lambda: True
-    mock.chat_sync = lambda *a, **k: replies.pop(0) if replies else json.dumps({"tool": "__done__"})
+    mock.chat_sync = chat_sync
     mock.model = "fake"
     mock.provider = "fake"
     return mock

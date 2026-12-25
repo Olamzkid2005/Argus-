@@ -36,9 +36,13 @@ class ObjectiveStatus(StrEnum):
     PROPOSED = "PROPOSED"
     BLOCKED = "BLOCKED"
     READY = "READY"
+    INVESTIGATING = "INVESTIGATING"
     ASSIGNED = "ASSIGNED"
     RUNNING = "RUNNING"
     AWAITING_VERIFICATION = "AWAITING_VERIFICATION"
+    SUPPORTED = "SUPPORTED"
+    REFUTED = "REFUTED"
+    INCONCLUSIVE = "INCONCLUSIVE"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     STALLED = "STALLED"
@@ -86,14 +90,30 @@ _ALLOWED_TRANSITIONS: dict[ObjectiveStatus, frozenset[ObjectiveStatus]] = {
     ),
     ObjectiveStatus.READY: frozenset(
         {
+            ObjectiveStatus.INVESTIGATING,
             ObjectiveStatus.ASSIGNED,
             ObjectiveStatus.BLOCKED,
             ObjectiveStatus.CANCELLED,
             ObjectiveStatus.SUPERSEDED,
         }
     ),
+    ObjectiveStatus.INVESTIGATING: frozenset(
+        {
+            ObjectiveStatus.READY,
+            ObjectiveStatus.BLOCKED,
+            ObjectiveStatus.AWAITING_VERIFICATION,
+            ObjectiveStatus.SUPPORTED,
+            ObjectiveStatus.REFUTED,
+            ObjectiveStatus.INCONCLUSIVE,
+            ObjectiveStatus.FAILED,
+            ObjectiveStatus.STALLED,
+            ObjectiveStatus.CANCELLED,
+            ObjectiveStatus.SUPERSEDED,
+        }
+    ),
     ObjectiveStatus.ASSIGNED: frozenset(
         {
+            ObjectiveStatus.INVESTIGATING,
             ObjectiveStatus.RUNNING,
             ObjectiveStatus.READY,
             ObjectiveStatus.FAILED,
@@ -104,6 +124,7 @@ _ALLOWED_TRANSITIONS: dict[ObjectiveStatus, frozenset[ObjectiveStatus]] = {
     ),
     ObjectiveStatus.RUNNING: frozenset(
         {
+            ObjectiveStatus.INVESTIGATING,
             ObjectiveStatus.AWAITING_VERIFICATION,
             ObjectiveStatus.FAILED,
             ObjectiveStatus.STALLED,
@@ -114,6 +135,9 @@ _ALLOWED_TRANSITIONS: dict[ObjectiveStatus, frozenset[ObjectiveStatus]] = {
     ObjectiveStatus.AWAITING_VERIFICATION: frozenset(
         {
             ObjectiveStatus.COMPLETED,
+            ObjectiveStatus.SUPPORTED,
+            ObjectiveStatus.REFUTED,
+            ObjectiveStatus.INCONCLUSIVE,
             ObjectiveStatus.READY,
             ObjectiveStatus.FAILED,
             ObjectiveStatus.STALLED,
@@ -121,9 +145,33 @@ _ALLOWED_TRANSITIONS: dict[ObjectiveStatus, frozenset[ObjectiveStatus]] = {
             ObjectiveStatus.SUPERSEDED,
         }
     ),
+    ObjectiveStatus.SUPPORTED: frozenset(
+        {
+            ObjectiveStatus.COMPLETED,
+            ObjectiveStatus.CANCELLED,
+            ObjectiveStatus.SUPERSEDED,
+        }
+    ),
+    ObjectiveStatus.REFUTED: frozenset(
+        {
+            ObjectiveStatus.COMPLETED,
+            ObjectiveStatus.CANCELLED,
+            ObjectiveStatus.SUPERSEDED,
+        }
+    ),
+    ObjectiveStatus.INCONCLUSIVE: frozenset(
+        {
+            ObjectiveStatus.COMPLETED,
+            ObjectiveStatus.READY,
+            ObjectiveStatus.BLOCKED,
+            ObjectiveStatus.CANCELLED,
+            ObjectiveStatus.SUPERSEDED,
+        }
+    ),
     ObjectiveStatus.FAILED: frozenset(
         {
             ObjectiveStatus.READY,
+            ObjectiveStatus.BLOCKED,
             ObjectiveStatus.CANCELLED,
             ObjectiveStatus.SUPERSEDED,
         }
@@ -132,6 +180,7 @@ _ALLOWED_TRANSITIONS: dict[ObjectiveStatus, frozenset[ObjectiveStatus]] = {
         {
             ObjectiveStatus.READY,
             ObjectiveStatus.FAILED,
+            ObjectiveStatus.BLOCKED,
             ObjectiveStatus.CANCELLED,
             ObjectiveStatus.SUPERSEDED,
         }
@@ -877,6 +926,17 @@ class ObjectiveContract:
     provenance: dict[str, Any] = field(default_factory=dict)
     candidate_path_refs: tuple[str, ...] = ()
     canonical_key: str = ""
+    # ── First-class security investigation question (offensive layer) ──
+    statement: str = ""
+    security_question: str = ""
+    rationale: str = ""
+    source_observation_ids: tuple[str, ...] = ()
+    source_hypothesis_ids: tuple[str, ...] = ()
+    supporting_evidence_refs: tuple[str, ...] = ()
+    related_objective_ids: tuple[str, ...] = ()
+    success_criteria: tuple[str, ...] = ()
+    disconfirming_criteria: tuple[str, ...] = ()
+    created_by: str = ""
     created_at: str = ""
     updated_at: str = ""
 
@@ -893,12 +953,27 @@ class ObjectiveContract:
         self.description = " ".join(str(self.description or "").split())
         self.objective_type = str(self.objective_type or "")
         self.status = str(getattr(self.status, "value", self.status) or "")
+        self.statement = " ".join(str(self.statement or "").split()) or self.description
+        self.security_question = (
+            " ".join(str(self.security_question or "").split()) or self.title
+        )
+        self.rationale = " ".join(str(self.rationale or "").split())
+        demo = _unique(_string_list(self.source_hypothesis_ids) + _string_list(self.hypothesis_refs))
+        self.hypothesis_refs = demo
+        self.source_hypothesis_ids = demo
         self.target_refs = _unique(_string_list(self.target_refs))
-        self.hypothesis_refs = _unique(_string_list(self.hypothesis_refs))
         self.dependencies = _unique(_string_list(self.dependencies))
         self.required_capabilities = _unique(_string_list(self.required_capabilities))
         self.blocking_reasons = _unique(_string_list(self.blocking_reasons))
         self.candidate_path_refs = _unique(_string_list(self.candidate_path_refs))
+        self.source_observation_ids = _unique(_string_list(self.source_observation_ids))
+        self.supporting_evidence_refs = _unique(
+            _string_list(self.supporting_evidence_refs)
+        )
+        self.related_objective_ids = _unique(_string_list(self.related_objective_ids))
+        self.success_criteria = _unique(_string_list(self.success_criteria))
+        self.disconfirming_criteria = _unique(_string_list(self.disconfirming_criteria))
+        self.created_by = str(self.created_by or "")
         self.evidence_requirements = tuple(self.evidence_requirements or ())
         if not self.completion_contract:
             self.completion_contract = {
@@ -1039,6 +1114,16 @@ class ObjectiveContract:
             "provenance": dict(self.provenance),
             "candidate_path_refs": list(self.candidate_path_refs),
             "canonical_key": self.canonical_key,
+            "statement": self.statement,
+            "security_question": self.security_question,
+            "rationale": self.rationale,
+            "source_observation_ids": list(self.source_observation_ids),
+            "source_hypothesis_ids": list(self.source_hypothesis_ids),
+            "supporting_evidence_refs": list(self.supporting_evidence_refs),
+            "related_objective_ids": list(self.related_objective_ids),
+            "success_criteria": list(self.success_criteria),
+            "disconfirming_criteria": list(self.disconfirming_criteria),
+            "created_by": self.created_by,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -1086,6 +1171,28 @@ class ObjectiveContract:
                 _string_list(_json_field("candidate_path_refs", []))
             ),
             canonical_key=str(raw.get("canonical_key") or ""),
+            statement=str(raw.get("statement") or ""),
+            security_question=str(raw.get("security_question") or ""),
+            rationale=str(raw.get("rationale") or ""),
+            source_observation_ids=tuple(
+                _string_list(_json_field("source_observation_ids", []))
+            ),
+            source_hypothesis_ids=tuple(
+                _string_list(_json_field("source_hypothesis_ids", []))
+            ),
+            supporting_evidence_refs=tuple(
+                _string_list(_json_field("supporting_evidence_refs", []))
+            ),
+            related_objective_ids=tuple(
+                _string_list(_json_field("related_objective_ids", []))
+            ),
+            success_criteria=tuple(
+                _string_list(_json_field("success_criteria", []))
+            ),
+            disconfirming_criteria=tuple(
+                _string_list(_json_field("disconfirming_criteria", []))
+            ),
+            created_by=str(raw.get("created_by") or ""),
             created_at=str(raw.get("created_at") or ""),
             updated_at=str(raw.get("updated_at") or ""),
         )
@@ -1153,6 +1260,19 @@ def validate_transition(
     ):
         raise InvalidStateTransition(
             current_value, target_value, "completion contract is not verified"
+        )
+    if (
+        current_status
+        in {
+            ObjectiveStatus.SUPPORTED,
+            ObjectiveStatus.REFUTED,
+            ObjectiveStatus.INCONCLUSIVE,
+        }
+        and target_status == ObjectiveStatus.COMPLETED
+        and not completion_verified
+    ):
+        raise InvalidStateTransition(
+            current_value, target_value, "objective result is not backed by verified evidence"
         )
     if (
         current_status == ObjectiveStatus.STALLED

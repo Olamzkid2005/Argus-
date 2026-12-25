@@ -72,7 +72,10 @@ from .auth_sessions import (
     persist_auth_context,
     redact_arguments,
 )
-from .engagement_observations import extract_observations, get_observation_store
+from .engagement_observations import (
+    extract_structured_observations,
+    get_observation_store,
+)
 from .reasoning_profiles import (
     build_reasoning_profile_directive,
     build_reasoning_profile_guidance,
@@ -623,6 +626,18 @@ class ReActAgent:
         self.last_budget_stop = None
         # Structured observations are engagement-keyed and survive phases.
         self.observation_store = get_observation_store()
+        # Offensive investigation engine (objective -> strategy -> capability ->
+        # result -> revision). It is wired lazily into the ordinary planning
+        # path once an engagement-scoped repository is available; it is not
+        # behind an opt-in feature flag.
+        self._offensive_engine: Any = None
+        self._offensive_repo: Any = None
+        self._offensive_engine_disabled = False
+        self._offensive_context: dict[str, Any] = {}
+        self._offensive_actions: dict[str, dict[str, Any]] = {}
+        self._offensive_notes: list[dict[str, Any]] = []
+        self._offensive_last_decision: dict[str, Any] | None = None
+        self._offensive_last_result: dict[str, Any] | None = None
         # Stage 6.1: one cumulative budget for the engagement, including the
         # wall-clock deadline and failed/fallback LLM accounting. Persisted when
         # a real engagement has a store; tests inject an in-memory ledger.
@@ -953,14 +968,65 @@ class ReActAgent:
 
     @staticmethod
     def _identity_for_action(arguments: dict | None) -> str:
-        """Which identity an action names, if any."""
+        """Which identity an action names, if any.
+
+        Includes the real login/register ``extra`` JSON parameter, whose
+        ``email``/``username`` field names the identity being authenticated.
+        """
         if not isinstance(arguments, dict):
             return ""
         for key in ("identity", "email", "username", "user"):
             value = arguments.get(key)
             if isinstance(value, str) and value:
                 return value
+        extra = arguments.get("extra")
+        if isinstance(extra, str) and extra.strip():
+            try:
+                import json as _json
+
+                parsed = _json.loads(extra)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                for key in ("identity", "email", "username", "user"):
+                    value = parsed.get(key)
+                    if isinstance(value, str) and value:
+                        return value
         return ""
+
+    def _resolve_execution_identity(self, symbolic: str):
+        """Resolve an offensive action's identity against configured sessions."""
+        from investigation_intelligence.identity_contract import (
+            configured_identities,
+            resolve_identity,
+        )
+
+        engine = self._get_offensive_engine()
+        configured = configured_identities(
+            (getattr(engine, "identities", []) or [])
+            + list(self.auth_sessions.identities(self.engagement_id or ""))
+        ) if engine is not None else self.auth_sessions.identities(
+            self.engagement_id or ""
+        )
+        return resolve_identity(symbolic, configured)
+
+    def _tool_has_identity_parameter(self, tool: str) -> bool:
+        """Whether a registered tool explicitly accepts an identity argument."""
+        try:
+            for metadata in self.registry.list_tools() or []:
+                if not isinstance(metadata, dict) or metadata.get("name") != tool:
+                    continue
+                for param in metadata.get("parameters") or []:
+                    if isinstance(param, dict) and str(param.get("name") or "") in {
+                        "identity",
+                        "email",
+                        "username",
+                        "user",
+                    }:
+                        return True
+        except Exception:
+            return False
+        return False
 
     def auth_headers_for(self, identity: str | None = None) -> dict[str, str]:
         """Headers for exactly this identity, never a mixed or other session."""
@@ -1593,14 +1659,30 @@ class ReActAgent:
                 def run_auth_tool(target: str = "", **kwargs):
                     import requests
 
+                    # The real login/register schema exposes one JSON "extra"
+                    # parameter. Parse it so the adapter receives the selected
+                    # identity's credentials without a test-only signature.
+                    extra_raw = kwargs.pop("extra", None)
+                    if isinstance(extra_raw, str) and extra_raw.strip():
+                        try:
+                            parsed_extra = json.loads(extra_raw)
+                        except (TypeError, ValueError):
+                            parsed_extra = {}
+                        if isinstance(parsed_extra, dict):
+                            kwargs = {**parsed_extra, **kwargs}
+                    elif isinstance(extra_raw, dict):
+                        kwargs = {**extra_raw, **kwargs}
+                    login_url = kwargs.pop("login_url", None)
                     http_session = requests.Session()
+                    # Never seed one identity's session as the base context for
+                    # another identity's login.
                     if tn == "register":
                         from agent.tools.register_tool import run_register
 
                         result, ctx = run_register(
                             target=target,
                             http_session=http_session,
-                            auth_context=self._auth_context,
+                            auth_context=None,
                             engagement_id=self.engagement_id or "",
                         )
                     else:
@@ -1611,12 +1693,18 @@ class ReActAgent:
                         result, ctx = run_login(
                             target=target,
                             http_session=http_session,
-                            auth_context=self._auth_context,
+                            auth_context=None,
                             email=email,
                             password=password,
+                            login_url=login_url,
                         )
                     if ctx and ctx.is_authenticated():
-                        self.set_auth_context(ctx)
+                        scope_identity = (
+                            self.current_auth_identity()
+                            or getattr(ctx, "email", "")
+                            or self._current_identity
+                        )
+                        self.set_auth_context(ctx, identity=scope_identity)
                         # Persist identity-scoped for Celery retry resilience
                         # and for a sibling process (checkpoint hydration).
                         if self.engagement_id:
@@ -1625,7 +1713,7 @@ class ReActAgent:
                             save_auth_checkpoint(
                                 self.engagement_id,
                                 ctx,
-                                identity=getattr(ctx, "email", "") or self._current_identity,
+                                identity=scope_identity,
                             )
                     return result
 
@@ -4199,6 +4287,356 @@ Based on these findings, what capabilities should the next phase use?
         )
         self.spec_service.submit_outcome(submission, tenant_id=tenant_id)
 
+    # ── Offensive investigation engine integration ───────────────────────
+
+    def _offensive_credentials_for(self, identity: str) -> dict[str, Any]:
+        """In-memory credential provider for the offensive identity adapter."""
+        from investigation_intelligence.identity_contract import (
+            identity_credentials,
+        )
+
+        credentials = identity_credentials(identity, self._offensive_context)
+        provider = getattr(self, "_offensive_credential_provider", None)
+        if callable(provider):
+            try:
+                supplied = provider(identity)
+                if isinstance(supplied, dict):
+                    merged = {**credentials, **supplied}
+                    return merged
+            except Exception:
+                pass
+        return credentials
+
+    def _has_valid_identity_session(self, identity: str) -> bool:
+        """Whether this engagement already holds a valid session for identity."""
+        identity = str(identity or "").strip()
+        if not identity or not self.engagement_id:
+            return False
+        try:
+            session = self.auth_sessions.get(self.engagement_id, identity)
+            if session is None or getattr(session, "expired", False):
+                return False
+            context = getattr(session, "context", None)
+            return context is not None and bool(
+                getattr(context, "session", None)
+                or getattr(context, "authorization", "")
+                or getattr(context, "cookie_string", "")
+            )
+        except Exception:
+            return False
+
+    def set_offensive_context(self, **values: Any) -> None:
+        """Attach authorized engagement context for the investigation engine.
+
+        Recognised keys include target_url, identities (explicitly configured
+        authorized test identities), owner_identity, environment and
+        context_profile. This is context only; it grants no execution authority.
+        """
+        for key, value in values.items():
+            if value not in (None, "", [], {}):
+                self._offensive_context[key] = value
+        if self._offensive_engine is not None:
+            self._offensive_engine.context.update(self._offensive_context)
+            if values.get("identities"):
+                from investigation_intelligence.identity_contract import (
+                    configured_identities,
+                )
+
+                self._offensive_engine.identities = configured_identities(
+                    values["identities"]
+                )
+                self._offensive_engine.generator.identities = list(
+                    self._offensive_engine.identities
+                )
+                self._offensive_engine.resolver.available_identities = set(
+                    self._offensive_engine.identities
+                )
+
+    def _get_offensive_engine(self):
+        """Return the live offensive engine, or None when no store exists."""
+        if self._offensive_engine is not None:
+            return self._offensive_engine
+        if self._offensive_engine_disabled or not self.engagement_id:
+            return None
+        import os
+
+        repo = self._offensive_repo
+        try:
+            if repo is None:
+                configured = any(
+                    os.getenv(name)
+                    for name in (
+                        "ARGUS_INVESTIGATION_DB",
+                        "ARGUS_LOCAL_MODE",
+                        "DATABASE_URL",
+                    )
+                )
+                if not configured:
+                    # No engagement database configured yet. Do not mark the
+                    # engine disabled: a later phase may attach one.
+                    return None
+                from database.investigation_repository import (
+                    InvestigationRepository,
+                )
+
+                repo = InvestigationRepository()
+                self._offensive_repo = repo
+            from investigation_intelligence.offensive_engine import (
+                OffensiveInvestigationEngine,
+            )
+            from investigation_intelligence.strategies import RevisionBudget
+
+            context = dict(self._offensive_context)
+            recon = getattr(self, "_recon_context", None)
+            if not context.get("target_url") and recon is not None:
+                candidate = str(getattr(recon, "target_url", "") or "")
+                if candidate:
+                    context["target_url"] = candidate
+            identities = [
+                str(item).strip()
+                for item in (context.get("identities") or [])
+                if str(item).strip()
+            ]
+            try:
+                identities = list(
+                    dict.fromkeys(
+                        [
+                            *identities,
+                            *self.auth_sessions.identities(self.engagement_id),
+                        ]
+                    )
+                )
+            except Exception:
+                pass
+            from investigation_intelligence.llm_proposer import build_llm_proposer
+
+            proposer = build_llm_proposer(
+                llm_client=getattr(self, "llm_client", None),
+                budget=self.budget,
+            )
+            canonical_graph = None
+            configured_graph = context.get("canonical_graph")
+            if configured_graph is not None:
+                canonical_graph = configured_graph
+            else:
+                import os
+
+                if os.getenv("DATABASE_URL") and os.getenv(
+                    "ARGUS_LOCAL_MODE", ""
+                ).lower() not in ("1", "true"):
+                    try:
+                        # The graph write surface is dispatcher-owned: build the
+                        # graph through the orchestrator's allow-listed factory
+                        # rather than importing the repository here.
+                        from orchestrator_pkg.planning.engagement_intelligence import (
+                            EngagementIntelligenceRuntime,
+                        )
+                        from orchestrator_pkg.planning.spec_graph_activation import (
+                            DualGraphActivator,
+                        )
+
+                        graph_obj = EngagementIntelligenceRuntime._default_graph()
+                        if graph_obj is not None:
+                            canonical_graph = DualGraphActivator(
+                                graph_obj,
+                                str(self.engagement_id),
+                            )
+                    except Exception:
+                        canonical_graph = None
+            engine = OffensiveInvestigationEngine(
+                repo,
+                engagement_id=str(self.engagement_id),
+                registry=self.registry,
+                observation_store=self.observation_store,
+                spec_service=self.spec_service,
+                incremental_intelligence=getattr(
+                    self, "incremental_intelligence", None
+                ),
+                identities=identities,
+                context=context,
+                llm_proposer=proposer,
+                canonical_graph=canonical_graph,
+                budget=RevisionBudget(
+                    max_revisions=int(context.get("max_strategy_revisions", 3)),
+                    max_executions=int(context.get("max_investigation_executions", 18)),
+                    stagnation_limit=int(context.get("stagnation_limit", 3)),
+                    retry_limit=int(context.get("retry_limit", 2)),
+                ),
+                agent_id="react-agent",
+                auth_sessions=self.auth_sessions,
+                credential_provider=self._offensive_credentials_for,
+            )
+            self._offensive_engine = engine
+            try:
+                engine.start_retry_worker()
+            except Exception:
+                pass
+            return engine
+        except Exception as exc:  # noqa: BLE001 - engine failure must not break run
+            logger.debug("Offensive engine unavailable: %s", exc)
+            self._offensive_engine_disabled = True
+            self._offensive_notes.append(
+                {"kind": "degraded", "reason": f"offensive engine unavailable: {exc}"}
+            )
+            return None
+
+    def _offensive_next_action(
+        self, task: str, target: str = ""
+    ) -> AgentAction | None:
+        """Ask the investigation engine for the next governed action.
+
+        Returns an AgentAction when an objective has an executable strategy
+        step. Returns None for idle/blocked/awaiting-verification states so the
+        existing LLM/deterministic plan can cover other work without bypassing
+        the objective lifecycle (the state is recorded in _offensive_notes).
+        """
+        engine = self._get_offensive_engine()
+        if engine is None:
+            return None
+        try:
+            if (
+                target
+                and not engine.context.get("target_url")
+                and str(target).startswith(("http://", "https://"))
+            ):
+                engine.context["target_url"] = str(target)
+            decision = engine.next_action()
+        except Exception as exc:  # noqa: BLE001 - never break the agent loop
+            logger.debug("Offensive next_action failed: %s", exc)
+            self._offensive_notes.append(
+                {"kind": "error", "stage": "next_action", "reason": str(exc)}
+            )
+            return None
+        self._offensive_last_decision = decision
+        self._offensive_notes.append(
+            {
+                "kind": "decision",
+                "type": decision.get("type"),
+                "objective_id": decision.get("objective_id"),
+                "strategy_id": decision.get("strategy_id"),
+                "step_id": decision.get("step_id"),
+                "reason": decision.get("reason"),
+            }
+        )
+        if len(self._offensive_notes) > 200:
+            del self._offensive_notes[:-200]
+        if decision.get("type") != "tool":
+            return None
+        tool = str(decision.get("tool") or "")
+        arguments = dict(decision.get("arguments") or {})
+        if not tool or self.registry.get_tool(tool) is None:
+            logger.debug(
+                "Offensive engine proposed unregistered tool %r; refusing", tool
+            )
+            return None
+        reasoning = (
+            f"Offensive investigation objective {decision.get('objective_id')}: "
+            f"{decision.get('security_question') or ''} | step "
+            f"{decision.get('step_intent') or decision.get('step_id')}: "
+            f"{decision.get('expected_observation') or ''} "
+            f"(strategy {decision.get('strategy_id')} rev {decision.get('strategy_revision')})"
+        )
+        action = AgentAction(
+            tool=tool,
+            arguments=arguments,
+            reasoning=reasoning[:500],
+            source="offensive_engine",
+            hypothesis_tested=str(decision.get("security_question") or ""),
+            expected_result=str(decision.get("expected_observation") or ""),
+            confidence=0.7,
+        )
+        action._offensive_action = decision  # type: ignore[attr-defined]
+        action._offensive_identity = decision.get("identity") or ""  # type: ignore[attr-defined]
+        self._offensive_actions[action.action_id] = decision
+        return action
+
+    def _offensive_after_result(
+        self, action: AgentAction, result: AgentResult
+    ) -> dict[str, Any] | None:
+        """Feed an execution result into the observation/strategy lifecycle."""
+        engine = self._get_offensive_engine()
+        if engine is None:
+            return None
+        try:
+            carried = getattr(action, "_offensive_action", None)
+            if carried is None:
+                carried = self._offensive_actions.get(
+                    getattr(action, "action_id", "")
+                )
+            if carried is not None:
+                summary = engine.record_result(carried, result)
+                try:
+                    hypotheses = summary.get("hypotheses_created") or None
+                    if hypotheses:
+                        engine.create_objectives_from_hypotheses(hypotheses)
+                    if not summary.get("graph_objectives"):
+                        engine.analyze_graph()
+                except Exception:
+                    pass
+                self._offensive_last_result = summary
+                self._offensive_notes.append(
+                    {
+                        "kind": "result",
+                        "objective_id": carried.get("objective_id"),
+                        "objective_status": summary.get("objective_status"),
+                        "verdict": (summary.get("evaluation") or {}).get("verdict"),
+                    }
+                )
+                if len(self._offensive_notes) > 200:
+                    del self._offensive_notes[:-200]
+                return summary
+            # Ordinary (LLM/deterministic) actions still feed the same
+            # observation -> hypothesis -> objective -> graph pipeline.
+            arguments = redact_arguments(action.arguments)
+            summary_text = build_observation_summary(action.tool, result)
+            records = extract_structured_observations(
+                str(self.engagement_id),
+                action.tool,
+                arguments,
+                success=bool(getattr(result, "success", False)),
+                summary=summary_text,
+                result=result,
+                action_id=getattr(action, "action_id", ""),
+                identity=self._identity_for_action(action.arguments),
+            )
+            ingestion = engine.ingest_observations(records)
+            hypotheses = ingestion.get("hypotheses_created") or None
+            if hypotheses:
+                engine.create_objectives_from_hypotheses(hypotheses)
+            engine.analyze_graph()
+            summary = {
+                "observations": ingestion.get("observations") or [],
+                "hypotheses_created": ingestion.get("hypotheses_created") or [],
+            }
+            self._offensive_last_result = summary
+            return summary
+        except Exception as exc:  # noqa: BLE001 - reasoning failure is non-fatal
+            logger.debug("Offensive result processing failed: %s", exc)
+            self._offensive_notes.append(
+                {"kind": "error", "stage": "record_result", "reason": str(exc)}
+            )
+            return None
+
+    def offensive_investigation_status(self) -> dict[str, Any]:
+        """Expose the persisted investigation state for traces and tests."""
+        engine = self._get_offensive_engine()
+        if engine is None:
+            return {"available": False, "notes": list(self._offensive_notes)}
+        return {
+            "available": True,
+            "objectives": self._offensive_repo.list_objectives(
+                str(self.engagement_id)
+            ),
+            "hypotheses": self._offensive_repo.list_hypotheses(
+                str(self.engagement_id)
+            ),
+            "strategies": self._offensive_repo.list_strategies(
+                str(self.engagement_id)
+            ),
+            "metrics": engine.metrics_summary(),
+            "notes": list(self._offensive_notes),
+        }
+
     def plan_next_action(
         self,
         task: str,
@@ -4271,6 +4709,15 @@ Based on these findings, what capabilities should the next phase use?
                 )
             except Exception as exc:  # pragma: no cover - diagnostic only
                 logger.debug("Degradation status unavailable: %s", exc)
+
+        # Default offensive investigation path: an active objective with a
+        # resolved strategy step is selected before generic LLM tool choice.
+        # The objective/strategy lifecycle is deterministic and works without
+        # an LLM; every concrete action still passes the governance checks in
+        # run() before dispatch.
+        offensive_action = self._offensive_next_action(task, target or "")
+        if offensive_action is not None:
+            return offensive_action
 
         if (
             not llm_ordering_disabled
@@ -5885,6 +6332,71 @@ Based on these findings, what capabilities should the next phase use?
                 logger.warning(message)
                 return AgentResult(tool=tool, success=False, error=message)
         args = dict(action.arguments or {}) if isinstance(action.arguments, dict) else {}
+        explicit_identity = str(getattr(action, "_offensive_identity", "") or "")
+        if explicit_identity:
+            engine = self._get_offensive_engine()
+            if (
+                tool in ("login", "register")
+                and not self._tool_has_identity_parameter(tool)
+                and self._has_valid_identity_session(explicit_identity)
+            ):
+                return AgentResult(
+                    tool=tool,
+                    success=True,
+                    output=json.dumps(
+                        {
+                            "authenticated": True,
+                            "identity": explicit_identity,
+                            "reused_session": True,
+                        }
+                    ),
+                )
+            if tool == "http_request" and not self._tool_has_identity_parameter(tool):
+                # Real http_request has no identity parameter: inject only the
+                # selected identity's session headers for this call.
+                try:
+                    headers = self.auth_headers_for(explicit_identity)
+                except Exception:
+                    headers = {}
+                if headers:
+                    existing = args.get("headers")
+                    if isinstance(existing, str):
+                        try:
+                            parsed = json.loads(existing)
+                        except (TypeError, ValueError):
+                            parsed = {}
+                        existing = parsed if isinstance(parsed, dict) else {}
+                    merged = dict(existing or {}) if isinstance(existing, dict) else {}
+                    for key, value in headers.items():
+                        merged[key] = value
+                    args["headers"] = merged
+            elif tool in ("login", "register") and not self._tool_has_identity_parameter(tool):
+                credentials = (
+                    engine.credentials_for(explicit_identity)
+                    if engine is not None
+                    else {}
+                )
+                extra_raw = args.get("extra")
+                if isinstance(extra_raw, str) and extra_raw.strip():
+                    try:
+                        parsed_extra = json.loads(extra_raw)
+                    except (TypeError, ValueError):
+                        parsed_extra = {}
+                    extra = dict(parsed_extra) if isinstance(parsed_extra, dict) else {}
+                elif isinstance(extra_raw, dict):
+                    extra = dict(extra_raw)
+                else:
+                    extra = {}
+                for key in ("email", "username"):
+                    if not extra.get(key):
+                        extra[key] = explicit_identity
+                for key in ("password", "email", "username", "login_url", "headers"):
+                    if credentials.get(key) not in (None, "") and key not in extra:
+                        extra[key] = credentials[key]
+                for key in ("password", "email", "username", "login_url"):
+                    if credentials.get(key) not in (None, ""):
+                        extra[key] = credentials[key]
+                args["extra"] = json.dumps(extra, sort_keys=True)
         original_timeout = args.pop("timeout", TOOL_TIMEOUT_DEFAULT)
         try:
             original_timeout = float(original_timeout)
@@ -6117,11 +6629,24 @@ Based on these findings, what capabilities should the next phase use?
             self._in_loop_hypotheses = []
             self._in_loop_hypothesis_ids = set()
             self._hypothesis_persisted_ids = set()
-        # Extract and store adaptive plan text from initial context
+        # Extract and store adaptive plan text from initial context. Secret
+        # material is never written into history or prompts.
         if initial_context:
+            from investigation_intelligence.context_safety import (
+                is_sensitive_key,
+                sanitize_value,
+            )
+
             self._adaptive_plan_text = initial_context.get("adaptive_plan", "")
-            # Incorporate remaining initial context into history (sans plan)
-            remaining = {k: v for k, v in initial_context.items() if k != "adaptive_plan"}
+            remaining = {
+                k: sanitize_value(v)
+                for k, v in initial_context.items()
+                if k not in {"adaptive_plan", "recon_context"}
+                and not is_sensitive_key(k)
+            }
+            remaining = {
+                k: v for k, v in remaining.items() if v not in (None, "", [], {})
+            }
             if remaining:
                 self.add_to_history("system", f"Initial context: {remaining}")
         results = []
@@ -6140,6 +6665,35 @@ Based on these findings, what capabilities should the next phase use?
         # avoiding mangling URLs like "https://example.com:8080" → "//example.com:8080".
         _task_phase, _parsed_target = parse_task_target(task)
         initial_target = _parsed_target or task
+        # Carry explicitly configured identities/context into the offensive
+        # engine. Nothing here authorizes execution; it scopes reasoning.
+        if isinstance(initial_context, dict):
+            for key in (
+                "identities",
+                "target_url",
+                "owner_identity",
+                "environment",
+                "context_profile",
+                "max_strategy_revisions",
+                "max_investigation_executions",
+                "stagnation_limit",
+                "retry_limit",
+                "max_path_depth",
+                "max_paths",
+                "max_path_objectives",
+                "objective_lease_seconds",
+                "identity_credentials",
+                "credentials",
+                "identity_config",
+                "authenticated_identities",
+            ):
+                value = initial_context.get(key)
+                if value not in (None, "", [], {}):
+                    self._offensive_context[key] = value
+        if str(initial_target).startswith(("http://", "https://")):
+            self._offensive_context.setdefault("target_url", str(initial_target))
+        self._offensive_actions = {}
+        self._offensive_notes = []
 
         # Restore AuthContext from checkpoint if available (Celery retry resilience)
         if self._auth_context is None and self.engagement_id:
@@ -6444,8 +6998,96 @@ Based on these findings, what capabilities should the next phase use?
                 )
 
             # Stage 5.2 item 4: remember which identity this action is for, so
-            # auth injection and verifiers use that user's session only.
-            self._active_identity = self._identity_for_action(action.arguments)
+            # auth injection and verifiers use that user's session only. An
+            # offensive action's explicit identity comes from the identity
+            # contract, not from a test-only tool argument.
+            explicit_offensive_identity = str(
+                getattr(action, "_offensive_identity", "") or ""
+            )
+            if explicit_offensive_identity:
+                execution_resolution = self._resolve_execution_identity(
+                    explicit_offensive_identity
+                )
+                if not execution_resolution.resolved:
+                    result = AgentResult(
+                        tool=action.tool,
+                        success=False,
+                        error=(
+                            "REQUIRES_OPERATOR_INPUT: "
+                            + execution_resolution.reason
+                        ),
+                    )
+                    tried_tools.add(action.tool)
+                    results.append(result)
+                    try:
+                        self._offensive_after_result(action, result)
+                    except Exception:
+                        logger.debug(
+                            "Offensive result processing failed after identity block",
+                            exc_info=True,
+                        )
+                    continue
+                self._active_identity = execution_resolution.identity
+                explicit_offensive_identity = execution_resolution.identity
+            else:
+                self._active_identity = self._identity_for_action(action.arguments)
+
+            # Fail closed when the selected identity has no usable credentials or
+            # session for a real authentication/HTTP adapter. Never borrow the
+            # other identity's session.
+            execution_error = ""
+            if explicit_offensive_identity:
+                engine = self._get_offensive_engine()
+                if action.tool in ("login", "register") and not self._tool_has_identity_parameter(
+                    action.tool
+                ):
+                    credentials = (
+                        engine.credentials_for(explicit_offensive_identity)
+                        if engine is not None
+                        else {}
+                    )
+                    has_secret = any(
+                        credentials.get(key)
+                        for key in (
+                            "password",
+                            "headers",
+                            "cookie",
+                            "cookies",
+                            "authorization",
+                            "bearer",
+                        )
+                    )
+                    if not has_secret and not self._has_valid_identity_session(
+                        explicit_offensive_identity
+                    ):
+                        execution_error = (
+                            "REQUIRES_OPERATOR_INPUT: no credentials configured "
+                            f"for identity {explicit_offensive_identity}"
+                        )
+                elif action.tool == "http_request" and not self._tool_has_identity_parameter(
+                    "http_request"
+                ):
+                    try:
+                        self.auth_headers_for(explicit_offensive_identity)
+                    except Exception as exc:
+                        execution_error = (
+                            "REQUIRES_OPERATOR_INPUT: no valid session for identity "
+                            f"{explicit_offensive_identity}: {exc}"
+                        )
+            if execution_error:
+                result = AgentResult(
+                    tool=action.tool, success=False, error=execution_error
+                )
+                tried_tools.add(action.tool)
+                results.append(result)
+                try:
+                    self._offensive_after_result(action, result)
+                except Exception:
+                    logger.debug(
+                        "Offensive result processing failed after session block",
+                        exc_info=True,
+                    )
+                continue
 
             # Execute tool with scope validation
             if not self._validate_arguments(action):
@@ -6459,6 +7101,13 @@ Based on these findings, what capabilities should the next phase use?
                 )
                 tried_tools.add(action.tool)
                 results.append(result)
+                try:
+                    self._offensive_after_result(action, result)
+                except Exception:
+                    logger.debug(
+                        "Offensive result processing failed after scope block",
+                        exc_info=True,
+                    )
                 continue
             # ── Execute tool with graceful degradation recovery ──
             # Blocker 10 fix: When a tool fails (timeout, exception, empty output),
@@ -6673,14 +7322,16 @@ Based on these findings, what capabilities should the next phase use?
             # auth, findings, failures) so later phases and decisions see them.
             self.action_policy.record(action.tool, action.arguments)
             if self.engagement_id:
-                records = extract_observations(
+                records = extract_structured_observations(
                     self.engagement_id,
                     action.tool,
                     redact_arguments(action.arguments),
                     success=result.success,
                     summary=observation,
-                    result={"findings": result.findings, "output": result.output},
+                    result=result,
                     action_id=getattr(action, "action_id", ""),
+                    identity=getattr(action, "_offensive_identity", "")
+                    or self._identity_for_action(action.arguments),
                 )
                 self.observation_store.record_many(records)
 
@@ -6729,6 +7380,15 @@ Based on these findings, what capabilities should the next phase use?
                     logger.debug(
                         "In-loop hypothesis generation failed", exc_info=True
                     )
+
+            # ── Offensive investigation engine: observation -> objective ->
+            # strategy -> capability -> revision lifecycle ──
+            try:
+                self._offensive_after_result(action, result)
+            except Exception:
+                logger.debug(
+                    "Offensive result processing failed", exc_info=True
+                )
 
             # Track execution iteration in EngagementState
             if (

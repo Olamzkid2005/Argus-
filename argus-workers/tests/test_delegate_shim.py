@@ -209,6 +209,21 @@ def test_no_files_for_the_language_is_a_skip_not_a_clean_scan(monkeypatch, tmp_p
 
 SEMGREP = shutil.which("semgrep")
 
+# The real-scanner tests below invoke semgrep with its rule packs, which needs
+# the network and minutes per case. They run in CI, where the packs are
+# available; locally they are opt-in with ARGUS_RUN_REAL_SCANNERS=1 so a
+# developer's suite stays fast and offline-safe.
+RUN_REAL_SCANNERS = bool(os.getenv("CI") or os.getenv("GITHUB_ACTIONS")) or (
+    os.getenv("ARGUS_RUN_REAL_SCANNERS") == "1"
+)
+requires_real_scanner = pytest.mark.skipif(
+    SEMGREP is None or not RUN_REAL_SCANNERS,
+    reason=(
+        "real scanner tests run in CI only "
+        "(set ARGUS_RUN_REAL_SCANNERS=1 to run them locally)"
+    ),
+)
+
 LANGUAGE_FIXTURES = {
     "eslint": (
         "index.js",
@@ -232,7 +247,7 @@ eval(cp.execSync("id").toString());
 }
 
 
-@pytest.mark.skipif(SEMGREP is None, reason="semgrep is not installed on this worker")
+@requires_real_scanner
 @pytest.mark.parametrize("case", sorted(LANGUAGE_FIXTURES))
 def test_vulnerable_source_is_never_reported_clean_against_the_real_scanner(tmp_path, case):
     """Pins the real semgrep behaviour per language: a file with a textbook sink must
@@ -521,7 +536,7 @@ def urllib_path(url):
     return urlsplit(url).path
 
 
-@pytest.mark.skipif(SEMGREP is None, reason="semgrep is not installed on this worker")
+@requires_real_scanner
 def test_the_old_javascript_pack_can_never_report_clean(tmp_path, monkeypatch):
     """Regression pin: with the previous p/javascript mapping, a file containing
     eval()/execSync scanned clean. Whatever pack is configured, a scan that cannot
@@ -622,7 +637,7 @@ public class ReportServlet {
 """
 
 
-@pytest.mark.skipif(SEMGREP is None, reason="semgrep is not installed on this worker")
+@requires_real_scanner
 def test_brakeman_detects_a_real_rails_controller(tmp_path):
     target = tmp_path / "app" / "controllers"
     target.mkdir(parents=True)
@@ -637,7 +652,7 @@ def test_brakeman_detects_a_real_rails_controller(tmp_path):
     assert not any(kind.endswith("_NEGATIVE") for kind in kinds)
 
 
-@pytest.mark.skipif(SEMGREP is None, reason="semgrep is not installed on this worker")
+@requires_real_scanner
 def test_spotbugs_detects_a_real_java_servlet(tmp_path):
     target = tmp_path / "src"
     target.mkdir()
@@ -651,7 +666,7 @@ def test_spotbugs_detects_a_real_java_servlet(tmp_path):
     assert not any(kind.endswith("_NEGATIVE") for kind in kinds)
 
 
-@pytest.mark.skipif(SEMGREP is None, reason="semgrep is not installed on this worker")
+@requires_real_scanner
 def test_java_command_injection_alone_is_a_coverage_gap_not_a_clean_negative(tmp_path):
     """No semgrep Java pack flags Runtime.exec, so a class whose only flaw is command
     injection must be reported as unverified instead of clean."""

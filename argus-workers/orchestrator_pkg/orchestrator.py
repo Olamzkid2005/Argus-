@@ -1415,9 +1415,45 @@ class Orchestrator:
                 _initial_ctx: dict = {
                     "recon_context": recon_context,
                     "target": target,
+                    "target_url": target,
                 }
                 if hasattr(self, "_adaptive_plan_text") and self._adaptive_plan_text:
                     _initial_ctx["adaptive_plan"] = self._adaptive_plan_text
+                # Authorized identities configured for this engagement scoping
+                # only; no credentials are copied into initial context/history.
+                _identities = self._offensive_identities_from_auth(
+                    auth_config, dual_auth_config
+                )
+                assessment_cfg = getattr(self, "_assessment_identities", None)
+                if isinstance(assessment_cfg, dict):
+                    for key, entry in assessment_cfg.items():
+                        label = ""
+                        if isinstance(entry, dict):
+                            label = str(
+                                entry.get("email")
+                                or entry.get("username")
+                                or entry.get("identity")
+                                or key
+                            ).strip()
+                        else:
+                            label = str(key or "").strip()
+                        if label and label not in _identities:
+                            _identities.append(label)
+                if _identities:
+                    _initial_ctx["identities"] = _identities
+                _credentials = self._offensive_credentials_from_auth(
+                    auth_config, dual_auth_config
+                )
+                if _credentials and hasattr(agent, "set_offensive_context"):
+                    try:
+                        agent.set_offensive_context(
+                            identity_credentials=_credentials
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Could not attach in-memory offensive credentials",
+                            exc_info=True,
+                        )
 
                 results = agent.run(
                     task=f"scan: {target}",
@@ -3557,6 +3593,12 @@ class Orchestrator:
         else:
             report_data = report_svc.generate(job)
 
+        # Verified objective-linked findings that reach the report close the
+        # verification -> reporting loop in the investigation engine.
+        for finding in job.get("findings") or []:
+            if isinstance(finding, dict):
+                self._notify_offensive_report(finding)
+
         # ── 2. TargetProfileService — target profile upsert ──
         profile_svc = TargetProfileService(
             engagement_id=self.engagement_id,
@@ -3580,6 +3622,243 @@ class Orchestrator:
             "spec_learning": spec_learning,
             "trace_id": get_trace_id(),
         }
+
+    # ── Offensive investigation engine hooks ────────────────────────────
+
+    @staticmethod
+    def _offensive_identities_from_auth(auth_config, dual_auth_config) -> list[str]:
+        """Extract authorized test identity labels without copying secrets."""
+        identities: list[str] = []
+
+        def collect(value) -> None:
+            if isinstance(value, dict):
+                for key in ("email", "username", "user", "identity"):
+                    item = value.get(key)
+                    if isinstance(item, str) and item.strip():
+                        identities.append(item.strip())
+                for key in (
+                    "primary",
+                    "secondary",
+                    "owner",
+                    "actor",
+                    "accounts",
+                    "identities",
+                    "users",
+                ):
+                    if key in value:
+                        collect(value[key])
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    collect(item)
+
+        collect(auth_config)
+        collect(dual_auth_config)
+        return list(dict.fromkeys(identities))
+
+    def _offensive_credentials_from_auth(self, auth_config, dual_auth_config) -> dict:
+        """Collect runtime credentials from authorized auth config, in memory only.
+
+        The result is handed to the agent through a controlled provider and is
+        never added to initial context, history, prompts or persisted metadata.
+        """
+        credentials: dict = {}
+        credential_fields = {
+            "password",
+            "passwd",
+            "pwd",
+            "headers",
+            "cookie",
+            "cookies",
+            "cookie_string",
+            "authorization",
+            "bearer",
+            "token",
+            "access_token",
+            "api_key",
+        }
+
+        def collect(value, role="") -> None:
+            if isinstance(value, dict):
+                lowered = {str(k).lower() for k in value}
+                has_identity = any(
+                    key in value for key in ("email", "username", "user", "identity", "id")
+                )
+                has_secret = bool(lowered & credential_fields)
+                if has_identity and has_secret:
+                    label = str(
+                        value.get("email")
+                        or value.get("username")
+                        or value.get("user")
+                        or value.get("identity")
+                        or value.get("id")
+                        or role
+                    ).strip()
+                    if label:
+                        entry = dict(value)
+                        existing = credentials.get(label)
+                        if isinstance(existing, dict):
+                            entry = {**entry, **existing}
+                        credentials[label] = entry
+                        for alias in (
+                            str(value.get("email") or "").strip(),
+                            str(value.get("username") or "").strip(),
+                            str(value.get("identity") or "").strip(),
+                        ):
+                            if alias:
+                                alias_existing = credentials.get(alias)
+                                if isinstance(alias_existing, dict):
+                                    credentials[alias] = {**entry, **alias_existing}
+                                else:
+                                    credentials[alias] = entry
+                for key, item in value.items():
+                    if key in {
+                        "primary",
+                        "secondary",
+                        "owner",
+                        "actor",
+                        "accounts",
+                        "identities",
+                        "users",
+                    } or isinstance(item, (dict, list, tuple)):
+                        collect(item, str(key))
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    collect(item, role)
+
+        collect(auth_config)
+        collect(dual_auth_config)
+        # Explicit in-memory assessment identities are authorized runtime
+        # inputs and are included through the same in-memory provider.
+        assessment = getattr(self, "_assessment_identities", None)
+        if isinstance(assessment, dict):
+            for key, entry in assessment.items():
+                if isinstance(entry, dict):
+                    collect({**entry, "identity": entry.get("identity") or key})
+        return credentials
+
+    def _offensive_engine(self):
+        cached = getattr(self, "_offensive_engine_instance", None)
+        if cached is not None:
+            return cached
+        if not getattr(self, "engagement_id", None):
+            return None
+        import os
+
+        if not any(
+            os.getenv(name)
+            for name in (
+                "ARGUS_INVESTIGATION_DB",
+                "ARGUS_LOCAL_MODE",
+                "DATABASE_URL",
+            )
+        ):
+            return None
+        try:
+            from database.investigation_repository import InvestigationRepository
+            from investigation_intelligence.offensive_engine import (
+                OffensiveInvestigationEngine,
+            )
+
+            repo = getattr(self, "_offensive_repo", None)
+            if repo is None:
+                repo = InvestigationRepository()
+                self._offensive_repo = repo
+            engine = OffensiveInvestigationEngine(
+                repo,
+                engagement_id=str(self.engagement_id),
+                registry=getattr(self, "_offensive_registry", None),
+                agent_id="orchestrator",
+            )
+            self._offensive_engine_instance = engine
+            try:
+                engine.start_retry_worker()
+            except Exception:
+                pass
+            return engine
+        except Exception as exc:  # noqa: BLE001 - non-fatal
+            logger.debug("Offensive engine unavailable in orchestrator: %s", exc)
+            return None
+
+    def _offensive_verification_payload(self, finding: dict) -> dict | None:
+        """Build the verification payload passed to the engine.
+
+        No fallback verifier/contract identity is invented and a raw ``success``
+        status is never accepted as verification. The engine resolves the
+        authoritative persisted verification record by id and validates it; a
+        finding without such an id produces no payload.
+        """
+        verification = finding.get("verification")
+        payload = dict(verification) if isinstance(verification, dict) else {}
+        if not str(payload.get("verification_result_id") or "").strip():
+            result_id = str(finding.get("verification_result_id") or "").strip()
+            if result_id:
+                payload["verification_result_id"] = result_id
+        if not str(payload.get("verification_result_id") or "").strip():
+            return None
+        finding_id = str(finding.get("id") or finding.get("finding_id") or "").strip()
+        if finding_id:
+            payload.setdefault("finding_id", finding_id)
+        # Copy matching top-level provenance fields only when the verification
+        # block omitted them; the engine still validates them against the row.
+        for key in (
+            "proof_status",
+            "contract_id",
+            "contract_version",
+            "verifier_id",
+            "verifier_version",
+            "evidence_refs",
+            "verification_timestamp",
+        ):
+            if payload.get(key) in (None, "", []) and finding.get(key) not in (None, "", []):
+                payload[key] = finding[key]
+        return payload
+
+    def _notify_offensive_verification(self, finding: dict) -> bool:
+        objective_id = str(finding.get("objective_id") or "").strip()
+        if not objective_id:
+            return False
+        payload = self._offensive_verification_payload(finding)
+        if payload is None:
+            return False
+        engine = self._offensive_engine()
+        if engine is None:
+            return False
+        try:
+            result = engine.record_verification(objective_id, payload)
+            return bool(isinstance(result, dict) and result.get("verified"))
+        except Exception as exc:  # noqa: BLE001 - non-fatal
+            logger.debug("Offensive verification hook failed: %s", exc)
+            return False
+
+    def _notify_offensive_report(self, finding: dict) -> bool:
+        objective_id = str(finding.get("objective_id") or "").strip()
+        if not objective_id:
+            return False
+        payload = self._offensive_verification_payload(finding)
+        if payload is None:
+            return False
+        engine = self._offensive_engine()
+        if engine is None:
+            return False
+        try:
+            objective = engine.repo.get_objective(engine.engagement_id, objective_id)
+            if objective is None:
+                return False
+            proof = (objective.get("provenance") or {}).get("verification") or {}
+            if not isinstance(proof, dict) or not proof.get("verification_result_id"):
+                return False
+            if objective.get("status") != "COMPLETED":
+                return False
+            finding_id = str(
+                finding.get("id") or finding.get("finding_id") or ""
+            ).strip()
+            if finding_id and str(proof.get("finding_id") or "") != finding_id:
+                return False
+            result = engine.note_report(objective_id, finding_id=finding_id)
+            return bool(isinstance(result, dict) and result.get("recorded"))
+        except Exception as exc:  # noqa: BLE001 - non-fatal
+            logger.debug("Offensive reporting hook failed: %s", exc)
+            return False
 
     @staticmethod
     def _finding_evidence_refs_for_replan(finding: dict) -> list[str]:
@@ -4292,6 +4571,12 @@ class Orchestrator:
             replanning=replanning,
             job=job,
         )
+
+        # Verified objective-linked findings promote their investigation
+        # objectives and confirm relevant graph edges. Non-fatal.
+        for candidate in learning_findings:
+            if isinstance(candidate, dict):
+                self._notify_offensive_verification(candidate)
 
         # ── Phase 1e: verified weaknesses create follow-on investigation paths ──
         # Only a verified JWT weakness qualifies; a suspicion produces nothing.

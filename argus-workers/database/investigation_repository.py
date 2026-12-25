@@ -89,6 +89,16 @@ CREATE TABLE IF NOT EXISTS investigation_intel_objectives (
     supersedes TEXT,
     provenance TEXT NOT NULL DEFAULT '{}',
     candidate_path_refs TEXT NOT NULL DEFAULT '[]',
+    statement TEXT NOT NULL DEFAULT '',
+    security_question TEXT NOT NULL DEFAULT '',
+    rationale TEXT NOT NULL DEFAULT '',
+    source_observation_ids TEXT NOT NULL DEFAULT '[]',
+    source_hypothesis_ids TEXT NOT NULL DEFAULT '[]',
+    supporting_evidence_refs TEXT NOT NULL DEFAULT '[]',
+    related_objective_ids TEXT NOT NULL DEFAULT '[]',
+    success_criteria TEXT NOT NULL DEFAULT '[]',
+    disconfirming_criteria TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL DEFAULT '',
     claim_token TEXT,
     lease_expires_at TEXT,
     last_heartbeat_at TEXT,
@@ -303,6 +313,206 @@ CREATE TABLE IF NOT EXISTS investigation_events (
     UNIQUE (engagement_id, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS idx_inv_events_queue ON investigation_events(engagement_id, status, sequence);
+
+CREATE TABLE IF NOT EXISTS investigation_observations (
+    observation_id TEXT NOT NULL,
+    engagement_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    source_tool TEXT NOT NULL DEFAULT '',
+    action_id TEXT NOT NULL DEFAULT '',
+    status_code INTEGER,
+    facts TEXT NOT NULL DEFAULT '{}',
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    observed_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, observation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_inv_observations_engagement ON investigation_observations(engagement_id, observed_at);
+CREATE INDEX IF NOT EXISTS idx_inv_observations_kind ON investigation_observations(engagement_id, kind);
+
+CREATE TABLE IF NOT EXISTS investigation_hypotheses (
+    hypothesis_id TEXT NOT NULL,
+    engagement_id TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    suspected_behavior TEXT NOT NULL DEFAULT '',
+    explanation TEXT NOT NULL DEFAULT '',
+    security_question TEXT NOT NULL DEFAULT '',
+    target_entities TEXT NOT NULL DEFAULT '[]',
+    source_observation_ids TEXT NOT NULL DEFAULT '[]',
+    supporting_observation_ids TEXT NOT NULL DEFAULT '[]',
+    refuting_observation_ids TEXT NOT NULL DEFAULT '[]',
+    supporting_evidence_refs TEXT NOT NULL DEFAULT '[]',
+    refuting_evidence_refs TEXT NOT NULL DEFAULT '[]',
+    supporting_criteria TEXT NOT NULL DEFAULT '[]',
+    disconfirming_criteria TEXT NOT NULL DEFAULT '[]',
+    uncertainty TEXT NOT NULL DEFAULT '',
+    objective_ids TEXT NOT NULL DEFAULT '[]',
+    confidence REAL NOT NULL DEFAULT 0.5,
+    status TEXT NOT NULL DEFAULT 'PROPOSED',
+    canonical_key TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT 'deterministic',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, hypothesis_id)
+);
+CREATE INDEX IF NOT EXISTS idx_inv_hypotheses_status ON investigation_hypotheses(engagement_id, status);
+CREATE INDEX IF NOT EXISTS idx_inv_hypotheses_canonical ON investigation_hypotheses(engagement_id, canonical_key);
+
+CREATE TABLE IF NOT EXISTS attack_strategies (
+    strategy_id TEXT NOT NULL,
+    engagement_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL,
+    hypothesis_ids TEXT NOT NULL DEFAULT '[]',
+    rationale TEXT NOT NULL DEFAULT '',
+    target_entities TEXT NOT NULL DEFAULT '[]',
+    required_identities TEXT NOT NULL DEFAULT '[]',
+    preconditions TEXT NOT NULL DEFAULT '[]',
+    expected_observations TEXT NOT NULL DEFAULT '[]',
+    disconfirming_observations TEXT NOT NULL DEFAULT '[]',
+    completion_criteria TEXT NOT NULL DEFAULT '[]',
+    risk_assessment TEXT NOT NULL DEFAULT '{}',
+    confidence REAL NOT NULL DEFAULT 0.5,
+    priority REAL NOT NULL DEFAULT 0.5,
+    revision INTEGER NOT NULL DEFAULT 1,
+    parent_strategy_id TEXT,
+    status TEXT NOT NULL DEFAULT 'PROPOSED',
+    revision_trigger TEXT NOT NULL DEFAULT '',
+    revision_reason TEXT NOT NULL DEFAULT '',
+    revision_kind TEXT NOT NULL DEFAULT '',
+    reasoning_mode TEXT NOT NULL DEFAULT 'deterministic',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, strategy_id)
+);
+CREATE INDEX IF NOT EXISTS idx_inv_strategies_objective ON attack_strategies(engagement_id, objective_id, revision);
+CREATE INDEX IF NOT EXISTS idx_inv_strategies_status ON attack_strategies(engagement_id, status);
+CREATE INDEX IF NOT EXISTS idx_inv_strategies_parent ON attack_strategies(engagement_id, parent_strategy_id);
+
+CREATE TABLE IF NOT EXISTS strategy_steps (
+    step_id TEXT NOT NULL,
+    engagement_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    step_order INTEGER NOT NULL DEFAULT 0,
+    intent TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    target_entities TEXT NOT NULL DEFAULT '[]',
+    prerequisites TEXT NOT NULL DEFAULT '[]',
+    required_capabilities TEXT NOT NULL DEFAULT '[]',
+    expected_observation TEXT NOT NULL DEFAULT '',
+    disconfirming_observation TEXT NOT NULL DEFAULT '',
+    completion_condition TEXT NOT NULL DEFAULT '',
+    identity TEXT NOT NULL DEFAULT '',
+    expected_identity_behavior TEXT NOT NULL DEFAULT '',
+    mapped_tool TEXT NOT NULL DEFAULT '',
+    mapped_arguments TEXT NOT NULL DEFAULT '{}',
+    capability_resolution TEXT NOT NULL DEFAULT '{}',
+    execution_status TEXT NOT NULL DEFAULT 'PENDING',
+    result_refs TEXT NOT NULL DEFAULT '[]',
+    evidence_refs TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, step_id)
+);
+CREATE INDEX IF NOT EXISTS idx_inv_strategy_steps ON strategy_steps(engagement_id, strategy_id, step_order);
+
+CREATE TABLE IF NOT EXISTS strategy_revisions (
+    revision_id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    previous_strategy_id TEXT NOT NULL DEFAULT '',
+    revision_number INTEGER NOT NULL DEFAULT 1,
+    revision_kind TEXT NOT NULL DEFAULT '',
+    trigger TEXT NOT NULL DEFAULT '',
+    triggering_observation_ids TEXT NOT NULL DEFAULT '[]',
+    reason TEXT NOT NULL DEFAULT '',
+    changed_steps TEXT NOT NULL DEFAULT '[]',
+    retained_steps TEXT NOT NULL DEFAULT '[]',
+    abandoned_steps TEXT NOT NULL DEFAULT '[]',
+    new_prerequisites TEXT NOT NULL DEFAULT '[]',
+    expected_outcomes TEXT NOT NULL DEFAULT '[]',
+    supporting_evidence_refs TEXT NOT NULL DEFAULT '[]',
+    previous_snapshot TEXT NOT NULL DEFAULT '{}',
+    new_snapshot TEXT NOT NULL DEFAULT '{}',
+    meaningful INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inv_revisions_strategy ON strategy_revisions(engagement_id, strategy_id, revision_number);
+CREATE INDEX IF NOT EXISTS idx_inv_revisions_objective ON strategy_revisions(engagement_id, objective_id, created_at);
+
+CREATE TABLE IF NOT EXISTS investigation_metric_events (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL NOT NULL DEFAULT 0,
+    tags TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inv_metric_events ON investigation_metric_events(engagement_id, metric, created_at);
+
+CREATE TABLE IF NOT EXISTS investigation_observation_cursors (
+    engagement_id TEXT NOT NULL,
+    cursor_name TEXT NOT NULL,
+    observed_at TEXT NOT NULL DEFAULT '',
+    observation_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, cursor_name)
+);
+
+CREATE TABLE IF NOT EXISTS investigation_execution_results (
+    engagement_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    objective_id TEXT NOT NULL DEFAULT '',
+    strategy_id TEXT NOT NULL DEFAULT '',
+    step_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'processing',
+    phases TEXT NOT NULL DEFAULT '{}',
+    phase_data TEXT NOT NULL DEFAULT '{}',
+    owner_id TEXT NOT NULL DEFAULT '',
+    claim_token TEXT NOT NULL DEFAULT '',
+    lease_expires_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    result_summary TEXT NOT NULL DEFAULT '{}',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, execution_id)
+);
+CREATE INDEX IF NOT EXISTS idx_exec_results_status ON investigation_execution_results(engagement_id, status);
+
+CREATE TABLE IF NOT EXISTS investigation_observation_retries (
+    engagement_id TEXT NOT NULL,
+    cursor_name TEXT NOT NULL,
+    observation_id TEXT NOT NULL,
+    observed_at TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    next_retry_at TEXT,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, cursor_name, observation_id)
+);
+
+CREATE TABLE IF NOT EXISTS investigation_graph_sync (
+    engagement_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    next_retry_at TEXT,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (engagement_id, entity_type, entity_id)
+);
 """
 
 
@@ -356,7 +566,56 @@ _OBJECTIVE_JSON = {
     "blocking_reasons": [],
     "provenance": {},
     "candidate_path_refs": [],
+    "source_observation_ids": [],
+    "source_hypothesis_ids": [],
+    "supporting_evidence_refs": [],
+    "related_objective_ids": [],
+    "success_criteria": [],
+    "disconfirming_criteria": [],
 }
+_OBSERVATION_JSON = {"facts": {}}
+_HYPOTHESIS_JSON = {
+    "target_entities": [],
+    "source_observation_ids": [],
+    "supporting_observation_ids": [],
+    "refuting_observation_ids": [],
+    "supporting_evidence_refs": [],
+    "refuting_evidence_refs": [],
+    "supporting_criteria": [],
+    "disconfirming_criteria": [],
+    "objective_ids": [],
+}
+_STRATEGY_JSON = {
+    "hypothesis_ids": [],
+    "target_entities": [],
+    "required_identities": [],
+    "preconditions": [],
+    "expected_observations": [],
+    "disconfirming_observations": [],
+    "completion_criteria": [],
+    "risk_assessment": {},
+}
+_STEP_JSON = {
+    "target_entities": [],
+    "prerequisites": [],
+    "required_capabilities": [],
+    "mapped_arguments": {},
+    "capability_resolution": {},
+    "result_refs": [],
+    "evidence_refs": [],
+}
+_REVISION_JSON = {
+    "triggering_observation_ids": [],
+    "changed_steps": [],
+    "retained_steps": [],
+    "abandoned_steps": [],
+    "new_prerequisites": [],
+    "expected_outcomes": [],
+    "supporting_evidence_refs": [],
+    "previous_snapshot": {},
+    "new_snapshot": {},
+}
+_METRIC_JSON = {"tags": {}}
 _ATTEMPT_JSON = {
     "tool_executions": [],
     "evidence_generated": [],
@@ -427,6 +686,16 @@ _OBJECTIVE_UPDATE_FIELDS = frozenset(
         "supersedes",
         "provenance",
         "candidate_path_refs",
+        "statement",
+        "security_question",
+        "rationale",
+        "source_observation_ids",
+        "source_hypothesis_ids",
+        "supporting_evidence_refs",
+        "related_objective_ids",
+        "success_criteria",
+        "disconfirming_criteria",
+        "created_by",
     }
 )
 
@@ -586,6 +855,76 @@ class InvestigationRepository:
             try:
                 if self._dialect == "sqlite":
                     self._conn.executescript(SCHEMA_SQL)
+                    # Tables created by an older local database do not gain
+                    # columns from CREATE TABLE IF NOT EXISTS. Additive ALTERs
+                    # keep existing SQLite databases compatible.
+                    existing = {
+                        str(row[1])
+                        for row in self._conn.execute(
+                            "PRAGMA table_info(investigation_intel_objectives)"
+                        ).fetchall()
+                    }
+                    additions = {
+                        "statement": "TEXT NOT NULL DEFAULT ''",
+                        "security_question": "TEXT NOT NULL DEFAULT ''",
+                        "rationale": "TEXT NOT NULL DEFAULT ''",
+                        "source_observation_ids": "TEXT NOT NULL DEFAULT '[]'",
+                        "source_hypothesis_ids": "TEXT NOT NULL DEFAULT '[]'",
+                        "supporting_evidence_refs": "TEXT NOT NULL DEFAULT '[]'",
+                        "related_objective_ids": "TEXT NOT NULL DEFAULT '[]'",
+                        "success_criteria": "TEXT NOT NULL DEFAULT '[]'",
+                        "disconfirming_criteria": "TEXT NOT NULL DEFAULT '[]'",
+                        "created_by": "TEXT NOT NULL DEFAULT ''",
+                    }
+                    for column, ddl in additions.items():
+                        if column not in existing:
+                            self._conn.execute(
+                                f"ALTER TABLE investigation_intel_objectives ADD COLUMN {column} {ddl}"
+                            )
+                    # Same additive guarantee for the strategy and recovery tables.
+                    for table, table_additions in (
+                        (
+                            "attack_strategies",
+                            {
+                                "reasoning_mode": "TEXT NOT NULL DEFAULT 'deterministic'"
+                            },
+                        ),
+                        (
+                            "strategy_steps",
+                            {
+                                "identity": "TEXT NOT NULL DEFAULT ''",
+                                "expected_identity_behavior": "TEXT NOT NULL DEFAULT ''",
+                            },
+                        ),
+                        (
+                            "investigation_observation_retries",
+                            {
+                                "status": "TEXT NOT NULL DEFAULT 'pending'",
+                                "next_retry_at": "TEXT",
+                                "lease_owner": "TEXT NOT NULL DEFAULT ''",
+                                "lease_expires_at": "TEXT",
+                            },
+                        ),
+                        (
+                            "investigation_graph_sync",
+                            {
+                                "next_retry_at": "TEXT",
+                                "lease_owner": "TEXT NOT NULL DEFAULT ''",
+                                "lease_expires_at": "TEXT",
+                            },
+                        ),
+                    ):
+                        columns = {
+                            str(row[1])
+                            for row in self._conn.execute(
+                                f"PRAGMA table_info({table})"
+                            ).fetchall()
+                        }
+                        for column, ddl in table_additions.items():
+                            if column not in columns:
+                                self._conn.execute(
+                                    f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"
+                                )
                 else:
                     cur.execute(SCHEMA_SQL)
             finally:
@@ -863,6 +1202,16 @@ class InvestigationRepository:
         "supersedes",
         "provenance",
         "candidate_path_refs",
+        "statement",
+        "security_question",
+        "rationale",
+        "source_observation_ids",
+        "source_hypothesis_ids",
+        "supporting_evidence_refs",
+        "related_objective_ids",
+        "success_criteria",
+        "disconfirming_criteria",
+        "created_by",
         "claim_token",
         "lease_expires_at",
         "last_heartbeat_at",
@@ -2197,6 +2546,1616 @@ class InvestigationRepository:
             (engagement_id,),
         )
         return int(_row_value(row, "count", 0) or 0)
+
+    # ── Offensive observation records ────────────────────────────────────
+
+    def _observation_row(self, row: Any) -> dict[str, Any] | None:
+        return _parse_row(row, _OBSERVATION_JSON)
+
+    def upsert_observation(
+        self,
+        engagement_id: str,
+        observation: Mapping[str, Any],
+        *,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        observation_id = str(observation.get("observation_id") or "")
+        kind = str(observation.get("kind") or "")
+        if not engagement_id or not observation_id or not kind:
+            raise RepositoryValidationError(
+                "engagement_id, observation_id and kind are required"
+            )
+        now_iso = to_iso(now)
+        observed_iso = to_iso(observation.get("observed_at") or now_iso)
+        facts = observation.get("facts") or {}
+        if not isinstance(facts, Mapping):
+            facts = {}
+        with self.transaction():
+            existing = self._fetchone(
+                "SELECT created_at FROM investigation_observations "
+                "WHERE engagement_id = ? AND observation_id = ?",
+                (engagement_id, observation_id),
+            )
+            created_iso = existing["created_at"] if existing else now_iso
+            self._execute(
+                "INSERT INTO investigation_observations ("
+                "observation_id, engagement_id, kind, subject, target, source_tool, "
+                "action_id, status_code, facts, evidence_ref, observed_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (engagement_id, observation_id) DO UPDATE SET "
+                "subject = excluded.subject, target = excluded.target, "
+                "source_tool = excluded.source_tool, action_id = excluded.action_id, "
+                "status_code = excluded.status_code, facts = excluded.facts, "
+                "evidence_ref = excluded.evidence_ref, observed_at = excluded.observed_at",
+                (
+                    observation_id,
+                    engagement_id,
+                    kind,
+                    str(observation.get("subject") or ""),
+                    str(observation.get("target") or ""),
+                    str(observation.get("source_tool") or ""),
+                    str(observation.get("action_id") or ""),
+                    observation.get("status_code"),
+                    _dumps(dict(facts)),
+                    str(observation.get("evidence_ref") or ""),
+                    observed_iso,
+                    created_iso,
+                ),
+            )
+        row = self._fetchone(
+            "SELECT * FROM investigation_observations "
+            "WHERE engagement_id = ? AND observation_id = ?",
+            (engagement_id, observation_id),
+        )
+        return self._observation_row(row)  # type: ignore[return-value]
+
+    def get_observation(
+        self, engagement_id: str, observation_id: str
+    ) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT * FROM investigation_observations "
+            "WHERE engagement_id = ? AND observation_id = ?",
+            (engagement_id, observation_id),
+        )
+        return self._observation_row(row)
+
+    def list_observations(
+        self,
+        engagement_id: str,
+        *,
+        kind: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM investigation_observations WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        sql += " ORDER BY observed_at ASC, observation_id ASC LIMIT ? OFFSET ?"
+        params.extend([max(1, min(int(limit), 1000)), max(0, int(offset))])
+        return [
+            self._observation_row(row)
+            for row in self._fetchall(sql, params)
+            if row is not None
+        ]  # type: ignore[misc]
+
+    def list_observations_after(
+        self,
+        engagement_id: str,
+        *,
+        kind: str | None = None,
+        observed_at: str = "",
+        observation_id: str = "",
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Keyset page of observations strictly after one cursor position."""
+        sql = "SELECT * FROM investigation_observations WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        if observed_at or observation_id:
+            sql += " AND (observed_at > ? OR (observed_at = ? AND observation_id > ?))"
+            params.extend([observed_at, observed_at, observation_id])
+        sql += " ORDER BY observed_at ASC, observation_id ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        return [
+            self._observation_row(row)
+            for row in self._fetchall(sql, params)
+            if row is not None
+        ]  # type: ignore[misc]
+
+    def get_observation_cursor(
+        self, engagement_id: str, cursor_name: str = "hypothesis_generation"
+    ) -> dict[str, str]:
+        row = self._fetchone(
+            "SELECT * FROM investigation_observation_cursors "
+            "WHERE engagement_id = ? AND cursor_name = ?",
+            (engagement_id, cursor_name),
+        )
+        if row is None:
+            return {"observed_at": "", "observation_id": ""}
+        return {
+            "observed_at": str(row.get("observed_at") or ""),
+            "observation_id": str(row.get("observation_id") or ""),
+        }
+
+    def set_observation_cursor(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        *,
+        observed_at: str,
+        observation_id: str,
+        now: Any = None,
+    ) -> None:
+        now_iso = to_iso(now)
+        with self.transaction():
+            existing = self._fetchone(
+                "SELECT 1 FROM investigation_observation_cursors "
+                "WHERE engagement_id = ? AND cursor_name = ?",
+                (engagement_id, cursor_name),
+            )
+            if existing is None:
+                self._execute(
+                    "INSERT INTO investigation_observation_cursors "
+                    "(engagement_id, cursor_name, observed_at, observation_id, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (engagement_id, cursor_name, observed_at, observation_id, now_iso),
+                )
+            else:
+                self._execute(
+                    "UPDATE investigation_observation_cursors SET observed_at = ?, "
+                    "observation_id = ?, updated_at = ? "
+                    "WHERE engagement_id = ? AND cursor_name = ?",
+                    (observed_at, observation_id, now_iso, engagement_id, cursor_name),
+                )
+
+    # ── Execution-result ledger ──────────────────────────────────────────
+
+    @staticmethod
+    def _execution_result_row(row: Any) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        data = dict(row)
+        for key, default in (
+            ("phases", {}),
+            ("phase_data", {}),
+            ("result_summary", {}),
+        ):
+            raw = data.get(key)
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    data[key] = json.loads(raw)
+                except ValueError:
+                    data[key] = default
+            elif not isinstance(raw, dict):
+                data[key] = default
+        return data
+
+    def claim_execution_result(
+        self,
+        engagement_id: str,
+        execution_id: str,
+        *,
+        objective_id: str = "",
+        strategy_id: str = "",
+        step_id: str = "",
+        owner_id: str = "",
+        lease_seconds: int = 120,
+        now: Any = None,
+    ) -> dict[str, Any] | None:
+        """Atomically claim one execution result for processing.
+
+        A completed row is returned with ``acquired=False`` and
+        ``status='completed'``. A live processing row held by another owner is
+        returned with ``acquired=False``. An expired processing row can be
+        taken over to resume only the phases that were not completed.
+        """
+        if not engagement_id or not execution_id:
+            raise RepositoryValidationError(
+                "engagement_id and execution_id are required"
+            )
+        if not owner_id:
+            raise RepositoryValidationError("owner_id is required")
+        if isinstance(lease_seconds, bool) or int(lease_seconds) < 1:
+            raise RepositoryValidationError("lease_seconds must be positive")
+        now_iso = to_iso(now)
+        lease_iso = add_seconds(now_iso, lease_seconds)
+        with self.transaction():
+            current = self._fetchone(
+                "SELECT * FROM investigation_execution_results "
+                "WHERE engagement_id = ? AND execution_id = ?",
+                (engagement_id, execution_id),
+            )
+            if current is None:
+                token = uuid.uuid4().hex
+                inserted = self._execute(
+                    "INSERT INTO investigation_execution_results "
+                    "(engagement_id, execution_id, objective_id, strategy_id, "
+                    "step_id, status, phases, phase_data, owner_id, claim_token, "
+                    "lease_expires_at, attempts, result_summary, last_error, "
+                    "created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'processing', '{}', '{}', ?, ?, ?, 1, '{}', '', ?, ?) "
+                    "ON CONFLICT (engagement_id, execution_id) DO NOTHING",
+                    (
+                        engagement_id,
+                        execution_id,
+                        objective_id,
+                        strategy_id,
+                        step_id,
+                        owner_id,
+                        token,
+                        lease_iso,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                if inserted:
+                    row = self._execution_result_row(
+                        self._fetchone(
+                            "SELECT * FROM investigation_execution_results "
+                            "WHERE engagement_id = ? AND execution_id = ?",
+                            (engagement_id, execution_id),
+                        )
+                    )
+                    assert row is not None
+                    row["acquired"] = True
+                    return row
+                current = self._fetchone(
+                    "SELECT * FROM investigation_execution_results "
+                    "WHERE engagement_id = ? AND execution_id = ?",
+                    (engagement_id, execution_id),
+                )
+                if current is None:
+                    return None
+            if str(current.get("status") or "") == "completed":
+                row = self._execution_result_row(current)
+                assert row is not None
+                row["acquired"] = False
+                return row
+            lease = current.get("lease_expires_at")
+            expired = not lease or to_iso(lease) <= now_iso
+            if expired:
+                token = uuid.uuid4().hex
+                changed = self._execute(
+                    "UPDATE investigation_execution_results SET owner_id = ?, "
+                    "claim_token = ?, lease_expires_at = ?, attempts = attempts + 1, "
+                    "last_error = '', updated_at = ? "
+                    "WHERE engagement_id = ? AND execution_id = ? "
+                    "AND status = 'processing' AND claim_token = ?",
+                    (
+                        owner_id,
+                        token,
+                        lease_iso,
+                        now_iso,
+                        engagement_id,
+                        execution_id,
+                        str(current.get("claim_token") or ""),
+                    ),
+                )
+                row = self._execution_result_row(
+                    self._fetchone(
+                        "SELECT * FROM investigation_execution_results "
+                        "WHERE engagement_id = ? AND execution_id = ?",
+                        (engagement_id, execution_id),
+                    )
+                )
+                assert row is not None
+                row["acquired"] = bool(changed)
+                return row
+            row = self._execution_result_row(current)
+            assert row is not None
+            row["acquired"] = False
+            return row
+
+    def update_execution_result_phase(
+        self,
+        engagement_id: str,
+        execution_id: str,
+        *,
+        claim_token: str,
+        phase: str,
+        data: Mapping[str, Any] | None = None,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        """Durably mark one phase complete for the current ledger holder."""
+        now_iso = to_iso(now)
+        with self.transaction():
+            current = self._fetchone(
+                "SELECT * FROM investigation_execution_results "
+                "WHERE engagement_id = ? AND execution_id = ?",
+                (engagement_id, execution_id),
+            )
+            if current is None:
+                raise NotFoundError(
+                    f"execution result {execution_id!r} not found in engagement {engagement_id!r}"
+                )
+            if (
+                str(current.get("status") or "") != "processing"
+                or str(current.get("claim_token") or "") != str(claim_token)
+            ):
+                raise ClaimLostError(
+                    f"execution result claim for {execution_id!r} is stale"
+                )
+            phases = current.get("phases")
+            if isinstance(phases, str):
+                try:
+                    phases = json.loads(phases or "{}")
+                except ValueError:
+                    phases = {}
+            phases = dict(phases) if isinstance(phases, dict) else {}
+            phases[str(phase)] = True
+            phase_data = current.get("phase_data")
+            if isinstance(phase_data, str):
+                try:
+                    phase_data = json.loads(phase_data or "{}")
+                except ValueError:
+                    phase_data = {}
+            phase_data = dict(phase_data) if isinstance(phase_data, dict) else {}
+            if isinstance(data, Mapping):
+                phase_data.update(dict(data))
+            changed = self._execute(
+                "UPDATE investigation_execution_results SET phases = ?, "
+                "phase_data = ?, updated_at = ? WHERE engagement_id = ? "
+                "AND execution_id = ? AND status = 'processing' AND claim_token = ?",
+                (
+                    _dumps(phases),
+                    _dumps(phase_data),
+                    now_iso,
+                    engagement_id,
+                    execution_id,
+                    str(claim_token),
+                ),
+            )
+            if changed == 0:
+                raise ClaimLostError(
+                    f"execution result claim for {execution_id!r} was lost"
+                )
+            row = self._execution_result_row(
+                self._fetchone(
+                    "SELECT * FROM investigation_execution_results "
+                    "WHERE engagement_id = ? AND execution_id = ?",
+                    (engagement_id, execution_id),
+                )
+            )
+            assert row is not None
+            return row
+
+    def complete_execution_result(
+        self,
+        engagement_id: str,
+        execution_id: str,
+        *,
+        claim_token: str,
+        summary: Mapping[str, Any] | None = None,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        now_iso = to_iso(now)
+        with self.transaction():
+            changed = self._execute(
+                "UPDATE investigation_execution_results SET status = 'completed', "
+                "result_summary = ?, lease_expires_at = NULL, last_error = '', "
+                "updated_at = ? WHERE engagement_id = ? AND execution_id = ? "
+                "AND status = 'processing' AND claim_token = ?",
+                (
+                    _dumps(dict(summary or {})),
+                    now_iso,
+                    engagement_id,
+                    execution_id,
+                    str(claim_token),
+                ),
+            )
+            if changed == 0:
+                raise ClaimLostError(
+                    f"execution result claim for {execution_id!r} is stale"
+                )
+            row = self._execution_result_row(
+                self._fetchone(
+                    "SELECT * FROM investigation_execution_results "
+                    "WHERE engagement_id = ? AND execution_id = ?",
+                    (engagement_id, execution_id),
+                )
+            )
+            assert row is not None
+            return row
+
+    def fail_execution_result(
+        self,
+        engagement_id: str,
+        execution_id: str,
+        *,
+        claim_token: str,
+        error: str = "",
+        now: Any = None,
+    ) -> None:
+        """Release the lease so a later retry can resume unfinished phases."""
+        now_iso = to_iso(now)
+        self._execute(
+            "UPDATE investigation_execution_results SET last_error = ?, "
+            "lease_expires_at = ?, updated_at = ? WHERE engagement_id = ? "
+            "AND execution_id = ? AND status = 'processing' AND claim_token = ?",
+            (
+                str(error)[:1000],
+                now_iso,
+                now_iso,
+                engagement_id,
+                execution_id,
+                str(claim_token),
+            ),
+        )
+
+    def list_observation_retries(
+        self,
+        engagement_id: str,
+        cursor_name: str = "hypothesis_generation",
+        *,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT * FROM investigation_observation_retries "
+            "WHERE engagement_id = ? AND cursor_name = ?"
+        )
+        params: list[Any] = [engagement_id, cursor_name]
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(str(status))
+        sql += " ORDER BY observed_at ASC, observation_id ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        rows = self._fetchall(sql, params)
+        return [dict(row) for row in rows]
+
+    def get_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+    ) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT * FROM investigation_observation_retries "
+            "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ?",
+            (engagement_id, cursor_name, observation_id),
+        )
+        return dict(row) if row is not None else None
+
+    def enqueue_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+        *,
+        observed_at: str = "",
+        error: str = "",
+        next_retry_at: str | None = None,
+        now: Any = None,
+    ) -> None:
+        if not engagement_id or not observation_id:
+            raise RepositoryValidationError(
+                "engagement_id and observation_id are required"
+            )
+        now_iso = to_iso(now)
+        retry_at = to_iso(next_retry_at) if next_retry_at else now_iso
+        self._execute(
+            "INSERT INTO investigation_observation_retries "
+            "(engagement_id, cursor_name, observation_id, observed_at, attempts, "
+            "status, next_retry_at, lease_owner, lease_expires_at, last_error, "
+            "created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 0, 'pending', ?, '', NULL, ?, ?, ?) "
+            "ON CONFLICT (engagement_id, cursor_name, observation_id) DO UPDATE SET "
+            "observed_at = excluded.observed_at, status = 'pending', "
+            "next_retry_at = excluded.next_retry_at, lease_owner = '', "
+            "lease_expires_at = NULL, last_error = excluded.last_error, "
+            "updated_at = excluded.updated_at",
+            (
+                engagement_id,
+                cursor_name,
+                observation_id,
+                observed_at,
+                retry_at,
+                str(error)[:1000],
+                now_iso,
+                now_iso,
+            ),
+        )
+
+    def claim_due_observation_retries(
+        self,
+        engagement_id: str,
+        cursor_name: str = "hypothesis_generation",
+        *,
+        now: Any = None,
+        lease_owner: str = "worker",
+        lease_seconds: float = 60.0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim retries that are due or whose lease expired.
+
+        A compare-and-swap update guards every claim so two workers cannot
+        process the same observation retry at the same time.
+        """
+        now_iso = to_iso(now)
+        lease_iso = add_seconds(now_iso, lease_seconds)
+        claimed: list[dict[str, Any]] = []
+        with self.transaction():
+            rows = self._fetchall(
+                "SELECT * FROM investigation_observation_retries "
+                "WHERE engagement_id = ? AND cursor_name = ? AND ("
+                "(status = 'pending' AND (next_retry_at IS NULL OR "
+                "next_retry_at = '' OR next_retry_at <= ?)) OR "
+                "(status = 'processing' AND (lease_expires_at IS NULL OR "
+                "lease_expires_at = '' OR lease_expires_at <= ?))) "
+                "ORDER BY observed_at ASC, observation_id ASC LIMIT ?",
+                (
+                    engagement_id,
+                    cursor_name,
+                    now_iso,
+                    now_iso,
+                    max(1, min(int(limit), 1000)),
+                ),
+            )
+            for row in rows:
+                observation_id = str(row.get("observation_id") or "")
+                if not observation_id:
+                    continue
+                token = f"{str(lease_owner or 'worker')}:{uuid.uuid4().hex}"
+                if str(row.get("status") or "") == "processing":
+                    changed = self._execute(
+                        "UPDATE investigation_observation_retries SET "
+                        "status = 'processing', lease_owner = ?, "
+                        "lease_expires_at = ?, attempts = attempts + 1, "
+                        "updated_at = ? WHERE engagement_id = ? AND "
+                        "cursor_name = ? AND observation_id = ? AND "
+                        "status = 'processing' AND lease_owner = ? AND "
+                        "(lease_expires_at IS NULL OR lease_expires_at = '' "
+                        "OR lease_expires_at <= ?)",
+                        (
+                            token,
+                            lease_iso,
+                            now_iso,
+                            engagement_id,
+                            cursor_name,
+                            observation_id,
+                            str(row.get("lease_owner") or ""),
+                            now_iso,
+                        ),
+                    )
+                else:
+                    changed = self._execute(
+                        "UPDATE investigation_observation_retries SET "
+                        "status = 'processing', lease_owner = ?, "
+                        "lease_expires_at = ?, attempts = attempts + 1, "
+                        "updated_at = ? WHERE engagement_id = ? AND "
+                        "cursor_name = ? AND observation_id = ? AND "
+                        "status = 'pending' AND (next_retry_at IS NULL OR "
+                        "next_retry_at = '' OR next_retry_at <= ?)",
+                        (
+                            token,
+                            lease_iso,
+                            now_iso,
+                            engagement_id,
+                            cursor_name,
+                            observation_id,
+                            now_iso,
+                        ),
+                    )
+                if changed == 0:
+                    continue
+                updated = self._fetchone(
+                    "SELECT * FROM investigation_observation_retries "
+                    "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ?",
+                    (engagement_id, cursor_name, observation_id),
+                )
+                if updated is not None:
+                    claimed.append(dict(updated))
+        return claimed
+
+    def complete_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+        *,
+        lease_owner: str,
+        now: Any = None,
+    ) -> bool:
+        if not lease_owner:
+            return False
+        now_iso = to_iso(now)
+        changed = self._execute(
+            "DELETE FROM investigation_observation_retries "
+            "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ? "
+            "AND status = 'processing' AND lease_owner = ? "
+            "AND (lease_expires_at IS NULL OR lease_expires_at = '' "
+            "OR lease_expires_at > ?)",
+            (
+                engagement_id,
+                cursor_name,
+                observation_id,
+                str(lease_owner),
+                now_iso,
+            ),
+        )
+        return changed > 0
+
+    def fail_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+        *,
+        lease_owner: str,
+        error: str = "",
+        next_retry_at: str | None = None,
+        terminal: bool = False,
+        now: Any = None,
+    ) -> bool:
+        if not lease_owner:
+            return False
+        now_iso = to_iso(now)
+        if terminal:
+            changed = self._execute(
+                "UPDATE investigation_observation_retries SET status = 'failed', "
+                "last_error = ?, next_retry_at = NULL, lease_owner = '', "
+                "lease_expires_at = NULL, updated_at = ? WHERE engagement_id = ? "
+                "AND cursor_name = ? AND observation_id = ? AND "
+                "status = 'processing' AND lease_owner = ? "
+                "AND (lease_expires_at IS NULL OR lease_expires_at = '' "
+                "OR lease_expires_at > ?)",
+                (
+                    str(error)[:1000],
+                    now_iso,
+                    engagement_id,
+                    cursor_name,
+                    observation_id,
+                    str(lease_owner),
+                    now_iso,
+                ),
+            )
+        else:
+            retry_at = (
+                to_iso(next_retry_at) if next_retry_at else now_iso
+            )
+            changed = self._execute(
+                "UPDATE investigation_observation_retries SET status = 'pending', "
+                "last_error = ?, next_retry_at = ?, lease_owner = '', "
+                "lease_expires_at = NULL, updated_at = ? WHERE engagement_id = ? "
+                "AND cursor_name = ? AND observation_id = ? AND "
+                "status = 'processing' AND lease_owner = ? "
+                "AND (lease_expires_at IS NULL OR lease_expires_at = '' "
+                "OR lease_expires_at > ?)",
+                (
+                    str(error)[:1000],
+                    retry_at,
+                    now_iso,
+                    engagement_id,
+                    cursor_name,
+                    observation_id,
+                    str(lease_owner),
+                    now_iso,
+                ),
+            )
+        return changed > 0
+
+    def renew_observation_retry_lease(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+        *,
+        lease_owner: str,
+        lease_seconds: float = 60.0,
+        now: Any = None,
+    ) -> bool:
+        """Extend a processing lease only while the caller still owns it."""
+        if not lease_owner:
+            return False
+        now_iso = to_iso(now)
+        lease_iso = add_seconds(now_iso, lease_seconds)
+        changed = self._execute(
+            "UPDATE investigation_observation_retries SET lease_expires_at = ?, "
+            "updated_at = ? WHERE engagement_id = ? AND cursor_name = ? "
+            "AND observation_id = ? AND status = 'processing' "
+            "AND lease_owner = ? "
+            "AND (lease_expires_at IS NULL OR lease_expires_at = '' "
+            "OR lease_expires_at > ?)",
+            (
+                lease_iso,
+                now_iso,
+                engagement_id,
+                cursor_name,
+                observation_id,
+                str(lease_owner),
+                now_iso,
+            ),
+        )
+        return changed > 0
+
+    def clear_observation_retry(
+        self,
+        engagement_id: str,
+        cursor_name: str,
+        observation_id: str,
+    ) -> None:
+        self._execute(
+            "DELETE FROM investigation_observation_retries "
+            "WHERE engagement_id = ? AND cursor_name = ? AND observation_id = ?",
+            (engagement_id, cursor_name, observation_id),
+        )
+
+    # ── Canonical graph reconciliation state ─────────────────────────────
+
+    def get_graph_sync(
+        self,
+        engagement_id: str,
+        entity_type: str,
+        entity_id: str,
+    ) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT * FROM investigation_graph_sync "
+            "WHERE engagement_id = ? AND entity_type = ? AND entity_id = ?",
+            (engagement_id, entity_type, entity_id),
+        )
+        return dict(row) if row is not None else None
+
+    def list_graph_sync(
+        self,
+        engagement_id: str,
+        *,
+        status: str | None = None,
+        entity_type: str | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM investigation_graph_sync WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(str(status))
+        if entity_type is not None:
+            sql += " AND entity_type = ?"
+            params.append(str(entity_type))
+        sql += " ORDER BY entity_type ASC, entity_id ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 5000)))
+        return [dict(row) for row in self._fetchall(sql, params)]
+
+    def mark_graph_sync_pending(
+        self,
+        engagement_id: str,
+        entity_type: str,
+        entity_id: str,
+        *,
+        fingerprint: str = "",
+        now: Any = None,
+    ) -> None:
+        now_iso = to_iso(now)
+        self._execute(
+            "INSERT INTO investigation_graph_sync "
+            "(engagement_id, entity_type, entity_id, fingerprint, status, "
+            "attempts, last_error, next_retry_at, lease_owner, "
+            "lease_expires_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'pending', 0, '', NULL, '', NULL, ?) "
+            "ON CONFLICT (engagement_id, entity_type, entity_id) DO UPDATE SET "
+            "fingerprint = excluded.fingerprint, status = 'pending', "
+            "attempts = 0, last_error = '', next_retry_at = NULL, "
+            "lease_owner = '', lease_expires_at = NULL, "
+            "updated_at = excluded.updated_at",
+            (engagement_id, entity_type, entity_id, fingerprint, now_iso),
+        )
+
+    def mark_graph_sync_synced(
+        self,
+        engagement_id: str,
+        entity_type: str,
+        entity_id: str,
+        *,
+        fingerprint: str = "",
+        lease_owner: str | None = None,
+        now: Any = None,
+    ) -> bool:
+        now_iso = to_iso(now)
+        if lease_owner:
+            changed = self._execute(
+                "UPDATE investigation_graph_sync SET status = 'synced', "
+                "fingerprint = ?, last_error = '', next_retry_at = NULL, "
+                "lease_owner = '', lease_expires_at = NULL, updated_at = ? "
+                "WHERE engagement_id = ? AND entity_type = ? AND entity_id = ? "
+                "AND status = 'processing' AND lease_owner = ?",
+                (
+                    fingerprint,
+                    now_iso,
+                    engagement_id,
+                    entity_type,
+                    entity_id,
+                    str(lease_owner),
+                ),
+            )
+            return changed > 0
+        self._execute(
+            "INSERT INTO investigation_graph_sync "
+            "(engagement_id, entity_type, entity_id, fingerprint, status, "
+            "attempts, last_error, next_retry_at, lease_owner, "
+            "lease_expires_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'synced', 1, '', NULL, '', NULL, ?) "
+            "ON CONFLICT (engagement_id, entity_type, entity_id) DO UPDATE SET "
+            "fingerprint = excluded.fingerprint, status = 'synced', "
+            "attempts = investigation_graph_sync.attempts + 1, "
+            "last_error = '', next_retry_at = NULL, "
+            "lease_owner = '', lease_expires_at = NULL, "
+            "updated_at = excluded.updated_at",
+            (engagement_id, entity_type, entity_id, fingerprint, now_iso),
+        )
+        return True
+
+    def mark_graph_sync_failed(
+        self,
+        engagement_id: str,
+        entity_type: str,
+        entity_id: str,
+        *,
+        fingerprint: str = "",
+        error: str = "",
+        next_retry_at: Any = None,
+        terminal: bool = False,
+        lease_owner: str | None = None,
+        now: Any = None,
+    ) -> bool:
+        now_iso = to_iso(now)
+        if lease_owner:
+            retry_at = (
+                None
+                if terminal
+                else (to_iso(next_retry_at) if next_retry_at else now_iso)
+            )
+            changed = self._execute(
+                "UPDATE investigation_graph_sync SET status = 'failed', "
+                "fingerprint = ?, last_error = ?, next_retry_at = ?, "
+                "lease_owner = '', lease_expires_at = NULL, updated_at = ? "
+                "WHERE engagement_id = ? AND entity_type = ? AND entity_id = ? "
+                "AND status = 'processing' AND lease_owner = ?",
+                (
+                    fingerprint,
+                    str(error)[:1000],
+                    retry_at,
+                    now_iso,
+                    engagement_id,
+                    entity_type,
+                    entity_id,
+                    str(lease_owner),
+                ),
+            )
+            return changed > 0
+        if terminal:
+            retry_value: str | None = None
+        else:
+            retry_value = (
+                to_iso(next_retry_at) if next_retry_at else now_iso
+            )
+        self._execute(
+            "INSERT INTO investigation_graph_sync "
+            "(engagement_id, entity_type, entity_id, fingerprint, status, "
+            "attempts, last_error, next_retry_at, lease_owner, "
+            "lease_expires_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'failed', 1, ?, ?, '', NULL, ?) "
+            "ON CONFLICT (engagement_id, entity_type, entity_id) DO UPDATE SET "
+            "fingerprint = excluded.fingerprint, status = 'failed', "
+            "attempts = investigation_graph_sync.attempts + 1, "
+            "last_error = excluded.last_error, "
+            "next_retry_at = excluded.next_retry_at, lease_owner = '', "
+            "lease_expires_at = NULL, updated_at = excluded.updated_at",
+            (
+                engagement_id,
+                entity_type,
+                entity_id,
+                fingerprint,
+                str(error)[:1000],
+                retry_value,
+                now_iso,
+            ),
+        )
+        return True
+
+    def claim_due_graph_sync(
+        self,
+        engagement_id: str,
+        *,
+        now: Any = None,
+        lease_owner: str = "worker",
+        lease_seconds: float = 60.0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim pending/failed graph-sync rows that are due."""
+        now_iso = to_iso(now)
+        lease_iso = add_seconds(now_iso, lease_seconds)
+        claimed: list[dict[str, Any]] = []
+        with self.transaction():
+            rows = self._fetchall(
+                "SELECT * FROM investigation_graph_sync WHERE engagement_id = ? AND ("
+                "(status = 'pending' AND (next_retry_at IS NULL OR "
+                "next_retry_at = '' OR next_retry_at <= ?)) OR "
+                "(status = 'failed' AND next_retry_at IS NOT NULL AND "
+                "next_retry_at != '' AND next_retry_at <= ?) OR "
+                "(status = 'processing' AND (lease_expires_at IS NULL OR "
+                "lease_expires_at = '' OR lease_expires_at <= ?))) "
+                "ORDER BY entity_type ASC, entity_id ASC LIMIT ?",
+                (
+                    engagement_id,
+                    now_iso,
+                    now_iso,
+                    now_iso,
+                    max(1, min(int(limit), 1000)),
+                ),
+            )
+            for row in rows:
+                entity_type = str(row.get("entity_type") or "")
+                entity_id = str(row.get("entity_id") or "")
+                if not entity_type or not entity_id:
+                    continue
+                token = f"{str(lease_owner or 'worker')}:{uuid.uuid4().hex}"
+                if str(row.get("status") or "") == "processing":
+                    changed = self._execute(
+                        "UPDATE investigation_graph_sync SET status = 'processing', "
+                        "lease_owner = ?, lease_expires_at = ?, "
+                        "attempts = attempts + 1, updated_at = ? "
+                        "WHERE engagement_id = ? AND entity_type = ? AND "
+                        "entity_id = ? AND status = 'processing' AND "
+                        "lease_owner = ? AND (lease_expires_at IS NULL OR "
+                        "lease_expires_at = '' OR lease_expires_at <= ?)",
+                        (
+                            token,
+                            lease_iso,
+                            now_iso,
+                            engagement_id,
+                            entity_type,
+                            entity_id,
+                            str(row.get("lease_owner") or ""),
+                            now_iso,
+                        ),
+                    )
+                else:
+                    changed = self._execute(
+                        "UPDATE investigation_graph_sync SET status = 'processing', "
+                        "lease_owner = ?, lease_expires_at = ?, "
+                        "attempts = attempts + 1, updated_at = ? "
+                        "WHERE engagement_id = ? AND entity_type = ? AND "
+                        "entity_id = ? AND status = ? AND "
+                        "(next_retry_at IS NULL OR next_retry_at = '' OR "
+                        "next_retry_at <= ?)",
+                        (
+                            token,
+                            lease_iso,
+                            now_iso,
+                            engagement_id,
+                            entity_type,
+                            entity_id,
+                            str(row.get("status") or ""),
+                            now_iso,
+                        ),
+                    )
+                if changed == 0:
+                    continue
+                updated = self._fetchone(
+                    "SELECT * FROM investigation_graph_sync WHERE engagement_id = ? "
+                    "AND entity_type = ? AND entity_id = ?",
+                    (engagement_id, entity_type, entity_id),
+                )
+                if updated is not None:
+                    claimed.append(dict(updated))
+        return claimed
+
+    # ── Observation-driven hypotheses ────────────────────────────────────
+
+    def _hypothesis_row(self, row: Any) -> dict[str, Any] | None:
+        return _parse_row(row, _HYPOTHESIS_JSON)
+
+    def save_hypothesis(
+        self,
+        engagement_id: str,
+        hypothesis: Mapping[str, Any],
+        *,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        hypothesis_id = str(hypothesis.get("hypothesis_id") or "")
+        statement = str(hypothesis.get("statement") or "")
+        if not engagement_id or not hypothesis_id or not statement:
+            raise RepositoryValidationError(
+                "engagement_id, hypothesis_id and statement are required"
+            )
+        now_iso = to_iso(now)
+        columns = (
+            "hypothesis_id",
+            "engagement_id",
+            "statement",
+            "suspected_behavior",
+            "explanation",
+            "security_question",
+            "target_entities",
+            "source_observation_ids",
+            "supporting_observation_ids",
+            "refuting_observation_ids",
+            "supporting_evidence_refs",
+            "refuting_evidence_refs",
+            "supporting_criteria",
+            "disconfirming_criteria",
+            "uncertainty",
+            "objective_ids",
+            "confidence",
+            "status",
+            "canonical_key",
+            "created_by",
+            "created_at",
+            "updated_at",
+        )
+        values = [
+            hypothesis_id,
+            engagement_id,
+            statement,
+            str(hypothesis.get("suspected_behavior") or ""),
+            str(hypothesis.get("explanation") or ""),
+            str(hypothesis.get("security_question") or ""),
+            _dumps(list(hypothesis.get("target_entities") or [])),
+            _dumps(list(hypothesis.get("source_observation_ids") or [])),
+            _dumps(list(hypothesis.get("supporting_observation_ids") or [])),
+            _dumps(list(hypothesis.get("refuting_observation_ids") or [])),
+            _dumps(list(hypothesis.get("supporting_evidence_refs") or [])),
+            _dumps(list(hypothesis.get("refuting_evidence_refs") or [])),
+            _dumps(list(hypothesis.get("supporting_criteria") or [])),
+            _dumps(list(hypothesis.get("disconfirming_criteria") or [])),
+            str(hypothesis.get("uncertainty") or ""),
+            _dumps(list(hypothesis.get("objective_ids") or [])),
+            float(hypothesis.get("confidence", 0.5) or 0.0),
+            str(hypothesis.get("status") or "PROPOSED"),
+            str(hypothesis.get("canonical_key") or ""),
+            str(hypothesis.get("created_by") or "deterministic"),
+            now_iso,
+            now_iso,
+        ]
+        update_fields = columns[3:-2]
+        with self.transaction():
+            existing = self._fetchone(
+                "SELECT created_at FROM investigation_hypotheses "
+                "WHERE engagement_id = ? AND hypothesis_id = ?",
+                (engagement_id, hypothesis_id),
+            )
+            if existing is not None:
+                values[-2] = existing["created_at"]
+            placeholders = ", ".join("?" for _ in columns)
+            updates = ", ".join(
+                f"{column} = excluded.{column}" for column in update_fields
+            )
+            self._execute(
+                f"INSERT INTO investigation_hypotheses ({', '.join(columns)}) "
+                f"VALUES ({placeholders}) "
+                f"ON CONFLICT (engagement_id, hypothesis_id) DO UPDATE SET {updates}",
+                values,
+            )
+        row = self._fetchone(
+            "SELECT * FROM investigation_hypotheses "
+            "WHERE engagement_id = ? AND hypothesis_id = ?",
+            (engagement_id, hypothesis_id),
+        )
+        return self._hypothesis_row(row)  # type: ignore[return-value]
+
+    def get_hypothesis(
+        self, engagement_id: str, hypothesis_id: str
+    ) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT * FROM investigation_hypotheses "
+            "WHERE engagement_id = ? AND hypothesis_id = ?",
+            (engagement_id, hypothesis_id),
+        )
+        return self._hypothesis_row(row)
+
+    def list_hypotheses(
+        self,
+        engagement_id: str,
+        *,
+        status: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM investigation_hypotheses WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if status:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at ASC, hypothesis_id ASC LIMIT ? OFFSET ?"
+        params.extend([max(1, min(int(limit), 1000)), max(0, int(offset))])
+        return [
+            self._hypothesis_row(row)
+            for row in self._fetchall(sql, params)
+            if row is not None
+        ]  # type: ignore[misc]
+
+    def find_hypothesis_by_canonical_key(
+        self, engagement_id: str, canonical_key: str
+    ) -> dict[str, Any] | None:
+        if not canonical_key:
+            return None
+        row = self._fetchone(
+            "SELECT * FROM investigation_hypotheses "
+            "WHERE engagement_id = ? AND canonical_key = ? "
+            "ORDER BY created_at ASC LIMIT 1",
+            (engagement_id, canonical_key),
+        )
+        return self._hypothesis_row(row)
+
+    # ── Attack strategies and steps ──────────────────────────────────────
+
+    def _strategy_row(self, row: Any) -> dict[str, Any] | None:
+        return _parse_row(row, _STRATEGY_JSON)
+
+    def _step_row(self, row: Any) -> dict[str, Any] | None:
+        return _parse_row(row, _STEP_JSON)
+
+    _STRATEGY_COLUMNS = (
+        "strategy_id",
+        "engagement_id",
+        "objective_id",
+        "hypothesis_ids",
+        "rationale",
+        "target_entities",
+        "required_identities",
+        "preconditions",
+        "expected_observations",
+        "disconfirming_observations",
+        "completion_criteria",
+        "risk_assessment",
+        "confidence",
+        "priority",
+        "revision",
+        "parent_strategy_id",
+        "status",
+        "revision_trigger",
+        "revision_reason",
+        "revision_kind",
+        "reasoning_mode",
+        "created_by",
+        "created_at",
+        "updated_at",
+    )
+    _STEP_COLUMNS = (
+        "step_id",
+        "engagement_id",
+        "strategy_id",
+        "step_order",
+        "intent",
+        "description",
+        "target_entities",
+        "prerequisites",
+        "required_capabilities",
+        "expected_observation",
+        "disconfirming_observation",
+        "completion_condition",
+        "identity",
+        "expected_identity_behavior",
+        "mapped_tool",
+        "mapped_arguments",
+        "capability_resolution",
+        "execution_status",
+        "result_refs",
+        "evidence_refs",
+        "created_at",
+        "updated_at",
+    )
+
+    def save_strategy(
+        self,
+        engagement_id: str,
+        strategy: Mapping[str, Any],
+        steps: Iterable[Mapping[str, Any]] = (),
+        *,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        strategy_id = str(strategy.get("strategy_id") or "")
+        objective_id = str(strategy.get("objective_id") or "")
+        if not engagement_id or not strategy_id or not objective_id:
+            raise RepositoryValidationError(
+                "engagement_id, strategy_id and objective_id are required"
+            )
+        now_iso = to_iso(now)
+        step_rows = list(steps)
+        with self.transaction():
+            existing = self._fetchone(
+                "SELECT created_at FROM attack_strategies "
+                "WHERE engagement_id = ? AND strategy_id = ?",
+                (engagement_id, strategy_id),
+            )
+            created_iso = existing["created_at"] if existing else now_iso
+            data = dict(strategy)
+            data.setdefault("created_at", created_iso)
+            data["updated_at"] = now_iso
+            values: list[Any] = []
+            for column in self._STRATEGY_COLUMNS:
+                if column == "engagement_id":
+                    value = engagement_id
+                elif column == "strategy_id":
+                    value = strategy_id
+                elif column == "objective_id":
+                    value = objective_id
+                elif column == "created_at":
+                    value = created_iso
+                elif column == "updated_at":
+                    value = now_iso
+                elif column in _STRATEGY_JSON:
+                    value = _dumps(data.get(column, _STRATEGY_JSON[column]) or _STRATEGY_JSON[column])
+                else:
+                    value = data.get(column, "")
+                values.append(value)
+            placeholders = ", ".join("?" for _ in self._STRATEGY_COLUMNS)
+            updates = ", ".join(
+                f"{column} = excluded.{column}"
+                for column in self._STRATEGY_COLUMNS
+                if column not in ("strategy_id", "engagement_id", "created_at")
+            )
+            self._execute(
+                f"INSERT INTO attack_strategies ({', '.join(self._STRATEGY_COLUMNS)}) "
+                f"VALUES ({placeholders}) "
+                f"ON CONFLICT (engagement_id, strategy_id) DO UPDATE SET {updates}",
+                values,
+            )
+            for step in step_rows:
+                step_id = str(step.get("step_id") or "")
+                if not step_id:
+                    continue
+                step_existing = self._fetchone(
+                    "SELECT created_at FROM strategy_steps "
+                    "WHERE engagement_id = ? AND step_id = ?",
+                    (engagement_id, step_id),
+                )
+                step_created = (
+                    step_existing["created_at"] if step_existing else now_iso
+                )
+                step_data = dict(step)
+                step_values: list[Any] = []
+                for column in self._STEP_COLUMNS:
+                    if column == "engagement_id":
+                        value = engagement_id
+                    elif column == "step_id":
+                        value = step_id
+                    elif column == "strategy_id":
+                        value = strategy_id
+                    elif column == "created_at":
+                        value = step_created
+                    elif column == "updated_at":
+                        value = now_iso
+                    elif column in _STEP_JSON:
+                        value = _dumps(
+                            step_data.get(column, _STEP_JSON[column])
+                            if step_data.get(column) is not None
+                            else _STEP_JSON[column]
+                        )
+                    else:
+                        value = step_data.get(column, "")
+                    step_values.append(value)
+                step_placeholders = ", ".join("?" for _ in self._STEP_COLUMNS)
+                step_updates = ", ".join(
+                    f"{column} = excluded.{column}"
+                    for column in self._STEP_COLUMNS
+                    if column not in ("step_id", "engagement_id", "created_at")
+                )
+                self._execute(
+                    f"INSERT INTO strategy_steps ({', '.join(self._STEP_COLUMNS)}) "
+                    f"VALUES ({step_placeholders}) "
+                    f"ON CONFLICT (engagement_id, step_id) DO UPDATE SET {step_updates}",
+                    step_values,
+                )
+        return self.get_strategy(engagement_id, strategy_id) or {}
+
+    def get_strategy(
+        self, engagement_id: str, strategy_id: str
+    ) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT * FROM attack_strategies "
+            "WHERE engagement_id = ? AND strategy_id = ?",
+            (engagement_id, strategy_id),
+        )
+        parsed = self._strategy_row(row)
+        if parsed is None:
+            return None
+        parsed["steps"] = self.list_strategy_steps(engagement_id, strategy_id)
+        return parsed
+
+    def list_strategy_steps(
+        self, engagement_id: str, strategy_id: str
+    ) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT * FROM strategy_steps "
+            "WHERE engagement_id = ? AND strategy_id = ? "
+            "ORDER BY step_order ASC, step_id ASC",
+            (engagement_id, strategy_id),
+        )
+        return [
+            self._step_row(row) for row in rows if row is not None
+        ]  # type: ignore[misc]
+
+    def update_strategy(
+        self,
+        engagement_id: str,
+        strategy_id: str,
+        updates: Mapping[str, Any],
+        *,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        allowed = set(self._STRATEGY_COLUMNS) - {
+            "strategy_id",
+            "engagement_id",
+            "objective_id",
+            "created_at",
+        }
+        unknown = sorted(set(updates) - allowed)
+        if unknown:
+            raise RepositoryValidationError(
+                f"unknown strategy fields: {', '.join(unknown)}"
+            )
+        if not updates:
+            return self.get_strategy(engagement_id, strategy_id) or {}
+        set_parts: list[str] = []
+        params: list[Any] = []
+        for field, value in updates.items():
+            if field in _STRATEGY_JSON:
+                value = _dumps(value if value is not None else _STRATEGY_JSON[field])
+            set_parts.append(f"{field} = ?")
+            params.append(value)
+        set_parts.append("updated_at = ?")
+        params.extend([to_iso(now), engagement_id, strategy_id])
+        with self.transaction():
+            changed = self._execute(
+                f"UPDATE attack_strategies SET {', '.join(set_parts)} "
+                "WHERE engagement_id = ? AND strategy_id = ?",
+                params,
+            )
+            if changed == 0:
+                raise NotFoundError(
+                    f"strategy {strategy_id!r} not found in engagement {engagement_id!r}"
+                )
+        return self.get_strategy(engagement_id, strategy_id) or {}
+
+    def update_strategy_step(
+        self,
+        engagement_id: str,
+        step_id: str,
+        updates: Mapping[str, Any],
+        *,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        allowed = set(self._STEP_COLUMNS) - {
+            "step_id",
+            "engagement_id",
+            "strategy_id",
+            "created_at",
+        }
+        unknown = sorted(set(updates) - allowed)
+        if unknown:
+            raise RepositoryValidationError(
+                f"unknown strategy step fields: {', '.join(unknown)}"
+            )
+        with self.transaction():
+            if not updates:
+                row = self._fetchone(
+                    "SELECT * FROM strategy_steps "
+                    "WHERE engagement_id = ? AND step_id = ?",
+                    (engagement_id, step_id),
+                )
+                if row is None:
+                    raise NotFoundError(
+                        f"strategy step {step_id!r} not found in engagement {engagement_id!r}"
+                    )
+                return self._step_row(row) or {}
+            set_parts: list[str] = []
+            params: list[Any] = []
+            for field, value in updates.items():
+                if field in _STEP_JSON:
+                    value = _dumps(value if value is not None else _STEP_JSON[field])
+                set_parts.append(f"{field} = ?")
+                params.append(value)
+            set_parts.append("updated_at = ?")
+            params.extend([to_iso(now), engagement_id, step_id])
+            changed = self._execute(
+                f"UPDATE strategy_steps SET {', '.join(set_parts)} "
+                "WHERE engagement_id = ? AND step_id = ?",
+                params,
+            )
+            if changed == 0:
+                raise NotFoundError(
+                    f"strategy step {step_id!r} not found in engagement {engagement_id!r}"
+                )
+        row = self._fetchone(
+            "SELECT * FROM strategy_steps WHERE engagement_id = ? AND step_id = ?",
+            (engagement_id, step_id),
+        )
+        return self._step_row(row) or {}
+
+    def list_strategies(
+        self,
+        engagement_id: str,
+        *,
+        objective_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM attack_strategies WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if objective_id:
+            sql += " AND objective_id = ?"
+            params.append(objective_id)
+        if status:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY revision DESC, created_at DESC, strategy_id ASC LIMIT ? OFFSET ?"
+        params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
+        rows = self._fetchall(sql, params)
+        return [
+            self._strategy_row(row) for row in rows if row is not None
+        ]  # type: ignore[misc]
+
+    def latest_strategy(
+        self, engagement_id: str, objective_id: str
+    ) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT strategy_id FROM attack_strategies "
+            "WHERE engagement_id = ? AND objective_id = ? "
+            "ORDER BY revision DESC, created_at DESC LIMIT 1",
+            (engagement_id, objective_id),
+        )
+        if row is None:
+            return None
+        return self.get_strategy(engagement_id, str(row["strategy_id"]))
+
+    def record_strategy_revision(
+        self,
+        engagement_id: str,
+        revision: Mapping[str, Any],
+        *,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        revision_id = str(revision.get("revision_id") or uuid.uuid4().hex)
+        now_iso = to_iso(now)
+        columns = (
+            "revision_id",
+            "engagement_id",
+            "objective_id",
+            "strategy_id",
+            "previous_strategy_id",
+            "revision_number",
+            "revision_kind",
+            "trigger",
+            "triggering_observation_ids",
+            "reason",
+            "changed_steps",
+            "retained_steps",
+            "abandoned_steps",
+            "new_prerequisites",
+            "expected_outcomes",
+            "supporting_evidence_refs",
+            "previous_snapshot",
+            "new_snapshot",
+            "meaningful",
+            "created_at",
+        )
+        data = dict(revision)
+        data.setdefault("revision_id", revision_id)
+        data.setdefault("engagement_id", engagement_id)
+        data.setdefault("created_at", now_iso)
+        values: list[Any] = []
+        for column in columns:
+            value = data.get(column)
+            if column in _REVISION_JSON:
+                value = _dumps(
+                    value if value is not None else _REVISION_JSON[column]
+                )
+            elif column == "meaningful":
+                value = 1 if value else 0
+            elif value is None:
+                value = ""
+            values.append(value)
+        with self.transaction():
+            existing = self._fetchone(
+                "SELECT * FROM strategy_revisions WHERE revision_id = ?",
+                (revision_id,),
+            )
+            if existing is None:
+                placeholders = ", ".join("?" for _ in columns)
+                self._execute(
+                    f"INSERT INTO strategy_revisions ({', '.join(columns)}) "
+                    f"VALUES ({placeholders})",
+                    values,
+                )
+        row = self._fetchone(
+            "SELECT * FROM strategy_revisions WHERE revision_id = ?",
+            (revision_id,),
+        )
+        parsed = _parse_row(row, _REVISION_JSON)
+        if parsed is not None:
+            parsed["meaningful"] = bool(parsed.get("meaningful"))
+        return parsed or {}
+
+    def list_strategy_revisions(
+        self,
+        engagement_id: str,
+        *,
+        strategy_id: str | None = None,
+        objective_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM strategy_revisions WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if strategy_id:
+            sql += " AND strategy_id = ?"
+            params.append(strategy_id)
+        if objective_id:
+            sql += " AND objective_id = ?"
+            params.append(objective_id)
+        sql += " ORDER BY created_at ASC, revision_number ASC LIMIT ? OFFSET ?"
+        params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
+        parsed_rows: list[dict[str, Any]] = []
+        for row in self._fetchall(sql, params):
+            parsed = _parse_row(row, _REVISION_JSON)
+            if parsed is not None:
+                parsed["meaningful"] = bool(parsed.get("meaningful"))
+                parsed_rows.append(parsed)
+        return parsed_rows
+
+    # ── Investigation metric events ──────────────────────────────────────
+
+    def record_metric_event(
+        self,
+        engagement_id: str,
+        metric: str,
+        value: float = 1.0,
+        *,
+        tags: Mapping[str, Any] | None = None,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        if not engagement_id or not metric:
+            raise RepositoryValidationError("engagement_id and metric are required")
+        event_id = uuid.uuid4().hex
+        now_iso = to_iso(now)
+        self._execute(
+            "INSERT INTO investigation_metric_events "
+            "(id, engagement_id, metric, value, tags, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                event_id,
+                engagement_id,
+                metric,
+                float(value),
+                _dumps(dict(tags or {})),
+                now_iso,
+            ),
+        )
+        return {
+            "id": event_id,
+            "engagement_id": engagement_id,
+            "metric": metric,
+            "value": float(value),
+            "tags": dict(tags or {}),
+            "created_at": now_iso,
+        }
+
+    def list_metric_events(
+        self,
+        engagement_id: str,
+        *,
+        metric: str | None = None,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM investigation_metric_events WHERE engagement_id = ?"
+        params: list[Any] = [engagement_id]
+        if metric:
+            sql += " AND metric = ?"
+            params.append(metric)
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
+        params.extend([max(1, min(int(limit), 5000)), max(0, int(offset))])
+        parsed: list[dict[str, Any]] = []
+        for row in self._fetchall(sql, params):
+            item = _parse_row(row, _METRIC_JSON)
+            if item is not None:
+                parsed.append(item)
+        return parsed
 
 
 __all__ = [
