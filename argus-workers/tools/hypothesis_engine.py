@@ -14,7 +14,9 @@ Design:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
 from datetime import datetime
+from typing import Any
 from uuid import uuid4
 
 from models.finding_types import TYPE_TO_FAMILY, VERIFICATION_TOOL_MAP
@@ -55,6 +57,34 @@ class HypothesisEngine:
                 extra={"engagement_id": engagement_id, "error": str(e)},
             )
             return []
+
+    def generate_from_observations(
+        self,
+        observations: list[Any],
+        engagement_id: str,
+        *,
+        context: Mapping[str, Any] | None = None,
+        llm_proposer: Callable[[Mapping[str, Any]], Any] | None = None,
+    ) -> list[dict]:
+        """Generate falsifiable hypotheses from structured runtime observations.
+
+        This path never requires a scanner finding. It normalizes observation
+        records, validates their engagement scope and evidence references,
+        derives suspicious security implications deterministically (an optional
+        LLM proposer can suggest hypotheses, which pass through the same
+        validation), and deduplicates on engagement + target + security question
+        + evidence signature rather than title similarity.
+        """
+        from investigation_intelligence.offensive_hypotheses import (
+            generate_hypotheses_from_observations,
+        )
+
+        return generate_hypotheses_from_observations(
+            observations,
+            engagement_id,
+            context=context,
+            llm_proposer=llm_proposer,
+        )
 
     def _generate_inner(self, findings: list[dict], engagement_id: str) -> list[dict]:
         """Core generation logic — deterministic, rule-based."""

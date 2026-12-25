@@ -8,10 +8,25 @@ from tool_core._compat import NotRequired, StrEnum
 
 
 class HypothesisStatus(StrEnum):
+    """Legacy finding-driven states and observation-driven states.
+
+    The legacy values stay accepted so existing finding-matched hypotheses do
+    not break. Observation-driven hypotheses use the explicit lifecycle
+    PROPOSED -> ACTIVE -> SUPPORTED | REFUTED | INCONCLUSIVE | SUPERSEDED.
+    """
+
     UNVERIFIED = "UNVERIFIED"
     CONFIRMED = "CONFIRMED"
     REJECTED = "REJECTED"
-    # PARTIALLY_VERIFIED — reserved for future verification step granularity
+    PROPOSED = "PROPOSED"
+    ACTIVE = "ACTIVE"
+    SUPPORTED = "SUPPORTED"
+    REFUTED = "REFUTED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    SUPERSEDED = "SUPERSEDED"
+
+
+_ALLOWED_STATUSES = frozenset(status.value for status in HypothesisStatus)
 
 
 class VerificationStep(TypedDict):
@@ -23,8 +38,7 @@ class VerificationStep(TypedDict):
 
 
 class Hypothesis(TypedDict):
-    """A testable conjecture that explains a cluster of findings and proposes
-    verification steps.
+    """A testable conjecture that explains a cluster of findings or observations.
 
     This is a TypedDict for zero-runtime-overhead type checking.
     Validate external input via validate_hypothesis() before accepting it.
@@ -43,6 +57,40 @@ class Hypothesis(TypedDict):
     suggested_tools: list[str]
     created_at: str  # ISO-8601
     updated_at: str  # ISO-8601
+    # ── Observation-driven hypothesis fields (optional for legacy rows) ──
+    statement: NotRequired[str]
+    suspected_behavior: NotRequired[str]
+    explanation: NotRequired[str]
+    security_question: NotRequired[str]
+    target_entities: NotRequired[list[str]]
+    source_observation_ids: NotRequired[list[str]]
+    supporting_observation_ids: NotRequired[list[str]]
+    refuting_observation_ids: NotRequired[list[str]]
+    supporting_evidence_refs: NotRequired[list[str]]
+    refuting_evidence_refs: NotRequired[list[str]]
+    supporting_criteria: NotRequired[list[str]]
+    disconfirming_criteria: NotRequired[list[str]]
+    uncertainty: NotRequired[str]
+    objective_ids: NotRequired[list[str]]
+    created_by: NotRequired[str]
+    canonical_key: NotRequired[str]
+
+
+_LIST_FIELDS = (
+    "finding_ids",
+    "supporting_finding_ids",
+    "refuting_finding_ids",
+    "suggested_tools",
+    "target_entities",
+    "source_observation_ids",
+    "supporting_observation_ids",
+    "refuting_observation_ids",
+    "supporting_evidence_refs",
+    "refuting_evidence_refs",
+    "supporting_criteria",
+    "disconfirming_criteria",
+    "objective_ids",
+)
 
 
 def validate_hypothesis(h: dict, *, source: str = "unknown") -> dict:
@@ -56,16 +104,19 @@ def validate_hypothesis(h: dict, *, source: str = "unknown") -> dict:
     if not isinstance(h.get("id"), str) or not h["id"]:
         errors.append("id must be a non-empty string")
     if not isinstance(h.get("description"), str) or not h["description"].strip():
-        errors.append("description must be a non-empty string")
+        # An observation-driven hypothesis carries a statement; the legacy
+        # description field may be empty if statement is present.
+        statement = h.get("statement")
+        if not isinstance(statement, str) or not statement.strip():
+            errors.append("description must be a non-empty string")
     if not isinstance(h.get("engagement_id"), str) or not h["engagement_id"]:
         errors.append("engagement_id must be a non-empty string")
     confidence = h.get("confidence", -1)
     if not isinstance(confidence, (int, float)) or not (0.0 <= confidence <= 1.0):
         errors.append("confidence must be a float in [0.0, 1.0]")
-    if h.get("status") not in ("UNVERIFIED", "CONFIRMED", "REJECTED"):
+    if h.get("status") not in _ALLOWED_STATUSES:
         errors.append(f"invalid status: {h.get('status')!r}")
-    for list_field in ("finding_ids", "supporting_finding_ids",
-                       "refuting_finding_ids", "suggested_tools"):
+    for list_field in _LIST_FIELDS:
         val = h.get(list_field)
         if val is None:
             h[list_field] = []
@@ -96,7 +147,7 @@ def validate_hypothesis_update(u: dict, *, source: str = "unknown") -> dict:
 
     Each update must have:
       - hypothesis_id: non-empty string
-      - status: one of UNVERIFIED/CONFIRMED/REJECTED (optional, defaults to UNVERIFIED)
+      - status: one of the supported HypothesisStatus values (optional, defaults to UNVERIFIED)
       - confidence: float in [0.0, 1.0] (optional)
       - reasoning: string (optional)
 
@@ -108,11 +159,11 @@ def validate_hypothesis_update(u: dict, *, source: str = "unknown") -> dict:
     if not isinstance(u.get("hypothesis_id"), str) or not u["hypothesis_id"]:
         errors.append("hypothesis_id must be a non-empty string")
     status = u.get("status", "UNVERIFIED")
-    if status not in ("UNVERIFIED", "CONFIRMED", "REJECTED"):
+    if status not in _ALLOWED_STATUSES:
         errors.append(f"invalid status: {status!r}")
     confidence = u.get("confidence", -1)
     if confidence != -1 and (not isinstance(confidence, (int, float)) or not (0.0 <= confidence <= 1.0)):
-            errors.append("confidence must be a float in [0.0, 1.0]")
+        errors.append("confidence must be a float in [0.0, 1.0]")
 
     if errors:
         raise ValueError(f"Hypothesis update validation failed ({source}): {'; '.join(errors)}")

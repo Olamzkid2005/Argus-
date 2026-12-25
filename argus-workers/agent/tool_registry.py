@@ -3,9 +3,10 @@ Tool Registry - Registry of available tools for the agent to use.
 Bridges to the MCP protocol server for tool discovery.
 """
 
+import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from .agent_result import AgentResult
 
@@ -170,6 +171,31 @@ class ToolRegistry:
             if isinstance(result, AgentResult):
                 result.duration_ms = duration
                 return result
+            if isinstance(result, Mapping) and (
+                "output" in result
+                or "success" in result
+                or "error" in result
+                or "findings" in result
+            ):
+                # Structured tool results keep their JSON output. str(dict)
+                # produces a Python repr that observation extraction cannot
+                # parse, silently dropping HTTP status/authorization facts.
+                raw_output = result.get("output")
+                if raw_output is None:
+                    raw_output = ""
+                structured_output = (
+                    raw_output
+                    if isinstance(raw_output, str)
+                    else json.dumps(raw_output, default=str)
+                )
+                return AgentResult(
+                    tool=name,
+                    success=bool(result.get("success", True)),
+                    output=structured_output,
+                    error=str(result.get("error") or result.get("error_message") or ""),
+                    findings=list(result.get("findings") or []),
+                    duration_ms=duration,
+                )
             # Preserve findings and success from non-AgentResult returns
             # (e.g., UnifiedToolResult from tool_runner.run()).
             # Previously these were hardcoded to success=True with empty findings.

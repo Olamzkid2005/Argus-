@@ -1415,9 +1415,17 @@ class Orchestrator:
                 _initial_ctx: dict = {
                     "recon_context": recon_context,
                     "target": target,
+                    "target_url": target,
                 }
                 if hasattr(self, "_adaptive_plan_text") and self._adaptive_plan_text:
                     _initial_ctx["adaptive_plan"] = self._adaptive_plan_text
+                # Authorized identities configured for this engagement scoping
+                # only; no credentials are copied into the engine context.
+                _identities = self._offensive_identities_from_auth(
+                    auth_config, dual_auth_config
+                )
+                if _identities:
+                    _initial_ctx["identities"] = _identities
 
                 results = agent.run(
                     task=f"scan: {target}",
@@ -3557,6 +3565,12 @@ class Orchestrator:
         else:
             report_data = report_svc.generate(job)
 
+        # Verified objective-linked findings that reach the report close the
+        # verification -> reporting loop in the investigation engine.
+        for finding in job.get("findings") or []:
+            if isinstance(finding, dict):
+                self._notify_offensive_report(finding)
+
         # ── 2. TargetProfileService — target profile upsert ──
         profile_svc = TargetProfileService(
             engagement_id=self.engagement_id,
@@ -3580,6 +3594,137 @@ class Orchestrator:
             "spec_learning": spec_learning,
             "trace_id": get_trace_id(),
         }
+
+    # ── Offensive investigation engine hooks ────────────────────────────
+
+    @staticmethod
+    def _offensive_identities_from_auth(auth_config, dual_auth_config) -> list[str]:
+        """Extract authorized test identity labels without copying secrets."""
+        identities: list[str] = []
+
+        def collect(value) -> None:
+            if isinstance(value, dict):
+                for key in ("email", "username", "user", "identity"):
+                    item = value.get(key)
+                    if isinstance(item, str) and item.strip():
+                        identities.append(item.strip())
+                for key in (
+                    "primary",
+                    "secondary",
+                    "owner",
+                    "actor",
+                    "accounts",
+                    "identities",
+                    "users",
+                ):
+                    if key in value:
+                        collect(value[key])
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    collect(item)
+
+        collect(auth_config)
+        collect(dual_auth_config)
+        return list(dict.fromkeys(identities))
+
+    def _offensive_engine(self):
+        cached = getattr(self, "_offensive_engine_instance", None)
+        if cached is not None:
+            return cached
+        if not getattr(self, "engagement_id", None):
+            return None
+        import os
+
+        if not any(
+            os.getenv(name)
+            for name in (
+                "ARGUS_INVESTIGATION_DB",
+                "ARGUS_LOCAL_MODE",
+                "DATABASE_URL",
+            )
+        ):
+            return None
+        try:
+            from database.investigation_repository import InvestigationRepository
+            from investigation_intelligence.offensive_engine import (
+                OffensiveInvestigationEngine,
+            )
+
+            repo = getattr(self, "_offensive_repo", None)
+            if repo is None:
+                repo = InvestigationRepository()
+                self._offensive_repo = repo
+            engine = OffensiveInvestigationEngine(
+                repo,
+                engagement_id=str(self.engagement_id),
+                registry=getattr(self, "_offensive_registry", None),
+                agent_id="orchestrator",
+            )
+            self._offensive_engine_instance = engine
+            return engine
+        except Exception as exc:  # noqa: BLE001 - non-fatal
+            logger.debug("Offensive engine unavailable in orchestrator: %s", exc)
+            return None
+
+    def _notify_offensive_verification(self, finding: dict) -> None:
+        objective_id = str(finding.get("objective_id") or "").strip()
+        if not objective_id:
+            return
+        verification = finding.get("verification")
+        verified = finding.get("_verified") is True or (
+            isinstance(verification, dict)
+            and verification.get("verified") is True
+        )
+        raw_status = str(
+            finding.get("verification_status") or finding.get("status") or ""
+        ).lower()
+        if not verified and raw_status not in {
+            "confirmed",
+            "verified",
+            "reproduced",
+            "success",
+        }:
+            return
+        payload = dict(verification) if isinstance(verification, dict) else {}
+        payload.setdefault("verified", True)
+        payload.setdefault("finding_id", str(finding.get("id") or finding.get("finding_id") or ""))
+        engine = self._offensive_engine()
+        if engine is None:
+            return
+        try:
+            engine.record_verification(objective_id, payload)
+        except Exception as exc:  # noqa: BLE001 - non-fatal
+            logger.debug("Offensive verification hook failed: %s", exc)
+
+    def _notify_offensive_report(self, finding: dict) -> None:
+        objective_id = str(finding.get("objective_id") or "").strip()
+        if not objective_id:
+            return
+        verification = finding.get("verification")
+        verified = finding.get("_verified") is True or (
+            isinstance(verification, dict)
+            and verification.get("verified") is True
+        )
+        raw_status = str(
+            finding.get("verification_status") or finding.get("status") or ""
+        ).lower()
+        if not verified and raw_status not in {
+            "confirmed",
+            "verified",
+            "reproduced",
+            "success",
+        }:
+            return
+        engine = self._offensive_engine()
+        if engine is None:
+            return
+        try:
+            engine.note_report(
+                objective_id,
+                finding_id=str(finding.get("id") or finding.get("finding_id") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001 - non-fatal
+            logger.debug("Offensive reporting hook failed: %s", exc)
 
     @staticmethod
     def _finding_evidence_refs_for_replan(finding: dict) -> list[str]:
@@ -4292,6 +4437,12 @@ class Orchestrator:
             replanning=replanning,
             job=job,
         )
+
+        # Verified objective-linked findings promote their investigation
+        # objectives and confirm relevant graph edges. Non-fatal.
+        for candidate in learning_findings:
+            if isinstance(candidate, dict):
+                self._notify_offensive_verification(candidate)
 
         # ── Phase 1e: verified weaknesses create follow-on investigation paths ──
         # Only a verified JWT weakness qualifies; a suspicion produces nothing.
