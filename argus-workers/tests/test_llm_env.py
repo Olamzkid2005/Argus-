@@ -65,6 +65,15 @@ class TestResolveLlmApiKey:
         env = {"REFUSELESS_API_KEY": "rf-own", "OPENAI_API_KEY": "sk-ambient"}
         assert resolve_llm_api_key(None, env) == "rf-own"
 
+    def test_uncensoredlabs_key_counts_as_own_key(self):
+        """UNCENSOREDLABS_API_KEY is Argus's own provider key (preflight counts it)."""
+        env = {"UNCENSOREDLABS_API_KEY": "ul-own", "OPENAI_API_KEY": "sk-ambient"}
+        assert resolve_llm_api_key(None, env) == "ul-own"
+
+    def test_llm_api_key_preferred_over_uncensoredlabs_key(self):
+        env = {"LLM_API_KEY": "sk-own", "UNCENSOREDLABS_API_KEY": "ul-own"}
+        assert resolve_llm_api_key(None, env) == "sk-own"
+
     def test_llm_api_key_preferred_over_refuseless_key(self):
         env = {"LLM_API_KEY": "sk-own", "REFUSELESS_API_KEY": "rf-own"}
         assert resolve_llm_api_key(None, env) == "sk-own"

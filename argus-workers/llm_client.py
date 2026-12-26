@@ -185,6 +185,13 @@ class LLMClient:
                 # OpenRouter
                 self.provider = "generic"
                 self.api_url = "https://openrouter.ai/api/v1/chat/completions"
+            elif self.api_key.startswith("ul_"):
+                # UncensoredLabs (OpenAI-compatible gateway)
+                self.provider = "generic"
+                self.api_url = (api_url or os.getenv(
+                    "LLM_API_URL",
+                    "https://uncensoredlabs.dev/v1/chat/completions",
+                )) or ""
             elif self.api_key.startswith("sk-proj-"):
                 # OpenAI project API key (new format)
                 self.provider = "openai"
@@ -249,7 +256,7 @@ class LLMClient:
             if not _known_prefix:
                 logger.warning(
                     "LLM API key prefix does not match any known provider pattern "
-                    "(sk-or-, sk-proj-, sk-, AIzaSy, AQ., sk-ant-). "
+                    "(sk-or-, sk-proj-, sk-, AIzaSy, AQ., sk-ant-, ul_). "
                     "Set LLM_PROVIDER and LLM_API_URL explicitly if the auto-detected "
                     "provider '%s' is incorrect.",
                     self.provider,
