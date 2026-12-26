@@ -1,0 +1,496 @@
+/**
+ * Runtime capability catalogue for Argus agents.
+ *
+ * Every answer in this module is derived from live runtime state, never from a
+ * hand-written list or model claim:
+ *
+ * - registered tools come from the canonical tool registry (the 88 generated
+ *   registry tools, built-ins, plugins and connected MCP tools);
+ * - enabled tools come from the tool surface the runtime exposes for the
+ *   current model/provider/agent;
+ * - installed/available status comes from the existing native availability
+ *   probes (`checkNativeAvailability` / `checkNativeInstallation`);
+ * - permitted status comes from the existing permission evaluator against the
+ *   agent role and the derived session rules (parent restrictions included);
+ * - temporarily unavailable status comes from the existing circuit breaker.
+ *
+ * The catalogue never grants execution. `authorization.grants_execution` is
+ * always false: execution still goes through the permission-checked tool path.
+ */
+import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { Wildcard } from "@opencode-ai/core/util/wildcard"
+import { Permission } from "@/permission"
+import type { RegistryToolSpec } from "@/tool/argus-tools"
+import {
+  checkNativeAvailability,
+  checkNativeInstallation,
+  checkNativeTemporarilyUnavailable,
+} from "@/tool/argus-tools"
+import { REGISTRY_TOOL_SPECS } from "@/tool/argus-tools.specs.generated"
+
+/** Built-in OpenCode/Argus tool ids outside the generated registry. */
+export const BUILTIN_TOOL_IDS: readonly string[] = [
+  "invalid",
+  "question",
+  "bash",
+  "read",
+  "glob",
+  "grep",
+  "edit",
+  "write",
+  "task",
+  "webfetch",
+  "todowrite",
+  "argus-capabilities",
+  "argus-intelligence",
+  "argus-collaboration",
+  "websearch",
+  "skill",
+  "apply_patch",
+  "lsp",
+  "plan_exit",
+]
+
+const BUILTIN_SET = new Set(BUILTIN_TOOL_IDS)
+const EDIT_TOOL_IDS = new Set(["edit", "write", "apply_patch"])
+
+export type CapabilityState =
+  | "executable"
+  | "requires_approval"
+  | "restricted"
+  | "denied"
+  | "temporarily_unavailable"
+  | "unavailable"
+  | "disabled"
+  | "not_registered"
+
+export type CapabilitySource = "registry" | "builtin" | "mcp" | "custom" | "unknown"
+export type CapabilityPermission = "allow" | "deny" | "ask" | "unknown"
+
+export interface CapabilityPattern {
+  pattern: string
+  action: "allow" | "ask" | "deny"
+}
+
+export interface ToolCapability {
+  tool: string
+  registered: boolean
+  source: CapabilitySource
+  enabled: boolean
+  installed: boolean
+  available: boolean
+  permission: CapabilityPermission
+  permission_key: string | null
+  permitted: boolean
+  requires_approval: boolean
+  pattern_scoped: boolean
+  allowed_patterns: string[]
+  approval_patterns: string[]
+  patterns: CapabilityPattern[]
+  temporarily_unavailable: boolean
+  executable: boolean
+  state: CapabilityState
+  reason: string
+  enabled_reason: string
+  permission_reason: string
+  installation_reason: string
+  availability_reason: string
+  temporary_reason: string
+  phases: string[]
+  risk: string
+  command_only: boolean
+  required_env: string[]
+  dependencies: string[]
+}
+
+export interface CapabilitySummary {
+  role: string
+  total_registered: number
+  counts: Record<CapabilityState, number>
+  executable: string[]
+  requires_approval: string[]
+  restricted: string[]
+  denied: string[]
+  unavailable: string[]
+  temporarily_unavailable: string[]
+  disabled: string[]
+}
+
+export interface CapabilityCatalogue {
+  role: string
+  source: "runtime"
+  authorization: { grants_execution: false }
+  summary: CapabilitySummary
+  tools: ToolCapability[]
+}
+
+export interface CapabilityCatalogueInput {
+  role: string
+  /** Effective permission ruleset: agent role rules plus any session/parent rules. */
+  rules: PermissionV1.Ruleset
+  /** Tool ids the runtime has registered (registry tools, built-ins, MCP, plugins). */
+  registeredTools: readonly string[]
+  /** Tool ids enabled for this model/provider/agent; defaults to registeredTools. */
+  enabledTools?: readonly string[]
+  /** Ids of connected MCP tools, for source classification. */
+  mcpTools?: readonly string[]
+  /** Registry metadata source; defaults to the generated 88-tool registry. */
+  registrySpecs?: readonly RegistryToolSpec[]
+  /** How to determine whether a registry tool can run now. */
+  availabilityReason?: (spec: RegistryToolSpec) => string | null
+  /** How to determine whether a registry tool's binaries/scripts/deps exist. */
+  installationReason?: (spec: RegistryToolSpec) => string | null
+  /** Existing circuit-breaker probe: returns a reason when temporarily unavailable. */
+  health?: (tool: string) => string | null
+}
+
+function defaultHealth(tool: string): string | null {
+  return checkNativeTemporarilyUnavailable(tool)
+}
+
+function describeRule(rule: PermissionV1.Rule): string {
+  return `${rule.permission}(${rule.pattern})=${rule.action}`
+}
+
+/**
+ * Pattern-scoped rules that apply to this tool's permission key, last rule per
+ * pattern winning. `*` whole-tool rules are represented by the permission
+ * verdict, not by this list.
+ */
+function collectPatterns(permissionKey: string, rules: PermissionV1.Ruleset): CapabilityPattern[] {
+  const actions = new Map<string, "allow" | "ask" | "deny">()
+  for (const rule of rules) {
+    if (!Wildcard.match(permissionKey, rule.permission)) continue
+    if (rule.pattern === "*") continue
+    actions.set(rule.pattern, rule.action)
+  }
+  return [...actions.entries()]
+    .slice(0, 20)
+    .map(([pattern, action]) => ({ pattern, action }))
+}
+
+function unknownCapability(role: string, tool: string): ToolCapability {
+  return {
+    tool,
+    registered: false,
+    source: "unknown",
+    enabled: false,
+    installed: false,
+    available: false,
+    permission: "unknown",
+    permission_key: null,
+    permitted: false,
+    requires_approval: false,
+    pattern_scoped: false,
+    allowed_patterns: [],
+    approval_patterns: [],
+    patterns: [],
+    temporarily_unavailable: false,
+    executable: false,
+    state: "not_registered",
+    reason: `Tool '${tool}' is not in the registered tool catalogue for role '${role}'.`,
+    enabled_reason: "Not registered.",
+    permission_reason: "Not registered.",
+    installation_reason: "Not registered.",
+    availability_reason: "Not registered.",
+    temporary_reason: "",
+    phases: [],
+    risk: "",
+    command_only: false,
+    required_env: [],
+    dependencies: [],
+  }
+}
+
+function buildEntry(input: {
+  tool: string
+  role: string
+  rules: PermissionV1.Ruleset
+  enabled: boolean
+  source: CapabilitySource
+  spec: RegistryToolSpec | undefined
+  availabilityReason: (spec: RegistryToolSpec) => string | null
+  installationReason: (spec: RegistryToolSpec) => string | null
+  health: (tool: string) => string | null
+}): ToolCapability {
+  const { tool, role, rules, enabled, source, spec } = input
+  const permissionKey = EDIT_TOOL_IDS.has(tool) ? "edit" : tool
+  const verdict = Permission.evaluate(permissionKey, "*", rules)
+  const patterns = collectPatterns(permissionKey, rules)
+  const allowedPatterns = patterns
+    .filter((item) => Permission.evaluate(permissionKey, item.pattern, rules).action === "allow")
+    .map((item) => item.pattern)
+  const approvalPatterns = patterns
+    .filter((item) => Permission.evaluate(permissionKey, item.pattern, rules).action === "ask")
+    .map((item) => item.pattern)
+  const patternScoped = verdict.action !== "allow" && allowedPatterns.length > 0
+
+  let installationReason = ""
+  let availabilityReason = ""
+  if (spec) {
+    installationReason = input.installationReason(spec) ?? ""
+    availabilityReason = input.availabilityReason(spec) ?? ""
+  }
+  const installed = spec ? installationReason === "" : true
+  const temporaryReason = input.health(tool) ?? ""
+  const temporarilyUnavailable = temporaryReason !== ""
+  const available = enabled && installed && availabilityReason === "" && !temporarilyUnavailable
+
+  let enabledReason = ""
+  if (!enabled) {
+    enabledReason = spec?.commandOnly
+      ? "Command-only tool: runs only through explicit slash-command workflows (/assess, /recon, /blitz), not the conversational tool catalogue."
+      : "Not enabled in the current runtime (model/provider, command-only policy or runtime flags)."
+  }
+
+  let permissionReason = ""
+  if (verdict.action === "ask") {
+    permissionReason = `Approval required for role '${role}': ${permissionKey} resolves to ask via rule ${describeRule(verdict)}.`
+  } else if (verdict.action === "deny" && patternScoped) {
+    permissionReason = `Restricted for role '${role}': ${permissionKey} resolves to deny at whole-tool scope but allows only patterns: ${allowedPatterns.join(", ")}.`
+  } else if (verdict.action === "deny") {
+    permissionReason = `Permission denied for role '${role}': ${permissionKey} resolves to deny via rule ${describeRule(verdict)}.`
+  }
+
+  const reasons: string[] = []
+  if (enabledReason) reasons.push(enabledReason)
+  if (permissionReason) reasons.push(permissionReason)
+  if (installationReason) reasons.push(installationReason)
+  if (availabilityReason && availabilityReason !== installationReason) reasons.push(availabilityReason)
+  if (temporaryReason) reasons.push(temporaryReason)
+
+  let state: CapabilityState
+  if (!enabled) state = "disabled"
+  else if (verdict.action === "deny" && !patternScoped) state = "denied"
+  else if (verdict.action === "ask") state = "requires_approval"
+  else if (patternScoped) state = "restricted"
+  else if (temporarilyUnavailable) state = "temporarily_unavailable"
+  else if (!installed || availabilityReason !== "") state = "unavailable"
+  else state = "executable"
+
+  const executable =
+    state === "executable" &&
+    verdict.action === "allow" &&
+    enabled &&
+    installed &&
+    availabilityReason === "" &&
+    !temporarilyUnavailable
+
+  return {
+    tool,
+    registered: true,
+    source,
+    enabled,
+    installed,
+    available,
+    permission: verdict.action,
+    permission_key: permissionKey,
+    permitted: verdict.action === "allow" || patternScoped,
+    requires_approval: verdict.action === "ask",
+    pattern_scoped: patternScoped,
+    allowed_patterns: allowedPatterns,
+    approval_patterns: approvalPatterns,
+    patterns,
+    temporarily_unavailable: temporarilyUnavailable,
+    executable,
+    state,
+    reason: reasons[0] ?? "",
+    enabled_reason: enabledReason,
+    permission_reason: permissionReason,
+    installation_reason: installationReason,
+    availability_reason: availabilityReason,
+    temporary_reason: temporaryReason,
+    phases: spec ? [...spec.phases] : [],
+    risk: spec?.risk ?? "",
+    command_only: spec?.commandOnly === true,
+    required_env: spec ? [...spec.requiredEnv] : [],
+    dependencies: spec ? [...spec.dependencies] : [],
+  }
+}
+
+function emptyCounts(): Record<CapabilityState, number> {
+  return {
+    executable: 0,
+    requires_approval: 0,
+    restricted: 0,
+    denied: 0,
+    temporarily_unavailable: 0,
+    unavailable: 0,
+    disabled: 0,
+    not_registered: 0,
+  }
+}
+
+function summarize(role: string, tools: ToolCapability[]): CapabilitySummary {
+  const counts = emptyCounts()
+  const groups: Record<CapabilityState, string[]> = {
+    executable: [],
+    requires_approval: [],
+    restricted: [],
+    denied: [],
+    temporarily_unavailable: [],
+    unavailable: [],
+    disabled: [],
+    not_registered: [],
+  }
+  for (const entry of tools) {
+    counts[entry.state]++
+    groups[entry.state].push(entry.tool)
+  }
+  for (const list of Object.values(groups)) list.sort()
+  return {
+    role,
+    total_registered: tools.length,
+    counts,
+    executable: groups.executable,
+    requires_approval: groups.requires_approval,
+    restricted: groups.restricted,
+    denied: groups.denied,
+    unavailable: groups.unavailable,
+    temporarily_unavailable: groups.temporarily_unavailable,
+    disabled: groups.disabled,
+  }
+}
+
+/**
+ * Build a fresh capability catalogue. Environment probes run on every call, so
+ * a newly installed/missing binary, a changed permission or an opened circuit
+ * is reflected immediately (AC3.5).
+ */
+export function buildCapabilityCatalogue(input: CapabilityCatalogueInput): CapabilityCatalogue {
+  const specs = input.registrySpecs ?? REGISTRY_TOOL_SPECS
+  const specById = new Map(specs.map((spec) => [spec.id, spec]))
+  const mcpSet = new Set(input.mcpTools ?? [])
+  const enabledSet = new Set(input.enabledTools ?? input.registeredTools)
+  const ids = [...new Set(input.registeredTools.map((id) => id.trim()).filter(Boolean))].sort()
+  const availabilityReason = input.availabilityReason ?? checkNativeAvailability
+  const installationReason = input.installationReason ?? checkNativeInstallation
+  const health = input.health ?? defaultHealth
+
+  const tools = ids.map((tool) => {
+    const spec = specById.get(tool)
+    const source: CapabilitySource = spec
+      ? "registry"
+      : BUILTIN_SET.has(tool)
+        ? "builtin"
+        : mcpSet.has(tool)
+          ? "mcp"
+          : "custom"
+    return buildEntry({
+      tool,
+      role: input.role,
+      rules: input.rules,
+      enabled: enabledSet.has(tool),
+      source,
+      spec,
+      availabilityReason,
+      installationReason,
+      health,
+    })
+  })
+
+  return {
+    role: input.role,
+    source: "runtime",
+    authorization: { grants_execution: false },
+    summary: summarize(input.role, tools),
+    tools,
+  }
+}
+
+/** Look up one tool; unknown names return an explicit not_registered entry. */
+export function capabilityForTool(catalogue: CapabilityCatalogue, tool: string): ToolCapability {
+  const wanted = tool.trim()
+  return catalogue.tools.find((entry) => entry.tool === wanted) ?? unknownCapability(catalogue.role, wanted)
+}
+
+export function filterCapabilities(
+  catalogue: CapabilityCatalogue,
+  state?: string,
+  limit = 100,
+): ToolCapability[] {
+  const wanted = (state ?? "all").trim() || "all"
+  const filtered = wanted === "all" ? catalogue.tools : catalogue.tools.filter((entry) => entry.state === wanted)
+  const cap = Math.min(200, Math.max(1, Math.floor(Number.isFinite(limit) ? limit : 100)))
+  return filtered.slice(0, cap)
+}
+
+/** Nearest registered names for an unknown tool query; never invents tools. */
+export function suggestRegisteredTools(catalogue: CapabilityCatalogue, tool: string, limit = 5): string[] {
+  const wanted = tool.trim().toLowerCase()
+  if (!wanted) return []
+  const scored = catalogue.tools
+    .map((entry) => {
+      const id = entry.tool.toLowerCase()
+      let score = 0
+      if (id === wanted) score = 100
+      else if (id.startsWith(wanted) || wanted.startsWith(id)) score = 60
+      else if (id.includes(wanted) || wanted.includes(id)) score = 30
+      else {
+        let prefix = 0
+        while (prefix < id.length && prefix < wanted.length && id[prefix] === wanted[prefix]) prefix++
+        if (prefix >= 3) score = prefix
+      }
+      return { id: entry.tool, score }
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+  return scored.slice(0, Math.max(1, limit)).map((item) => item.id)
+}
+
+function listWithReasons(
+  catalogue: CapabilityCatalogue,
+  state: CapabilityState,
+  limit: number,
+): string {
+  const entries = catalogue.tools.filter((entry) => entry.state === state)
+  if (entries.length === 0) return "none"
+  const shown = entries.slice(0, limit).map((entry) => {
+    const detail =
+      entry.availability_reason ||
+      entry.installation_reason ||
+      entry.permission_reason ||
+      entry.enabled_reason ||
+      entry.temporary_reason ||
+      entry.reason
+    return detail ? `${entry.tool} (${detail})` : entry.tool
+  })
+  const extra = entries.length > limit ? `; ... and ${entries.length - limit} more` : ""
+  return shown.join("; ") + extra
+}
+
+function listRestricted(catalogue: CapabilityCatalogue, limit: number): string {
+  const entries = catalogue.tools.filter((entry) => entry.state === "restricted")
+  if (entries.length === 0) return "none"
+  const shown = entries
+    .slice(0, limit)
+    .map((entry) => `${entry.tool} (allowed patterns: ${entry.allowed_patterns.join(", ") || "none"})`)
+  const extra = entries.length > limit ? `; ... and ${entries.length - limit} more` : ""
+  return shown.join("; ") + extra
+}
+
+/**
+ * Compact runtime capability block injected into Argus agent system prompts.
+ * The block states only facts derived from the catalogue and instructs the
+ * model not to claim capabilities outside it (AC3.6).
+ */
+export function renderCapabilityContext(catalogue: CapabilityCatalogue, maxChars = 4000): string {
+  const s = catalogue.summary
+  const names = (list: string[]) => (list.length > 0 ? list.join(", ") : "none")
+  const lines = [
+    `<capability_surface role="${catalogue.role}" source="runtime">`,
+    "Capabilities below are derived live from the tool registry, this role's effective permissions (including inherited parent restrictions) and local environment probes. A tool is executable only when it is registered, enabled, permitted, installed and not temporarily unavailable. Do not claim a tool, installation or permission that is not listed here; call argus-capabilities (action=\"inspect\", tool=\"<name>\") for exact status and reasons, or action=\"list\" for the full catalogue.",
+    `Executable now (${s.counts.executable}): ${names(s.executable)}`,
+    `Requires approval (${s.counts.requires_approval}): ${names(s.requires_approval)}`,
+    `Restricted to patterns (${s.counts.restricted}): ${listRestricted(catalogue, 8)}`,
+    `Permission denied (${s.counts.denied}): ${names(s.denied)}`,
+    `Unavailable in this environment (${s.counts.unavailable}): ${listWithReasons(catalogue, "unavailable", 12)}`,
+    `Temporarily unavailable (${s.counts.temporarily_unavailable}): ${listWithReasons(catalogue, "temporarily_unavailable", 8)}`,
+    `Disabled for this runtime (${s.counts.disabled}): ${names(s.disabled)}`,
+    "</capability_surface>",
+  ]
+  const text = lines.join("\n")
+  if (text.length <= maxChars) return text
+  const suffix = '\n... capability summary truncated; call argus-capabilities for the complete runtime data.\n</capability_surface>'
+  return text.slice(0, Math.max(0, maxChars - suffix.length)) + suffix
+}

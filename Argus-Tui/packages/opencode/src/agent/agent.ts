@@ -18,6 +18,7 @@ import PROMPT_VULN_SCAN from "./prompt/vuln-scan.txt"
 import PROMPT_ATTACKER from "./prompt/attacker.txt"
 import PROMPT_VERIFIER from "./prompt/verifier.txt"
 import PROMPT_REPORTER from "./prompt/reporter.txt"
+import PROMPT_CODE_REFACTOR from "./prompt/code-refactor.txt"
 import { SECURITY_ROLES } from "@/argus/agents/security-roles"
 import { Permission } from "@/permission"
 import { mergeDeep, pipe, sortBy, values } from "remeda"
@@ -277,6 +278,7 @@ export const layer = Layer.effect(
           attacker: PROMPT_ATTACKER,
           verifier: PROMPT_VERIFIER,
           reporter: PROMPT_REPORTER,
+          "code-refactor": PROMPT_CODE_REFACTOR,
         }
         for (const role of SECURITY_ROLES) {
           agents[role.name] = {

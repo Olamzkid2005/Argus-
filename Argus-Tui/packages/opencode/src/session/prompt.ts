@@ -33,6 +33,7 @@ import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
+import { buildCapabilityCatalogue, renderCapabilityContext } from "@/argus/capabilities/catalog"
 import { SessionStatus } from "./status"
 import { LLM } from "./llm"
 import { Shell } from "@/shell/shell"
@@ -1481,11 +1482,31 @@ export const layer = Layer.effect(
             const autoBrief = yield* Effect.promise(() => loadAutoArgusBrief(briefBinding)).pipe(
               Effect.catch(() => Effect.succeed(undefined)),
             )
+            // Runtime capability surface (Milestone 3): derived live from the
+            // registry, this agent's effective permissions and local probes,
+            // only in Argus sessions so ordinary OpenCode chats are unchanged.
+            let capabilityContext: string | undefined
+            if (process.env.ARGUS_MODE === "1") {
+              const mcpToolIDs = Object.keys(yield* mcp.tools())
+              const registeredTools = [...(yield* registry.ids()), ...mcpToolIDs]
+              const enabledToolIDs = Object.keys(tools).filter((id) => id !== "StructuredOutput")
+              const effectivePermission = Permission.merge(agent.permission, session.permission ?? [])
+              capabilityContext = renderCapabilityContext(
+                buildCapabilityCatalogue({
+                  role: agent.name,
+                  rules: effectivePermission,
+                  registeredTools,
+                  enabledTools: enabledToolIDs,
+                  mcpTools: mcpToolIDs,
+                }),
+              )
+            }
             const system = [
               ...env,
               ...instructions,
               ...(argus ? [argus] : []),
               ...(autoBrief ? [autoBrief] : []),
+              ...(capabilityContext ? [capabilityContext] : []),
               ...(skills ? [skills] : []),
             ]
             const format = lastUser.format ?? { type: "text" as const }

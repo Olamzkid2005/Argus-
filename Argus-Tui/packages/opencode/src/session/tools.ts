@@ -58,7 +58,18 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // resolved tool grant to the collaboration authority but cannot reach the
   // registry itself, so the ids travel in the tool context.
   const mcpTools = yield* mcp.tools()
-  const toolIDs = [...(yield* registry.ids()), ...Object.keys(mcpTools)]
+  const mcpToolIDs = Object.keys(mcpTools)
+  const toolIDs = [...(yield* registry.ids()), ...mcpToolIDs]
+  const registryTools = yield* registry.tools({
+    modelID: ProviderV2.ModelID.make(input.model.api.id),
+    providerID: input.model.providerID,
+    agent: input.agent,
+  })
+  // The enabled, model-appropriate tool surface for this turn. The capability
+  // catalogue reports disabled command-only/flag-gated tools explicitly
+  // instead of pretending they are executable.
+  const enabledToolIDs = [...registryTools.map((item) => item.id), ...mcpToolIDs]
+  const effectivePermission = Permission.merge(input.agent.permission, input.session.permission ?? [])
 
   const context = (args: Record<string, unknown>, options: ToolExecutionOptions): Tool.Context => ({
     sessionID: input.session.id,
@@ -70,6 +81,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       bypassAgentCheck: input.bypassAgentCheck,
       promptOps: input.promptOps,
       toolIDs,
+      enabledToolIDs,
+      mcpToolIDs,
+      effectivePermission,
       engagementId: engagement?.engagementId,
       engagementTarget: engagement?.target,
     },
@@ -100,11 +114,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         .pipe(Effect.orDie),
   })
 
-  for (const item of yield* registry.tools({
-    modelID: ProviderV2.ModelID.make(input.model.api.id),
-    providerID: input.model.providerID,
-    agent: input.agent,
-  })) {
+  for (const item of registryTools) {
     const schema = ProviderTransform.schema(input.model, ToolJsonSchema.fromTool(item))
     tools[item.id] = tool({
       description: item.description,

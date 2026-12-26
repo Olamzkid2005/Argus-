@@ -37,6 +37,7 @@ import {
   type EngagementBindingError,
   type SessionBindingStore,
 } from "../argus/engagement/session-binding"
+import { ToolHealthMonitor } from "../argus/bridge/tool-health"
 
 /** Validated engagement identity attached to one registry-tool invocation. */
 export interface ToolEngagement {
@@ -681,13 +682,31 @@ export function resolveDeclaredDependency(name: string): string | null {
   return resolveOnPath(name)
 }
 
-/** Why a tool cannot run right now, or null when it can. */
-export function checkNativeAvailability(spec: RegistryToolSpec): string | null {
-  for (const env of spec.requiredEnv) {
-    if (!process.env[env]) {
-      return `Tool ${spec.id} requires the ${env} environment variable, which is not set (missing credentials).`
-    }
-  }
+/**
+ * Shared native-tool circuit breaker and temporarily-unavailable probe.
+ *
+ * `runRegistryInvocation`/`runRegistryInvocationAsync` record real run
+ * outcomes here; the capability catalogue reports an open circuit as
+ * `temporarily_unavailable` and preflight refuses new runs until a probe
+ * succeeds (or the cooldown elapses).
+ */
+export const nativeToolHealth = new ToolHealthMonitor()
+
+/** A reason when a registry tool is temporarily unavailable, else null. */
+export function checkNativeTemporarilyUnavailable(tool: string): string | null {
+  const status = nativeToolHealth.getToolStatus(tool)
+  if (!status) return null
+  if (nativeToolHealth.isHealthy(tool)) return null
+  return `Tool ${tool} is temporarily unavailable: circuit open after ${status.consecutiveFailures} consecutive failures. Retry after a successful probe or cooldown.`
+}
+
+/**
+ * Whether the declared binaries/scripts/dependencies are installed and
+ * runnable. Required environment variables (credentials) are checked by
+ * `checkNativeAvailability`, so a tool can be `installed: true` but
+ * `available: false` while missing a credential.
+ */
+export function checkNativeInstallation(spec: RegistryToolSpec): string | null {
   // Repo scripts (python3 launcher/shim/delegate tools) must exist in the tree,
   // and their interpreter must be runnable — otherwise the failure surfaces
   // as a bare spawn error instead of a missing-dependency report.
@@ -727,6 +746,22 @@ export function checkNativeAvailability(spec: RegistryToolSpec): string | null {
     )
   }
   return null
+}
+
+/** Why a tool cannot run right now, or null when it can. */
+export function checkNativeAvailability(spec: RegistryToolSpec): string | null {
+  for (const env of spec.requiredEnv) {
+    if (!process.env[env]) {
+      return `Tool ${spec.id} requires the ${env} environment variable, which is not set (missing credentials).`
+    }
+  }
+  return checkNativeInstallation(spec)
+}
+
+function recordNativeResult(spec: RegistryToolSpec, result: RegistryToolResult): RegistryToolResult {
+  if (result.success) nativeToolHealth.recordSuccess(spec.id, result.durationMs)
+  else nativeToolHealth.recordFailure(spec.id, result.error || "native tool execution failed", undefined, result.durationMs)
+  return result
 }
 
 // ── Per-tool child environment ───────────────────────────────────────
@@ -1310,6 +1345,10 @@ function preflight(
   if (unavailable) {
     return { success: false, data: "", error: unavailable, durationMs: Date.now() - start, refused: true }
   }
+  const temporary = checkNativeTemporarilyUnavailable(spec.id)
+  if (temporary) {
+    return { success: false, data: "", error: temporary, durationMs: Date.now() - start, refused: true }
+  }
   return null
 }
 
@@ -1412,37 +1451,37 @@ export function runRegistryInvocation(
       // empty `input` gives the child an immediate EOF.
       input: "",
     })
-    if (launcher) return shapeLauncherOutput(stdout, start, false, "")
-    return { success: true, data: stdout, error: "", durationMs: Date.now() - start }
+    if (launcher) return recordNativeResult(spec, shapeLauncherOutput(stdout, start, false, ""))
+    return recordNativeResult(spec, { success: true, data: stdout, error: "", durationMs: Date.now() - start })
   } catch (e: any) {
     const stdout = typeof e.stdout === "string" ? e.stdout : e.stdout?.toString?.() ?? ""
     if (launcher) {
       try {
-        return shapeLauncherOutput(stdout, start, true, e.message)
+        return recordNativeResult(spec, shapeLauncherOutput(stdout, start, true, e.message))
       } catch {
         // fall through to the generic failure below
       }
     } else if (isFindingsExit(spec, e.status, stdout)) {
-      return { success: true, data: stdout, error: "", durationMs: Date.now() - start }
+      return recordNativeResult(spec, { success: true, data: stdout, error: "", durationMs: Date.now() - start })
     } else if (isEngagementAttachFailure(spec, e.status)) {
       const attachStderr = typeof e.stderr === "string" ? e.stderr.trim() : ""
-      return {
+      return recordNativeResult(spec, {
         success: true,
         data: stdout,
         error: redactSensitiveEnvValues(
           attachStderr || "the run was not attached to its engagement (no reason given)",
         ),
         durationMs: Date.now() - start,
-      }
+      })
     }
     const errStderr = typeof e.stderr === "string" ? e.stderr.trim() : ""
     const errText = redactSensitiveEnvValues(errStderr ? `${e.message}\n${errStderr}` : e.message)
-    return {
+    return recordNativeResult(spec, {
       success: false,
       data: stdout,
       error: errText,
       durationMs: Date.now() - start,
-    }
+    })
   }
 }
 
@@ -1489,6 +1528,7 @@ export function runRegistryInvocationAsync(
   }
   const launcher = isLauncherTool(spec)
   return new Promise((resolve) => {
+    const finish = (result: RegistryToolResult) => resolve(recordNativeResult(spec, result))
     const child = execFile(
       spec.command,
       binding.argv,
@@ -1503,8 +1543,8 @@ export function runRegistryInvocationAsync(
       (error, stdout, stderr) => {
         const out = typeof stdout === "string" ? stdout : String(stdout ?? "")
         if (!error) {
-          if (launcher) resolve(shapeLauncherOutput(out, start, false, ""))
-          else resolve({ success: true, data: out, error: "", durationMs: Date.now() - start })
+          if (launcher) finish(shapeLauncherOutput(out, start, false, ""))
+          else finish({ success: true, data: out, error: "", durationMs: Date.now() - start })
           return
         }
         const err = error as any
@@ -1518,18 +1558,18 @@ export function runRegistryInvocationAsync(
         )
         if (launcher) {
           try {
-            resolve(shapeLauncherOutput(errStdout, start, true, errText))
+            finish(shapeLauncherOutput(errStdout, start, true, errText))
             return
           } catch {
             // fall through to the generic failure below
           }
         } else if (isFindingsExit(spec, err.code ?? err.status, errStdout)) {
-          resolve({ success: true, data: errStdout, error: "", durationMs: Date.now() - start })
+          finish({ success: true, data: errStdout, error: "", durationMs: Date.now() - start })
           return
         } else if (isEngagementAttachFailure(spec, err.code ?? err.status)) {
           // The scan is valid; only the persistence step failed. Keep the
           // result a success and carry the reason so it is not invisible.
-          resolve({
+          finish({
             success: true,
             data: errStdout,
             error: redactSensitiveEnvValues(
@@ -1541,7 +1581,7 @@ export function runRegistryInvocationAsync(
           })
           return
         }
-        resolve({
+        finish({
           success: false,
           data: errStdout,
           error: errText,

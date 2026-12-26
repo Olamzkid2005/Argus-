@@ -265,8 +265,10 @@ describe("P-F model-visible operational notes", () => {
         // Eligibility is risk/phase derived, exactly as before P-F. A tool with
         // no warnings and a tool with five are treated identically.
         expect(scanner.has(spec.id), `${spec.id} vuln-scan eligibility`).toBe(spec.risk !== "unclassified")
+        // recon is low-risk recon-phase tools plus nmap, which is explicitly
+        // granted for recon in Milestone 3 (it is a medium-risk active scanner).
         expect(recon.has(spec.id), `${spec.id} recon eligibility`).toBe(
-          spec.phases.includes("recon") && spec.risk === "low",
+          (spec.phases.includes("recon") && spec.risk === "low") || spec.id === "nmap",
         )
         // The attacker is unrestricted: every registry tool is eligible.
         expect(attacker.has(spec.id), `${spec.id} attacker eligibility`).toBe(true)

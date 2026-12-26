@@ -63,7 +63,7 @@ it.instance("returns default native agents when no config", () =>
 
 it.instance("registers the Argus security subagents", () =>
   Effect.gen(function* () {
-    for (const name of ["recon", "vuln-scan", "attacker", "verifier", "reporter"]) {
+    for (const name of ["recon", "vuln-scan", "attacker", "verifier", "reporter", "code-refactor"]) {
       const agent = yield* load((svc) => svc.get(name))
       expect(agent).toBeDefined()
       // mode "all", not "subagent": the TUI Tab cycle filters subagents out.
@@ -79,10 +79,14 @@ it.instance("security subagents keep least privilege", () =>
     const recon = yield* load((svc) => svc.get("recon"))
     expect(evalPerm(recon, "edit")).toBe("deny")
     expect(evalPerm(recon, "bash")).toBe("deny")
+    expect(evalPerm(recon, "nmap")).toBe("allow")
+    expect(evalPerm(recon, "argus-capabilities")).toBe("allow")
+    expect(evalPerm(recon, "sqlmap")).toBe("deny")
 
     const vulnScan = yield* load((svc) => svc.get("vuln-scan"))
     expect(evalPerm(vulnScan, "bash")).toBe("allow")
     expect(evalPerm(vulnScan, "edit")).toBe("deny")
+    expect(evalPerm(vulnScan, "argus-capabilities")).toBe("allow")
 
     const attacker = yield* load((svc) => svc.get("attacker"))
     expect(evalPerm(attacker, "bash")).toBe("allow")
@@ -95,10 +99,24 @@ it.instance("security subagents keep least privilege", () =>
     const verifier = yield* load((svc) => svc.get("verifier"))
     expect(evalPerm(verifier, "bash")).toBe("allow")
     expect(evalPerm(verifier, "edit")).toBe("deny")
+    expect(evalPerm(verifier, "argus-capabilities")).toBe("allow")
 
     const reporter = yield* load((svc) => svc.get("reporter"))
     expect(evalPerm(reporter, "bash")).toBe("deny")
     expect(evalPerm(reporter, "edit")).toBe("deny")
+    expect(evalPerm(reporter, "argus-capabilities")).toBe("allow")
+    expect(evalPerm(reporter, "executive-report-generator")).toBe("allow")
+    expect(evalPerm(reporter, "nmap")).toBe("deny")
+
+    const codeRefactor = yield* load((svc) => svc.get("code-refactor"))
+    expect(codeRefactor).toBeDefined()
+    expect(codeRefactor?.mode).toBe("all")
+    expect(codeRefactor?.native).toBe(true)
+    expect(evalPerm(codeRefactor, "edit")).toBe("allow")
+    expect(evalPerm(codeRefactor, "bash")).toBe("allow")
+    expect(evalPerm(codeRefactor, "semgrep")).toBe("allow")
+    expect(evalPerm(codeRefactor, "sqlmap")).toBe("deny")
+    expect(evalPerm(codeRefactor, "argus-capabilities")).toBe("allow")
   }),
 )
 
@@ -752,6 +770,7 @@ it.instance(
         attacker: { disable: true },
         verifier: { disable: true },
         reporter: { disable: true },
+        "code-refactor": { disable: true },
       },
     },
   },

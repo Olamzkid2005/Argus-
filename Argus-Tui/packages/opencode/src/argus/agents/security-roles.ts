@@ -22,7 +22,7 @@ export type PermissionAction = "allow" | "ask" | "deny"
 export type PermissionRule = PermissionAction | Record<string, PermissionAction>
 
 export interface SecurityRole {
-  readonly name: "recon" | "vuln-scan" | "attacker" | "verifier" | "reporter"
+  readonly name: "recon" | "vuln-scan" | "attacker" | "verifier" | "reporter" | "code-refactor"
   /** `all` so the role is selectable with Tab and callable as a subagent. */
   readonly mode: "all"
   /** Description shown in the agent picker; also states the tool policy. */
@@ -112,11 +112,45 @@ function verifierToolAllow(): Record<string, PermissionRule> {
  * Read-only, low-risk recon-phase tools: the recon role maps the surface
  * with these instead of composing raw bash. Active scanners, port scans and
  * anything above low risk stay out — recon observes, it does not probe.
+ * nmap is explicitly granted for recon (programme Milestone 3 example): it
+ * is a medium-risk active port scanner, so the risk filter excludes it by
+ * default and the named allow below is what makes it reachable.
  */
 function reconToolAllow(): Record<string, PermissionRule> {
   const allow: Record<string, PermissionRule> = {}
   for (const spec of REGISTRY_TOOL_SPECS) {
     if (spec.phases.includes("recon") && spec.risk === "low") allow[spec.id] = "allow"
+  }
+  allow.nmap = "allow"
+  return allow
+}
+
+/** Report-production engine tools (report phase, classified risk). */
+const REPORT_PHASES: ReadonlySet<string> = new Set(["report"])
+
+function reportToolAllow(): Record<string, PermissionRule> {
+  const allow: Record<string, PermissionRule> = {}
+  for (const spec of REGISTRY_TOOL_SPECS) {
+    if (spec.risk === "unclassified") continue
+    if (spec.phases.some((p) => REPORT_PHASES.has(p))) allow[spec.id] = "allow"
+  }
+  return allow
+}
+
+/**
+ * Repository scan and static-analysis tools for the code-refactor role:
+ * classified registry tools whose phases are repo_scan or source_analysis
+ * (semgrep, bandit, gitleaks, eslint, ...). Derived from the registry so a
+ * newly classified static-analysis tool reaches the role automatically, and
+ * unclassified tools never do.
+ */
+const REPOSCAN_PHASES: ReadonlySet<string> = new Set(["repo_scan", "source_analysis"])
+
+function repoScanToolAllow(): Record<string, PermissionRule> {
+  const allow: Record<string, PermissionRule> = {}
+  for (const spec of REGISTRY_TOOL_SPECS) {
+    if (spec.risk === "unclassified") continue
+    if (spec.phases.some((p) => REPOSCAN_PHASES.has(p))) allow[spec.id] = "allow"
   }
   return allow
 }
@@ -126,9 +160,10 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
     name: "recon",
     mode: "all",
     description:
-      "Read-only reconnaissance subagent. Maps the in-scope attack surface with grep/glob/read, in-scope page fetches, and the passive recon tools (httpx, katana, whatweb, ...). Runs no state-modifying bash and never edits files.",
+      "Read-only reconnaissance subagent. Maps the in-scope attack surface with grep/glob/read, in-scope page fetches, and the recon tools (nmap, httpx, katana, whatweb, ...). Runs no state-modifying bash and never edits files.",
     permission: {
       "*": "deny",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       grep: "allow",
@@ -147,6 +182,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Vulnerability scanning subagent. Calls the native scanner tools (nuclei, nmap, semgrep, ...) like any other tool, or drives scanner CLIs over bash, and reads their output. Bash is auto-allowed by design (plan Q-1); stay strictly inside the engagement scope and log every command.",
     permission: {
       "*": "deny",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       // Bash is allowed without an interactive approval for every command
@@ -183,6 +219,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       // (programme milestone 2, AC2.2). Roles that keep `*: deny` (recon,
       // verifier, reporter) still cannot delegate.
       task: "allow",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       ...classifiedToolAllow(),
@@ -195,6 +232,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Finding verification subagent. Calls the native scanner and verification tools (or re-runs the minimal request or command) behind a candidate finding and reports whether it reproduces. Never marks a finding confirmed without an attached evidence artifact.",
     permission: {
       "*": "deny",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       // Same qualification as vuln-scan: the shell is not a scope validator.
@@ -217,6 +255,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Report-writing subagent. Turns verified findings into report sections. Writes only under the engagement evidence directory and reports/; every claim must cite an evidence file.",
     permission: {
       "*": "deny",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       read: "allow",
@@ -228,6 +267,26 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
         "**/evidence/**": "allow",
         "**/reports/**": "allow",
       },
+      ...reportToolAllow(),
+    },
+  },
+  {
+    name: "code-refactor",
+    mode: "all",
+    description:
+      "Code repair subagent for Argus defects. Inspects source, edits code in an isolated worktree, runs git/tests/static analysis, commits on a repair branch and submits evidence for independent Verifier review. Never merges to main, pushes releases or changes the live installation.",
+    permission: {
+      "*": "deny",
+      "argus-capabilities": "allow",
+      "argus-collaboration": "allow",
+      "argus-intelligence": "allow",
+      bash: "allow",
+      read: "allow",
+      glob: "allow",
+      grep: "allow",
+      list: "allow",
+      edit: "allow",
+      ...repoScanToolAllow(),
     },
   },
 ]

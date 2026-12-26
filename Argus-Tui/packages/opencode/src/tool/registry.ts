@@ -12,6 +12,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { TodoWriteTool } from "./todo"
 import { ArgusIntelligenceTool } from "./argus-intelligence"
 import { ArgusCollaborationTool } from "./argus-collaboration"
+import { ArgusCapabilitiesTool } from "./argus-capabilities"
 import { WebFetchTool } from "./webfetch"
 import { WriteTool } from "./write"
 import { InvalidTool } from "./invalid"
@@ -140,6 +141,7 @@ export const layer: Layer.Layer<
     const todo = yield* TodoWriteTool
     const argusIntelligence = yield* ArgusIntelligenceTool
     const argusCollaboration = yield* ArgusCollaborationTool
+    const argusCapabilities = yield* ArgusCapabilitiesTool
     const lsptool = yield* LspTool
     const plan = yield* PlanExitTool
     const webfetch = yield* WebFetchTool
@@ -262,6 +264,7 @@ export const layer: Layer.Layer<
           todo: Tool.init(todo),
           argusIntelligence: Tool.init(argusIntelligence),
           argusCollaboration: Tool.init(argusCollaboration),
+          argusCapabilities: Tool.init(argusCapabilities),
           search: Tool.init(websearch),
           skill: Tool.init(skilltool),
           patch: Tool.init(patchtool),
@@ -289,7 +292,7 @@ export const layer: Layer.Layer<
             tool.task,
             tool.fetch,
             tool.todo,
-            ...(argusMode ? [tool.argusIntelligence, tool.argusCollaboration] : []),
+            ...(argusMode ? [tool.argusIntelligence, tool.argusCollaboration, tool.argusCapabilities] : []),
             tool.search,
             tool.skill,
             tool.patch,

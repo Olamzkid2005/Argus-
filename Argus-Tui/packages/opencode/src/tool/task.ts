@@ -293,6 +293,7 @@ const DEFAULT_TOOL_IDS: readonly string[] = [
   "todowrite",
   "argus-intelligence",
   "argus-collaboration",
+  "argus-capabilities",
   "websearch",
   "skill",
   "apply_patch",

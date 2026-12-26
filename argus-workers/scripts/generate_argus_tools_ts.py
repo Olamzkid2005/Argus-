@@ -197,6 +197,12 @@ def _emit_tool(tool) -> str:
         f"      execute: (params: Schema.Schema.Type<typeof {var}Parameters>, ctx: Tool.Context) =>"
     )
     lines.append("        Effect.gen(function* () {")
+    # Runtime permission enforcement: generated registry tools must go through
+    # the same session permission check (role/session rules, ask/deny) as any
+    # built-in tool before they resolve scope or spawn anything.
+    lines.append(
+        f"          yield* ctx.ask({{ permission: {var}Spec.id, patterns: [\"*\"], always: [\"*\"], metadata: {{}} }})"
+    )
     lines.append(
         f"          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, {var}Spec, params as Record<string, unknown>)"
     )
