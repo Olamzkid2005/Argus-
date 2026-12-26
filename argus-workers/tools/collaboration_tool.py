@@ -131,7 +131,7 @@ def resolve_handle(
             task_type=task_type or "specialist",
             reason=reason or "TUI delegated session",
             execution_mode=execution_mode or "conversation",
-            tool_authorization=tool_authorization or None,
+            tool_authorization=tool_authorization,
             dedupe_key=f"tui-session:{sid}",
             reuse_dedupe=True,
             agent_id=chosen_id,

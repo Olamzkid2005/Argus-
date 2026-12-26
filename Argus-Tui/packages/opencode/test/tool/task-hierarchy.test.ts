@@ -125,14 +125,14 @@ function lookup(env: Record<string, string>, engagementId: string, sessionID: st
   return JSON.parse(stdout) as Record<string, any>
 }
 
-const seed = Effect.fn("TaskHierarchyTest.seed")(function* (title: string) {
+const seed = Effect.fn("TaskHierarchyTest.seed")(function* (title: string, agentName = "build") {
   const session = yield* Session.Service
-  const chat = yield* session.create({ title })
+  const chat = yield* session.create({ title, agent: agentName })
   const user = yield* session.updateMessage({
     id: MessageID.ascending(),
     role: "user",
     sessionID: chat.id,
-    agent: "build",
+    agent: agentName,
     model: ref,
     time: { created: Date.now() },
   })
@@ -141,8 +141,8 @@ const seed = Effect.fn("TaskHierarchyTest.seed")(function* (title: string) {
     role: "assistant",
     parentID: user.id,
     sessionID: chat.id,
-    mode: "build",
-    agent: "build",
+    mode: agentName,
+    agent: agentName,
     cost: 0,
     path: { cwd: "/tmp", root: "/tmp" },
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -239,11 +239,11 @@ const bindEngagement = Effect.fn("TaskHierarchyTest.bindEngagement")(function* (
   })
 })
 
-function ctxFor(sessionID: SessionID, messageID: MessageID, ops: TaskPromptOps) {
+function ctxFor(sessionID: SessionID, messageID: MessageID, ops: TaskPromptOps, agentName = "build") {
   return {
     sessionID,
     messageID,
-    agent: "build",
+    agent: agentName,
     abort: new AbortController().signal,
     extra: { promptOps: ops, bypassAgentCheck: true },
     messages: [],
@@ -300,7 +300,12 @@ describe("tool.task hierarchy and delegation rights", () => {
         expect(reconTools).not.toContain("*")
         expect(reconTools).not.toContain("sqlmap")
         const attackerTools = (observed[1]!.record.agent?.tool_authorization ?? []) as string[]
-        expect(attackerTools).toEqual(["*"])
+        // F3: the grant is per resolved tool, never `*`: the derived
+        // `todowrite: deny` is a named restriction the wildcard must not hide.
+        expect(attackerTools).not.toContain("*")
+        expect(attackerTools).toContain("task")
+        expect(attackerTools).toContain("sqlmap")
+        expect(attackerTools).not.toContain("todowrite")
 
         expect(recon.metadata.state).toBe("completed")
         expect(attacker.metadata.state).toBe("completed")
@@ -449,6 +454,94 @@ describe("tool.task hierarchy and delegation rights", () => {
       }),
     )
   })
+})
+
+describe("F1/F3 restricted coordinator hierarchy", () => {
+  it.instance(
+    "F1/F3 — a restricted coordinator's general child keeps the coordinator's denials and its grandchild does not widen",
+    () => {
+      const env = setupEnv()
+      const body = Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed("restricted coordinator", "restricted-coordinator")
+        yield* bindEngagement(chat.id, env.engagementId)
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const generalAgent = yield* Agent.use.get("general")
+        expect(generalAgent).toBeDefined()
+
+        const observed: Array<{ session: string; record: Record<string, any> }> = []
+        const ops = stubOps({
+          onPrompt: (input) => {
+            const session = String(input.sessionID)
+            observed.push({ session, record: lookup(env.env, env.engagementId, session) })
+          },
+        })
+        const general = yield* def.execute(
+          { description: "Audit the login flow", prompt: "Audit it", subagent_type: "general" },
+          ctxFor(chat.id, assistant.id, ops, "restricted-coordinator"),
+        )
+        expect(general.metadata.state).toBe("completed")
+        expect(observed).toHaveLength(1)
+        expect(observed[0]!.record.success).toBe(true)
+
+        // The coordinator config declares `{ "*": "deny", task: { general: "allow" } }`.
+        // The general child must not regain tools through its built-in defaults.
+        const childID = String(general.metadata.sessionId)
+        const childSessionID = SessionID.make(childID)
+        const childRow = yield* sessions.get(childSessionID)
+        const childEffective = Permission.merge(generalAgent!.permission, childRow.permission ?? [])
+        expect(Permission.evaluate("read", "README.md", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "ls", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("edit", "/x.ts", childEffective).action).toBe("deny")
+
+        // F3: the persisted grant records what the child can actually use:
+        // nothing, and never `*` (an explicit empty grant is not inheritance).
+        const childGrant = (observed[0]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(childGrant).toEqual([])
+
+        // Grandchild: delegating further must not widen past the coordinator.
+        const childTurn = yield* seedTurn(childSessionID, "general")
+        let grandchildPrompt = ""
+        const grandchild = yield* def.execute(
+          { description: "Summarise the audit", prompt: "Summarise", subagent_type: "general" },
+          ctxFor(
+            childSessionID,
+            childTurn.id,
+            stubOps({
+              onPrompt: (input) => {
+                grandchildPrompt = input.parts.map((part: any) => part.text ?? "").join("\n")
+              },
+            }),
+          ),
+        )
+        expect(grandchild.metadata.state).toBe("completed")
+        const grandchildID = String(grandchild.metadata.sessionId)
+        const grandchildRow = yield* sessions.get(SessionID.make(grandchildID))
+        const grandchildEffective = Permission.merge(generalAgent!.permission, grandchildRow.permission ?? [])
+        expect(Permission.evaluate("read", "README.md", grandchildEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "ls", grandchildEffective).action).toBe("deny")
+        expect(Permission.evaluate("edit", "/x.ts", grandchildEffective).action).toBe("deny")
+        const grandchildRecord = lookup(env.env, env.engagementId, grandchildID)
+        expect(grandchildRecord.success).toBe(true)
+        expect(grandchildRecord.agent?.parent_agent_id).toBe(childID)
+        expect(grandchildRecord.agent?.tool_authorization).toEqual([])
+        expect(grandchildPrompt).toContain("This role does not delegate")
+      })
+      return Effect.ensuring(body, Effect.sync(() => env.restore()))
+    },
+    {
+      config: {
+        agent: {
+          "restricted-coordinator": {
+            description: "Restricted coordinator that may only delegate to general",
+            mode: "all",
+            permission: { "*": "deny", task: { general: "allow" } },
+          },
+        },
+      },
+    },
+  )
 })
 
 describe("tool.task best-effort visibility", () => {

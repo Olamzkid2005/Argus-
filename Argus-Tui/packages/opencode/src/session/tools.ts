@@ -54,6 +54,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     engagement = undefined
   }
 
+  // Exact tool catalogue for this session. The task tool persists the child's
+  // resolved tool grant to the collaboration authority but cannot reach the
+  // registry itself, so the ids travel in the tool context.
+  const mcpTools = yield* mcp.tools()
+  const toolIDs = [...(yield* registry.ids()), ...Object.keys(mcpTools)]
+
   const context = (args: Record<string, unknown>, options: ToolExecutionOptions): Tool.Context => ({
     sessionID: input.session.id,
     abort: options.abortSignal!,
@@ -63,6 +69,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       model: input.model,
       bypassAgentCheck: input.bypassAgentCheck,
       promptOps: input.promptOps,
+      toolIDs,
       engagementId: engagement?.engagementId,
       engagementTarget: engagement?.target,
     },
@@ -136,7 +143,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     })
   }
 
-  for (const [key, item] of Object.entries(yield* mcp.tools())) {
+  for (const [key, item] of Object.entries(mcpTools)) {
     const execute = item.execute
     if (!execute) continue
 

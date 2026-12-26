@@ -109,3 +109,85 @@ supervision batches from Milestone 2 were re-run and still pass.
 
 F1–F5 are fixed in the runtime, each has a regression test, and no existing test
 was weakened or deleted.
+
+---
+
+## 5. Round 2 — independent re-review of `fd3ca6b2`
+
+The re-review accepted F2, F4 and F5 but kept F1 and F3 open. This round fixes
+those two without changing the accepted findings.
+
+### F1 (P1) — the exception was too broad
+
+`childExplicitlyGrants` previously treated any named allow in the child's
+merged ruleset as an explicit role grant. Every real agent carries default
+named allows (`read: allow`), so a restricted coordinator's `"*": "deny"` was
+discarded for `general`. Its built-in `"*": "allow"` then returned.
+
+Fix:
+
+- `agent.ts` now records each built agent's **role-declared rules** (its
+  security role, built-in role, or configured agent permission) in a
+  `WeakMap`, with the shared built-in defaults and the global user policy
+  removed. `declaredRolePermission(agent)` exposes it.
+- `deriveSubagentSessionPermission` uses only those role rules for the
+  exemption. Agents not built by the Agent layer (manual test agents) fall
+  back to their whole ruleset, which is role-only.
+- A parent restriction with a non-wildcard pattern (`bash: { "git push *": "deny" }`)
+  is **always** forwarded. Only a whole-tool restriction (`pattern: "*"`)
+  yields, and only when the child role itself declares the matching grant
+  (or an explicit `"*": "allow"`).
+- `external_directory` rules are path ceilings, not tool grants; they do not
+  trigger the exemption.
+
+Result for the two cases raised:
+
+- Case A: a parent `bash: { "git push *": "deny" }` survives into the real
+  `explore` child even though `explore` allows `bash`.
+- Case B: a coordinator `{ "*": "deny", task: { general: "allow" } }` keeps
+  `general` denied for read, grep, bash and edit. `#26700` still holds for
+  roles that do declare their own grants (tested with real `attacker`).
+
+### F3 (P1) — grant computed from rule presence, not resolved verdict
+
+`effectiveToolAuthorization` no longer inspects wildcard or named allow rules.
+It now:
+
+1. Builds the candidate tool set from the registered tools the caller supplies
+   (the live `ToolRegistry.ids()` plus MCP tool ids, passed in the tool context
+   by `SessionTools.resolve`; a built-in + registry-spec fallback otherwise)
+   and from every tool name the ruleset names (so a named deny cannot hide
+   behind a wildcard).
+2. Evaluates each candidate with `Permission.evaluate(name, "*", rules)`
+   against the full ordered ruleset. Edit-family tools (`edit`, `write`,
+   `apply_patch`) resolve through the `edit` permission, as
+   `Permission.disabled` does.
+3. Includes only tools whose resolved action is `allow`. `ask` is never turned
+   into `allow`; a later parent restriction removes an earlier allow.
+4. Returns `["*"]` only when the resolved wildcard verdict is allow **and**
+   every candidate resolves to allow. A wildcard allow plus a named denial is
+   never `*`.
+
+One Python change supports the empty case: `DelegationAuthority.delegate` now
+keeps an explicit empty grant (`tool_authorization=[]`) as "no tools". Omitting
+`tool_authorization` (`None`) still inherits the parent's grant, as before, so a
+child whose permissions deny every tool is no longer stored with the parent's
+`["*"]`. `resolve_handle` no longer converts `[]` to `None`.
+
+### Tests added in this round
+
+| Area | Test |
+| --- | --- |
+| F1 | `plan-mode-subagent-bypass.test.ts` — restricted coordinator vs real `general` (Case B); pattern-scoped bash deny vs real `explore` (Case A); controller self-restriction vs real `attacker` (#26700) |
+| F1 + F3 integration | `task-hierarchy.test.ts` — a real configured `restricted-coordinator` agent delegates through the real `TaskTool` to `general`; the child ruleset denies read/bash/edit, the stored grant is `[]`, and the grandchild spawned from that child also denies read/bash/edit with grant `[]` |
+| F3 unit | `task-delegation-note.test.ts` — wildcard allow + named deny; named allow overridden by derived deny; ask not allow; wildcard with named deny does not collapse; pure wildcard does collapse; edit-family mapping |
+| F3 persistence | `test_collaboration_corrective.py` — explicit empty grant authorizes no tools and does not inherit the parent's `*` |
+
+Evidence: `docs/milestones/milestone-2-evidence/corrective-2-tests.txt` —
+`bun typecheck` exit 0; 32/32 tests in the three task/agent files; 91/91
+regression batch; 25/25 doctor; 81 passed, 1 skipped (PostgreSQL) in pytest.
+
+### Still not verified
+
+- No live TUI model turn (no LLM provider configured here).
+- No independent Verifier re-review of this round yet.

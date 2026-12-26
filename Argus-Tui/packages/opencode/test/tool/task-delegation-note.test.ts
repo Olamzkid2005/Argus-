@@ -42,11 +42,44 @@ describe("F5 effectiveCanDelegate uses the full effective ruleset", () => {
   })
 })
 
-describe("F3 effectiveToolAuthorization reflects the effective ruleset", () => {
-  test("an unrestricted role grant collapses to *", () => {
-    // even with a derived default task deny, which is not an allow
+describe("F3 effectiveToolAuthorization resolves each tool against the full ruleset", () => {
+  test("a pure wildcard grant with no restrictions collapses to *", () => {
+    expect(effectiveToolAuthorization(allowAll, [], ["bash", "read"])).toEqual(["*"])
+  })
+
+  test("a wildcard allow plus a named denial is never unrestricted", () => {
+    const derived: Rule[] = [{ permission: "sqlmap", pattern: "*", action: "deny" }]
+    const grant = effectiveToolAuthorization(allowAll, derived, ["bash", "httpx", "sqlmap"])
+    expect(grant).toEqual(["bash", "httpx"])
+    expect(grant).not.toContain("*")
+  })
+
+  test("a wildcard grant does not collapse to * when a named denial exists", () => {
+    // even a derived default deny (todowrite) is a named restriction the
+    // wildcard must not hide
     const derived: Rule[] = [{ permission: "todowrite", pattern: "*", action: "deny" }]
-    expect(effectiveToolAuthorization(allowAll, derived)).toEqual(["*"])
+    const grant = effectiveToolAuthorization(allowAll, derived, ["bash", "todowrite"])
+    expect(grant).toEqual(["bash"])
+    expect(grant).not.toContain("*")
+  })
+
+  test("a named allow overridden by a derived parent-session denial is removed", () => {
+    const roleRules: Rule[] = [
+      { permission: "httpx", pattern: "*", action: "allow" },
+      { permission: "sqlmap", pattern: "*", action: "allow" },
+    ]
+    const derived: Rule[] = [{ permission: "sqlmap", pattern: "*", action: "deny" }]
+    const grant = effectiveToolAuthorization(roleRules, derived, ["httpx", "sqlmap"])
+    expect(grant).toEqual(["httpx"])
+    expect(grant).not.toContain("*")
+  })
+
+  test("ask is not translated into allow", () => {
+    const roleRules: Rule[] = [
+      { permission: "webfetch", pattern: "*", action: "ask" },
+      { permission: "httpx", pattern: "*", action: "allow" },
+    ]
+    expect(effectiveToolAuthorization(roleRules, [], ["webfetch", "httpx"])).toEqual(["httpx"])
   })
 
   test("scoped allows are listed and pattern-scoped allows are not widened", () => {
@@ -74,5 +107,14 @@ describe("F3 effectiveToolAuthorization reflects the effective ruleset", () => {
       { permission: "httpx", pattern: "*", action: "allow" },
     ]
     expect(effectiveToolAuthorization(roleRules, [])).toEqual(["httpx"])
+  })
+
+  test("edit-family tools resolve through the edit permission", () => {
+    const roleRules: Rule[] = [
+      { permission: "*", pattern: "*", action: "allow" },
+      { permission: "edit", pattern: "*", action: "deny" },
+    ]
+    const grant = effectiveToolAuthorization(roleRules, [], ["read", "edit", "write", "apply_patch"])
+    expect(grant).toEqual(["read"])
   })
 })

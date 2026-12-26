@@ -108,6 +108,34 @@ class TestToolAuthorization:
             auth.authorize_tool(child["id"], "httpx")
         assert excinfo.value.reason == "tool_escape"
 
+    def test_explicit_empty_grant_authorizes_no_tools(self, tmp_path):
+        auth = _authority(tmp_path, "empty-grant.db")
+        root = auth.create_root(
+            "ENG-EMPTY",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        # An explicit empty grant (what the TUI task tool sends when every
+        # tool resolves to deny) must not fall back to inheriting the
+        # parent's wildcard grant.
+        child = auth.delegate(
+            root["id"],
+            objective="no tools allowed",
+            reason="restricted child",
+            tool_authorization=[],
+        )
+        assert child["tool_authorization"] == []
+        assert auth.is_tool_authorized(child["id"], "httpx") is False
+        grandchild = auth.delegate(
+            child["id"],
+            objective="no tools grandchild",
+            reason="restricted grandchild",
+            tool_authorization=[],
+        )
+        assert grandchild["tool_authorization"] == []
+        assert auth.is_tool_authorized(grandchild["id"], "httpx") is False
+
     def test_wildcard_root_allows_narrowing_children(self, tmp_path):
         auth = _authority(tmp_path)
         root = auth.create_root(

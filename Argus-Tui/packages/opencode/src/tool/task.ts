@@ -11,6 +11,7 @@ import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import { Permission } from "@/permission"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
+import { REGISTRY_TOOL_SPECS } from "./argus-tools.specs.generated"
 import { Cause, Effect, Exit, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -229,32 +230,73 @@ export function effectiveCanDelegate(
 
 /**
  * The tool names the child may use, computed from its complete effective
- * ruleset (role rules, then the derived session restrictions). A resolved
- * wildcard allow becomes `["*"]`; otherwise only `allow` rules with a `*`
- * pattern are recorded, because a pattern-scoped allow cannot be expressed as
- * a tool grant and must not widen into a full tool. The Python
- * DelegationAuthority persists this grant so a later child inherits exactly
- * what this child could use, not the parent's wider grant.
+ * ruleset (role rules, then the derived session restrictions) by evaluating
+ * every candidate tool with `Permission.evaluate`. Only tools whose resolved
+ * action is `allow` are recorded: `ask` is not an allow, and a later parent
+ * restriction that denies a tool removes it even when a role rule or the
+ * wildcard allowed it earlier. Edit-family tools resolve through the `edit`
+ * permission, exactly as `Permission.disabled` does.
+ *
+ * Candidate tools are the registered tools the caller supplies (the
+ * ToolRegistry ids at runtime; the built-in + registry-spec list otherwise)
+ * plus every tool name the ruleset names, so a named restriction cannot hide
+ * behind a wildcard. `["*"]` (unrestricted) is returned only when the
+ * resolved wildcard verdict is allow AND every candidate resolves to allow:
+ * the wildcard must not hide a named restriction.
+ *
+ * The Python DelegationAuthority persists this grant so a later child
+ * inherits exactly what this child could use, not the parent's wider grant.
  */
 export function effectiveToolAuthorization(
   roleRules: ReadonlyArray<{ permission: string; pattern: string; action: "allow" | "ask" | "deny" }>,
   derived: ReadonlyArray<{ permission: string; pattern: string; action: "allow" | "ask" | "deny" }>,
+  registeredTools: readonly string[] = [],
 ): string[] {
   const rules = [...roleRules, ...derived]
-  // A wildcard grant covers every tool. It must be the RESOLVED verdict, not
-  // just the presence of an allow: a role built as `defaults ("*": allow)`
-  // followed by `role ("*": deny)` still contains the default allow rule.
-  if (Permission.evaluate("*", "*", rules).action === "allow") return ["*"]
-  const authorization = new Set<string>()
-  for (const rule of rules) {
-    if (rule.action !== "allow") continue
-    if (rule.pattern !== "*") continue
-    const name = rule.permission.trim()
-    if (!name || name === "*") continue
-    authorization.add(name)
+  const candidates = new Set<string>()
+  for (const tool of registeredTools) {
+    const name = tool.trim()
+    if (name && name !== "*") candidates.add(name)
   }
-  return [...authorization]
+  for (const rule of rules) {
+    const name = rule.permission.trim()
+    if (!name || name === "*" || name === "external_directory") continue
+    candidates.add(name)
+  }
+  const allowed: string[] = []
+  for (const tool of candidates) {
+    const permission = EDIT_TOOLS.has(tool) ? "edit" : tool
+    if (Permission.evaluate(permission, "*", rules).action === "allow") allowed.push(tool)
+  }
+  const wildcardAllowed = Permission.evaluate("*", "*", rules).action === "allow"
+  if (wildcardAllowed && allowed.length === candidates.size) return ["*"]
+  return allowed
 }
+
+const EDIT_TOOLS = new Set(["edit", "write", "apply_patch"])
+
+/** Fallback candidate tool ids when the caller did not supply the live registry. */
+const DEFAULT_TOOL_IDS: readonly string[] = [
+  "invalid",
+  "question",
+  "bash",
+  "read",
+  "glob",
+  "grep",
+  "edit",
+  "write",
+  "task",
+  "webfetch",
+  "todowrite",
+  "argus-intelligence",
+  "argus-collaboration",
+  "websearch",
+  "skill",
+  "apply_patch",
+  "lsp",
+  "plan_exit",
+  ...REGISTRY_TOOL_SPECS.map((spec) => spec.id),
+]
 
 function coordinationNote(engagementId: string, mayDelegate: boolean): string {
   const scope = engagementId ? ` Use engagement_id "${engagementId}" when calling it.` : ""
@@ -819,6 +861,7 @@ export const TaskTool = Tool.define(
       if (!next) {
         return yield* Effect.fail(new Error(`Unknown agent type: ${targetAgentName} is not a valid agent type`))
       }
+      const registeredTools = (ctx.extra?.toolIDs as string[] | undefined) ?? DEFAULT_TOOL_IDS
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
       const cfg = yield* config.get()
       const prepLifecycle = (prep.lifecycle ?? {}) as Record<string, any>
@@ -899,7 +942,7 @@ export const TaskTool = Tool.define(
         execution_mode: "tui",
         agent: next.name,
         task_type: "tui_task",
-        tool_authorization: effectiveToolAuthorization(next.permission, replacementDerived),
+        tool_authorization: effectiveToolAuthorization(next.permission, replacementDerived, registeredTools),
         replace_agent_id: taskIdText,
       }).pipe(Effect.catch((error) => Effect.succeed({ success: false, error: error.message })))
       if (registration?.success === false) {
@@ -1138,6 +1181,7 @@ export const TaskTool = Tool.define(
       if (!next) {
         return yield* Effect.fail(new Error(`Unknown agent type: ${subagentType} is not a valid agent type`))
       }
+      const registeredTools = (ctx.extra?.toolIDs as string[] | undefined) ?? DEFAULT_TOOL_IDS
 
       // A task that outlived its parent's wait is still recorded in the durable
       // job journal. Return its completed result before touching the session or
@@ -1308,7 +1352,7 @@ export const TaskTool = Tool.define(
           execution_mode: "tui",
           agent: next.name,
           task_type: "tui_task",
-          tool_authorization: effectiveToolAuthorization(next.permission, childDerived),
+          tool_authorization: effectiveToolAuthorization(next.permission, childDerived, registeredTools),
         }).pipe(Effect.catch((error) => Effect.succeed({ success: false, error: error.message })))
         if (registration?.success === false) {
           if (!session) yield* sessions.remove(nextSession.id).pipe(Effect.ignore)

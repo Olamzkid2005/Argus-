@@ -83,6 +83,22 @@ type State = Omit<Interface, "generate">
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Agent") {}
 
+/**
+ * Role-declared permission rules for each built agent: the rules its own role
+ * declares (security role, built-in role, or configured agent permission),
+ * with the shared built-in `defaults` and the global `user` policy removed.
+ *
+ * `deriveSubagentSessionPermission` reads this so a controller's
+ * self-restriction is only lifted for tools the child's ROLE actually
+ * declares, not for the default `"*": "allow"` and `read: "allow"` rules
+ * every agent inherits. (#26700)
+ */
+const declaredRoleRules = new WeakMap<Info, PermissionV1.Ruleset>()
+
+export function declaredRolePermission(agent: Info): PermissionV1.Ruleset | undefined {
+  return declaredRoleRules.get(agent)
+}
+
 export const use = serviceUse(Service)
 
 export const layer = Layer.effect(
@@ -322,6 +338,20 @@ export const layer = Layer.effect(
           agents[name].permission = Permission.merge(
             agents[name].permission,
             Permission.fromConfig({ external_directory: { [Truncate.GLOB]: "allow" } }),
+          )
+        }
+
+        // Record what each agent's own role declared, excluding the shared
+        // built-in defaults and the global user policy. Every agent is built
+        // as `merge(defaults, ...role..., ...user...)` (or, for a configured
+        // agent, `merge(merge(defaults, user), configured)`), so the defaults
+        // are the exact leading slice and user rules keep their identity
+        // through the flat merge.
+        const userRules = new Set(user)
+        for (const info of Object.values(agents)) {
+          declaredRoleRules.set(
+            info,
+            info.permission.slice(defaults.length).filter((rule) => !userRules.has(rule)),
           )
         }
 

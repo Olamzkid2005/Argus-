@@ -275,3 +275,12 @@ F1–F5. All five are fixed in the runtime with a regression test each. See
 
 The verdict in §10 is superseded by: **CORRECTIVE WORK COMPLETE — PENDING
 INDEPENDENT RE-REVIEW.** Milestone 3 was not started.
+
+### 11.1 Round 2 (2026-12-26)
+
+A second independent review of `fd3ca6b2` accepted F2, F4 and F5 and kept F1
+and F3 open. Both are fixed in the next commit; see §5 of
+`docs/milestones/milestone-2-corrective.md` and
+`docs/milestones/milestone-2-evidence/corrective-2-tests.txt`.
+
+Verdict: **CORRECTIVE ROUND 2 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**

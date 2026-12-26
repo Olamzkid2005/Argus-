@@ -336,3 +336,92 @@ it.instance("F1. parent agent deny and ask rules survive into the child ruleset"
     expect(Permission.evaluate("write", "/tmp/x.ts", effective).action).toBe("allow")
   }),
 )
+
+// ── Milestone 2 corrective 2 (F1) ─────────────────────────────────────────
+// The exemption for the #26700 contract must be specific to the child ROLE's
+// own declared permissions. The built-in defaults every agent inherits
+// (`"*": "allow"`, `read: "allow"`, ...) are not a role grant, and a
+// pattern-scoped parent restriction is never exempt.
+
+it.instance("F1. a restricted coordinator's wildcard deny is not erased by the general child's built-in defaults", () =>
+  Effect.gen(function* () {
+    const general = yield* Agent.use.get("general")
+    expect(general).toBeDefined()
+    const controller = testAgent({
+      name: "restricted-coordinator",
+      mode: "primary",
+      permission: { "*": "deny", task: { general: "allow" } },
+    })
+    const effective = Permission.merge(
+      general!.permission,
+      deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: general!,
+      }),
+    )
+    // general's own role declares only `todowrite: deny`; its `read: allow`
+    // and `"*": allow` come from the shared defaults and must not count as an
+    // explicit grant.
+    expect(Permission.evaluate("read", "README.md", effective).action).toBe("deny")
+    expect(Permission.evaluate("grep", "*", effective).action).toBe("deny")
+    expect(Permission.evaluate("bash", "ls", effective).action).toBe("deny")
+    expect(Permission.evaluate("edit", "/x.ts", effective).action).toBe("deny")
+  }),
+)
+
+it.instance("F1. a parent pattern-scoped bash deny survives even when the explore child's role allows bash", () =>
+  Effect.gen(function* () {
+    const explore = yield* Agent.use.get("explore")
+    expect(explore).toBeDefined()
+    // Sanity: the explore role itself allows bash.
+    expect(Permission.evaluate("bash", "ls", explore!.permission).action).toBe("allow")
+    const controller = testAgent({
+      name: "restricted-coordinator",
+      mode: "primary",
+      permission: { "*": "allow", bash: { "git push *": "deny" } },
+    })
+    const effective = Permission.merge(
+      explore!.permission,
+      deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: explore!,
+      }),
+    )
+    // The parent's narrower command policy is not cancelled by the child
+    // role's broader bash allow.
+    expect(Permission.evaluate("bash", "git push origin main", effective).action).toBe("deny")
+    expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+  }),
+)
+
+it.instance("F1/#26700. a controller's self-restriction does not erase a real child role's declared grants", () =>
+  Effect.gen(function* () {
+    const attacker = yield* Agent.use.get("attacker")
+    expect(attacker).toBeDefined()
+    const controller = testAgent({
+      name: "controller",
+      mode: "primary",
+      permission: {
+        "*": "deny",
+        read: "deny",
+        bash: "deny",
+        task: { "*": "deny", attacker: "allow" },
+      },
+    })
+    const effective = Permission.merge(
+      attacker!.permission,
+      deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: attacker!,
+      }),
+    )
+    // attacker's role itself declares `"*": "allow"` and `task: "allow"`,
+    // so the controller's own tool belt does not erase them.
+    expect(Permission.evaluate("read", "README.md", effective).action).toBe("allow")
+    expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+    expect(Permission.evaluate("task", "*", effective).action).toBe("allow")
+  }),
+)

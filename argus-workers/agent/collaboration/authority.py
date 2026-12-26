@@ -475,12 +475,20 @@ class DelegationAuthority:
 
             requested_tools = _as_list(tool_authorization)
             parent_tools = _as_list(parent.get("tool_authorization"))
-            if not _tools_covered(requested_tools, parent_tools):
-                raise DelegationDenied(
-                    "child requested tools outside the parent's authorization",
-                    reason="tool_escape",
-                )
-            effective_tools = requested_tools or parent_tools
+            if tool_authorization is not None and not requested_tools:
+                # An explicit empty grant authorizes no tools. It is distinct
+                # from omitting `tool_authorization` (None), which inherits the
+                # parent's grant. Without this, a child whose effective
+                # permissions deny every tool would silently inherit the
+                # parent's wider grant.
+                effective_tools: list[str] = []
+            else:
+                if not _tools_covered(requested_tools, parent_tools):
+                    raise DelegationDenied(
+                        "child requested tools outside the parent's authorization",
+                        reason="tool_escape",
+                    )
+                effective_tools = requested_tools or parent_tools
 
             parent_remaining = dict(parent.get("budget_remaining") or {})
             requested_budget = dict(resource_budget or {})

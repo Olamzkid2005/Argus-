@@ -1,22 +1,35 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { declaredRolePermission } from "./agent"
 import type { Agent } from "./agent"
 
 /**
- * Whether the child role declares its own grant for a restricted tool.
+ * Whether the child ROLE itself declares a grant that should survive a parent
+ * restriction.
  *
- * A named `allow` is an explicit role grant. The implicit `"*": "allow"`
- * default is not: otherwise every child would look explicitly granted and no
- * parent restriction could ever be forwarded. When the child role does grant
- * a tool, that role's own rules govern it, so a coordinator's self-restriction
- * (`"*": "deny"`, or a delegation allowlist) does not erase the child's
- * declared permissions. (#26700)
+ * Only rules the child's own role declares count: its security role,
+ * built-in role, or configured agent permission. The rules every agent
+ * inherits from the built-in defaults (`"*": "allow"`, `read: "allow"`, ...)
+ * and the global user policy do not count. Otherwise `general`, whose only
+ * own rule is `todowrite: deny`, would look "explicitly granted" and a
+ * restricted coordinator's `"*": "deny"` would be discarded, letting the
+ * child keep its default `"*": "allow"`. (#26700)
+ *
+ * A pattern-scoped parent restriction is never exempt: a child role's
+ * broader allow for the same tool must not cancel a narrower parent policy
+ * (for example a parent that denies `bash: "git push *"`). Only a parent
+ * restriction on the whole tool (`pattern: "*"`) yields to the child role's
+ * own declared grant.
  */
-function childExplicitlyGrants(child: Agent.Info, restriction: PermissionV1.Rule): boolean {
-  return child.permission.some((rule) => {
-    if (rule.action !== "allow") return false
-    if (rule.permission === "*") return false
-    return restriction.permission === "*" || rule.permission === restriction.permission
-  })
+function childExplicitlyGrants(roleRules: PermissionV1.Ruleset, restriction: PermissionV1.Rule): boolean {
+  if (restriction.pattern !== "*") return false
+  // External-directory rules are path ceilings, not tool grants.
+  const isToolGrant = (rule: PermissionV1.Rule) => rule.action === "allow" && rule.permission !== "external_directory"
+  if (restriction.permission === "*") {
+    return roleRules.some(isToolGrant)
+  }
+  return roleRules.some(
+    (rule) => isToolGrant(rule) && (rule.permission === restriction.permission || rule.permission === "*"),
+  )
 }
 
 /**
@@ -27,9 +40,11 @@ function childExplicitlyGrants(child: Agent.Info, restriction: PermissionV1.Rule
  *    Plan Mode's file-edit restriction and any other parent role restriction
  *    live on the agent ruleset, not on the session, so a subagent that only
  *    inherited the parent SESSION's permission would silently bypass them.
- *    (#26514) A restriction the child role explicitly grants for itself is
- *    not forwarded, so a coordinator's own tool belt does not erase a
- *    specialist child's declared permissions. (#26700)
+ *    (#26514) A whole-tool restriction the child ROLE explicitly grants for
+ *    itself is not forwarded, so a coordinator's own tool belt does not erase
+ *    a specialist child's declared permissions. (#26700) The built-in
+ *    defaults every agent inherits are not a role declaration, and a
+ *    pattern-scoped restriction is always forwarded.
  * 2. The parent **session's** `deny` and `ask` rules and external_directory
  *    rules — these are the user's ceiling and are always forwarded. The
  *    session ruleset is merged after the child role's ruleset
@@ -45,10 +60,14 @@ export function deriveSubagentSessionPermission(input: {
 }): PermissionV1.Ruleset {
   const canTask = input.subagent.permission.some((rule) => rule.permission === "task")
   const canTodo = input.subagent.permission.some((rule) => rule.permission === "todowrite")
+  // Agents built by the Agent layer carry their role-declared rules; a
+  // manually constructed Agent.Info (no recorded role rules) falls back to its
+  // whole ruleset, which is already role-only in that case.
+  const roleRules = declaredRolePermission(input.subagent) ?? input.subagent.permission
   const parentAgentRestrictions =
     input.parentAgent?.permission.filter(
       (rule) =>
-        (rule.action === "deny" || rule.action === "ask") && !childExplicitlyGrants(input.subagent, rule),
+        (rule.action === "deny" || rule.action === "ask") && !childExplicitlyGrants(roleRules, rule),
     ) ?? []
   return [
     ...parentAgentRestrictions,
