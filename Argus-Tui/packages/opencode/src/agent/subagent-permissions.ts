@@ -10,8 +10,13 @@ import type { Agent } from "./agent"
  *    restriction lives on the agent ruleset, not on the session, so a
  *    subagent that only inherited the parent SESSION's permission would
  *    silently bypass it. (#26514)
- * 2. The parent **session's** deny rules and external_directory rules —
- *    same forwarding the original code already did.
+ * 2. The parent **session's** deny rules, its explicit `ask` (approval)
+ *    rules — with their original patterns — and its external_directory
+ *    rules. The `ask` rules must survive derivation: the child's effective
+ *    ruleset is `Permission.merge(agent.permission, session.permission)`,
+ *    evaluated with findLast, so a parent's `bash: ask` that was dropped
+ *    here left the child with the agent's blanket `allow` and silently
+ *    removed the approval requirement (VER-07).
  * 3. Default `todowrite` and `task` denies if the subagent's own ruleset
  *    doesn't already permit them.
  */
@@ -27,7 +32,7 @@ export function deriveSubagentSessionPermission(input: {
   return [
     ...parentAgentDenies,
     ...input.parentSessionPermission.filter(
-      (rule) => rule.permission === "external_directory" || rule.action === "deny",
+      (rule) => rule.permission === "external_directory" || rule.action === "deny" || rule.action === "ask",
     ),
     ...(canTodo ? [] : [{ permission: "todowrite" as const, pattern: "*" as const, action: "deny" as const }]),
     ...(canTask ? [] : [{ permission: "task" as const, pattern: "*" as const, action: "deny" as const }]),

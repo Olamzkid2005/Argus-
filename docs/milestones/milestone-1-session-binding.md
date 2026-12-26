@@ -502,3 +502,73 @@ with the milestone change stashed.
 **TARGETED CORRECTIONS COMPLETE — AWAITING VERIFIER RE-REVIEW.**
 
 Stop after Milestone 1; Milestone 2 not started.
+
+---
+
+## 13. Third review and targeted corrections (R20–R22)
+
+The review of `1d836593` confirmed R14 fixed and R15 substantially fixed (the
+ownership gate is in the right place, and the sibling-session decision —
+same engagement is NOT permission to read another parent's task — was kept as
+recommended). Three items remained: R20 (P1), R21 (P2), R22 (P3). Targeted
+additions on top of `1d836593`; no reset, no rewrite, Milestone 2 not started.
+
+### R20 — parent approval requirements survive subagent derivation (VER-07)
+
+`deriveSubagentSessionPermission()` copied parent session rules with
+`rule.permission === "external_directory" || rule.action === "deny"`, which
+explicitly excluded the parent's `ask` rules. The child's effective ruleset is
+`Permission.merge(agent.permission, session.permission)` evaluated with
+findLast, so a dropped parent `bash: ask` left the child with the general
+agent's blanket `allow` and the approval requirement silently vanished.
+
+Now the derivation also carries `rule.action === "ask"` rules, with their
+original patterns. A parent `bash: ask` or a pattern-scoped rule stays an
+approval requirement in the child's effective ruleset.
+
+Tests (`test/agent/plan-mode-subagent-bypass.test.ts`, using the real helper and
+the real `Permission.merge` + `Permission.evaluate` path, not just the derived
+array):
+- "R20. subagent inherits the parent session's explicit bash:ask approval
+  requirement" — general agent allows bash; parent session `bash: ask`; the
+  merged effective ruleset evaluates `bash` to `ask`, while `read` stays `allow`.
+- "R20. a parent pattern-scoped ask rule survives with its pattern intact" —
+  `bash: { "git *": "ask" }` yields `bash git status` = `ask`, `bash ls` = `allow`.
+
+### R21 — the task session's own binding is validated, not structurally cast
+
+`authorizeExistingTask()` read the task session's binding with a structural
+cast and treated a non-string `engagementId` as "no engagement", conflating a
+genuinely absent binding with a present-but-malformed/unverifiable one.
+
+Now it calls `resolveSessionBinding(sessions, taskId)` — the same authority the
+caller's binding goes through. Only a genuinely absent binding is treated as an
+ordinary unbound task; a malformed binding, missing engagement record, missing
+stored target or target mismatch fails closed (the error propagates and the
+access is refused).
+
+Test: `task-engagement-binding.test.ts` "R21. an owned task with malformed
+engagement metadata is refused, not treated as unbound" — the owner corrupts the
+child session's binding to `{engagementId: "not-an-id", target: ""}` and asserts
+retrieval fails on the binding error (explicitly not on ownership).
+
+### R22 — the job `parentId` fallback is now real
+
+`BackgroundJob.Info` did not declare `parentId`, so the ownership fallback that
+read `existing.parentId` was never populated. `Info` now exposes `parentId`,
+set on both the live job start path and journal recovery (`infoFromRecord`), so
+the fallback in `authorizeExistingTask` is backed by real data.
+
+### Test evidence (this corrective commit)
+
+- `bun typecheck`: clean.
+- `test/tool/task-engagement-binding.test.ts` + `task-supervision.test.ts` +
+  `session-binding.test.ts` + `plan-mode-subagent-bypass.test.ts`: 41 pass.
+- `test/tool/task.test.ts`: 21 pass.
+- `test/background/job.test.ts` + `durable-job-journal.test.ts`: 37 pass.
+
+### Revised verdict
+
+**THIRD CORRECTIVE PASS COMPLETE — AWAITING VERIFIER RE-REVIEW.**
+
+Stop after Milestone 1; Milestone 2 not started.

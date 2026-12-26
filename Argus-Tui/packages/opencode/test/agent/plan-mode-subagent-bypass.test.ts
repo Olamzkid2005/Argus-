@@ -211,3 +211,45 @@ it.effect("subagent inherits parent session deny rules as hard runtime ceilings"
     expect(Permission.evaluate("bash", "git status", effective).action).toBe("deny")
   }),
 )
+
+it.instance("R20. subagent inherits the parent session's explicit bash:ask approval requirement", () =>
+  Effect.gen(function* () {
+    const general = yield* Agent.use.get("general")
+    expect(general).toBeDefined()
+    // Sanity: the general agent's own ruleset allows bash outright.
+    expect(Permission.evaluate("bash", "*", general!.permission).action).toBe("allow")
+
+    const parentSession = Permission.fromConfig({
+      "*": "allow",
+      bash: "ask",
+    })
+    const derived = deriveSubagentSessionPermission({
+      parentSessionPermission: parentSession,
+      parentAgent: general,
+      subagent: general!,
+    })
+    // Effective permission exactly as session/tools.ts computes it.
+    const effective = Permission.merge(general!.permission, derived)
+    expect(Permission.evaluate("bash", "git status", effective).action).toBe("ask")
+    // An unrelated tool is still allowed by the agent default.
+    expect(Permission.evaluate("read", "*", effective).action).toBe("allow")
+  }),
+)
+
+it.instance("R20. a parent pattern-scoped ask rule survives with its pattern intact", () =>
+  Effect.gen(function* () {
+    const general = yield* Agent.use.get("general")
+    const parentSession = Permission.fromConfig({
+      "*": "allow",
+      bash: { "git *": "ask" },
+    })
+    const derived = deriveSubagentSessionPermission({
+      parentSessionPermission: parentSession,
+      parentAgent: general,
+      subagent: general!,
+    })
+    const effective = Permission.merge(general!.permission, derived)
+    expect(Permission.evaluate("bash", "git status", effective).action).toBe("ask")
+    expect(Permission.evaluate("bash", "ls", effective).action).toBe("allow")
+  }),
+)

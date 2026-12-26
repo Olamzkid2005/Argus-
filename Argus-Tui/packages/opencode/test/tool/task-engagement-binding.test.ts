@@ -537,4 +537,47 @@ describe("milestone 1 corrective — task engagement identity", () => {
     })
     return Effect.ensuring(body, Effect.sync(() => env.restore()))
   })
+
+  it.instance("R21. an owned task with malformed engagement metadata is refused, not treated as unbound", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const binding = {
+        [ENGAGEMENT_METADATA_KEY]: {
+          engagementId: env.engagementId,
+          target: "https://app.example.test",
+          boundAt: Date.now(),
+          source: "assess",
+        },
+      }
+      const { chat: owner, assistant: ownerAssistant } = yield* seed("Owner", binding)
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const started = yield* def.execute(
+        { description: "Owned child", prompt: "work", subagent_type: "general", background: true },
+        ctxFor(owner.id, ownerAssistant.id, stubOps()),
+      )
+      const taskId = String((started.metadata as any).sessionId)
+      // Corrupt the child session's binding: present, but malformed.
+      const child = yield* sessions.get(SessionID.make(taskId))
+      yield* sessions.setMetadata({
+        sessionID: child.id,
+        metadata: { ...(child.metadata ?? {}), [ENGAGEMENT_METADATA_KEY]: { engagementId: "not-an-id", target: "" } },
+      })
+      resetSessionBindingCache()
+      const exit = yield* def
+        .execute(
+          { description: "Owned child", prompt: "work", subagent_type: "general", task_id: taskId, retrieve: true },
+          ctxFor(owner.id, ownerAssistant.id, stubOps()),
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        // Fails for the binding, not for ownership: the owner IS the parent.
+        expect(String(exit.cause)).not.toContain("not owned by this session")
+        expect(String(exit.cause)).toMatch(/not a UUID|engagement|does not exist|binding/i)
+      }
+    })
+    return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
 })

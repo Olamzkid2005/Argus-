@@ -176,7 +176,7 @@ function authorizeExistingTask(
   callerEngagement: string,
   taskId: SessionID,
   jobParentId: string | undefined,
-): Effect.Effect<boolean> {
+): Effect.Effect<boolean, Error> {
   return Effect.gen(function* () {
     const owned =
       String(caller) === String(taskId) ||
@@ -186,14 +186,17 @@ function authorizeExistingTask(
           (yield* isSessionDescendant(sessions, caller, SessionID.make(jobParentId)))))
     if (!owned) return false
 
-    // Ownership established. Now the engagement must agree: an engagement-scoped
-    // task is not reachable by an unbound caller or by another engagement.
-    const task = yield* sessions.get(taskId).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
-    const binding = task?.metadata?.["argus.engagement"] as { engagementId?: unknown } | undefined
-    const taskEngagement =
-      binding && typeof binding.engagementId === "string" ? binding.engagementId.trim() : ""
-    if (!taskEngagement) return true // unbound owner-owned task: ordinary OpenCode behaviour
-    return Boolean(callerEngagement) && taskEngagement === callerEngagement
+    // Ownership established. Now the task's identity must be validated the same
+    // way the caller's was: resolveSessionBinding() distinguishes a genuinely
+    // absent binding (ordinary OpenCode task) from a present-but-malformed or
+    // unverifiable one, which fails closed. A structural cast would have
+    // treated a malformed binding as "no engagement" and allowed the read.
+    const taskBinding = yield* resolveSessionBinding(
+      sessions as unknown as SessionBindingStore,
+      taskId,
+    ).pipe(Effect.mapError((error) => new Error(error.message)))
+    if (!taskBinding) return true // genuinely unbound, owner-owned task: ordinary OpenCode behaviour
+    return Boolean(callerEngagement) && taskBinding.engagementId === callerEngagement
   })
 }
 
