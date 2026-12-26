@@ -797,6 +797,87 @@ describe("F1/F3 restricted coordinator hierarchy", () => {
   )
 
   it.instance(
+    "F1-B — multiple overlapping wildcard permission names keep global rule precedence through the real TaskTool",
+    () => {
+      const env = setupEnv()
+      const body = Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed("restricted coordinator", "restricted-coordinator")
+        yield* bindEngagement(chat.id, env.engagementId)
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const executorAgent = yield* Agent.use.get("multi-target-overlap-executor")
+        expect(executorAgent).toBeDefined()
+
+        const observed: Array<{ record: Record<string, any> }> = []
+        const ops = stubOps({
+          onPrompt: (input) => {
+            observed.push({
+              record: lookup(env.env, env.engagementId, String(input.sessionID)),
+            })
+          },
+        })
+        const result = yield* def.execute(
+          {
+            description: "Check the git remote",
+            prompt: "Check it",
+            subagent_type: "multi-target-overlap-executor",
+          },
+          ctxFor(chat.id, assistant.id, ops, "restricted-coordinator"),
+        )
+        expect(result.metadata.state).toBe("completed")
+        expect(observed).toHaveLength(1)
+        expect(observed[0]!.record.success).toBe(true)
+
+        // Coordinator config declares `{ "*": "deny", task: { ...: "allow" } }`.
+        // Child role declares three rules: `b?sh` allow `git *`, `ba*` deny
+        // `git push *`, and `br*` allow `browser *`. The third rule overlaps
+        // `b?sh` but not `ba*`; replaying targets one at a time and moving
+        // duplicates to the end used to push the `b?sh` allow after the `ba*`
+        // deny. Global role-rule order must keep the later `ba*` deny winning.
+        const childID = String(result.metadata.sessionId)
+        const childRow = yield* sessions.get(SessionID.make(childID))
+        const childEffective = Permission.merge(executorAgent!.permission, childRow.permission ?? [])
+        expect(Permission.evaluate("bash", "git status", childEffective).action).toBe("allow")
+        expect(Permission.evaluate("bash", "git push origin", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "ls", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "*", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("read", "README.md", childEffective).action).toBe("deny")
+        const childGrant = (observed[0]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(childGrant).not.toContain("bash")
+        expect(childGrant).not.toContain("b?sh")
+        expect(childGrant).not.toContain("ba*")
+        expect(childGrant).not.toContain("br*")
+        expect(childGrant).not.toContain("*")
+      })
+      return Effect.ensuring(body, Effect.sync(() => env.restore()))
+    },
+    {
+      config: {
+        agent: {
+          "restricted-coordinator": {
+            description: "Wildcard-denying coordinator that delegates to the multi-target overlap executor",
+            mode: "all",
+            permission: {
+              "*": "deny",
+              task: { "multi-target-overlap-executor": "allow" },
+            },
+          },
+          "multi-target-overlap-executor": {
+            description: "Custom executor with three overlapping wildcard permission names",
+            mode: "subagent",
+            permission: {
+              "b?sh": { "git *": "allow" },
+              "ba*": { "git push *": "deny" },
+              "br*": { "browser *": "allow" },
+            },
+          },
+        },
+      },
+    },
+  )
+
+  it.instance(
     "F1-B — overlapping role patterns through the real TaskTool keep the later narrower deny",
     () => {
       const env = setupEnv()

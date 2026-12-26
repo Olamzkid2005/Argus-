@@ -423,3 +423,43 @@ Evidence: `docs/milestones/milestone-2-evidence/corrective-7-tests.txt` —
 
 Still not verified: no live TUI model turn; no independent re-review of this
 round yet.
+
+---
+
+## 11. Round 8 — re-review of `e4226f61`
+
+The eighth review kept F1-B open for **multi-target replay ordering**. Round 7
+handled `b?sh` versus `ba*` in isolation, but `roleRestatements` replayed one
+target at a time and `push()` removed a duplicate and appended it at the end.
+With three rules:
+
+- `b?sh`: `git *` allow;
+- `ba*`: `git push *` deny;
+- `br*`: `browser *` allow;
+
+and a parent `"*": "deny"`, the targets were `b?sh` and `br*`. Replaying `br*`
+pushed the earlier `b?sh` allow after the `ba*` deny, so `git push origin`
+resolved to allow again.
+
+### Fix
+
+- `subagent-permissions.ts`:
+  - `roleRestatements` now walks the child role's rules once in their original
+    order, emitting each rule's scoped form for every allowed affected target.
+  - Duplicate restated rules collapse to their last occurrence **in place**
+    (keep the index of the last occurrence, filter earlier ones) instead of
+    removing and appending. The surviving rule keeps its global position
+    relative to every other distinct rule that can match the same concrete
+    permission key.
+
+### Tests added
+
+| Area | Test |
+| --- | --- |
+| F1-B multi-target wildcard replay (real TaskTool) | `task-hierarchy.test.ts` — coordinator `"*": "deny"` delegates to a child with the three rules above: the resulting child session keeps `git status` allow, `git push origin` deny, `ls`/whole-tool `bash`/`read` deny, and the stored grant excludes `bash`, `b?sh`, `ba*`, `br*` and `*` |
+
+Evidence: `docs/milestones/milestone-2-evidence/corrective-8-tests.txt` —
+`bun typecheck` exit 0; 49 pass / 0 fail across the three task/agent files.
+
+Still not verified: no live TUI model turn; no independent re-review of this
+round yet.

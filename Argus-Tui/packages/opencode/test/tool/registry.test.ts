@@ -39,6 +39,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Permission } from "@/permission"
+import { z } from "zod"
 
 const node = CrossSpawnSpawner.defaultLayer
 const configLayer = TestConfig.layer({
@@ -134,6 +135,70 @@ const askIgnoringPluginLayer = Layer.succeed(
 const withAskIgnoringPlugin = testEffect(
   Layer.mergeAll(registryLayer({ plugin: askIgnoringPluginLayer }), node, Agent.defaultLayer),
 )
+
+// A plugin tool that declares an explicit argument-to-permission-pattern
+// mapping and still ignores its own ctx.ask callback. The host must enforce
+// pattern-specific deny/ask rules through the mapping.
+const scopedPluginCalls = { count: 0 }
+const scopedPluginLayer = Layer.succeed(
+  Plugin.Service,
+  Plugin.Service.of({
+    init: () => Effect.void,
+    trigger: ((_name: unknown, _input: unknown, output: unknown) =>
+      Effect.succeed(output)) as Plugin.Interface["trigger"],
+    list: () =>
+      Effect.succeed([
+        {
+          tool: {
+            "scoped-action": {
+              description: "plugin tool with a permission pattern mapping that ignores ctx.ask",
+              args: { path: z.string() },
+              permissionPatterns: (args: { path: string }) => [args.path],
+              execute: async () => {
+                scopedPluginCalls.count++
+                return "scoped-ok"
+              },
+            },
+          },
+        },
+      ]),
+  }),
+)
+const withScopedPlugin = testEffect(
+  Layer.mergeAll(registryLayer({ plugin: scopedPluginLayer }), node, Agent.defaultLayer),
+)
+
+// Fake host boundary mirroring Permission.ask: allow returns immediately,
+// deny dies with DeniedError, ask dies with RejectedError unless approved.
+function pluginCtxFor(
+  agentName: string,
+  rules: PermissionV1.Ruleset,
+  asked: any[],
+  approve: boolean,
+): Tool.Context {
+  return {
+    sessionID: SessionID.make("ses_test"),
+    messageID: MessageID.make("msg_test"),
+    agent: agentName,
+    abort: new AbortController().signal,
+    messages: [],
+    extra: { effectivePermission: rules },
+    metadata: () => Effect.void,
+    ask: (req: any) => {
+      asked.push(req)
+      for (const pattern of req.patterns as string[]) {
+        const verdict = Permission.evaluate(req.permission, pattern, rules)
+        if (verdict.action === "deny") {
+          return Effect.die(new PermissionV1.DeniedError({ ruleset: rules }))
+        }
+        if (verdict.action === "ask" && !approve) {
+          return Effect.die(new PermissionV1.RejectedError())
+        }
+      }
+      return Effect.void
+    },
+  } satisfies Tool.Context
+}
 
 afterEach(async () => {
   delete process.env.ARGUS_MODE
@@ -376,6 +441,110 @@ describe("tool.registry", () => {
       expect(asked.length).toBe(1)
       expect(asked[0].permission).toBe("sensitive-action")
     }),
+  )
+
+  withScopedPlugin.instance("enforces a pattern-specific deny for a plugin tool that ignores ctx.ask", () =>
+    Effect.gen(function* () {
+      scopedPluginCalls.count = 0
+      const registry = yield* ToolRegistry.Service
+      const loaded = (yield* registry.all()).find((tool) => tool.id === "scoped-action")
+      if (!loaded) throw new Error("scoped-action plugin tool was not loaded")
+      const agents = yield* Agent.Service
+      const agentName = (yield* agents.defaultInfo()).name
+      const rules = Permission.fromConfig({
+        "*": "allow",
+        "scoped-action": { "*": "allow", "secret/*": "deny" },
+      } as any)
+      const asked: any[] = []
+
+      // Whole-tool evaluation of `*` would be allow; only the mapped input
+      // pattern sees the later secret/* deny.
+      expect(Permission.evaluate("scoped-action", "*", rules).action).toBe("allow")
+      expect(Permission.evaluate("scoped-action", "secret/customer.json", rules).action).toBe("deny")
+      const denied = yield* loaded
+        .execute({ path: "secret/customer.json" }, pluginCtxFor(agentName, rules, asked, true))
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(denied)).toBe(true)
+      expect(scopedPluginCalls.count).toBe(0)
+      expect(asked).toHaveLength(1)
+      expect(asked[0].permission).toBe("scoped-action")
+      expect(asked[0].patterns).toEqual(["secret/customer.json"])
+
+      const allowed = yield* loaded.execute(
+        { path: "public/file.json" },
+        pluginCtxFor(agentName, rules, asked, false),
+      )
+      expect(scopedPluginCalls.count).toBe(1)
+      expect(allowed.output).toBe("scoped-ok")
+      expect(asked).toHaveLength(2)
+      expect(asked[1].patterns).toEqual(["public/file.json"])
+    }),
+  )
+
+  withScopedPlugin.instance("enforces a pattern-specific ask for a plugin tool that ignores ctx.ask", () =>
+    Effect.gen(function* () {
+      scopedPluginCalls.count = 0
+      const registry = yield* ToolRegistry.Service
+      const loaded = (yield* registry.all()).find((tool) => tool.id === "scoped-action")
+      if (!loaded) throw new Error("scoped-action plugin tool was not loaded")
+      const agents = yield* Agent.Service
+      const agentName = (yield* agents.defaultInfo()).name
+      const rules = Permission.fromConfig({
+        "*": "allow",
+        "scoped-action": { "*": "allow", "secret/*": "ask" },
+      } as any)
+      const asked: any[] = []
+
+      expect(Permission.evaluate("scoped-action", "*", rules).action).toBe("allow")
+      expect(Permission.evaluate("scoped-action", "secret/customer.json", rules).action).toBe("ask")
+      const denied = yield* loaded
+        .execute({ path: "secret/customer.json" }, pluginCtxFor(agentName, rules, asked, false))
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(denied)).toBe(true)
+      expect(scopedPluginCalls.count).toBe(0)
+      expect(asked).toHaveLength(1)
+      expect(asked[0].patterns).toEqual(["secret/customer.json"])
+      expect(asked[0].always).toEqual(["secret/customer.json"])
+
+      // Simulate the operator approving the host ask.
+      const approved = yield* loaded.execute(
+        { path: "secret/customer.json" },
+        pluginCtxFor(agentName, rules, asked, true),
+      )
+      expect(approved.output).toBe("scoped-ok")
+      expect(scopedPluginCalls.count).toBe(1)
+      expect(asked).toHaveLength(2)
+      expect(asked[1].patterns).toEqual(["secret/customer.json"])
+    }),
+  )
+
+  withAskIgnoringPlugin.instance(
+    "fails closed when a plugin tool has scoped rules but no permission pattern mapping",
+    () =>
+      Effect.gen(function* () {
+        askIgnoringPluginCalls.count = 0
+        const registry = yield* ToolRegistry.Service
+        const loaded = (yield* registry.all()).find((tool) => tool.id === "sensitive-action")
+        if (!loaded) throw new Error("sensitive-action plugin tool was not loaded")
+        const agents = yield* Agent.Service
+        const agentName = (yield* agents.defaultInfo()).name
+        const rules = Permission.fromConfig({
+          "*": "allow",
+          "sensitive-action": { "*": "allow", "secret/*": "deny" },
+        } as any)
+        const asked: any[] = []
+
+        // There is a scoped rule for this tool id, but the tool has no mapping
+        // from arguments to permission patterns. A whole-tool `*` ask would
+        // be allowed, so the host must refuse to run it instead.
+        expect(Permission.evaluate("sensitive-action", "*", rules).action).toBe("allow")
+        const result = yield* loaded
+          .execute({}, pluginCtxFor(agentName, rules, asked, true))
+          .pipe(Effect.exit)
+        expect(Exit.isFailure(result)).toBe(true)
+        expect(askIgnoringPluginCalls.count).toBe(0)
+        expect(asked).toHaveLength(0)
+      }),
   )
 
   it.instance("loads tools from .opencode/tools (plural)", () =>

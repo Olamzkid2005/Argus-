@@ -98,6 +98,8 @@ function compact(entry: ReturnType<typeof capabilityForTool>) {
     pattern_scoped: entry.pattern_scoped,
     allowed_patterns: entry.allowed_patterns,
     approval_patterns: entry.approval_patterns,
+    candidate_allowed_patterns: entry.candidate_allowed_patterns,
+    candidate_approval_patterns: entry.candidate_approval_patterns,
     temporarily_unavailable: entry.temporarily_unavailable,
     executable: entry.executable,
     state: entry.state,

@@ -84,8 +84,14 @@ export interface ToolCapability {
   permitted: boolean
   requires_approval: boolean
   pattern_scoped: boolean
+  /** Allow patterns that genuinely permit at least one input (not wholly shadowed later). */
   allowed_patterns: string[]
+  /** Ask patterns that genuinely require approval for at least one input. */
   approval_patterns: string[]
+  /** Every allow rule pattern in the ordered chain, before shadow filtering. */
+  candidate_allowed_patterns: string[]
+  /** Every ask rule pattern in the ordered chain, before shadow filtering. */
+  candidate_approval_patterns: string[]
   patterns: CapabilityPattern[]
   temporarily_unavailable: boolean
   executable: boolean
@@ -178,6 +184,81 @@ function collectEffectiveRules(permissionKey: string, rules: PermissionV1.Rulese
   return ordered
 }
 
+/**
+ * True when every input matched by `narrow` is also matched by `broad` for the
+ * `*` / `?` glob semantics used by `Wildcard.match`. Both globs are walked as
+ * NFAs until a string accepted by `narrow` and rejected by `broad` is found
+ * (returns false), or no such counterexample exists (returns true).
+ */
+function patternCovers(broad: string, narrow: string): boolean {
+  if (broad === "*" || broad === narrow) return true
+  const normalize = (value: string) => value.replace(/\*+/g, "*")
+  const b = normalize(broad)
+  const n = normalize(narrow)
+  const closure = (pattern: string, states: Set<number>) => {
+    const out = new Set(states)
+    const pending = [...states]
+    while (pending.length > 0) {
+      const index = pending.pop()!
+      if (pattern[index] === "*" && !out.has(index + 1)) {
+        out.add(index + 1)
+        pending.push(index + 1)
+      }
+    }
+    return out
+  }
+  const step = (pattern: string, states: Set<number>, input: string) => {
+    const out = new Set<number>()
+    for (const index of states) {
+      const token = pattern[index]
+      if (token === undefined) continue
+      if (token === "*") out.add(index)
+      else if (token === "?" || token === input) out.add(index + 1)
+    }
+    return closure(pattern, out)
+  }
+  const literals = new Set<string>()
+  for (const value of [b, n]) {
+    for (const char of value) {
+      if (char !== "*" && char !== "?") literals.add(char)
+    }
+  }
+  let other = "\u0000"
+  while (literals.has(other)) other += "\u0000"
+  const alphabet = [...literals, other]
+  const keyOf = (left: Set<number>, right: Set<number>) =>
+    `${[...left].sort((x, y) => x - y).join(",")}|${[...right].sort((x, y) => x - y).join(",")}`
+  const startNarrow = closure(n, new Set([0]))
+  const startBroad = closure(b, new Set([0]))
+  const queue: Array<readonly [Set<number>, Set<number>]> = [[startNarrow, startBroad]]
+  const seen = new Set<string>([keyOf(startNarrow, startBroad)])
+  while (queue.length > 0) {
+    const [narrowStates, broadStates] = queue.pop()!
+    if (narrowStates.has(n.length) && !broadStates.has(b.length)) return false
+    for (const char of alphabet) {
+      const nextNarrow = step(n, narrowStates, char)
+      if (nextNarrow.size === 0) continue
+      const nextBroad = step(b, broadStates, char)
+      const key = keyOf(nextNarrow, nextBroad)
+      if (seen.has(key)) continue
+      seen.add(key)
+      queue.push([nextNarrow, nextBroad])
+    }
+  }
+  return true
+}
+
+/** True when a later rule with a different action wholly shadows this pattern. */
+function shadowedByLaterRule(patterns: CapabilityPattern[], index: number, action: "allow" | "ask"): boolean {
+  const candidate = patterns[index]!
+  for (let later = index + 1; later < patterns.length; later++) {
+    const rule = patterns[later]!
+    if (rule.action === action) continue
+    if (patternCovers(rule.pattern, candidate.pattern)) return true
+  }
+  return false
+}
+
 function describeRules(patterns: CapabilityPattern[]): string {
   return patterns.length > 0
     ? patterns.map((item) => `${item.pattern}=${item.action}`).join(" -> ")
@@ -202,6 +283,8 @@ function unknownCapability(role: string, tool: string): ToolCapability {
     pattern_scoped: false,
     allowed_patterns: [],
     approval_patterns: [],
+    candidate_allowed_patterns: [],
+    candidate_approval_patterns: [],
     patterns: [],
     temporarily_unavailable: false,
     executable: false,
@@ -235,12 +318,29 @@ function buildEntry(input: {
   const permissionKey = EDIT_TOOL_IDS.has(tool) ? "edit" : tool
   const verdict = Permission.evaluate(permissionKey, "*", rules)
   const patterns = collectEffectiveRules(permissionKey, rules)
-  const allowedPatterns = patterns
+  const candidateAllowedPatterns = patterns
     .filter((item) => item.action === "allow" && item.pattern !== "*")
     .map((item) => item.pattern)
-  const approvalPatterns = patterns
+  const candidateApprovalPatterns = patterns
     .filter((item) => item.action === "ask" && item.pattern !== "*")
     .map((item) => item.pattern)
+  // A candidate allow/ask rule only counts when at least one input can reach
+  // it: a later broader rule with a different action wholly shadows it. For
+  // example `git *` allow followed by `*` deny permits no command at all.
+  const allowedPatterns = patterns
+    .map((item, index) => ({ item, index }))
+    .filter(
+      ({ item, index }) =>
+        item.action === "allow" && item.pattern !== "*" && !shadowedByLaterRule(patterns, index, "allow"),
+    )
+    .map(({ item }) => item.pattern)
+  const approvalPatterns = patterns
+    .map((item, index) => ({ item, index }))
+    .filter(
+      ({ item, index }) =>
+        item.action === "ask" && item.pattern !== "*" && !shadowedByLaterRule(patterns, index, "ask"),
+    )
+    .map(({ item }) => item.pattern)
   const patternScoped = verdict.action !== "allow" && allowedPatterns.length > 0
   const orderedRules = describeRules(patterns)
 
@@ -267,6 +367,8 @@ function buildEntry(input: {
     permissionReason = `Approval required for role '${role}': ${permissionKey} resolves to ask via rule ${describeRule(verdict)}. Effective rules in order: ${orderedRules} (${RULE_PRECEDENCE_NOTE}).`
   } else if (verdict.action === "deny" && patternScoped) {
     permissionReason = `Restricted for role '${role}': ${permissionKey} resolves to deny at whole-tool scope. Effective rules in order: ${orderedRules} (${RULE_PRECEDENCE_NOTE}); do not assume every input matching an allow pattern is allowed.`
+  } else if (verdict.action === "deny" && candidateAllowedPatterns.length > 0) {
+    permissionReason = `Permission denied for role '${role}': ${permissionKey} resolves to deny via rule ${describeRule(verdict)}. Candidate allow patterns (${candidateAllowedPatterns.join(", ")}) are wholly shadowed by later broader rules and permit no input. Effective rules in order: ${orderedRules} (${RULE_PRECEDENCE_NOTE}).`
   } else if (verdict.action === "deny") {
     permissionReason = `Permission denied for role '${role}': ${permissionKey} resolves to deny via rule ${describeRule(verdict)}. Effective rules in order: ${orderedRules}.`
   } else if (approvalPatterns.length > 0) {
@@ -311,6 +413,8 @@ function buildEntry(input: {
     pattern_scoped: patternScoped,
     allowed_patterns: allowedPatterns,
     approval_patterns: approvalPatterns,
+    candidate_allowed_patterns: candidateAllowedPatterns,
+    candidate_approval_patterns: candidateApprovalPatterns,
     patterns,
     temporarily_unavailable: temporarilyUnavailable,
     executable,

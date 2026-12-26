@@ -62,6 +62,8 @@ export interface Def<
   parameters: Parameters
   jsonSchema?: JSONSchema7
   execute(args: Schema.Schema.Type<Parameters>, ctx: Context): Effect.Effect<ExecuteResult<M>>
+  /** Optional host authorization hook, run before plugin execution hooks and before `execute`. */
+  authorize?(args: unknown, ctx: Context): Effect.Effect<void>
   formatValidationError?(error: unknown): string
 }
 export type DefWithoutID<

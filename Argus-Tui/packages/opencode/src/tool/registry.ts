@@ -53,12 +53,74 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Agent } from "../agent/agent"
 import { Skill } from "../skill"
 import { Permission } from "@/permission"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { Wildcard } from "@opencode-ai/core/util/wildcard"
 import { Reference } from "@/reference/reference"
 import { BackgroundJob } from "@/background/job"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 
 const log = Log.create({ service: "tool.registry" })
+
+const authorizedPluginCalls = new WeakMap<object, string>()
+
+function argsSignature(args: unknown): string | undefined {
+  try {
+    return JSON.stringify(args)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Host-boundary permission check for plugin/custom tools.
+ *
+ * A plugin's own `ctx.ask` callback is advisory: a plugin that ignores it must
+ * still be stopped by the host. The host asks for the tool id with the concrete
+ * input patterns the call represents:
+ *
+ * - a tool definition can declare `permissionPatterns(args)` to map its
+ *   arguments to permission input patterns;
+ * - when no mapping exists and the effective ruleset has pattern-scoped rules
+ *   for the tool id, the host fails closed instead of checking only the literal
+ *   pattern `*` (which would skip those rules);
+ * - otherwise the whole-tool pattern `*` is checked.
+ */
+function authorizePluginTool(id: string, def: ToolDefinition, args: unknown, toolCtx: Tool.Context) {
+  return Effect.gen(function* () {
+    const extra = toolCtx.extra as { effectivePermission?: unknown } | undefined
+    const rules = Array.isArray(extra?.effectivePermission)
+      ? (extra.effectivePermission as PermissionV1.Ruleset)
+      : []
+    const matchingRules = rules.filter((rule) => Wildcard.match(id, rule.permission))
+    const scopedRules = matchingRules.filter((rule) => rule.pattern !== "*")
+    const mapping = (def as { permissionPatterns?: unknown }).permissionPatterns
+    let patterns: string[]
+    if (mapping !== undefined) {
+      let mapped: unknown
+      try {
+        mapped = typeof mapping === "function" ? (mapping as (value: unknown) => unknown)(args) : undefined
+      } catch {
+        mapped = undefined
+      }
+      if (
+        !Array.isArray(mapped) ||
+        mapped.length === 0 ||
+        mapped.some((pattern) => typeof pattern !== "string" || pattern.length === 0)
+      ) {
+        return yield* Effect.die(new PermissionV1.DeniedError({ ruleset: matchingRules }))
+      }
+      patterns = [...new Set(mapped as string[])]
+    } else if (scopedRules.length > 0) {
+      // Fail closed: a whole-tool `*` check cannot see pattern-specific
+      // allow/deny/ask rules and the host has no trusted argument mapping.
+      return yield* Effect.die(new PermissionV1.DeniedError({ ruleset: matchingRules }))
+    } else {
+      patterns = ["*"]
+    }
+    yield* toolCtx.ask({ permission: id, patterns, always: patterns, metadata: {} })
+  })
+}
 
 /**
  * Registry tools that belong to an explicit slash-command assessment run
@@ -179,20 +241,30 @@ export const layer: Layer.Layer<
           const parameters = zodParams
             ? Schema.declare<unknown>((u): u is unknown => zodParams.safeParse(u).success)
             : Schema.Unknown
+          const authorize = (value: unknown, toolCtx: Tool.Context) =>
+            Effect.gen(function* () {
+              // SessionTools runs this hook before `tool.execute.before`; the
+              // WeakMap keeps the same ctx from asking twice when the arguments
+              // did not change, while a hook that mutates the arguments makes
+              // the signature differ and forces a fresh host check.
+              const signature = argsSignature(value)
+              if (signature !== undefined && authorizedPluginCalls.get(toolCtx) === signature) return
+              yield* authorizePluginTool(id, def, value, toolCtx)
+              if (signature !== undefined) authorizedPluginCalls.set(toolCtx, signature)
+            })
           return {
             id,
             parameters,
             jsonSchema,
             description: def.description,
+            authorize,
             execute: (args, toolCtx) =>
               Effect.gen(function* () {
                 // Host-boundary permission enforcement for plugin/custom tools.
-                // Passing an optional `ask` callback to plugin code is not
-                // enough: a plugin that ignores it would bypass an `ask` or
-                // `deny` policy. Ask for the tool id through the host before
-                // any plugin code runs; the host permission service applies
-                // the effective role/session ruleset (allow/ask/deny).
-                yield* toolCtx.ask({ permission: id, patterns: ["*"], always: ["*"], metadata: {} })
+                // The plugin's own `ctx.ask` callback is advisory; a plugin that
+                // ignores it must not bypass `ask` or `deny`. The host asks with
+                // the concrete patterns the invocation represents.
+                yield* authorize(args, toolCtx)
                 // Bridge the host's Effect-based `ask` into a Promise-returning
                 // function for the plugin to make sure context persists
                 const bridge = yield* EffectBridge.make()
@@ -404,6 +476,7 @@ export const layer: Layer.Layer<
             jsonSchema,
             execute: tool.execute,
             formatValidationError: tool.formatValidationError,
+            ...(tool.authorize ? { authorize: tool.authorize } : {}),
           }
         }),
         { concurrency: "unbounded" },

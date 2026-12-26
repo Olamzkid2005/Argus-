@@ -123,6 +123,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         return run.promise(
           Effect.gen(function* () {
             const ctx = context(args, options)
+            // Host authorization for plugin/custom tools runs above the
+            // plugin `tool.execute.before` hook so no plugin event handler
+            // runs before the approval gate. If a handler mutates the
+            // arguments, item.execute re-checks the changed pattern signature.
+            if (item.authorize) yield* item.authorize(args, ctx)
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },

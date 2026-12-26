@@ -119,6 +119,13 @@ function globsIntersect(a: string, b: string): boolean {
  * replayed scoped to that tool so it keeps precedence without widening to
  * unrelated tools that the pattern also matches.
  *
+ * The replay walks the role rules once in their original order and emits each
+ * rule's scoped form for every affected target. Duplicate restated rules
+ * collapse to their last occurrence in place, never by moving the surviving
+ * rule to the end. This keeps the role's global relative precedence: replaying
+ * target by target and re-appending duplicates could move an earlier allow
+ * past a later deny that overlaps the same concrete tool.
+ *
  * A tool with no role allow rule gets no restatement, so the parent
  * whole-tool restriction stays in force. Wildcard `*` allow rules are not
  * replayed: a role that resolves `*` to allow already exempts the parent
@@ -147,17 +154,7 @@ function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: Permission
     }
   }
 
-  const restated: PermissionV1.Rule[] = []
-  const keyOf = (rule: PermissionV1.Rule) => `${rule.permission}\u0000${rule.pattern}\u0000${rule.action}`
-  const push = (rule: PermissionV1.Rule) => {
-    // Keep the last occurrence in place, matching `Permission.evaluate`'s
-    // findLast precedence. Deduplicating by first occurrence would keep an
-    // earlier allow after a later deny for the same target.
-    const key = keyOf(rule)
-    const existing = restated.findIndex((item) => keyOf(item) === key)
-    if (existing !== -1) restated.splice(existing, 1)
-    restated.push(rule)
-  }
+  const allowedTargets = new Set<string>()
   for (const target of targets) {
     const allowed = roleRules.some(
       (rule) =>
@@ -166,14 +163,18 @@ function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: Permission
         rule.permission !== "external_directory" &&
         permissionOverlaps(target, rule.permission),
     )
-    if (!allowed) continue
-    const concrete = !hasWildcard(target)
-    for (const rule of roleRules) {
-      if (rule.permission === "external_directory") continue
+    if (allowed) allowedTargets.add(target)
+  }
+
+  const restated: PermissionV1.Rule[] = []
+  for (const rule of roleRules) {
+    if (rule.permission === "external_directory") continue
+    if (rule.permission === "*" && rule.action === "allow") continue
+    for (const target of targets) {
+      if (!allowedTargets.has(target)) continue
       if (rule.permission === "*") {
-        if (rule.action === "allow") continue
         // Global deny/ask rules keep their precedence for this tool only.
-        push({ permission: target, pattern: rule.pattern, action: rule.action })
+        restated.push({ permission: target, pattern: rule.pattern, action: rule.action })
         continue
       }
       if (!permissionOverlaps(target, rule.permission)) continue
@@ -181,10 +182,18 @@ function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: Permission
       // it. For a wildcard target keep the rule's own permission pattern so
       // an overlapping wildcard (e.g. `ba*` vs `b?sh`) never widens to tool
       // names it did not originally match.
-      push(concrete ? { permission: target, pattern: rule.pattern, action: rule.action } : rule)
+      const concrete = !hasWildcard(target)
+      restated.push(concrete ? { permission: target, pattern: rule.pattern, action: rule.action } : rule)
     }
   }
-  return restated
+  // Collapse duplicate restated rules to their last occurrence without moving
+  // them. `Permission.evaluate` resolves with findLast, but the surviving rule
+  // must keep its place in the role's original rule order relative to every
+  // other distinct rule that can match the same concrete permission key.
+  const keyOf = (rule: PermissionV1.Rule) => `${rule.permission}\u0000${rule.pattern}\u0000${rule.action}`
+  const lastByKey = new Map<string, number>()
+  restated.forEach((rule, index) => lastByKey.set(keyOf(rule), index))
+  return restated.filter((rule, index) => lastByKey.get(keyOf(rule)) === index)
 }
 
 /**

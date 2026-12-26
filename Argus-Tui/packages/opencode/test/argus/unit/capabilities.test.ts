@@ -307,6 +307,7 @@ describe("runtime capability catalogue", () => {
     // The allow pattern is listed, but the ordered chain and reason keep the
     // later narrower deny visible instead of presenting `git *` as fully allowed.
     expect(bash.allowed_patterns).toEqual(["git *"])
+    expect(bash.candidate_allowed_patterns).toEqual(["git *"])
     expect(bash.permission_reason).toContain("git *")
     expect(bash.permission_reason).toContain("git push *=deny")
     expect(bash.permission_reason).toContain("last matching rule wins")
@@ -335,6 +336,62 @@ describe("runtime capability catalogue", () => {
     expect(askBash.permission_reason).toContain("git *=ask")
     expect(askBash.permission_reason).toContain("git push *=allow")
     expect(askBash.permission_reason).toContain("last matching rule wins")
+  })
+
+  test("an allow pattern wholly shadowed by a later broader denial is a candidate, not permitted", () => {
+    const rules = Permission.fromConfig({
+      "*": "deny",
+      bash: { "git *": "allow", "*": "deny" },
+    } as any)
+    const catalogue = buildCapabilityCatalogue({
+      role: "custom-role",
+      rules,
+      registeredTools: ["bash"],
+      registrySpecs: REGISTRY_TOOL_SPECS,
+      availabilityReason: () => null,
+      installationReason: () => null,
+      health: () => null,
+    })
+    const bash = entry(catalogue, "bash")
+    expect(bash.patterns).toEqual([
+      { pattern: "git *", action: "allow" },
+      { pattern: "*", action: "deny" },
+    ])
+    // `git *` is still visible as a candidate allow rule, but the later `*`
+    // denial matches every command, so no input is genuinely permitted.
+    expect(bash.candidate_allowed_patterns).toEqual(["git *"])
+    expect(bash.allowed_patterns).toEqual([])
+    expect(bash.pattern_scoped).toBe(false)
+    expect(bash.permitted).toBe(false)
+    expect(bash.executable).toBe(false)
+    expect(bash.state).toBe("denied")
+    expect(bash.permission_reason).toContain("shadowed")
+    expect(bash.permission_reason).toContain("git *")
+    expect(bash.permission_reason).toContain("last matching rule wins")
+
+    // The same distinction applies to an ask pattern shadowed by a later allow.
+    const askRules = Permission.fromConfig({
+      "*": "allow",
+      bash: { "git *": "ask", "*": "allow" },
+    } as any)
+    const asked = buildCapabilityCatalogue({
+      role: "custom-role",
+      rules: askRules,
+      registeredTools: ["bash"],
+      registrySpecs: REGISTRY_TOOL_SPECS,
+      availabilityReason: () => null,
+      installationReason: () => null,
+      health: () => null,
+    })
+    const askBash = entry(asked, "bash")
+    expect(askBash.patterns).toEqual([
+      { pattern: "git *", action: "ask" },
+      { pattern: "*", action: "allow" },
+    ])
+    expect(askBash.candidate_approval_patterns).toEqual(["git *"])
+    expect(askBash.approval_patterns).toEqual([])
+    expect(askBash.permitted).toBe(true)
+    expect(askBash.state).toBe("executable")
   })
 
   test("reflects dynamic changes on the next call: permissions, install, health", () => {

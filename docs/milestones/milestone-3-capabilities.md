@@ -157,10 +157,9 @@ invocation immediately refused the tool.
 enforce permission itself. A plugin that ignored its `ctx.ask` callback could
 run under an `ask` or `deny` policy.
 
-- `fromPlugin` now calls `toolCtx.ask({ permission: id, patterns: ["*"],
-  always: ["*"], metadata: {} })` through the host boundary before any plugin
-  code runs (and before bridging `ask`). The host permission service applies
-  the effective role/session ruleset.
+- `fromPlugin` now asks the host permission service before the plugin's
+  `execute` function runs (and before bridging `ask`). Round 3 below makes this
+  gate pattern-aware and moves it above plugin `tool.execute.before` hooks.
 - Regression: `registry.test.ts` loads a fake plugin tool `sensitive-action`
   that never calls `ctx.ask`. Under `ask` with no approval, execution fails and
   the plugin run counter stays at 0, while the host request records permission
@@ -203,6 +202,66 @@ names (`b?sh` / `ba*`). That fix is in Milestone 2 corrective round 7
 (`milestone-2-corrective.md`, `subagent-permissions.ts`, real Agent-layer and
 TaskTool regressions).
 
+## 2.1 Corrective round 3 — re-review of `e4226f61`
+
+The re-review accepted the circuit-breaker and probe-order fixes and kept one
+P1 (pattern-scoped plugin approval) and one P2 (shadowed allow reporting) open.
+It also noted that `tool.execute.before` plugin hooks ran before the host
+authorization gate.
+
+### P1 — plugin approval must be pattern-aware and run above plugin hooks
+
+`ToolRegistry.fromPlugin` asked the host for only the literal pattern `*`.
+`Permission.evaluate` compares the supplied pattern with each rule pattern, so
+a rule such as `sensitive-action: { "*": "allow", "secret/*": "deny" }` did
+not match `*`: a plugin that ignored `ctx.ask` still ran for
+`{ path: "secret/customer.json" }`.
+
+- Plugin API contract: `packages/plugin/src/tool.ts` adds optional
+  `permissionPatterns(args) => string[]`, mapping validated tool arguments to
+  the concrete permission input patterns the invocation represents.
+- Host gate: `registry.ts` adds `authorizePluginTool`. It asks the host for
+  permission `<tool id>` with the mapped patterns as both `patterns` and
+  `always`. When the effective ruleset has pattern-scoped rules for the tool id
+  and no mapping exists (or the mapping throws/returns no valid patterns), it
+  fails closed with a permission denial before the tool's `execute` function or
+  any `tool.execute.before` hook runs. With no scoped rules and no mapping it
+  checks the whole-tool pattern `*`. The mapping itself is declared in the
+  plugin's tool definition and is evaluated as part of the host gate.
+- Hook ordering: `Tool.Def` gains an optional `authorize` hook exposed by
+  `registry.tools()`; `SessionTools.resolve` runs it **before**
+  `plugin.trigger("tool.execute.before")`. A per-ctx WeakMap records the
+  authorized argument signature, so `fromPlugin.execute` does not ask twice
+  for unchanged arguments, while a `tool.execute.before` hook that mutates
+  arguments changes the signature and forces a fresh host check.
+- Tests: `test/tool/registry.test.ts` adds a plugin tool with
+  `permissionPatterns` that ignores `ctx.ask`. Pattern-specific `deny`
+  (`secret/customer.json`) fails with the plugin run count at 0 while a
+  non-secret path runs; pattern-specific `ask` fails without approval and runs
+  once after approval; a tool with scoped rules and no mapping fails closed
+  without calling `ask`.
+
+### P2 — candidate allow rules versus genuinely permitted inputs
+
+The catalogue listed an allow pattern even when a later broader denial wholly
+shadowed it: `bash: { "git *": "allow", "*": "deny" }` reported
+`permitted: true`, `allowed_patterns: ["git *"]`, `state: restricted` even
+though no command is permitted.
+
+- `catalog.ts` adds `patternCovers(broad, narrow)`, an NFA check that every
+  input matched by `narrow` is also matched by `broad`.
+- `candidate_allowed_patterns` and `candidate_approval_patterns` expose every
+  allow/ask rule pattern in the ordered chain.
+- `allowed_patterns` and `approval_patterns` now include only patterns not
+  wholly shadowed by a later broader rule with a different action.
+  `pattern_scoped`, `permitted`, `state` and `permission_reason` use the
+  genuine patterns; a shadowed allow yields `permitted: false`, `state: denied`
+  and a reason that names the candidate as wholly shadowed.
+- `argus-capabilities` exposes both candidate fields.
+- Regression: `capabilities.test.ts` covers `git *` allow shadowed by `*` deny
+  (candidate listed, genuine allowed list empty, permitted false, state denied)
+  and an ask pattern shadowed by a later `*` allow.
+
 ## 3. Acceptance criteria mapping
 
 | AC | Evidence |
@@ -217,13 +276,17 @@ TaskTool regressions).
 ## 4. Tests and checks
 
 Initial evidence: `docs/milestones/milestone-3-evidence/tests.txt`.
-Corrective evidence: `docs/milestones/milestone-3-evidence/corrective-tests.txt`
+Corrective round 2 evidence: `docs/milestones/milestone-3-evidence/corrective-tests.txt`
 — `bun typecheck` exit 0; generator `--check` both files consistent; focused
 batch (11 files, 229 tests) **229 pass, 0 fail**, including the new circuit
 probe, plugin host-boundary, ordered-rule reporting and M2 wildcard-overlap
 tests. The new plugin host-boundary tests are in `test/tool/registry.test.ts`;
 the circuit/health and catalogue tests are in
 `test/argus/unit/capabilities.test.ts` and `test/argus/unit/tool-health.test.ts`.
+Corrective round 3 evidence: `docs/milestones/milestone-3-evidence/corrective-3-tests.txt`
+— `bun typecheck` exit 0; focused batch (11 files, 233 tests) **233 pass, 0 fail**,
+including the pattern-specific plugin deny/ask/fail-closed host-boundary tests
+and the shadowed-allow catalogue regression.
 
 - `bun typecheck` — exit 0.
 - `generate_argus_tools_ts.py --check` — both generated files consistent.
@@ -280,11 +343,11 @@ real native availability/install probes + real permission evaluator) that:
 - The `code-refactor` role's worktree/branch isolation is not enforced at
   runtime (see corrective round 2); only the prompt/description now state that
   boundary. Testing a separately isolated worktree session is future work.
-- The corrective round 2 changes have not had an independent re-review yet.
+- The corrective round 3 changes have not had an independent re-review yet.
 
 ## 6. Verdict
 
 Milestone 3 is implemented on the branch with runtime behaviour demonstrated by
-the focused tests and the live Agent-layer check. Corrective round 2 fixes the
-review P1/P2 findings and states the `code-refactor` limitation truthfully.
-Independent re-review of this milestone is still pending.
+the focused tests and the live Agent-layer check. Corrective rounds 2 and 3
+fix the review P1/P2 findings and state the `code-refactor` limitation
+truthfully. Independent re-review of this milestone is still pending.

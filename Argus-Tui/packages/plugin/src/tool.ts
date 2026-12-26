@@ -46,6 +46,16 @@ export function tool<Args extends z.ZodRawShape>(input: {
   description: string
   args: Args
   execute(args: z.infer<z.ZodObject<Args>>, context: ToolContext): Promise<ToolResult>
+  /**
+   * Maps the validated tool arguments to the concrete permission input
+   * patterns the host must check before running `execute`.
+   *
+   * The host checks `permission=<tool id>` against the effective ruleset for
+   * every returned pattern, so a plugin that ignores `ctx.ask` is still stopped.
+   * If the ruleset has pattern-scoped rules for the tool id and this mapping is
+   * absent, the host fails closed.
+   */
+  permissionPatterns?: (args: z.infer<z.ZodObject<Args>>) => string[]
 }) {
   return input
 }
