@@ -24,7 +24,7 @@ import type { RegistryToolSpec } from "@/tool/argus-tools"
 import {
   checkNativeAvailability,
   checkNativeInstallation,
-  checkNativeTemporarilyUnavailable,
+  inspectNativeTemporarilyUnavailable,
 } from "@/tool/argus-tools"
 import { REGISTRY_TOOL_SPECS } from "@/tool/argus-tools.specs.generated"
 
@@ -140,12 +140,16 @@ export interface CapabilityCatalogueInput {
   availabilityReason?: (spec: RegistryToolSpec) => string | null
   /** How to determine whether a registry tool's binaries/scripts/deps exist. */
   installationReason?: (spec: RegistryToolSpec) => string | null
-  /** Existing circuit-breaker probe: returns a reason when temporarily unavailable. */
+  /** Read-only circuit-breaker status probe: returns a reason when temporarily unavailable. */
   health?: (tool: string) => string | null
 }
 
+/**
+ * Status-only health inspection. Building a catalogue must never acquire the
+ * half-open probe: only the real invocation preflight may reserve it.
+ */
 function defaultHealth(tool: string): string | null {
-  return checkNativeTemporarilyUnavailable(tool)
+  return inspectNativeTemporarilyUnavailable(tool)
 }
 
 function describeRule(rule: PermissionV1.Rule): string {
@@ -153,21 +157,35 @@ function describeRule(rule: PermissionV1.Rule): string {
 }
 
 /**
- * Pattern-scoped rules that apply to this tool's permission key, last rule per
- * pattern winning. `*` whole-tool rules are represented by the permission
- * verdict, not by this list.
+ * Ordered effective rules for one tool's permission key.
+ *
+ * `Permission.evaluate` resolves with `findLast`: the last rule matching both
+ * the permission key and the input pattern wins. Rules that share a permission
+ * key and an exact pattern are collapsed to their last occurrence, while the
+ * relative order of different patterns is preserved. Each wildcard permission
+ * name is applied to the concrete key (e.g. `ba*` and `b?sh` both apply to
+ * `bash`). Callers describe this ordered chain instead of evaluating each
+ * glob string as if it were a representative command.
  */
-function collectPatterns(permissionKey: string, rules: PermissionV1.Ruleset): CapabilityPattern[] {
-  const actions = new Map<string, "allow" | "ask" | "deny">()
+function collectEffectiveRules(permissionKey: string, rules: PermissionV1.Ruleset): CapabilityPattern[] {
+  const ordered: CapabilityPattern[] = []
   for (const rule of rules) {
     if (!Wildcard.match(permissionKey, rule.permission)) continue
-    if (rule.pattern === "*") continue
-    actions.set(rule.pattern, rule.action)
+    const existing = ordered.findIndex((item) => item.pattern === rule.pattern)
+    if (existing !== -1) ordered.splice(existing, 1)
+    ordered.push({ pattern: rule.pattern, action: rule.action })
   }
-  return [...actions.entries()]
-    .slice(0, 20)
-    .map(([pattern, action]) => ({ pattern, action }))
+  return ordered
 }
+
+function describeRules(patterns: CapabilityPattern[]): string {
+  return patterns.length > 0
+    ? patterns.map((item) => `${item.pattern}=${item.action}`).join(" -> ")
+    : "none"
+}
+
+const RULE_PRECEDENCE_NOTE =
+  "rules are in evaluation order and the last matching rule wins; a later rule can narrow an earlier allow pattern"
 
 function unknownCapability(role: string, tool: string): ToolCapability {
   return {
@@ -216,14 +234,15 @@ function buildEntry(input: {
   const { tool, role, rules, enabled, source, spec } = input
   const permissionKey = EDIT_TOOL_IDS.has(tool) ? "edit" : tool
   const verdict = Permission.evaluate(permissionKey, "*", rules)
-  const patterns = collectPatterns(permissionKey, rules)
+  const patterns = collectEffectiveRules(permissionKey, rules)
   const allowedPatterns = patterns
-    .filter((item) => Permission.evaluate(permissionKey, item.pattern, rules).action === "allow")
+    .filter((item) => item.action === "allow" && item.pattern !== "*")
     .map((item) => item.pattern)
   const approvalPatterns = patterns
-    .filter((item) => Permission.evaluate(permissionKey, item.pattern, rules).action === "ask")
+    .filter((item) => item.action === "ask" && item.pattern !== "*")
     .map((item) => item.pattern)
   const patternScoped = verdict.action !== "allow" && allowedPatterns.length > 0
+  const orderedRules = describeRules(patterns)
 
   let installationReason = ""
   let availabilityReason = ""
@@ -245,11 +264,13 @@ function buildEntry(input: {
 
   let permissionReason = ""
   if (verdict.action === "ask") {
-    permissionReason = `Approval required for role '${role}': ${permissionKey} resolves to ask via rule ${describeRule(verdict)}.`
+    permissionReason = `Approval required for role '${role}': ${permissionKey} resolves to ask via rule ${describeRule(verdict)}. Effective rules in order: ${orderedRules} (${RULE_PRECEDENCE_NOTE}).`
   } else if (verdict.action === "deny" && patternScoped) {
-    permissionReason = `Restricted for role '${role}': ${permissionKey} resolves to deny at whole-tool scope but allows only patterns: ${allowedPatterns.join(", ")}.`
+    permissionReason = `Restricted for role '${role}': ${permissionKey} resolves to deny at whole-tool scope. Effective rules in order: ${orderedRules} (${RULE_PRECEDENCE_NOTE}); do not assume every input matching an allow pattern is allowed.`
   } else if (verdict.action === "deny") {
-    permissionReason = `Permission denied for role '${role}': ${permissionKey} resolves to deny via rule ${describeRule(verdict)}.`
+    permissionReason = `Permission denied for role '${role}': ${permissionKey} resolves to deny via rule ${describeRule(verdict)}. Effective rules in order: ${orderedRules}.`
+  } else if (approvalPatterns.length > 0) {
+    permissionReason = `Allowed for role '${role}' at whole-tool scope, with approval required for some inputs (${approvalPatterns.join(", ")}). Effective rules in order: ${orderedRules} (${RULE_PRECEDENCE_NOTE}).`
   }
 
   const reasons: string[] = []
@@ -464,7 +485,7 @@ function listRestricted(catalogue: CapabilityCatalogue, limit: number): string {
   if (entries.length === 0) return "none"
   const shown = entries
     .slice(0, limit)
-    .map((entry) => `${entry.tool} (allowed patterns: ${entry.allowed_patterns.join(", ") || "none"})`)
+    .map((entry) => `${entry.tool} (rules in order, last matching rule wins: ${describeRules(entry.patterns)})`)
   const extra = entries.length > limit ? `; ... and ${entries.length - limit} more` : ""
   return shown.join("; ") + extra
 }

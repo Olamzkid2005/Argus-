@@ -274,7 +274,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
     name: "code-refactor",
     mode: "all",
     description:
-      "Code repair subagent for Argus defects. Inspects source, edits code in an isolated worktree, runs git/tests/static analysis, commits on a repair branch and submits evidence for independent Verifier review. Never merges to main, pushes releases or changes the live installation.",
+      "Code editing subagent for Argus defects. Has full edit and bash access in the current working tree; the runtime does not create or enforce an isolated worktree and does not block git push, merge or tag. Treat it as an unrestricted code-editing role and provide isolation yourself (for example a separate worktree session) before using it on trusted source trees.",
     permission: {
       "*": "deny",
       "argus-capabilities": "allow",

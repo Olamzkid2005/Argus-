@@ -186,6 +186,13 @@ export const layer: Layer.Layer<
             description: def.description,
             execute: (args, toolCtx) =>
               Effect.gen(function* () {
+                // Host-boundary permission enforcement for plugin/custom tools.
+                // Passing an optional `ask` callback to plugin code is not
+                // enough: a plugin that ignores it would bypass an `ask` or
+                // `deny` policy. Ask for the tool id through the host before
+                // any plugin code runs; the host permission service applies
+                // the effective role/session ruleset (allow/ask/deny).
+                yield* toolCtx.ask({ permission: id, patterns: ["*"], always: ["*"], metadata: {} })
                 // Bridge the host's Effect-based `ask` into a Promise-returning
                 // function for the plugin to make sure context persists
                 const bridge = yield* EffectBridge.make()

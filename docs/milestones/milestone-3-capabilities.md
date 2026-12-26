@@ -1,8 +1,11 @@
 # Milestone 3 — capability discovery and role-specific tool access
 
-Status: implemented on `remediation/programme-2026-12-26`, awaiting independent
-review. Built on the existing 88-tool generated registry and the existing
-permission evaluator; the registry and policy system were not replaced.
+Status: implemented on `remediation/programme-2026-12-26`; corrective round 2
+addresses the first independent review findings and awaits re-review. Built on
+the existing 88-tool generated registry and the existing permission evaluator;
+the registry and policy system were not replaced. This milestone is separate
+from the FIVE-MANDATES WP4/WP5 self-repair workstream; see the `code-refactor`
+runtime boundary below.
 
 ## 1. What changed
 
@@ -22,6 +25,7 @@ Every call derives a fresh catalogue from live runtime state:
 | permitted | whole-tool allow, or pattern-scoped allow |
 | requires_approval | whole-tool `ask`; plus `approval_patterns` for pattern-level `ask` rules |
 | pattern_scoped / allowed_patterns | pattern-scoped allow rules when the whole-tool verdict is deny (e.g. reporter `edit` under `**/evidence/**`, `**/reports/**`) |
+| patterns | ordered effective rules for the permission key after collapsing duplicate exact patterns to their last occurrence; `permission_reason` and the restricted list state `last matching rule wins` and warn that a later rule can narrow an earlier allow |
 | temporarily_unavailable | shared `nativeToolHealth` circuit breaker (`ToolHealthMonitor`) wired to real native run outcomes; preflight refuses while the circuit is open |
 | executable | registered + enabled + installed + available + not temporarily unavailable + whole-tool allow |
 
@@ -109,11 +113,97 @@ All changes are derived from the registry specs and existing policy rules in
   `trivy`). Offensive tools are denied by `*: deny`.
   New prompt `Argus-Tui/packages/opencode/src/agent/prompt/code-refactor.txt`
   maps in `agent.ts`; full layered operating contracts remain Milestone 4.
+  The role description and prompt now state the runtime boundary: the role has
+  full edit/bash access in the current working tree; the runtime does not
+  create or enforce an isolated worktree, a dedicated repair branch, or a block
+  on git push/merge/tag. The limits are instructions, not a sandbox; the
+  operator must supply isolation. The prompt tells the agent to stop and ask
+  the coordinator for a separate worktree session when isolation is needed.
 
 `doctor` renders all six role surfaces from the rules; doctor and agent tests
 were updated to the new derived surfaces.
 
-## 2. Acceptance criteria mapping
+## 2. Corrective round 2 — review findings
+
+An independent review of the first implementation rejected Milestone 3 with
+two P1 findings, one P2 finding and one operational limitation. All runtime
+findings are fixed; the limitation is now stated truthfully.
+
+### P1 — catalogue inspection consumed the half-open circuit-breaker probe
+
+`ToolHealthMonitor.isHealthy(tool)` acquires the single half-open probe when
+its cooldown has expired. The catalogue called the acquiring helper while
+building entries, so a status read armed the circuit breaker and the real
+invocation immediately refused the tool.
+
+- `ToolHealthMonitor.isHealthyReadOnly(tool)` reports status without mutation
+  (never transitions the circuit to half-open and never reserves the probe).
+- `argus-tools.ts` adds `inspectNativeTemporarilyUnavailable(tool)`, a
+  status-only reader. `catalog.ts` uses it for every entry.
+- `preflight` no longer acquires the probe. `runRegistryInvocation` and
+  `runRegistryInvocationAsync` call `checkNativeTemporarilyUnavailable` only
+  after engagement binding succeeds and immediately before spawning the real
+  tool.
+- Regression: `capabilities.test.ts` opens a real circuit for a temporary
+  executable, expires the cooldown, builds a catalogue (asserts `executable`,
+  `temporarily_unavailable: false`, `halfOpen: false`) and then runs the real
+  `runRegistryInvocation` with a valid engagement. The probe runs and the
+  executable output is returned; the circuit closes. `tool-health.test.ts`
+  unit-tests `isHealthyReadOnly` reservation behaviour.
+
+### P1 — plugin/custom tools bypassed `ask`
+
+`ToolRegistry.fromPlugin` bridged `toolCtx.ask` for plugin code but did not
+enforce permission itself. A plugin that ignored its `ctx.ask` callback could
+run under an `ask` or `deny` policy.
+
+- `fromPlugin` now calls `toolCtx.ask({ permission: id, patterns: ["*"],
+  always: ["*"], metadata: {} })` through the host boundary before any plugin
+  code runs (and before bridging `ask`). The host permission service applies
+  the effective role/session ruleset.
+- Regression: `registry.test.ts` loads a fake plugin tool `sensitive-action`
+  that never calls `ctx.ask`. Under `ask` with no approval, execution fails and
+  the plugin run counter stays at 0, while the host request records permission
+  `sensitive-action` and pattern `*`. With approval granted, the plugin runs
+  once and returns its output.
+
+### P2 — pattern-scoped capability reporting was too broad
+
+Catalog reporting evaluated glob strings as representative commands, so an
+allow pattern could be presented as though it covered everything. The catalogue
+now collects the ordered effective rules for the permission key
+(`collectEffectiveRules`: duplicate exact patterns collapse to the last
+occurrence, relative order is preserved, literal and wildcard permission names
+apply) and reports:
+
+- `patterns` as the ordered chain;
+- `allowed_patterns` / `approval_patterns` derived from actions in that chain;
+- a `permission_reason` and restricted-list description that state evaluation
+  order and `last matching rule wins`, warning that a later rule can narrow an
+  earlier allow.
+
+Regression: `capabilities.test.ts` covers `"*": deny` + `bash: { "*": deny,
+"git *": allow, "git push *": deny }` and an allow/ask/allow overlap, asserting
+the ordered chain, approval patterns and reason text.
+
+### Operational limitation — `code-refactor` isolation is not enforced
+
+The runtime does not create or enforce a dedicated worktree, repair branch, or
+a git push/merge/tag block for the `code-refactor` role. The role description
+and prompt now state that it has full edit/bash access in the current working
+tree and that the limits are instructions, not a sandbox. The operator must
+supply isolation; the agent is told to stop and ask the coordinator for a
+separate worktree session when isolation is needed. No `code-refactor` runtime
+isolation feature was added in this milestone.
+
+### M2 wildcard overlap kept open by the review
+
+The review also kept Milestone 2 F1-B open for overlapping wildcard permission
+names (`b?sh` / `ba*`). That fix is in Milestone 2 corrective round 7
+(`milestone-2-corrective.md`, `subagent-permissions.ts`, real Agent-layer and
+TaskTool regressions).
+
+## 3. Acceptance criteria mapping
 
 | AC | Evidence |
 |---|---|
@@ -124,9 +214,16 @@ were updated to the new derived surfaces.
 | AC3.5 Capability changes | catalogue rebuilt on every call; tests toggle permission, installed state, PATH executable (create/remove), circuit opens after 8 real failures and recovers on success |
 | AC3.6 No capability hallucination | runtime-only catalogue, explicit unknown result, prompt block instructs no claims beyond listed state; `authorization.grants_execution=false` everywhere |
 
-## 3. Tests and checks
+## 4. Tests and checks
 
-Evidence: `docs/milestones/milestone-3-evidence/tests.txt`.
+Initial evidence: `docs/milestones/milestone-3-evidence/tests.txt`.
+Corrective evidence: `docs/milestones/milestone-3-evidence/corrective-tests.txt`
+— `bun typecheck` exit 0; generator `--check` both files consistent; focused
+batch (11 files, 229 tests) **229 pass, 0 fail**, including the new circuit
+probe, plugin host-boundary, ordered-rule reporting and M2 wildcard-overlap
+tests. The new plugin host-boundary tests are in `test/tool/registry.test.ts`;
+the circuit/health and catalogue tests are in
+`test/argus/unit/capabilities.test.ts` and `test/argus/unit/tool-health.test.ts`.
 
 - `bun typecheck` — exit 0.
 - `generate_argus_tools_ts.py --check` — both generated files consistent.
@@ -140,7 +237,7 @@ Evidence: `docs/milestones/milestone-3-evidence/tests.txt`.
   - `test/argus/unit/tool/argus-tools.test.ts`
   - `test/argus/unit/tool/argus-tools-headsup.test.ts` (recon eligibility updated for explicit nmap grant)
 
-## 4. Live runtime check (LIVE CHECK 3)
+## 5. Live runtime check (LIVE CHECK 3)
 
 Evidence: `docs/milestones/milestone-3-evidence/live-capabilities.txt`.
 
@@ -180,9 +277,14 @@ real native availability/install probes + real permission evaluator) that:
   baseline `HEAD` without these changes (for example, the failed-subtask
   error-state test and shell-cancellation timeouts), so they are pre-existing
   failures, not a regression from this milestone.
+- The `code-refactor` role's worktree/branch isolation is not enforced at
+  runtime (see corrective round 2); only the prompt/description now state that
+  boundary. Testing a separately isolated worktree session is future work.
+- The corrective round 2 changes have not had an independent re-review yet.
 
-## 5. Verdict
+## 6. Verdict
 
 Milestone 3 is implemented on the branch with runtime behaviour demonstrated by
-the focused tests and the live Agent-layer check. Independent review of this
-milestone is still pending.
+the focused tests and the live Agent-layer check. Corrective round 2 fixes the
+review P1/P2 findings and states the `code-refactor` limitation truthfully.
+Independent re-review of this milestone is still pending.

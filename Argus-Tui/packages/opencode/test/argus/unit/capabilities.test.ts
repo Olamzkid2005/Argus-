@@ -15,7 +15,11 @@ import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Agent } from "@/agent/agent"
 import { Permission } from "@/permission"
 import { ArgusCapabilitiesTool } from "@/tool/argus-capabilities"
-import { checkNativeTemporarilyUnavailable, nativeToolHealth } from "@/tool/argus-tools"
+import {
+  checkNativeTemporarilyUnavailable,
+  nativeToolHealth,
+  runRegistryInvocation,
+} from "@/tool/argus-tools"
 import * as Tool from "@/tool/tool"
 import { Truncate } from "@/tool/truncate"
 import { REGISTRY_GENERATED_TOOLS } from "@/tool/argus-tools.generated"
@@ -279,6 +283,60 @@ describe("runtime capability catalogue", () => {
     expect(entry(approval, "bash").approval_patterns).toEqual(["git push *"])
   })
 
+  test("overlapping pattern rules are reported as an ordered chain, not one representative command", () => {
+    const restrictedRules = Permission.fromConfig({
+      "*": "deny",
+      bash: { "*": "deny", "git *": "allow", "git push *": "deny" },
+    } as any)
+    const restricted = buildCapabilityCatalogue({
+      role: "custom-role",
+      rules: restrictedRules,
+      registeredTools: ["bash"],
+      registrySpecs: REGISTRY_TOOL_SPECS,
+      availabilityReason: () => null,
+      installationReason: () => null,
+      health: () => null,
+    })
+    const bash = entry(restricted, "bash")
+    expect(bash.state).toBe("restricted")
+    expect(bash.patterns).toEqual([
+      { pattern: "*", action: "deny" },
+      { pattern: "git *", action: "allow" },
+      { pattern: "git push *", action: "deny" },
+    ])
+    // The allow pattern is listed, but the ordered chain and reason keep the
+    // later narrower deny visible instead of presenting `git *` as fully allowed.
+    expect(bash.allowed_patterns).toEqual(["git *"])
+    expect(bash.permission_reason).toContain("git *")
+    expect(bash.permission_reason).toContain("git push *=deny")
+    expect(bash.permission_reason).toContain("last matching rule wins")
+    expect(renderCapabilityContext(restricted)).toContain("git push *=deny")
+
+    const askRules = Permission.fromConfig({
+      "*": "deny",
+      bash: { "*": "allow", "git *": "ask", "git push *": "allow" },
+    } as any)
+    const asked = buildCapabilityCatalogue({
+      role: "custom-role",
+      rules: askRules,
+      registeredTools: ["bash"],
+      registrySpecs: REGISTRY_TOOL_SPECS,
+      availabilityReason: () => null,
+      installationReason: () => null,
+      health: () => null,
+    })
+    const askBash = entry(asked, "bash")
+    expect(askBash.patterns).toEqual([
+      { pattern: "*", action: "allow" },
+      { pattern: "git *", action: "ask" },
+      { pattern: "git push *", action: "allow" },
+    ])
+    expect(askBash.approval_patterns).toEqual(["git *"])
+    expect(askBash.permission_reason).toContain("git *=ask")
+    expect(askBash.permission_reason).toContain("git push *=allow")
+    expect(askBash.permission_reason).toContain("last matching rule wins")
+  })
+
   test("reflects dynamic changes on the next call: permissions, install, health", () => {
     let rules = Permission.fromConfig({ "*": "deny", nmap: "deny" } as any)
     let missing = "Tool nmap is unavailable: binary nmap is not installed on PATH."
@@ -402,6 +460,77 @@ describe("runtime capability catalogue", () => {
       expect(recovered.executable).toBe(true)
     } finally {
       nativeToolHealth.recordSuccess(id, 1)
+    }
+  })
+
+  test("catalogue health inspection never consumes the half-open probe before the real invocation", () => {
+    const dir = mkdtempSync(join(tmpdir(), "argus-m3-probe-"))
+    const id = `argus-m3-probe-${process.pid}`
+    const binary = join(dir, id)
+    writeFileSync(binary, "#!/bin/sh\necho probe-executed\n", { mode: 0o755 })
+    chmodSync(binary, 0o755)
+    const spec = {
+      id,
+      toolName: id,
+      command: id,
+      args: [],
+      params: [],
+      timeoutMs: 5000,
+      requiredEnv: [],
+      optionalEnv: [],
+      dependencies: [],
+      phases: ["scan"],
+      risk: "low",
+      findingsExitCodes: [],
+    } as RegistryToolSpec
+    const oldPath = process.env.PATH
+    const oldScopeMode = process.env.ARGUS_SCOPE_MODE
+    const oldAllowed = process.env.ARGUS_ALLOWED_TARGETS
+    const oldBlocked = process.env.ARGUS_BLOCKED_TARGETS
+    try {
+      process.env.PATH = `${dir}:${oldPath ?? ""}`
+      process.env.ARGUS_SCOPE_MODE = "warn"
+      delete process.env.ARGUS_ALLOWED_TARGETS
+      delete process.env.ARGUS_BLOCKED_TARGETS
+      for (let i = 0; i < 8; i++) nativeToolHealth.recordFailure(id, "simulated native failure", undefined, 1)
+      const record = nativeToolHealth.getToolStatus(id)!
+      expect(record.circuitOpen).toBe(true)
+      expect(record.halfOpen).toBe(false)
+      // Advance the wall-clock cooldown without waiting for the real timeout.
+      record.circuitOpenedAt = Date.now() - 10_000_000
+
+      const catalogue = buildCapabilityCatalogue({
+        role: "probe-role",
+        rules: Permission.fromConfig({ "*": "deny", [id]: "allow" } as any),
+        registeredTools: [id],
+        registrySpecs: [spec],
+      })
+      const probed = entry(catalogue, id)
+      expect(probed.state).toBe("executable")
+      expect(probed.temporarily_unavailable).toBe(false)
+      // Building the catalogue only inspected health; the probe slot is free.
+      expect(record.halfOpen).toBe(false)
+      expect(nativeToolHealth.isHealthyReadOnly(id)).toBe(true)
+
+      const result = runRegistryInvocation(
+        spec,
+        { target: "https://probe.example" },
+        { engagementId: "ENG-probe-test", target: "https://probe.example" },
+      )
+      expect(result.error).toBe("")
+      expect(result.success).toBe(true)
+      expect(result.data).toContain("probe-executed")
+      expect(nativeToolHealth.getToolStatus(id)!.circuitOpen).toBe(false)
+    } finally {
+      process.env.PATH = oldPath
+      if (oldScopeMode === undefined) delete process.env.ARGUS_SCOPE_MODE
+      else process.env.ARGUS_SCOPE_MODE = oldScopeMode
+      if (oldAllowed === undefined) delete process.env.ARGUS_ALLOWED_TARGETS
+      else process.env.ARGUS_ALLOWED_TARGETS = oldAllowed
+      if (oldBlocked === undefined) delete process.env.ARGUS_BLOCKED_TARGETS
+      else process.env.ARGUS_BLOCKED_TARGETS = oldBlocked
+      nativeToolHealth.reset(id)
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 

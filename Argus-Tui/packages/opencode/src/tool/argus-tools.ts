@@ -692,11 +692,30 @@ export function resolveDeclaredDependency(name: string): string | null {
  */
 export const nativeToolHealth = new ToolHealthMonitor()
 
-/** A reason when a registry tool is temporarily unavailable, else null. */
+/**
+ * Invocation preflight check: a reason when a registry tool is temporarily
+ * unavailable, else null. This ACQUIRES the single half-open probe when the
+ * cooldown has expired, so it must only run immediately before a real spawn —
+ * never from a status reader.
+ */
 export function checkNativeTemporarilyUnavailable(tool: string): string | null {
   const status = nativeToolHealth.getToolStatus(tool)
   if (!status) return null
   if (nativeToolHealth.isHealthy(tool)) return null
+  return `Tool ${tool} is temporarily unavailable: circuit open after ${status.consecutiveFailures} consecutive failures. Retry after a successful probe or cooldown.`
+}
+
+/**
+ * Status-only health inspection for the capability catalogue. It never
+ * mutates the circuit breaker and never reserves the half-open probe.
+ */
+export function inspectNativeTemporarilyUnavailable(tool: string): string | null {
+  const status = nativeToolHealth.getToolStatus(tool)
+  if (!status) return null
+  if (nativeToolHealth.isHealthyReadOnly(tool)) return null
+  if (status.halfOpen) {
+    return `Tool ${tool} is temporarily unavailable: circuit is half-open with a probe in flight. Retry after the probe completes.`
+  }
   return `Tool ${tool} is temporarily unavailable: circuit open after ${status.consecutiveFailures} consecutive failures. Retry after a successful probe or cooldown.`
 }
 
@@ -1345,10 +1364,6 @@ function preflight(
   if (unavailable) {
     return { success: false, data: "", error: unavailable, durationMs: Date.now() - start, refused: true }
   }
-  const temporary = checkNativeTemporarilyUnavailable(spec.id)
-  if (temporary) {
-    return { success: false, data: "", error: temporary, durationMs: Date.now() - start, refused: true }
-  }
   return null
 }
 
@@ -1433,6 +1448,12 @@ export function runRegistryInvocation(
   )
   if (binding.error) {
     return { success: false, data: "", error: binding.error, durationMs: Date.now() - start }
+  }
+  // Acquire the half-open probe only now: scope, availability and engagement
+  // binding have passed, so this invocation is about to spawn the real tool.
+  const temporary = checkNativeTemporarilyUnavailable(spec.id)
+  if (temporary) {
+    return { success: false, data: "", error: temporary, durationMs: Date.now() - start }
   }
   const launcher = isLauncherTool(spec)
   try {
@@ -1525,6 +1546,12 @@ export function runRegistryInvocationAsync(
       error: binding.error,
       durationMs: Date.now() - start,
     })
+  }
+  // Same probe-acquisition ordering as the synchronous path: only immediately
+  // before a real spawn, never from catalogue/status inspection.
+  const temporary = checkNativeTemporarilyUnavailable(spec.id)
+  if (temporary) {
+    return Promise.resolve({ success: false, data: "", error: temporary, durationMs: Date.now() - start })
   }
   const launcher = isLauncherTool(spec)
   return new Promise((resolve) => {

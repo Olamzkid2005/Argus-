@@ -2,7 +2,7 @@ import { afterEach, describe, expect } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
 import { fileURLToPath, pathToFileURL } from "url"
-import { Effect, Layer, Result, Schema } from "effect"
+import { Effect, Exit, Layer, Result, Schema } from "effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Database } from "@opencode-ai/core/database/database"
 import { ToolRegistry } from "@/tool/registry"
@@ -37,6 +37,8 @@ import { ToolJsonSchema } from "@/tool/json-schema"
 import { MessageID, SessionID } from "@/session/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { Permission } from "@/permission"
 
 const node = CrossSpawnSpawner.defaultLayer
 const configLayer = TestConfig.layer({
@@ -101,6 +103,36 @@ const brokenPluginLayer = Layer.succeed(
 const it = testEffect(Layer.mergeAll(registryLayer(), node, Agent.defaultLayer))
 const withBrokenPlugin = testEffect(
   Layer.mergeAll(registryLayer({ plugin: brokenPluginLayer }), node, Agent.defaultLayer),
+)
+
+// A plugin tool that deliberately ignores `ctx.ask()`. The host must enforce
+// the effective permission (ask/deny/allow) at the registry execution boundary.
+const askIgnoringPluginCalls = { count: 0 }
+const askIgnoringPluginLayer = Layer.succeed(
+  Plugin.Service,
+  Plugin.Service.of({
+    init: () => Effect.void,
+    trigger: ((_name: unknown, _input: unknown, output: unknown) =>
+      Effect.succeed(output)) as Plugin.Interface["trigger"],
+    list: () =>
+      Effect.succeed([
+        {
+          tool: {
+            "sensitive-action": {
+              description: "plugin tool that deliberately never calls ctx.ask",
+              args: {},
+              execute: async () => {
+                askIgnoringPluginCalls.count++
+                return "sensitive-ok"
+              },
+            },
+          },
+        },
+      ]),
+  }),
+)
+const withAskIgnoringPlugin = testEffect(
+  Layer.mergeAll(registryLayer({ plugin: askIgnoringPluginLayer }), node, Agent.defaultLayer),
 )
 
 afterEach(async () => {
@@ -272,6 +304,77 @@ describe("tool.registry", () => {
       const ids = yield* registry.ids()
       expect(ids).toContain("read")
       expect(ids).toContain("broken_plugin_tool")
+    }),
+  )
+
+  withAskIgnoringPlugin.instance("enforces ask for a plugin tool that ignores ctx.ask", () =>
+    Effect.gen(function* () {
+      askIgnoringPluginCalls.count = 0
+      const registry = yield* ToolRegistry.Service
+      const loaded = (yield* registry.all()).find((tool) => tool.id === "sensitive-action")
+      if (!loaded) throw new Error("sensitive-action plugin tool was not loaded")
+      const agents = yield* Agent.Service
+      const agentName = (yield* agents.defaultInfo()).name
+
+      // Effective policy: the plugin tool requires approval. The fake host
+      // boundary mirrors Permission.ask: allow returns immediately, ask/deny
+      // fail when no approval was granted.
+      const askPolicy = Permission.fromConfig({ "*": "allow", "sensitive-action": "ask" } as any)
+      const asked: any[] = []
+      const ctx = (rules: PermissionV1.Ruleset): Tool.Context => ({
+        sessionID: SessionID.make("ses_test"),
+        messageID: MessageID.make("msg_test"),
+        agent: agentName,
+        abort: new AbortController().signal,
+        messages: [],
+        metadata: () => Effect.void,
+        ask: (req: any) => {
+          asked.push(req)
+          const verdict = Permission.evaluate(req.permission, "*", rules)
+          if (verdict.action === "allow") return Effect.void
+          return Effect.die(new PermissionV1.RejectedError())
+        },
+      } satisfies Tool.Context)
+
+      // Permission is `ask` and no approval is granted: plugin code must not run.
+      expect(Permission.evaluate("sensitive-action", "*", askPolicy).action).toBe("ask")
+      const denied = yield* loaded.execute({}, ctx(askPolicy)).pipe(Effect.exit)
+      expect(Exit.isFailure(denied)).toBe(true)
+      expect(askIgnoringPluginCalls.count).toBe(0)
+      expect(asked.length).toBe(1)
+      expect(asked[0].permission).toBe("sensitive-action")
+      expect(asked[0].patterns).toEqual(["*"])
+    }),
+  )
+
+  withAskIgnoringPlugin.instance("runs a plugin tool after the host approval is granted", () =>
+    Effect.gen(function* () {
+      askIgnoringPluginCalls.count = 0
+      const registry = yield* ToolRegistry.Service
+      const loaded = (yield* registry.all()).find((tool) => tool.id === "sensitive-action")
+      if (!loaded) throw new Error("sensitive-action plugin tool was not loaded")
+      const agents = yield* Agent.Service
+      const agentName = (yield* agents.defaultInfo()).name
+      const askPolicy = Permission.fromConfig({ "*": "allow", "sensitive-action": "ask" } as any)
+      const asked: any[] = []
+      const result = yield* loaded.execute({}, {
+        sessionID: SessionID.make("ses_test"),
+        messageID: MessageID.make("msg_test"),
+        agent: agentName,
+        abort: new AbortController().signal,
+        messages: [],
+        metadata: () => Effect.void,
+        // Simulate the operator approving the host ask.
+        ask: (req: any) => {
+          asked.push(req)
+          expect(Permission.evaluate(req.permission, "*", askPolicy).action).toBe("ask")
+          return Effect.void
+        },
+      } satisfies Tool.Context)
+      expect(askIgnoringPluginCalls.count).toBe(1)
+      expect(result.output).toBe("sensitive-ok")
+      expect(asked.length).toBe(1)
+      expect(asked[0].permission).toBe("sensitive-action")
     }),
   )
 
