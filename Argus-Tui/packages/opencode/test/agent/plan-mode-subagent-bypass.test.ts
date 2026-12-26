@@ -425,3 +425,93 @@ it.instance("F1/#26700. a controller's self-restriction does not erase a real ch
     expect(Permission.evaluate("task", "*", effective).action).toBe("allow")
   }),
 )
+
+// ── Milestone 2 corrective 3 (F1 wildcard edge case) ──────────────────────
+// A custom child built on the normal defaults declares one named grant. That
+// single grant must NOT drop the parent's `"*": "deny"` wholesale: only the
+// named tools the role declares survive, everything else stays denied.
+
+it.instance(
+  "F1. one named role grant does not remove a parent's wildcard deny (limited executor with defaults)",
+  () =>
+    Effect.gen(function* () {
+      const child = yield* Agent.use.get("limited-executor")
+      expect(child).toBeDefined()
+      // Sanity: the merged ruleset still carries the shared `"*": "allow"` default.
+      expect(child!.permission.some((rule) => rule.permission === "*" && rule.action === "allow")).toBe(true)
+      const controller = testAgent({
+        name: "restricted-coordinator",
+        mode: "primary",
+        permission: { "*": "deny", task: { "limited-executor": "allow" } },
+      })
+      const effective = Permission.merge(
+        child!.permission,
+        deriveSubagentSessionPermission({
+          parentSessionPermission: [],
+          parentAgent: controller,
+          subagent: child!,
+        }),
+      )
+      // The declared tool survives the parent wildcard deny...
+      expect(Permission.evaluate("httpx", "*", effective).action).toBe("allow")
+      expect(Permission.evaluate("task", "*", effective).action).toBe("allow")
+      // ...and nothing else comes back through the inherited `*: allow`.
+      expect(Permission.evaluate("read", "README.md", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "ls", effective).action).toBe("deny")
+      expect(Permission.evaluate("edit", "/x.ts", effective).action).toBe("deny")
+      expect(Permission.evaluate("sqlmap", "*", effective).action).toBe("deny")
+      expect(Permission.disabled(["edit", "write", "apply_patch"], effective)).toEqual(
+        new Set(["edit", "write", "apply_patch"]),
+      )
+    }),
+  {
+    config: {
+      agent: {
+        "limited-executor": {
+          description: "Executor with a single named tool grant",
+          mode: "subagent",
+          permission: { httpx: "allow", task: "allow" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "F1. a pattern-scoped child grant does not survive a parent wildcard deny as a full tool",
+  () =>
+    Effect.gen(function* () {
+      const child = yield* Agent.use.get("pattern-grant-executor")
+      expect(child).toBeDefined()
+      const controller = testAgent({
+        name: "restricted-coordinator",
+        mode: "primary",
+        permission: { "*": "deny", task: { "pattern-grant-executor": "allow" } },
+      })
+      const effective = Permission.merge(
+        child!.permission,
+        deriveSubagentSessionPermission({
+          parentSessionPermission: [],
+          parentAgent: controller,
+          subagent: child!,
+        }),
+      )
+      // The pattern grant keeps its pattern: matching commands survive, but
+      // bash never becomes a whole-tool grant and nothing else comes back.
+      expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+      expect(Permission.evaluate("bash", "rm -rf /", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", effective).action).toBe("deny")
+      expect(Permission.evaluate("read", "README.md", effective).action).toBe("deny")
+    }),
+  {
+    config: {
+      agent: {
+        "pattern-grant-executor": {
+          description: "Executor with a pattern-scoped bash grant",
+          mode: "subagent",
+          permission: { bash: { "git *": "allow" } },
+        },
+      },
+    },
+  },
+)

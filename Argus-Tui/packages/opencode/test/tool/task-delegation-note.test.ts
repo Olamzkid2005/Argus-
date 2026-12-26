@@ -117,4 +117,23 @@ describe("F3 effectiveToolAuthorization resolves each tool against the full rule
     const grant = effectiveToolAuthorization(roleRules, [], ["read", "edit", "write", "apply_patch"])
     expect(grant).toEqual(["read"])
   })
+
+  test("a pattern-scoped role grant cannot survive a parent wildcard deny as a full tool", () => {
+    // What the derivation produces for a role with `httpx: allow` plus
+    // `bash: { "git *": allow }` under a parent `*: deny`: the parent wildcard
+    // is forwarded, then the role's declared grants are restated with their
+    // own patterns.
+    const rules: Rule[] = [
+      { permission: "*", pattern: "*", action: "allow" },
+      { permission: "httpx", pattern: "*", action: "allow" },
+      { permission: "bash", pattern: "git *", action: "allow" },
+      { permission: "*", pattern: "*", action: "deny" },
+      { permission: "httpx", pattern: "*", action: "allow" },
+      { permission: "bash", pattern: "git *", action: "allow" },
+    ]
+    const grant = effectiveToolAuthorization(rules, [], ["read", "bash", "httpx"])
+    expect(grant).toEqual(["httpx"])
+    expect(grant).not.toContain("*")
+    expect(grant).not.toContain("bash")
+  })
 })

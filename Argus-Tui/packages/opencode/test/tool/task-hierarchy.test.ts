@@ -542,6 +542,107 @@ describe("F1/F3 restricted coordinator hierarchy", () => {
       },
     },
   )
+
+  it.instance(
+    "F1/F3 — a custom child with one named grant under a wildcard-denying coordinator keeps only that grant and its grandchild cannot widen it",
+    () => {
+      const env = setupEnv()
+      const body = Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed("restricted coordinator", "restricted-coordinator")
+        yield* bindEngagement(chat.id, env.engagementId)
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const executorAgent = yield* Agent.use.get("limited-executor")
+        expect(executorAgent).toBeDefined()
+
+        const observed: Array<{ record: Record<string, any> }> = []
+        const ops = stubOps({
+          onPrompt: (input) => {
+            observed.push({
+              record: lookup(env.env, env.engagementId, String(input.sessionID)),
+            })
+          },
+        })
+        const result = yield* def.execute(
+          { description: "Probe the login endpoint", prompt: "Probe it", subagent_type: "limited-executor" },
+          ctxFor(chat.id, assistant.id, ops, "restricted-coordinator"),
+        )
+        expect(result.metadata.state).toBe("completed")
+        expect(observed).toHaveLength(1)
+        expect(observed[0]!.record.success).toBe(true)
+
+        // The custom child is built on the normal defaults (`*: allow`) and
+        // declares only `httpx: allow` plus `task: allow`. Under the
+        // coordinator's `*: deny`, only the declared tools survive.
+        const childID = String(result.metadata.sessionId)
+        const childSessionID = SessionID.make(childID)
+        const childRow = yield* sessions.get(childSessionID)
+        const childEffective = Permission.merge(executorAgent!.permission, childRow.permission ?? [])
+        expect(Permission.evaluate("httpx", "*", childEffective).action).toBe("allow")
+        expect(Permission.evaluate("task", "*", childEffective).action).toBe("allow")
+        expect(Permission.evaluate("read", "README.md", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "ls", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("edit", "/x.ts", childEffective).action).toBe("deny")
+
+        // F3: the persisted grant holds only the explicitly permitted tools
+        // and is never the unrestricted wildcard.
+        const childGrant = (observed[0]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(childGrant).not.toContain("*")
+        expect([...childGrant].sort()).toEqual(["httpx", "task"])
+
+        // Grandchild: delegating further cannot widen the child's grant.
+        const childTurn = yield* seedTurn(childSessionID, "limited-executor")
+        let grandchildPrompt = ""
+        const grandchild = yield* def.execute(
+          { description: "Summarise the probe", prompt: "Summarise", subagent_type: "general" },
+          ctxFor(
+            childSessionID,
+            childTurn.id,
+            stubOps({
+              onPrompt: (input) => {
+                grandchildPrompt = input.parts.map((part: any) => part.text ?? "").join("\n")
+              },
+            }),
+            "limited-executor",
+          ),
+        )
+        expect(grandchild.metadata.state).toBe("completed")
+        const grandchildID = String(grandchild.metadata.sessionId)
+        const grandchildRow = yield* sessions.get(SessionID.make(grandchildID))
+        const generalAgent = yield* Agent.use.get("general")
+        const grandchildEffective = Permission.merge(generalAgent!.permission, grandchildRow.permission ?? [])
+        expect(Permission.evaluate("read", "README.md", grandchildEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "ls", grandchildEffective).action).toBe("deny")
+        expect(Permission.evaluate("edit", "/x.ts", grandchildEffective).action).toBe("deny")
+        expect(Permission.evaluate("httpx", "*", grandchildEffective).action).toBe("deny")
+        const grandchildRecord = lookup(env.env, env.engagementId, grandchildID)
+        expect(grandchildRecord.success).toBe(true)
+        expect(grandchildRecord.agent?.parent_agent_id).toBe(childID)
+        const grandchildGrant = (grandchildRecord.agent?.tool_authorization ?? []) as string[]
+        expect(grandchildGrant).not.toContain("*")
+        expect(grandchildGrant).toEqual([])
+        expect(grandchildPrompt).toContain("This role does not delegate")
+      })
+      return Effect.ensuring(body, Effect.sync(() => env.restore()))
+    },
+    {
+      config: {
+        agent: {
+          "restricted-coordinator": {
+            description: "Restricted coordinator that may delegate to general and the limited executor",
+            mode: "all",
+            permission: { "*": "deny", task: { general: "allow", "limited-executor": "allow" } },
+          },
+          "limited-executor": {
+            description: "Custom executor with one named tool grant on the normal defaults",
+            mode: "subagent",
+            permission: { httpx: "allow", task: "allow" },
+          },
+        },
+      },
+    },
+  )
 })
 
 describe("tool.task best-effort visibility", () => {

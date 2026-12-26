@@ -284,3 +284,12 @@ and F3 open. Both are fixed in the next commit; see §5 of
 `docs/milestones/milestone-2-evidence/corrective-2-tests.txt`.
 
 Verdict: **CORRECTIVE ROUND 2 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**
+
+### 11.2 Round 3 (2026-12-26)
+
+A third review of `23eb16ec` kept F1 open for one edge case (a single named role
+grant removed the parent's wildcard deny wholesale). Fixed as described in §6 of
+`docs/milestones/milestone-2-corrective.md`; evidence in
+`docs/milestones/milestone-2-evidence/corrective-3-tests.txt`.
+
+Verdict: **CORRECTIVE ROUND 3 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**

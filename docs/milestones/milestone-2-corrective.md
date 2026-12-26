@@ -191,3 +191,44 @@ regression batch; 25/25 doctor; 81 passed, 1 skipped (PostgreSQL) in pytest.
 
 - No live TUI model turn (no LLM provider configured here).
 - No independent Verifier re-review of this round yet.
+
+---
+
+## 6. Round 3 — re-review of `23eb16ec`
+
+The re-review accepted the F3 calculation and the explicit-empty grant, but kept
+F1 open for one edge case: the exception for the parent wildcard restriction
+(`"*": "deny"`) was true for **any** named role grant. A custom child built on
+the shared defaults (`"*": "allow"`) with a single `httpx: "allow"` then lost
+the parent's wildcard deny and regained read, bash and edit.
+
+### Fix
+
+- A parent wildcard restriction (`permission: "*"`, `pattern: "*"`) is now
+  exempt only when the child ROLE itself declares `"*": "allow"` (for example
+  `attacker`). A single named grant no longer drops it.
+- When the parent wildcard restriction is forwarded, the child role's declared
+  named grants are restated **after** it, each with its own pattern. Only those
+  grants survive the wildcard; the inherited `"*": "allow"` default and every
+  other tool stay denied.
+- A pattern-scoped role grant (`bash: { "git *": "allow" }`) is restated with
+  its pattern, so it never becomes a whole-tool grant:
+  `Permission.evaluate("bash", "*", rules)` stays deny.
+- Pattern-scoped parent restrictions still come after the restated grants, so a
+  narrower parent policy (`bash: { "git push *": "deny" }`) still wins.
+
+### Tests added
+
+| Area | Test |
+| --- | --- |
+| F1 (real Agent layer) | `plan-mode-subagent-bypass.test.ts` — configured `limited-executor` with defaults + `httpx`/`task` allow under a `*: deny` coordinator: `httpx`/`task` allow; read, bash, edit, sqlmap and the edit-family tools deny |
+| F1 pattern-scoped child grant | `plan-mode-subagent-bypass.test.ts` — configured `pattern-grant-executor` with `bash: { "git *": "allow" }`: `git status` allow, `rm -rf /` deny, `bash *` deny, read deny |
+| F1 + F3 integration (real TaskTool) | `task-hierarchy.test.ts` — restricted coordinator delegates to `limited-executor` through the real TaskTool: `httpx`/`task` allow, read/bash/edit deny, persisted grant is exactly `["httpx","task"]` (never `*`); a grandchild `general` spawned from that child denies read/bash/edit/httpx and stores `[]` |
+| F3 unit | `task-delegation-note.test.ts` — pattern-scoped role grant does not survive a parent wildcard deny as a full tool |
+
+Evidence: `docs/milestones/milestone-2-evidence/corrective-3-tests.txt` —
+`bun typecheck` exit 0; 36/36 in the three task/agent files; 116/116 regression
+batch + doctor; 56/56 pytest (collaboration corrective + runtime).
+
+Still not verified: no live TUI model turn (no LLM provider here); no
+independent re-review of this round yet.
