@@ -1317,7 +1317,33 @@ export function Prompt(props: PromptProps) {
                 try {
                   const { runTuiAssessment } = await import("@/argus/tui/assessment-run")
                   const { ENGAGEMENT_METADATA_KEY } = await import("@/argus/engagement/session-binding")
-                  const outcome = await runTuiAssessment(
+                  const bindSession = async (engagementId: string, target: string) => {
+                    if (!sessionID) throw new Error("no originating session to bind the engagement to")
+                    // The server's session.update routes the binding through the
+                    // session-binding authority: it validates the engagement
+                    // against the store and refuses to replace a different
+                    // existing engagement. A non-2xx result throws here.
+                    const res = await sdk.client.session.update({
+                      sessionID,
+                      metadata: {
+                        [ENGAGEMENT_METADATA_KEY]: {
+                          engagementId,
+                          target,
+                          boundAt: Date.now(),
+                          source: "assess",
+                        },
+                      },
+                    })
+                    if (res.error) {
+                      throw new Error(
+                        `could not bind engagement ${engagementId} to this session: ${JSON.stringify(res.error)}`,
+                      )
+                    }
+                  }
+                  // Awaited inside runAssessment: the assessment does not proceed
+                  // past the engagement boundary until the session is really
+                  // bound, and a binding failure aborts it with the error below.
+                  await runTuiAssessment(
                     {
                       target: parsed.target,
                       mode: cmdName === "recon" ? "recon" : "assess",
@@ -1327,43 +1353,10 @@ export function Prompt(props: PromptProps) {
                     },
                     {
                       onEngagement: async (engagement) => {
-                        // Bind this engagement explicitly to the originating
-                        // session: the session's own metadata is the
-                        // authoritative identity every tool resolves from.
-                        if (!sessionID) return
-                        const current = sync.session.get(sessionID)
-                        const metadata = {
-                          ...(current?.metadata ?? {}),
-                          [ENGAGEMENT_METADATA_KEY]: {
-                            engagementId: engagement.id,
-                            target: engagement.target,
-                            boundAt: Date.now(),
-                            source: "assess",
-                          },
-                        }
-                        await sdk.client.session.update({ sessionID, metadata }).catch(() => undefined)
+                        await bindSession(engagement.id, engagement.target)
                       },
                     },
                   )
-                  if (outcome?.engagementId && sessionID) {
-                    const current = sync.session.get(sessionID)
-                    if (!current?.metadata?.[ENGAGEMENT_METADATA_KEY]) {
-                      await sdk.client.session
-                        .update({
-                          sessionID,
-                          metadata: {
-                            ...(current?.metadata ?? {}),
-                            [ENGAGEMENT_METADATA_KEY]: {
-                              engagementId: outcome.engagementId,
-                              target: parsed.target,
-                              boundAt: Date.now(),
-                              source: "assess",
-                            },
-                          },
-                        })
-                        .catch(() => undefined)
-                    }
-                  }
                 } catch (err) {
                   toast.show({
                     variant: "error",

@@ -52,7 +52,7 @@ export interface AssessmentEngagement {
 
 export interface AssessmentHooks {
   onProgress?: (event: ProgressEvent | string) => void
-  onEngagement?: (engagement: AssessmentEngagement) => void
+  onEngagement?: (engagement: AssessmentEngagement) => void | Promise<void>
 }
 
 export interface AssessmentDeps {

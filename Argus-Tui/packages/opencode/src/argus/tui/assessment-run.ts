@@ -189,14 +189,29 @@ async function executeTuiAssessment(
     result = await runAssessment(
       { ...request, shouldStop: () => control.stop },
       {
-        onEngagement(engagement) {
+        async onEngagement(engagement) {
           engagementId = engagement.id
           initScan(engagement.target, engagement.id)
           if (request.model) setPlannerModel(request.model, `ARGUS_PLANNER_MODEL=${request.model}`)
           if (options.navigate !== false) {
             navigateTo({ type: "scan", target: engagement.target, engagementId: engagement.id })
           }
-          void options.onEngagement?.(engagement)
+          // The assessment id lives in the TypeScript store; the session-binding
+          // authority validates against the Python store. Register the same id
+          // there first so an ENG-* assessment engagement can be bound. Failure
+          // aborts: an unregistered engagement must not be silently left
+          // unbound.
+          const { registerRunEngagement } = await import("../engagement/run-context")
+          const registered = registerRunEngagement(engagement.id, engagement.target)
+          if (!registered.ok) {
+            throw new Error(
+              `could not register engagement ${engagement.id} for the session binding: ${registered.error ?? "unknown error"}`,
+            )
+          }
+          // Awaited: the assessment must not proceed past the engagement
+          // boundary unless the originating session was actually bound. A
+          // binding failure propagates out of runAssessment to the caller.
+          await options.onEngagement?.(engagement)
         },
         onProgress(event) {
           if (typeof event !== "string") {

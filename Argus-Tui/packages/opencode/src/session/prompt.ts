@@ -1224,13 +1224,32 @@ export const layer = Layer.effect(
       const message = yield* createUserMessage(input)
       yield* sessions.touch(input.sessionID)
 
-      const permissions: PermissionV1.Rule[] = []
+      // Tool toggles are a per-prompt NARROWING, never a replacement for the
+      // session's existing ruleset. The old code overwrote `session.permission`
+      // with only the toggles, which silently discarded inherited parent-session
+      // denials (a child spawned with a restricted parent could regain those
+      // tools simply because the prompt passed `tools: {...}`).
+      //
+      // Effective rules = the session's existing ruleset, then the toggles
+      // appended so a later rule can only make the set stricter: an enabled
+      // tool never re-grants what an inherited rule denies. `Permission.evaluate`
+      // resolves with `findLast`, so later rules win; a toggle that would allow
+      // is therefore only recorded as allow when the existing ruleset does not
+      // already deny it.
+      const existing = session.permission ?? []
+      const merged: PermissionV1.Rule[] = [...existing]
       for (const [t, enabled] of Object.entries(input.tools ?? {})) {
-        permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
+        if (enabled) {
+          const verdict = Permission.evaluate(t, "*", existing)
+          if (verdict.action === "deny") continue
+          merged.push({ permission: t, action: "allow", pattern: "*" })
+        } else {
+          merged.push({ permission: t, action: "deny", pattern: "*" })
+        }
       }
-      if (permissions.length > 0) {
-        session.permission = permissions
-        yield* sessions.setPermission({ sessionID: session.id, permission: permissions })
+      if (merged.length !== existing.length) {
+        session.permission = merged
+        yield* sessions.setPermission({ sessionID: session.id, permission: merged })
       }
 
       if (input.noReply === true) return message

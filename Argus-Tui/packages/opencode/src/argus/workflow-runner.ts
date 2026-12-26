@@ -353,7 +353,7 @@ export interface WorkflowRunOptions {
    * phase runs. Lets UI callers attach to the engagement without creating it
    * themselves — engagement creation stays here, not in the caller.
    */
-  onEngagement?: (engagement: { id: string; target: string; created: boolean }) => void
+  onEngagement?: (engagement: { id: string; target: string; created: boolean }) => void | Promise<void>
   /**
    * Cooperative stop: checked before each phase starts. A true result stops at
    * a phase boundary, marks remaining phases SKIPPED, and returns
@@ -1579,13 +1579,13 @@ export class WorkflowRunner {
         throw new Error(`Engagement ${engagementId} not found in store`)
       }
       store.updateStatus(engagementId, "RUNNING")
-      options.onEngagement?.({ id: engagementId, target, created: false })
+      await options.onEngagement?.({ id: engagementId, target, created: false })
       emit(`✓ Using existing engagement: \`${engagementId}\``)
     } else {
       const engagement = store.createEngagement(target, "assessment")
       engagementId = engagement.id
       store.updateStatus(engagementId, "RUNNING")
-      options.onEngagement?.({ id: engagementId, target, created: true })
+      await options.onEngagement?.({ id: engagementId, target, created: true })
       emit(`✓ Engagement created: \`${engagementId}\``)
     }
 

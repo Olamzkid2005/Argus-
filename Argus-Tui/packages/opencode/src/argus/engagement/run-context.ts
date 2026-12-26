@@ -96,6 +96,48 @@ export function createRunEngagement(target: string): { engagementId: string; tar
 }
 
 /**
+ * Register an existing engagement id in the Python engagement store, keeping
+ * the id.
+ *
+ * `/assess` mints its engagement id in the TypeScript engagement store; the
+ * session-binding authority validates an engagement against the Python store
+ * (`lookupRunEngagement`). Without this step an `ENG-*` assessment engagement
+ * could never be bound to its session. `ensure_engagement` inserts the id with
+ * the given target when absent and returns the same id when present, so this
+ * is idempotent and never forks the engagement.
+ */
+export function registerRunEngagement(
+  engagementId: string,
+  target: string,
+): { ok: boolean; target?: string; error?: string } {
+  const id = String(engagementId ?? "").trim()
+  const wanted = String(target ?? "").trim()
+  if (!id || !wanted) return { ok: false, error: "engagementId and target are required" }
+  try {
+    const script = join(workersDir(), "tools", "run_engagement.py")
+    const stdout = execFileSync(
+      pythonCommand(),
+      [script, "--target", wanted, "--engagement-id", id, "--json"],
+      {
+        cwd: workersDir(),
+        encoding: "utf-8",
+        timeout: 20_000,
+        env: helperEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    )
+    const parsed = JSON.parse(stdout) as { engagement_id?: unknown; target?: unknown }
+    const stored = typeof parsed.engagement_id === "string" ? parsed.engagement_id.trim() : ""
+    if (stored !== id) {
+      return { ok: false, error: `engagement store returned '${stored}' for '${id}'` }
+    }
+    return { ok: true, target: typeof parsed.target === "string" ? parsed.target.trim() : wanted }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
  * Read the stored record for an engagement id, without creating or mutating
  * anything. Used to validate a session binding on resume and target checks.
  */

@@ -277,6 +277,7 @@ describe("tool.task supervision actions", () => {
       const sessions = yield* Session.Service
       const background = yield* BackgroundJob.Service
       const { chat, assistant } = yield* seed()
+      yield* bindEngagement(sessions, chat.id, env.engagementId, "https://app.example.test")
       const tool = yield* TaskTool
       const def = yield* tool.init()
       const taskId = "ses_controltask"
@@ -394,6 +395,7 @@ describe("tool.task supervision actions", () => {
       const sessions = yield* Session.Service
       const background = yield* BackgroundJob.Service
       const { chat, assistant } = yield* seed()
+      yield* bindEngagement(sessions, chat.id, env.engagementId, "https://app.example.test")
       const tool = yield* TaskTool
       const def = yield* tool.init()
       const oldTask = "ses_oldtask"
@@ -574,7 +576,11 @@ describe("tool.task supervision actions", () => {
       expect(result.metadata.state).toBe("completed")
       expect(childTask).toBeTruthy()
       expect(String(result.metadata.sessionId)).toBe(childTask)
-      expect(childPrompt).toContain("spawn your own subagents with the task tool")
+      // R9: the coordination note reflects the child's EFFECTIVE permissions.
+      // The general role has no `task` allow rule and the task tool passes
+      // `task: false`, so the child genuinely cannot delegate and the note says
+      // so (the old unconditional "you may spawn" text was wrong).
+      expect(childPrompt).toContain("does not delegate")
       expect(childPrompt).toContain("argus-collaboration")
       expect(childPrompt).toContain(env.engagementId)
       const state = yield* Effect.promise(() =>
@@ -620,7 +626,9 @@ describe("tool.task supervision actions", () => {
   it.instance("records a failed native task on the collaboration agent record", () => {
     const env = setupEnv()
     const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
       const { chat, assistant } = yield* seed()
+      yield* bindEngagement(sessions, chat.id, env.engagementId, "https://app.example.test")
       const tool = yield* TaskTool
       const def = yield* tool.init()
       const failingOps: TaskPromptOps = {
@@ -655,6 +663,7 @@ describe("tool.task supervision actions", () => {
     const body = Effect.gen(function* () {
       const sessions = yield* Session.Service
       const { chat, assistant } = yield* seed()
+      yield* bindEngagement(sessions, chat.id, env.engagementId, "https://app.example.test")
       const tool = yield* TaskTool
       const def = yield* tool.init()
       let prompts = 0
@@ -694,6 +703,7 @@ describe("tool.task supervision actions", () => {
       const sessions = yield* Session.Service
       const background = yield* BackgroundJob.Service
       const { chat, assistant } = yield* seed()
+      yield* bindEngagement(sessions, chat.id, env.engagementId, "https://app.example.test")
       const tool = yield* TaskTool
       const def = yield* tool.init()
       let oldPrompts = 0

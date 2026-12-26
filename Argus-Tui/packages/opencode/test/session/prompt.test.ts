@@ -2352,3 +2352,57 @@ noLLMServer.instance(
     }),
   30_000,
 )
+
+it.instance("prompt tool toggles narrow the session ruleset and never discard an inherited deny", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Denied",
+      permission: [
+        { permission: "*", pattern: "*", action: "allow" },
+        { permission: "bash", pattern: "*", action: "deny" },
+      ],
+    })
+    // A per-prompt toggle tries to enable bash (already denied) and disable read.
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      tools: { bash: true, read: false },
+      parts: [{ type: "text", text: "hello" }],
+    })
+    const after = yield* sessions.get(chat.id)
+    // The inherited bash deny survived and still wins.
+    expect(Permission.evaluate("bash", "*", after.permission ?? []).action).toBe("deny")
+    // The read toggle narrowed it.
+    expect(Permission.evaluate("read", "*", after.permission ?? []).action).toBe("deny")
+    // An unrelated allowed tool is untouched.
+    expect(Permission.evaluate("glob", "*", after.permission ?? []).action).toBe("allow")
+  }),
+)
+
+it.instance("a child denied delegation cannot gain it through prompt tool toggles", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "ChildDenied",
+      permission: [
+        { permission: "*", pattern: "*", action: "allow" },
+        { permission: "task", pattern: "*", action: "deny" },
+        { permission: "todowrite", pattern: "*", action: "deny" },
+      ],
+    })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "general",
+      noReply: true,
+      tools: { task: false, todowrite: false },
+      parts: [{ type: "text", text: "work" }],
+    })
+    const after = yield* sessions.get(chat.id)
+    expect(Permission.evaluate("task", "*", after.permission ?? []).action).toBe("deny")
+    expect(Permission.evaluate("todowrite", "*", after.permission ?? []).action).toBe("deny")
+  }),
+)

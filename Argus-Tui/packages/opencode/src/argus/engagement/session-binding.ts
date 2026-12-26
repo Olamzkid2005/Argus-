@@ -153,7 +153,12 @@ export function metadataWithBinding(
 // Avoids a Python lookup on every tool call. This caches only the verdict
 // ("this engagement exists with this target"); the identity itself always
 // comes from the session binding.
-const validated = new Map<string, { target: string }>()
+//
+// The cache is advisory and time-bounded (R13): an engagement can be deleted
+// or have its target changed after the first validation, so a cached verdict
+// is trusted only for VALIDATION_TTL_MS and then re-checked against the store.
+const VALIDATION_TTL_MS = 30_000
+const validated = new Map<string, { target: string; checkedAt: number }>()
 const creationLocks = new Map<string, Promise<{ engagementId: string; target: string }>>()
 
 export function resetSessionBindingCache(): void {
@@ -163,7 +168,7 @@ export function resetSessionBindingCache(): void {
 
 function validateBindingRecord(binding: EngagementBinding): void {
   const cached = validated.get(binding.engagementId)
-  if (cached) {
+  if (cached && Date.now() - cached.checkedAt < VALIDATION_TTL_MS) {
     if (!targetsMatch(cached.target, binding.target)) {
       throw new EngagementBindingError(
         `session binding target '${binding.target}' does not match engagement ` +
@@ -174,19 +179,34 @@ function validateBindingRecord(binding: EngagementBinding): void {
   }
   const record = lookupRunEngagement(binding.engagementId)
   if (!record.found) {
+    // A stale positive verdict for an engagement that has since disappeared
+    // must not survive: drop it and fail.
+    validated.delete(binding.engagementId)
     const detail = record.error ? ` (${record.error})` : ""
     throw new EngagementBindingError(
       `engagement ${binding.engagementId} bound to this session does not exist in the store${detail}. ` +
         "Refusing to attribute work to a missing engagement.",
     )
   }
-  if (record.target && !targetsMatch(record.target, binding.target)) {
+  // Missing-target: an engagement record with no target cannot confirm the
+  // binding's claimed target; fail closed rather than accepting an unverifiable
+  // association.
+  const recordTarget = String(record.target ?? "").trim()
+  if (!recordTarget) {
+    validated.delete(binding.engagementId)
     throw new EngagementBindingError(
-      `engagement ${binding.engagementId} is recorded for target '${record.target}', ` +
+      `engagement ${binding.engagementId} has no recorded target in the store, so the binding ` +
+        `target '${binding.target}' cannot be validated. Refusing the unverifiable binding.`,
+    )
+  }
+  if (!targetsMatch(recordTarget, binding.target)) {
+    validated.delete(binding.engagementId)
+    throw new EngagementBindingError(
+      `engagement ${binding.engagementId} is recorded for target '${recordTarget}', ` +
         `but the session binding says '${binding.target}'. Refusing the mismatch.`,
     )
   }
-  validated.set(binding.engagementId, { target: record.target || binding.target })
+  validated.set(binding.engagementId, { target: recordTarget, checkedAt: Date.now() })
 }
 
 function loadSessionMetadata(
@@ -237,7 +257,7 @@ function writeBinding(
           (cause) => new EngagementBindingError(`cannot persist engagement binding for ${sessionID}: ${cause}`),
         ),
       )
-    validated.set(binding.engagementId, { target: binding.target })
+    validated.set(binding.engagementId, { target: binding.target, checkedAt: Date.now() })
     return binding
   })
 }

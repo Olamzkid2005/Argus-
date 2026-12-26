@@ -37,6 +37,12 @@ import {
 } from "../groups/session"
 import { PermissionNotFoundError } from "../errors"
 import * as SessionError from "./session-errors"
+import {
+  bindSessionEngagement,
+  ENGAGEMENT_METADATA_KEY,
+  readEngagementBinding,
+  type SessionBindingStore,
+} from "@/argus/engagement/session-binding"
 
 const tryParseJson = (text: string) =>
   Effect.try({
@@ -187,7 +193,42 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         yield* session.setTitle({ sessionID: ctx.params.sessionID, title: ctx.payload.title })
       }
       if (ctx.payload.metadata !== undefined) {
-        yield* session.setMetadata({ sessionID: ctx.params.sessionID, metadata: ctx.payload.metadata })
+        // An engagement binding is an identity authority, not ordinary metadata.
+        // Route it through the session-binding authority: it validates the
+        // engagement against the store and refuses to replace an existing
+        // binding with a different engagement. The binding metadata key is
+        // handled first; the rest of the metadata is applied as before.
+        const { [ENGAGEMENT_METADATA_KEY]: bindingInput, ...rest } = ctx.payload.metadata
+        if (bindingInput !== undefined) {
+          let incoming
+          try {
+            incoming = readEngagementBinding({ [ENGAGEMENT_METADATA_KEY]: bindingInput })
+          } catch {
+            return yield* new HttpApiError.BadRequest({})
+          }
+          if (!incoming) return yield* new HttpApiError.BadRequest({})
+          // The authority refuses a different existing engagement and validates
+          // the engagement record against the store (missing / target mismatch).
+          const bound = yield* bindSessionEngagement(session as unknown as SessionBindingStore, ctx.params.sessionID, {
+            engagementId: incoming.engagementId,
+            target: incoming.target,
+            source: incoming.source,
+          }).pipe(
+            Effect.map(() => true),
+            Effect.catch(() => Effect.succeed(false)),
+          )
+          if (!bound) return yield* new HttpApiError.BadRequest({})
+        }
+        // Merge the remaining metadata over what is stored now (which may
+        // include the binding written above): setMetadata replaces the whole
+        // metadata object, so a blind write of `rest` would erase the binding.
+        if (Object.keys(rest).length > 0) {
+          const stored = yield* requireSession(ctx.params.sessionID)
+          yield* session.setMetadata({
+            sessionID: ctx.params.sessionID,
+            metadata: { ...(stored.metadata ?? {}), ...rest },
+          })
+        }
       }
       if (ctx.payload.permission !== undefined) {
         yield* session.setPermission({

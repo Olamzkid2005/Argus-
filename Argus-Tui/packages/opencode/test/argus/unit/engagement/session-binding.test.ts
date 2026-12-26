@@ -27,7 +27,11 @@ import {
   type EngagementBinding,
   type SessionBindingStore,
 } from "../../../../src/argus/engagement/session-binding"
-import { createRunEngagement, resetRunEngagement } from "../../../../src/argus/engagement/run-context"
+import {
+  createRunEngagement,
+  registerRunEngagement,
+  resetRunEngagement,
+} from "../../../../src/argus/engagement/run-context"
 import { SessionID } from "../../../../src/session/schema"
 
 let scratch: string
@@ -238,6 +242,30 @@ describe("milestone 1 — engagement identity, session binding and isolation", (
     const stored = readEngagementBinding(sessions.rows.get("ses_eng")?.metadata)
     expect(stored?.engagementId).toBe("ENG-abc-1")
     expect(stored?.source).toBe("assess")
+  })
+
+  // 14. ENG-style ids resolve through the real Python-store lookup path, not
+  // just format validation.
+  test("14. an ENG-style id created by /assess binds through the real store lookup", async () => {
+    const engagementId = "ENG-mz9x1a2b-9"
+    const registered = registerRunEngagement(engagementId, "https://assess-eng.example")
+    expect(registered.ok).toBe(true)
+
+    const sessions = new FakeSessions()
+    const id = sessions.seed("ses_eng_real") as SessionID
+    const bound = await run(
+      bindSessionEngagement(sessions, id, {
+        engagementId,
+        target: "https://assess-eng.example",
+        source: "assess",
+      }),
+    )
+    expect(bound.engagementId).toBe(engagementId)
+
+    resetSessionBindingCache()
+    const resolved = await run(resolveSessionBinding(sessions, id))
+    expect(resolved?.engagementId).toBe(engagementId)
+    expect(resolved?.target).toBe("https://assess-eng.example")
   })
 
   test("a session cannot be silently rebound to a different engagement", async () => {
