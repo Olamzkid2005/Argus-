@@ -303,3 +303,16 @@ grants ignored later role deny/ask rules (F1-B). Fixed as described in §7 of
 `docs/milestones/milestone-2-evidence/corrective-4-tests.txt`.
 
 Verdict: **CORRECTIVE ROUND 4 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**
+
+### 11.4 Round 5 (2026-12-26)
+
+A fifth review of `d30ecb7a` kept F1-B open for overlapping patterns: a
+restated role allow could override a later, narrower role deny or ask (for
+example `bash: { "git *": "allow", "git push *": "deny" }` under a parent
+`bash: "deny"`). `roleRestatements` now replays the child role's applicable
+rules in their original order for each affected tool, so the later role deny
+or ask still wins. Fixed as described in §8 of
+`docs/milestones/milestone-2-corrective.md`; evidence in
+`docs/milestones/milestone-2-evidence/corrective-5-tests.txt`.
+
+Verdict: **CORRECTIVE ROUND 5 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**

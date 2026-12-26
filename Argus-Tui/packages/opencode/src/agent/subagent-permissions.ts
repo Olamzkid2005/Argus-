@@ -40,29 +40,53 @@ function childExplicitlyGrants(roleRules: PermissionV1.Ruleset, restriction: Per
 }
 
 /**
- * The child ROLE's effective grants: allow rules whose `(permission,
- * pattern)` still resolves to allow against the role's own ordered ruleset.
+ * The child ROLE's rules that must be replayed after a forwarded parent
+ * whole-tool restriction, in the role's original order and precedence.
  *
- * A later role-level deny or ask cancels an earlier allow. This matters
- * because `agent.ts` appends configured agent permissions after the built-in
- * role permissions: a configured `bash: "deny"` on `vuln-scan` overrides the
- * role's built-in `bash: "allow"`, so bash is not a grant.
+ * Only tools covered by a forwarded whole-tool restriction are restated. For
+ * each affected tool with a role-level allow, the role's rules for that tool
+ * (and its wildcard `*` rules) are replayed in order. An allow keeps its
+ * pattern, and a later role deny or ask for a narrower pattern still shadows
+ * it: `bash: { "git *": "allow", "git push *": "deny" }` restates both
+ * rules, so `git status` stays allowed while `git push origin` stays denied.
+ * Evaluating each allow's own pattern string is not enough: the literal
+ * `"git *"` does not match the `"git push *"` deny, yet that deny must still
+ * bound the restated allow.
  *
- * `"*"` and `external_directory` are not tool grants and are never restated.
+ * A tool with no role allow rule gets no restatement, so the parent
+ * whole-tool restriction stays in force. Wildcard `*` allow rules are not
+ * replayed: a role that resolves `*` to allow already exempts the parent
+ * restriction (`childExplicitlyGrants`), and replaying it would widen past the
+ * affected tools. Wildcard deny/ask rules are replayed scoped to the affected
+ * tool so they cannot change an unaffected tool. `external_directory` rules
+ * are path ceilings, not tool grants.
  */
-function effectiveRoleGrants(roleRules: PermissionV1.Ruleset): PermissionV1.Ruleset {
-  const seen = new Set<string>()
-  const grants: PermissionV1.Rule[] = []
-  for (const rule of roleRules) {
-    if (rule.action !== "allow") continue
-    if (rule.permission === "*" || rule.permission === "external_directory") continue
-    if (Permission.evaluate(rule.permission, rule.pattern, roleRules).action !== "allow") continue
-    const key = `${rule.permission}\u0000${rule.pattern}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    grants.push(rule)
+function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: PermissionV1.Ruleset): PermissionV1.Ruleset {
+  const allAffected = wholeTool.some((rule) => rule.permission === "*")
+  const affected = new Set<string>()
+  if (allAffected) {
+    for (const rule of roleRules) {
+      if (rule.permission === "*" || rule.permission === "external_directory") continue
+      affected.add(rule.permission)
+    }
+  } else {
+    for (const rule of wholeTool) {
+      if (rule.permission !== "external_directory") affected.add(rule.permission)
+    }
   }
-  return grants
+
+  const restated: PermissionV1.Rule[] = []
+  for (const permission of affected) {
+    if (!roleRules.some((rule) => rule.permission === permission && rule.action === "allow")) continue
+    for (const rule of roleRules) {
+      if (rule.permission !== permission && rule.permission !== "*") continue
+      if (rule.permission === "*" && rule.action === "allow") continue
+      restated.push(
+        rule.permission === "*" ? { permission, pattern: rule.pattern, action: rule.action } : rule,
+      )
+    }
+  }
+  return restated
 }
 
 /**
@@ -79,12 +103,13 @@ function effectiveRoleGrants(roleRules: PermissionV1.Ruleset): PermissionV1.Rule
  *    defaults every agent inherits are not a role declaration, and a
  *    pattern-scoped restriction is always forwarded.
  *    A forwarded parent whole-tool restriction (`"*": "deny"`, `bash: "deny"`,
- *    ...) is followed by the child role's effective grants, each with its own
- *    pattern. Those grants survive individually — a pattern-scoped grant
- *    keeps its pattern and never becomes a whole-tool grant — while every
- *    other tool (including the inherited `"*": "allow"` default) stays
- *    denied. Pattern-scoped parent restrictions come after them, so a
- *    narrower parent policy still wins.
+ *    ...) is followed by the child role's own rules for the affected tools,
+ *    replayed in their original order and precedence (`roleRestatements`).
+ *    Each pattern grant keeps its pattern and never becomes a whole-tool
+ *    grant, while a later role deny or ask for a narrower pattern still
+ *    shadows an earlier allow. Every other tool (including the inherited
+ *    `"*": "allow"` default) stays denied. Pattern-scoped parent restrictions
+ *    come after them, so a narrower parent policy still wins.
  * 2. The parent **session's** `deny` and `ask` rules and external_directory
  *    rules — these are the user's ceiling and are always forwarded. The
  *    session ruleset is merged after the child role's ruleset
@@ -109,16 +134,14 @@ export function deriveSubagentSessionPermission(input: {
   const forwarded = parentRestrictions.filter((rule) => !childExplicitlyGrants(roleRules, rule))
   const wholeTool = forwarded.filter((rule) => rule.pattern === "*")
   const patternScoped = forwarded.filter((rule) => rule.pattern !== "*")
-  // Restate only the role's effective grants that a forwarded parent
-  // whole-tool restriction would otherwise shadow (`*` or the same tool
-  // name). Each keeps its own pattern, so only what the role actually
-  // declares survives, and a later role deny/ask is respected.
-  const declaredGrants = effectiveRoleGrants(roleRules).filter((grant) =>
-    wholeTool.some((rule) => rule.permission === "*" || rule.permission === grant.permission),
-  )
+  // Replay the child role's own ordered rules for the tools a forwarded
+  // parent whole-tool restriction would otherwise shadow. The replay keeps
+  // the role's original precedence, so a later narrower deny or ask still
+  // bounds an earlier broader allow.
+  const restatedRoleRules = roleRestatements(roleRules, wholeTool)
   return [
     ...wholeTool,
-    ...declaredGrants,
+    ...restatedRoleRules,
     ...patternScoped,
     ...input.parentSessionPermission.filter(
       (rule) => rule.permission === "external_directory" || rule.action === "deny" || rule.action === "ask",

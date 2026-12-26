@@ -1,0 +1,161 @@
+# Milestone 2 corrective round 5 (F1-B overlapping patterns) - test evidence, 2026-12-26T20:32:58Z
+
+## bun typecheck (packages/opencode)
+$ tsgo --noEmit
+$ tsgo --noEmit
+(exit 0)
+
+## bun test task-hierarchy + delegation-note + plan-mode
+bun test v1.3.14 (0d9b296a)
+
+test/agent/plan-mode-subagent-bypass.test.ts:
+(pass) [#26514] subagent spawned from plan mode inherits read-only restriction (edit denied) [834.53ms]
+(pass) [#26514] explore subagent launched from plan mode also stays read-only [152.01ms]
+(pass) [#26514] custom user subagent launched from plan mode bypasses Plan Mode read-only [626.30ms]
+(pass) [#26700] controller self-restrictions do not erase executor permissions [57.09ms]
+(pass) subagent inherits parent session deny rules as hard runtime ceilings [61.75ms]
+(pass) R20. subagent inherits the parent session's explicit bash:ask approval requirement [73.49ms]
+(pass) R20. a parent pattern-scoped ask rule survives with its pattern intact [82.11ms]
+(pass) AC2.8/AC2.2. an attacker child has the delegation grant and cannot widen past a parent deny [74.27ms]
+(pass) AC2.3/AC2.8. a recon child keeps its role deny: no delegation and no active scanners [73.67ms]
+(pass) F1. parent agent deny and ask rules survive into the child ruleset [73.26ms]
+(pass) F1. a restricted coordinator's wildcard deny is not erased by the general child's built-in defaults [83.23ms]
+(pass) F1. a parent pattern-scoped bash deny survives even when the explore child's role allows bash [67.31ms]
+(pass) F1/#26700. a controller's self-restriction does not erase a real child role's declared grants [72.49ms]
+(pass) F1. one named role grant does not remove a parent's wildcard deny (limited executor with defaults) [124.56ms]
+(pass) F1. a pattern-scoped child grant does not survive a parent wildcard deny as a full tool [89.90ms]
+(pass) F1-A. a pattern-scoped child grant does not exempt a parent whole-tool bash deny [102.34ms]
+(pass) F1-B. a built-in role's allow overridden by a configured deny is not restated as a grant [100.95ms]
+(pass) F1-B. overlapping role patterns keep the later narrower deny after restatement [89.00ms]
+(pass) F1-B. overlapping role patterns keep a later narrower ask after restatement [91.18ms]
+
+test/tool/task-delegation-note.test.ts:
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a role that explicitly denies task is not told it may delegate [0.21ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a role that grants task may delegate [0.06ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a per-prompt task:false toggle still wins over a role grant [0.05ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > derived parent denies still win over a role grant [0.05ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a pure wildcard grant with no restrictions collapses to * [0.08ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard allow plus a named denial is never unrestricted [0.09ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard grant does not collapse to * when a named denial exists [0.07ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a named allow overridden by a derived parent-session denial is removed [0.08ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > ask is not translated into allow [0.06ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > scoped allows are listed and pattern-scoped allows are not widened [0.08ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a role with no allow rules yields no grant (never a wildcard) [0.04ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard allow overridden by a later wildcard deny is not unrestricted [0.05ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > edit-family tools resolve through the edit permission [0.05ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a pattern-scoped role grant cannot survive a parent wildcard deny as a full tool [0.09ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a parent whole-tool bash denial keeps a pattern-scoped child grant scoped [0.07ms]
+
+test/tool/task-hierarchy.test.ts:
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) tool.task hierarchy and delegation rights > AC2.1/AC2.2 — the coordinator registers two children before they run and an attacker child can create a grandchild [15333.21ms]
+(pass) tool.task hierarchy and delegation rights > AC2.3 — a role without a delegation grant is told so and its child cannot delegate [9964.75ms]
+(pass) tool.task hierarchy and delegation rights > AC2.7 — exceeding the delegation depth refuses the grandchild and leaves no orphan session [9516.20ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1/F3 — a restricted coordinator's general child keeps the coordinator's denials and its grandchild does not widen [12091.50ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1-B — overlapping role patterns through the real TaskTool keep the later narrower deny [5697.11ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1/F3 — a custom child with one named grant under a wildcard-denying coordinator keeps only that grant and its grandchild cannot widen it [14360.72ms]
+(pass) tool.task best-effort visibility > AC2.5/supervision visibility — a failing supervision store is logged and does not fail the child [10359.93ms]
+(pass) tool.task best-effort visibility > F4. a resolved collaboration success=false is reported, not silently swallowed [8948.79ms]
+
+ 42 pass
+ 0 fail
+ 213 expect() calls
+Ran 42 tests across 3 files. [94.06s]
+(exit 0)
+
+## bun test agent + doctor regression
+bun test v1.3.14 (0d9b296a)
+
+test/agent/agent.test.ts:
+(pass) returns default native agents when no config [1299.71ms]
+(pass) registers the Argus security subagents [9958.68ms]
+(pass) security subagents keep least privilege [153.95ms]
+(pass) build agent has correct default properties [278.60ms]
+(pass) plan agent denies edits except .opencode/plans/* [118.91ms]
+(pass) explore agent denies edit and write [136.86ms]
+(pass) explore agent asks for external directories and allows whitelisted external paths [136.10ms]
+(pass) reference config does not create subagents [168.77ms]
+(pass) general agent denies todo tools [109.74ms]
+(pass) compaction agent denies all permissions [106.59ms]
+(pass) custom agent from config creates new agent [128.57ms]
+(pass) custom agent config overrides native agent properties [124.97ms]
+(pass) agent disable removes agent from list [194.18ms]
+(pass) agent permission config merges with defaults [220.26ms]
+(pass) global permission config applies to all agents [262.31ms]
+(pass) agent steps/maxSteps config sets steps property [118.06ms]
+(pass) agent mode can be overridden [107.07ms]
+(pass) agent name can be overridden [117.95ms]
+(pass) agent prompt can be set from config [126.35ms]
+(pass) unknown agent properties are placed into options [117.72ms]
+(pass) agent options merge correctly [107.06ms]
+(pass) multiple custom agents can be defined [128.46ms]
+(pass) Agent.list keeps the default agent first and sorts the rest by name [126.01ms]
+(pass) Agent.get returns undefined for non-existent agent [129.45ms]
+(pass) default permission includes doom_loop and external_directory as ask [116.48ms]
+(pass) webfetch is allowed by default [231.50ms]
+(pass) legacy tools config converts to permissions [94.37ms]
+(pass) legacy tools config maps write/edit/patch to edit permission [143.13ms]
+(pass) Truncate.GLOB is allowed even when user denies external_directory globally [121.36ms]
+(pass) global tmp directory children are allowed for external_directory [128.63ms]
+(pass) Truncate.GLOB is allowed even when user denies external_directory per-agent [139.18ms]
+(pass) explicit Truncate.GLOB deny is respected [134.15ms]
+(pass) skill directories are allowed for external_directory [11863.87ms]
+(pass) defaultAgent returns build when no default_agent config [400.17ms]
+(pass) defaultInfo returns resolved build agent when no default_agent config [987.16ms]
+(pass) defaultAgent respects default_agent config set to plan [6422.48ms]
+(pass) defaultAgent respects default_agent config set to custom agent with mode all [188.30ms]
+(pass) defaultAgent throws when default_agent points to subagent [153.98ms]
+(pass) defaultAgent throws when default_agent points to hidden agent [133.36ms]
+(pass) defaultAgent throws when default_agent points to non-existent agent [112.85ms]
+(pass) defaultAgent returns plan when build is disabled and default_agent not set [110.49ms]
+(pass) defaultAgent throws when all primary agents are disabled [388.85ms]
+
+test/argus/unit/commands/doctor.test.ts:
+(pass) parseSemver > parses standard semver 1.2.3 [31.51ms]
+(pass) parseSemver > parses two-part version 1.0 [0.18ms]
+(pass) parseSemver > parses single number 3 [0.14ms]
+(pass) parseSemver > handles v prefix (v8.56.0) [0.13ms]
+(pass) parseSemver > handles empty string [0.13ms]
+(pass) parseSemver > handles non-numeric parts [0.13ms]
+(pass) parseSemver > handles longer versions like 1.2.3.4 [0.12ms]
+(pass) compareVersions > returns 0 for equal versions [0.19ms]
+(pass) compareVersions > returns 0 for nuclei 3.0.0 [0.13ms]
+(pass) compareVersions > returns negative when a < b on major [0.15ms]
+(pass) compareVersions > returns positive when a > b on major [0.27ms]
+(pass) compareVersions > returns negative when a < b on minor [0.14ms]
+(pass) compareVersions > returns negative when a < b on patch [0.13ms]
+(pass) compareVersions > compares versions of different lengths (1.0 vs 1.0.0) [0.12ms]
+(pass) compareVersions > shorter version with higher major beats longer (2.0 > 1.9.9) [0.19ms]
+(pass) compareVersions > detects nuclei v2.9.3 < required 3.0.0 [0.14ms]
+(pass) compareVersions > detects nuclei v3.1.0 >= required 3.0.0 [0.12ms]
+(pass) compareVersions > handles v prefix in version output (eslint v8.56.0) [0.13ms]
+(pass) loadToolVersionChecks > populates nuclei version check with min_version 3.0.0 [143.24ms]
+(pass) loadToolVersionChecks > populates nmap version check with min_version 1.0.0 [77.36ms]
+(pass) loadToolVersionChecks > populates all 43 external tools with version checks [50.75ms]
+(pass) loadToolVersionChecks > skips agent-internal tools (no version_cmd) [70.64ms]
+(pass) loadToolVersionChecks > fallbacks to PROJECT_ROOT path when no argument given [67.99ms]
+(pass) securityAgentsCheck > names all five roles with the surface derived from their ruleset [1.67ms]
+(pass) securityAgentsCheck > derives the surface from the rules, so permission drift is visible [0.56ms]
+
+ 67 pass
+ 0 fail
+ 186 expect() calls
+Ran 67 tests across 2 files. [42.06s]
+(exit 0)

@@ -603,3 +603,90 @@ it.instance(
     },
   },
 )
+
+// ── Milestone 2 corrective 5 (F1-B overlapping patterns) ──────────────────
+// Restating each role allow on its own is not enough: a later, narrower role
+// deny or ask does not match the allow's literal pattern string, yet it must
+// still bound the restated allow.
+
+it.instance(
+  "F1-B. overlapping role patterns keep the later narrower deny after restatement",
+  () =>
+    Effect.gen(function* () {
+      const child = yield* Agent.use.get("overlap-grant-executor")
+      expect(child).toBeDefined()
+      // Sanity: the role's own rules allow git status and deny git push.
+      expect(Permission.evaluate("bash", "git status", child!.permission).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", child!.permission).action).toBe("deny")
+      const controller = testAgent({
+        name: "restricted-coordinator",
+        mode: "primary",
+        permission: { bash: "deny" },
+      })
+      const derived = deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: child!,
+      })
+      const effective = Permission.merge(child!.permission, derived)
+      // The parent's whole-tool bash deny is forwarded, then the role's rules
+      // replay in order: the broad allow keeps git status, and the later
+      // narrower deny still covers git push origin.
+      expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", effective).action).toBe("deny")
+      // Nothing outside the role's declared patterns comes back.
+      expect(Permission.evaluate("bash", "rm -rf /", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", effective).action).toBe("deny")
+      // F3: bash is not persisted as a whole-tool grant.
+      const grant = effectiveToolAuthorization(child!.permission, derived, ["bash", "read", "glob"])
+      expect(grant).not.toContain("bash")
+      expect(grant).not.toContain("*")
+      expect(grant).toContain("read")
+    }),
+  {
+    config: {
+      agent: {
+        "overlap-grant-executor": {
+          description: "Executor with overlapping bash allow and deny patterns",
+          mode: "subagent",
+          permission: { bash: { "git *": "allow", "git push *": "deny" } },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "F1-B. overlapping role patterns keep a later narrower ask after restatement",
+  () =>
+    Effect.gen(function* () {
+      const child = yield* Agent.use.get("overlap-ask-executor")
+      expect(child).toBeDefined()
+      const controller = testAgent({
+        name: "restricted-coordinator",
+        mode: "primary",
+        permission: { bash: "deny" },
+      })
+      const derived = deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: child!,
+      })
+      const effective = Permission.merge(child!.permission, derived)
+      expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", effective).action).toBe("ask")
+      expect(Permission.evaluate("bash", "rm -rf /", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", effective).action).toBe("deny")
+    }),
+  {
+    config: {
+      agent: {
+        "overlap-ask-executor": {
+          description: "Executor with overlapping bash allow and ask patterns",
+          mode: "subagent",
+          permission: { bash: { "git *": "allow", "git push *": "ask" } },
+        },
+      },
+    },
+  },
+)

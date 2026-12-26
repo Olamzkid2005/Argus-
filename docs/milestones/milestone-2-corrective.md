@@ -281,3 +281,50 @@ batch + doctor; 82/82 pytest (collaboration corrective + runtime + supervision).
 
 Still not verified: no live TUI model turn; no independent re-review of this
 round yet.
+
+---
+
+## 8. Round 5 — re-review of `d30ecb7a`
+
+The fifth review accepted F1-A and the exact-pattern override case, but kept
+F1-B open for overlapping patterns. A child role declaring
+`bash: { "git *": "allow", "git push *": "deny" }` under a parent
+`bash: "deny"` still had `git push origin` allowed: `effectiveRoleGrants`
+tested each allow's own pattern string (`"git *"`) against the role rules,
+and the later `"git push *"` deny does not match that literal string. The
+broad grant was therefore restated after the parent deny and won at runtime.
+
+### Fix
+
+- `subagent-permissions.ts`: `effectiveRoleGrants` is replaced by
+  `roleRestatements(roleRules, wholeTool)`.
+  - It collects the tools affected by forwarded parent whole-tool
+    restrictions (or every tool the role names when the parent denies `*`).
+  - For each affected tool that the role allows, it replays the role's own
+    applicable rules (the tool's rules and wildcard `*` rules) in their
+    original order, after the forwarded restriction.
+  - A restated allow keeps its pattern, and a later role deny or ask still
+    shadows it because it appears later in the replay. `git *` allow followed
+    by `git push *` deny therefore yields `git status` allow, `git push origin`
+    deny, `rm -rf /` deny and whole-tool `bash` deny.
+  - Wildcard `*` deny/ask rules are replayed scoped to the affected tool so
+    they cannot alter an unaffected tool. Wildcard `*` allow rules are not
+    replayed (they already exempt the parent restriction through
+    `childExplicitlyGrants`, and replaying them would widen the grant).
+  - A tool with no role allow rule gets no restatement, so the parent
+    whole-tool restriction stays in force.
+
+### Tests added
+
+| Area | Test |
+| --- | --- |
+| F1-B overlapping deny (real Agent layer) | `plan-mode-subagent-bypass.test.ts` — configured `overlap-grant-executor` (`bash: { "git *": "allow", "git push *": "deny" }`) under a parent `bash: "deny"`: `git status` allow; `git push origin`, `rm -rf /` and whole-tool `bash` deny; persisted grant has no `bash` and no `*`, and keeps `read` |
+| F1-B overlapping ask (real Agent layer) | `plan-mode-subagent-bypass.test.ts` — configured `overlap-ask-executor` (`bash: { "git *": "allow", "git push *": "ask" }`) under a parent `bash: "deny"`: `git status` allow; `git push origin` ask; `rm -rf /` and whole-tool `bash` deny |
+| F1-B overlapping deny (real TaskTool) | `task-hierarchy.test.ts` — restricted coordinator (`bash: "deny"`) delegates to `overlap-grant-executor` through the real TaskTool: child session resolves `git status` allow, `git push origin` deny, `rm -rf /` deny, `bash *` deny; stored grant has no `bash` and no `*` and keeps `read` |
+
+Evidence: `docs/milestones/milestone-2-evidence/corrective-5-tests.txt` —
+`bun typecheck` exit 0; 42/42 in the three task/agent files; 67/67 agent +
+doctor.
+
+Still not verified: no live TUI model turn; no independent re-review of this
+round yet.
