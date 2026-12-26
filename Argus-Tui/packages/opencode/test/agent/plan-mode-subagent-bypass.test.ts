@@ -23,6 +23,7 @@ import { expect } from "bun:test"
 import { Effect } from "effect"
 import { Agent } from "../../src/agent/agent"
 import { deriveSubagentSessionPermission } from "../../src/agent/subagent-permissions"
+import { effectiveToolAuthorization } from "../../src/tool/task"
 import { Permission } from "../../src/permission"
 import { testEffect } from "../lib/effect"
 
@@ -510,6 +511,93 @@ it.instance(
           description: "Executor with a pattern-scoped bash grant",
           mode: "subagent",
           permission: { bash: { "git *": "allow" } },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "F1-A. a pattern-scoped child grant does not exempt a parent whole-tool bash deny",
+  () =>
+    Effect.gen(function* () {
+      const child = yield* Agent.use.get("pattern-grant-executor")
+      expect(child).toBeDefined()
+      const controller = testAgent({
+        name: "restricted-coordinator",
+        mode: "primary",
+        permission: { bash: "deny" },
+      })
+      const derived = deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: child!,
+      })
+      const effective = Permission.merge(child!.permission, derived)
+      // The child's declared pattern keeps working...
+      expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+      // ...but everything outside it falls through to the parent's deny, not
+      // to the inherited `*: allow` default.
+      expect(Permission.evaluate("bash", "rm -rf /", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", effective).action).toBe("deny")
+      // F3: bash is not persisted as a whole-tool grant.
+      const grant = effectiveToolAuthorization(child!.permission, derived, ["bash", "read", "glob"])
+      expect(grant).not.toContain("bash")
+      expect(grant).not.toContain("*")
+      expect(grant).toContain("read")
+    }),
+  {
+    config: {
+      agent: {
+        "pattern-grant-executor": {
+          description: "Executor with a pattern-scoped bash grant",
+          mode: "subagent",
+          permission: { bash: { "git *": "allow" } },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "F1-B. a built-in role's allow overridden by a configured deny is not restated as a grant",
+  () =>
+    Effect.gen(function* () {
+      const child = yield* Agent.use.get("vuln-scan")
+      expect(child).toBeDefined()
+      // Sanity: the configured `bash: deny` follows the built-in `bash: allow`
+      // and wins in the role's own ruleset.
+      expect(Permission.evaluate("bash", "ls", child!.permission).action).toBe("deny")
+      const controller = testAgent({
+        name: "restricted-coordinator",
+        mode: "primary",
+        permission: { "*": "deny", task: { "vuln-scan": "allow" } },
+      })
+      const derived = deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: child!,
+      })
+      const effective = Permission.merge(child!.permission, derived)
+      // The role's configured bash denial must survive the parent wildcard
+      // deny being forwarded and the role's other grants being restated.
+      expect(Permission.evaluate("bash", "ls", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", effective).action).toBe("deny")
+      // The role's still-effective grants survive.
+      expect(Permission.evaluate("read", "README.md", effective).action).toBe("allow")
+      expect(Permission.evaluate("grep", "*", effective).action).toBe("allow")
+      // F3: the persisted grant records read/grep but never bash or `*`.
+      const grant = effectiveToolAuthorization(child!.permission, derived, ["bash", "read", "grep", "sqlmap"])
+      expect(grant).not.toContain("bash")
+      expect(grant).not.toContain("*")
+      expect(grant).toContain("read")
+      expect(grant).toContain("grep")
+    }),
+  {
+    config: {
+      agent: {
+        "vuln-scan": {
+          permission: { bash: "deny" },
         },
       },
     },

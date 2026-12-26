@@ -293,3 +293,13 @@ grant removed the parent's wildcard deny wholesale). Fixed as described in §6 o
 `docs/milestones/milestone-2-evidence/corrective-3-tests.txt`.
 
 Verdict: **CORRECTIVE ROUND 3 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**
+
+### 11.3 Round 4 (2026-12-26)
+
+A fourth review of `6ae579cc` kept F1 open for two edge cases: a pattern-scoped
+child grant cancelled a parent whole-tool deny (F1-A), and restated role
+grants ignored later role deny/ask rules (F1-B). Fixed as described in §7 of
+`docs/milestones/milestone-2-corrective.md`; evidence in
+`docs/milestones/milestone-2-evidence/corrective-4-tests.txt`.
+
+Verdict: **CORRECTIVE ROUND 4 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**

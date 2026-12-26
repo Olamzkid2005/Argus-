@@ -1,54 +1,68 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { Permission } from "@/permission"
 import { declaredRolePermission } from "./agent"
 import type { Agent } from "./agent"
 
 /**
- * Whether the child ROLE itself declares a grant that should survive a parent
- * restriction.
- *
- * Only rules the child's own role declares count: its security role,
- * built-in role, or configured agent permission. The rules every agent
- * inherits from the built-in defaults (`"*": "allow"`, `read: "allow"`, ...)
- * and the global user policy do not count. (#26700)
- *
- * A pattern-scoped parent restriction is never exempt: a child role's
- * broader allow for the same tool must not cancel a narrower parent policy
- * (for example a parent that denies `bash: "git push *"`). Only a parent
- * restriction on the whole tool (`pattern: "*"`) yields.
- *
- * A parent wildcard restriction (`"*": "deny"`) yields only to an explicit
- * role-wide `"*": "allow"`. A single named role grant (for example a custom
- * agent that declares `httpx: "allow"` on top of the shared defaults) must
- * NOT remove the parent wildcard wholesale: its inherited `"*": "allow"`
- * default would then return and grant every tool. Such named grants are
- * re-stated individually after the forwarded wildcard instead
- * (`declaredWholeToolGrants`).
+ * Whether the child ROLE resolves a whole tool to allow (or, for `"*"`,
+ * everything to allow). A pattern-scoped allow such as `bash: { "git *":
+ * "allow" }` does not count: `Permission.evaluate("bash", "*", roleRules)`
+ * falls through to the default `ask`, not allow.
  */
-function childExplicitlyGrants(roleRules: PermissionV1.Ruleset, restriction: PermissionV1.Rule): boolean {
-  if (restriction.pattern !== "*") return false
-  // External-directory rules are path ceilings, not tool grants.
-  const isToolGrant = (rule: PermissionV1.Rule) => rule.action === "allow" && rule.permission !== "external_directory"
-  if (restriction.permission === "*") {
-    return roleRules.some((rule) => isToolGrant(rule) && rule.permission === "*")
-  }
-  return roleRules.some(
-    (rule) => isToolGrant(rule) && (rule.permission === restriction.permission || rule.permission === "*"),
-  )
+function roleAllowsWholeTool(roleRules: PermissionV1.Ruleset, permission: string): boolean {
+  if (permission === "external_directory") return false
+  return Permission.evaluate(permission, "*", roleRules).action === "allow"
 }
 
 /**
- * Grants the child ROLE declares by name, e.g. `httpx: "allow"` or
- * `bash: { "git *": "allow" }`. Each rule is restated with its own pattern,
- * so a pattern-scoped grant keeps its pattern and never becomes a whole-tool
- * grant: `Permission.evaluate("bash", "*", rules)` still resolves deny.
+ * Whether a parent restriction yields to the child ROLE.
+ *
+ * - Only rules the child's own role declares count: its security role,
+ *   built-in role, or configured agent permission. The rules every agent
+ *   inherits from the built-in defaults (`"*": "allow"`, `read: "allow"`, ...)
+ *   and the global user policy do not count. (#26700)
+ * - A pattern-scoped parent restriction is never exempt: a child role's
+ *   broader allow for the same tool must not cancel a narrower parent policy
+ *   (for example a parent that denies `bash: "git push *"`).
+ * - A parent whole-tool restriction (`pattern: "*"`), including `"*": "deny"`,
+ *   yields only when the role itself resolves that whole tool (or `"*"`) to
+ *   allow. A single named grant does not drop a parent wildcard deny, and a
+ *   pattern-scoped role grant does not drop a parent whole-tool deny; in
+ *   both cases the role's effective pattern grant is restated after the
+ *   forwarded restriction instead (`effectiveRoleGrants`).
  */
-function declaredRoleGrants(roleRules: PermissionV1.Ruleset): PermissionV1.Ruleset {
-  return roleRules.filter(
-    (rule) =>
-      rule.action === "allow" &&
-      rule.permission !== "*" &&
-      rule.permission !== "external_directory",
-  )
+function childExplicitlyGrants(roleRules: PermissionV1.Ruleset, restriction: PermissionV1.Rule): boolean {
+  if (restriction.pattern !== "*") return false
+  if (restriction.permission === "*") {
+    return Permission.evaluate("*", "*", roleRules).action === "allow"
+  }
+  return roleAllowsWholeTool(roleRules, restriction.permission)
+}
+
+/**
+ * The child ROLE's effective grants: allow rules whose `(permission,
+ * pattern)` still resolves to allow against the role's own ordered ruleset.
+ *
+ * A later role-level deny or ask cancels an earlier allow. This matters
+ * because `agent.ts` appends configured agent permissions after the built-in
+ * role permissions: a configured `bash: "deny"` on `vuln-scan` overrides the
+ * role's built-in `bash: "allow"`, so bash is not a grant.
+ *
+ * `"*"` and `external_directory` are not tool grants and are never restated.
+ */
+function effectiveRoleGrants(roleRules: PermissionV1.Ruleset): PermissionV1.Ruleset {
+  const seen = new Set<string>()
+  const grants: PermissionV1.Rule[] = []
+  for (const rule of roleRules) {
+    if (rule.action !== "allow") continue
+    if (rule.permission === "*" || rule.permission === "external_directory") continue
+    if (Permission.evaluate(rule.permission, rule.pattern, roleRules).action !== "allow") continue
+    const key = `${rule.permission}\u0000${rule.pattern}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    grants.push(rule)
+  }
+  return grants
 }
 
 /**
@@ -59,17 +73,18 @@ function declaredRoleGrants(roleRules: PermissionV1.Ruleset): PermissionV1.Rules
  *    Plan Mode's file-edit restriction and any other parent role restriction
  *    live on the agent ruleset, not on the session, so a subagent that only
  *    inherited the parent SESSION's permission would silently bypass them.
- *    (#26514) A whole-tool restriction the child ROLE explicitly grants for
- *    itself is not forwarded, so a coordinator's own tool belt does not erase
+ *    (#26514) A whole-tool restriction the child ROLE itself resolves to
+ *    allow is not forwarded, so a coordinator's own tool belt does not erase
  *    a specialist child's declared permissions. (#26700) The built-in
  *    defaults every agent inherits are not a role declaration, and a
  *    pattern-scoped restriction is always forwarded.
- *    A forwarded parent wildcard restriction (`"*": "deny"`) is followed by
- *    the child role's declared grants (each with its own pattern), so those
- *    grants survive individually while every other tool (including the
- *    inherited `"*": "allow"` default) stays denied. A pattern-scoped role
- *    grant therefore never becomes a whole-tool grant. Pattern-scoped parent
- *    restrictions come after them, so a narrower parent policy still wins.
+ *    A forwarded parent whole-tool restriction (`"*": "deny"`, `bash: "deny"`,
+ *    ...) is followed by the child role's effective grants, each with its own
+ *    pattern. Those grants survive individually — a pattern-scoped grant
+ *    keeps its pattern and never becomes a whole-tool grant — while every
+ *    other tool (including the inherited `"*": "allow"` default) stays
+ *    denied. Pattern-scoped parent restrictions come after them, so a
+ *    narrower parent policy still wins.
  * 2. The parent **session's** `deny` and `ask` rules and external_directory
  *    rules — these are the user's ceiling and are always forwarded. The
  *    session ruleset is merged after the child role's ruleset
@@ -94,13 +109,13 @@ export function deriveSubagentSessionPermission(input: {
   const forwarded = parentRestrictions.filter((rule) => !childExplicitlyGrants(roleRules, rule))
   const wholeTool = forwarded.filter((rule) => rule.pattern === "*")
   const patternScoped = forwarded.filter((rule) => rule.pattern !== "*")
-  // When the parent's wildcard restriction is forwarded, restate the child
-  // role's declared grants after it, each with its own pattern, so a
-  // declared whole-tool grant survives individually and a pattern-scoped
-  // grant keeps its pattern. Nothing else survives the wildcard.
-  const declaredGrants = wholeTool.some((rule) => rule.permission === "*")
-    ? declaredRoleGrants(roleRules)
-    : []
+  // Restate only the role's effective grants that a forwarded parent
+  // whole-tool restriction would otherwise shadow (`*` or the same tool
+  // name). Each keeps its own pattern, so only what the role actually
+  // declares survives, and a later role deny/ask is respected.
+  const declaredGrants = effectiveRoleGrants(roleRules).filter((grant) =>
+    wholeTool.some((rule) => rule.permission === "*" || rule.permission === grant.permission),
+  )
   return [
     ...wholeTool,
     ...declaredGrants,

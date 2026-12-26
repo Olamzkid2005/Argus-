@@ -232,3 +232,52 @@ batch + doctor; 56/56 pytest (collaboration corrective + runtime).
 
 Still not verified: no live TUI model turn (no LLM provider here); no
 independent re-review of this round yet.
+
+---
+
+## 7. Round 4 — re-review of `6ae579cc`
+
+A fourth review rejected `6ae579cc` with two F1 edge cases:
+
+- **F1-A**: a pattern-scoped child grant (`bash: { "git *": "allow" }`)
+  cancelled a parent whole-tool bash deny; the child got `git *` allow while
+  the tool itself was denied.
+- **F1-B**: restating raw role allow rules ignored later deny/ask rules in the
+  same role, so a configured override (`vuln-scan`: `bash: "deny"`) was dropped
+  from the derived ruleset and bash appeared allowed.
+
+### Fix
+
+- `subagent-permissions.ts`:
+  - `roleAllowsWholeTool` resolves the role's `"*"` pattern through
+    `Permission.evaluate(P, "*", roleRules)` (excluding `external_directory`),
+    so only a role that resolves the whole tool to allow (for example
+    `attacker` with `"*": "allow"`) exempts a parent restriction.
+  - `childExplicitlyGrants` keeps pattern-scoped parent restrictions dominant: a
+    parent wildcard restriction yields only to a role that resolves `"*"` to
+    allow; a named parent restriction yields only to a role that resolves that
+    whole tool to allow. A pattern-scoped child grant never exempts a parent
+    whole-tool deny.
+  - `effectiveRoleGrants` restates a role allow rule only when the role's own
+    full ruleset resolves that permission/pattern to `"allow"` (so a later role
+    deny/ask wins), deduplicates, and excludes `"*"` and `external_directory`.
+    Grants shadowed by a forwarded whole-tool restriction are filtered by
+    `declaredGrants`.
+- Resulting order: whole-tool exemptions, declared/restated grants,
+  pattern-scoped grants, forwarded session rules, default todowrite/task
+  denies.
+
+### Tests added
+
+| Area | Test |
+| --- | --- |
+| F1-A (real Agent layer) | `plan-mode-subagent-bypass.test.ts` — configured `pattern-grant-executor` (`bash: { "git *": "allow" }`) under a coordinator with `bash: "deny"`: `git status` allow, `rm -rf /` and `bash *` deny, grant has no bash/`*` and keeps read |
+| F1-B (real Agent layer) | `plan-mode-subagent-bypass.test.ts` — configured `vuln-scan` with `bash: "deny"` under a `*: deny` coordinator: bash deny, read/grep allow, grant has no bash/`*` |
+| F1-A unit | `task-delegation-note.test.ts` — a parent whole-tool bash denial keeps a pattern-scoped child grant scoped (grant is `["read"]`) |
+
+Evidence: `docs/milestones/milestone-2-evidence/corrective-4-tests.txt` —
+`bun typecheck` exit 0; 39/39 in the three task/agent files; 116/116 regression
+batch + doctor; 82/82 pytest (collaboration corrective + runtime + supervision).
+
+Still not verified: no live TUI model turn; no independent re-review of this
+round yet.

@@ -136,4 +136,21 @@ describe("F3 effectiveToolAuthorization resolves each tool against the full rule
     expect(grant).not.toContain("*")
     expect(grant).not.toContain("bash")
   })
+
+  test("a parent whole-tool bash denial keeps a pattern-scoped child grant scoped", () => {
+    // What the derivation produces for a role with `bash: { "git *": allow }`
+    // under a parent `bash: deny`: the inherited `*: allow` default, the role
+    // pattern grant, the forwarded parent whole-tool deny, then the restated
+    // role pattern grant.
+    const rules: Rule[] = [
+      { permission: "*", pattern: "*", action: "allow" },
+      { permission: "bash", pattern: "git *", action: "allow" },
+      { permission: "bash", pattern: "*", action: "deny" },
+      { permission: "bash", pattern: "git *", action: "allow" },
+    ]
+    const grant = effectiveToolAuthorization(rules, [], ["read", "bash"])
+    expect(grant).toEqual(["read"])
+    expect(grant).not.toContain("bash")
+    expect(grant).not.toContain("*")
+  })
 })
