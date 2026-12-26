@@ -1,0 +1,111 @@
+# Milestone 2 — corrective work for review findings F1–F5
+
+Date: 2026-12-26
+Branch: `remediation/programme-2026-12-26`
+Base reviewed commit: `fa1f7c36` (Milestone 2)
+Scope: Milestone 2 only. Milestone 3 was not started.
+
+The independent review rejected `fa1f7c36` with five findings. This change fixes
+all five in the runtime, adds a regression test for each one, and keeps every
+existing test passing.
+
+---
+
+## 1. What changed
+
+### F1 (P1) — parent agent restrictions were lost
+
+`deriveSubagentSessionPermission` copied only the parent agent's `edit` denies.
+Every other parent agent `deny` or `ask` rule disappeared when a child was
+spawned.
+
+Now it copies **all** parent agent `deny` and `ask` rules with their patterns,
+plus the parent session's `deny`, `ask` and `external_directory` rules. The
+runtime merges `merge(agent.permission, session.permission)` and resolves with
+`findLast`, so the copied restrictions win over a broader child role.
+
+One exception keeps the existing `#26700` contract: when the child role declares
+its own named `allow` for a restricted tool, that role's rules govern the tool.
+A coordinator's self-restriction (`"*": "deny"`, or a delegation allowlist) must
+not erase a specialist child's declared permissions. The implicit
+`"*": "allow"` default does not count as a declaration.
+
+### F2 (P1) — `list` returned the whole engagement
+
+`list_subagents` now accepts `descendant_of`. The task tool passes the caller's
+session id. The store walks the recorded parent links:
+
+- a root coordinator sees every descendant;
+- a child sees only its own subtree;
+- a sibling branch is never visible.
+
+The walk stops on a cycle or a missing link and fails closed. With no
+`descendant_of`, the old behaviour is unchanged.
+
+### F3 (P2) — the child's tool grant was never persisted
+
+The task tool computed no `tool_authorization`, so `DelegationAuthority`
+inherited the parent coordinator's `["*"]` grant for every child.
+
+The new `effectiveToolAuthorization` reads the child's complete ruleset (role
+rules, then derived restrictions). A resolved wildcard allow becomes `["*"]`;
+otherwise only unscoped `allow` rules are recorded, so a pattern-scoped grant
+never widens into a full tool. The value is passed to both `register` calls
+(normal task and replacement).
+
+### F4 (P2) — a resolved `success: false` was silent
+
+The collaboration bridge resolves parsed JSON even when the update was refused.
+`collaborationBestEffort` now inspects the result and reports a warning through
+the same `reportBestEffortFailure` path as a rejected promise.
+
+### F5 (P2) — the coordination note ignored the role rules
+
+`effectiveCanDelegate` evaluated only the derived ruleset plus toggles. A role
+that explicitly denies `task` was still told "You may spawn your own
+subagents".
+
+It now evaluates the child role's ruleset first, then the derived rules, then
+the toggles — the same order as the runtime.
+
+---
+
+## 2. Tests
+
+New and extended tests:
+
+| Finding | Test |
+| --- | --- |
+| F1 | `test/agent/plan-mode-subagent-bypass.test.ts` — "F1. parent agent deny and ask rules survive into the child ruleset" |
+| F2 | `test/tool/task-hierarchy.test.ts` — AC2.1 now asserts a child's `list` shows only its grandchild and the coordinator's shows all three; `argus-workers/tests/test_autonomous_supervision.py` — `test_m2_list_is_scoped_to_the_callers_descendant_tree` |
+| F3 | `test/tool/task-hierarchy.test.ts` — stored grants: recon is a named list without `*` or `sqlmap`; attacker is `["*"]`; `test/tool/task-delegation-note.test.ts` unit cases |
+| F4 | `test/tool/task-hierarchy.test.ts` — "F4. a resolved collaboration success=false is reported, not silently swallowed" (injects a wrapper Python that returns `{"success": false}` for the `completed` event) |
+| F5 | `test/tool/task-delegation-note.test.ts` — role `task: deny` with a broader allow is not told it may delegate |
+
+Evidence: `docs/milestones/milestone-2-evidence/corrective-tests.txt` —
+`bun typecheck` exit 0; 23/23 bun tests pass; 25 passed, 1 skipped (PostgreSQL)
+in the supervision suite.
+
+`test/argus/unit/argus-collaboration-sharing.test.ts` and the broader task and
+supervision batches from Milestone 2 were re-run and still pass.
+
+---
+
+## 3. What is not verified
+
+- No live TUI model turn was run: no LLM provider is configured in this
+  environment. The F2/F3/F4 evidence comes from the real `TaskTool` driving the
+  real `Session` service and the real Python store, not a mock, but it is not a
+  model conversation.
+- No independent Verifier re-review was performed: the harness reports
+  "Subagents run on the free Particle model, or with credits". The change is
+  permission-sensitive, so that review is still required before acceptance.
+
+---
+
+## 4. Verdict
+
+**CORRECTIVE WORK COMPLETE — PENDING INDEPENDENT RE-REVIEW.**
+
+F1–F5 are fixed in the runtime, each has a regression test, and no existing test
+was weakened or deleted.

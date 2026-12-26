@@ -302,3 +302,37 @@ it.instance("AC2.3/AC2.8. a recon child keeps its role deny: no delegation and n
     expect(Permission.evaluate("httpx", "*", effective).action).toBe("allow")
   }),
 )
+
+// ── Milestone 2 corrective (F1) ───────────────────────────────────────────
+// The derivation must forward ALL parent agent restrictions, not just `edit`
+// denies. A parent role that asks before a tool or denies a scoped command
+// must not lose that restriction when it spawns a child.
+
+it.instance("F1. parent agent deny and ask rules survive into the child ruleset", () =>
+  Effect.gen(function* () {
+    const general = yield* Agent.use.get("general")
+    expect(general).toBeDefined()
+
+    const parentAgent = testAgent({
+      name: "restrictive-parent",
+      mode: "primary",
+      permission: { "*": "allow", webfetch: "ask", bash: { "git push *": "deny" } },
+    })
+
+    const derived = deriveSubagentSessionPermission({
+      parentSessionPermission: [],
+      parentAgent: parentAgent as unknown as Agent.Info,
+      subagent: general!,
+    })
+    const effective = Permission.merge(general!.permission, derived)
+
+    // Parent ask is forwarded, so the child still asks before fetching.
+    expect(Permission.evaluate("webfetch", "*", effective).action).toBe("ask")
+    // Parent pattern-scoped deny is forwarded with its pattern.
+    expect(Permission.evaluate("bash", "git push origin main", effective).action).toBe("deny")
+    // The pattern does not widen into an unrelated command.
+    expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+    // Only restrictions are copied: an unrestricted tool stays unrestricted.
+    expect(Permission.evaluate("write", "/tmp/x.ts", effective).action).toBe("allow")
+  }),
+)

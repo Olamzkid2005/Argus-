@@ -105,6 +105,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
                 engagement_id,
                 active_only=bool(payload.get("active_only")),
                 parent_agent_id=str(payload.get("parent_agent_id") or ""),
+                descendant_of=str(payload.get("descendant_of") or ""),
                 db_path=db_path,
             )
         }

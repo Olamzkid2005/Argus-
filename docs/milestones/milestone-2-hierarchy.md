@@ -263,3 +263,15 @@ Milestone 2 is not marked ACCEPTED until the existing Verifier performs that
 review.
 
 Stop after Milestone 2 — Milestone 3 was not started.
+
+---
+
+## 11. Corrective work after independent review (2026-12-26)
+
+The independent review of `fa1f7c36` rejected the milestone with findings
+F1–F5. All five are fixed in the runtime with a regression test each. See
+`docs/milestones/milestone-2-corrective.md` and the evidence in
+`docs/milestones/milestone-2-evidence/corrective-tests.txt`.
+
+The verdict in §10 is superseded by: **CORRECTIVE WORK COMPLETE — PENDING
+INDEPENDENT RE-REVIEW.** Milestone 3 was not started.

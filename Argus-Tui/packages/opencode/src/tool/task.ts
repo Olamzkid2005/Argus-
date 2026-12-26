@@ -203,22 +203,57 @@ function authorizeExistingTask(
 /**
  * Whether the child's *effective* permission set allows it to delegate further.
  *
- * The effective set is the derived child-session ruleset (parent agent denies,
- * parent session denies and external_directory rules, plus the child role's own
- * defaults) followed by the per-prompt tool toggles the task tool passes
- * (`tools: { task: false }` etc.). `Permission.evaluate` resolves with
- * `findLast`, so a toggle that denies wins; a toggle never grants what the
- * derived ruleset denies. The note must describe what the child can really do.
+ * The effective set is the child role's own ruleset, then the derived
+ * child-session ruleset (parent agent deny/ask rules, parent session deny/ask
+ * and external_directory rules, plus the child role's defaults), followed by
+ * the per-prompt tool toggles the task tool passes (`tools: { task: false }`
+ * etc.). This is the same order the runtime evaluates
+ * (`merge(agent.permission, session.permission)`), and `Permission.evaluate`
+ * resolves with `findLast`, so a role that explicitly denies `task` is not
+ * told it may delegate just because the derived defaults allow it.
  */
-function effectiveCanDelegate(
+export function effectiveCanDelegate(
+  roleRules: ReadonlyArray<{ permission: string; pattern: string; action: "allow" | "ask" | "deny" }>,
   derived: ReadonlyArray<{ permission: string; pattern: string; action: "allow" | "ask" | "deny" }>,
   toggles: Record<string, boolean>,
 ): boolean {
-  const rules: Array<{ permission: string; pattern: string; action: "allow" | "ask" | "deny" }> = [...derived]
+  const rules: Array<{ permission: string; pattern: string; action: "allow" | "ask" | "deny" }> = [
+    ...roleRules,
+    ...derived,
+  ]
   for (const [tool, enabled] of Object.entries(toggles)) {
     rules.push({ permission: tool, pattern: "*", action: enabled ? "allow" : "deny" })
   }
   return Permission.evaluate("task", "*", rules).action !== "deny"
+}
+
+/**
+ * The tool names the child may use, computed from its complete effective
+ * ruleset (role rules, then the derived session restrictions). A resolved
+ * wildcard allow becomes `["*"]`; otherwise only `allow` rules with a `*`
+ * pattern are recorded, because a pattern-scoped allow cannot be expressed as
+ * a tool grant and must not widen into a full tool. The Python
+ * DelegationAuthority persists this grant so a later child inherits exactly
+ * what this child could use, not the parent's wider grant.
+ */
+export function effectiveToolAuthorization(
+  roleRules: ReadonlyArray<{ permission: string; pattern: string; action: "allow" | "ask" | "deny" }>,
+  derived: ReadonlyArray<{ permission: string; pattern: string; action: "allow" | "ask" | "deny" }>,
+): string[] {
+  const rules = [...roleRules, ...derived]
+  // A wildcard grant covers every tool. It must be the RESOLVED verdict, not
+  // just the presence of an allow: a role built as `defaults ("*": allow)`
+  // followed by `role ("*": deny)` still contains the default allow rule.
+  if (Permission.evaluate("*", "*", rules).action === "allow") return ["*"]
+  const authorization = new Set<string>()
+  for (const rule of rules) {
+    if (rule.action !== "allow") continue
+    if (rule.pattern !== "*") continue
+    const name = rule.permission.trim()
+    if (!name || name === "*") continue
+    authorization.add(name)
+  }
+  return [...authorization]
 }
 
 function coordinationNote(engagementId: string, mayDelegate: boolean): string {
@@ -465,6 +500,20 @@ export const TaskTool = Tool.define(
             return undefined as Record<string, any> | undefined
           }),
         ),
+        // A resolved `success: false` is a failed lifecycle update, not a
+        // silent no-op. Report it so supervision failures stay visible.
+        Effect.tap((result) => {
+          if (!result || result.success !== false) return Effect.void
+          const reason = result.reason ?? result.error ?? "collaboration lifecycle returned success=false"
+          return Effect.sync(() =>
+            reportBestEffortFailure(
+              "collaboration lifecycle",
+              command,
+              payload,
+              new Error(String(reason)),
+            ),
+          )
+        }),
       )
 
     const startMonitor = Effect.fn("TaskTool.startMonitor")(function* (input: {
@@ -648,7 +697,14 @@ export const TaskTool = Tool.define(
         output: supervisionOutput(action, payload),
       })
       if (action === "list") {
-        const result = yield* bridge("list", { engagement_id: engagementId, active_only: false })
+        // Scope the listing to the caller's own descendant tree. The
+        // coordinator (a root) sees every descendant; a child sees only its
+        // own subtree and can never enumerate a sibling branch.
+        const result = yield* bridge("list", {
+          engagement_id: engagementId,
+          active_only: false,
+          descendant_of: String(ctx.sessionID),
+        })
         return respond("Subagent supervision: list", result)
       }
       if (action === "inspect" || action === "progress") {
@@ -825,7 +881,10 @@ export const TaskTool = Tool.define(
         "### Additional parent instruction",
         extraInstruction || "Continue from the handover. Do not repeat completed work.",
         "",
-        coordinationNote(engagementId, effectiveCanDelegate(replacementDerived, replacementToggles)),
+        coordinationNote(
+          engagementId,
+          effectiveCanDelegate(next.permission, replacementDerived, replacementToggles),
+        ),
       ].join("\n")
       // Enforce both delegation limits atomically through DelegationAuthority
       // before stopping the old task. A refused replacement leaves the old
@@ -840,6 +899,7 @@ export const TaskTool = Tool.define(
         execution_mode: "tui",
         agent: next.name,
         task_type: "tui_task",
+        tool_authorization: effectiveToolAuthorization(next.permission, replacementDerived),
         replace_agent_id: taskIdText,
       }).pipe(Effect.catch((error) => Effect.succeed({ success: false, error: error.message })))
       if (registration?.success === false) {
@@ -1248,6 +1308,7 @@ export const TaskTool = Tool.define(
           execution_mode: "tui",
           agent: next.name,
           task_type: "tui_task",
+          tool_authorization: effectiveToolAuthorization(next.permission, childDerived),
         }).pipe(Effect.catch((error) => Effect.succeed({ success: false, error: error.message })))
         if (registration?.success === false) {
           if (!session) yield* sessions.remove(nextSession.id).pipe(Effect.ignore)
@@ -1324,7 +1385,10 @@ export const TaskTool = Tool.define(
         }
         const effectivePrompt = session
           ? promptText
-          : `${promptText}\n\n${coordinationNote(engagementId, effectiveCanDelegate(childDerived, childToggles))}`
+          : `${promptText}\n\n${coordinationNote(
+              engagementId,
+              effectiveCanDelegate(next.permission, childDerived, childToggles),
+            )}`
         const parts = yield* ops.resolvePromptParts(effectivePrompt)
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),

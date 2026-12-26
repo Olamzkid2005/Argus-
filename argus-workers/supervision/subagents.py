@@ -862,11 +862,29 @@ def _read_progress(db: Any, engagement_id: str, task_id: str) -> dict[str, Any] 
     )
 
 
+def _is_descendant(parent_of: dict[str, str], task_id: str, root: str) -> bool:
+    """Whether ``task_id`` sits below ``root`` in the recorded hierarchy.
+
+    Walks the recorded parent links, so a grandchild is a descendant of the
+    coordinator as well as of its direct parent. The walk stops on a cycle or
+    a missing link and returns False (fail closed).
+    """
+    seen: set[str] = set()
+    current = parent_of.get(task_id, "")
+    while current and current not in seen:
+        if current == root:
+            return True
+        seen.add(current)
+        current = parent_of.get(current, "")
+    return False
+
+
 def list_subagents(
     engagement_id: str,
     *,
     active_only: bool = False,
     parent_agent_id: str = "",
+    descendant_of: str = "",
     db_path: Any = None,
 ) -> list[dict[str, Any]]:
     engagement_id = str(engagement_id or "").strip()
@@ -877,7 +895,15 @@ def list_subagents(
     except StoreUnavailable:
         return []
     with store.tx() as db:
-        if parent_agent_id:
+        if descendant_of:
+            # The full engagement tree is needed to resolve ancestry, so the
+            # caller-scoping filter is applied after the rows are read.
+            rows = db.execute(
+                "SELECT * FROM subagent_lifecycle WHERE engagement_id = ? "
+                "ORDER BY started_at",
+                (engagement_id,),
+            )
+        elif parent_agent_id:
             rows = db.execute(
                 "SELECT * FROM subagent_lifecycle WHERE engagement_id = ? AND parent_agent_id = ? "
                 "ORDER BY started_at",
@@ -894,11 +920,13 @@ def list_subagents(
     progress_by_task = {
         row["task_id"]: item for row in progress_rows if (item := _progress_row(row)) is not None
     }
+    items = [item for raw in rows if (item := _lifecycle_row(raw)) is not None]
+    if descendant_of:
+        root = str(descendant_of)
+        parent_of = {str(item["task_id"]): str(item.get("parent_agent_id") or "") for item in items}
+        items = [item for item in items if _is_descendant(parent_of, str(item["task_id"]), root)]
     result: list[dict[str, Any]] = []
-    for raw in rows:
-        item = _lifecycle_row(raw)
-        if item is None:
-            continue
+    for item in items:
         if active_only and item["status"] not in ACTIVE_STATUSES:
             continue
         item["progress"] = progress_by_task.get(item["task_id"])

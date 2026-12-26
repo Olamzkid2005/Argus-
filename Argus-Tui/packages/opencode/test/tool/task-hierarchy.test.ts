@@ -8,7 +8,7 @@
  */
 import { describe, expect } from "bun:test"
 import { execFileSync } from "child_process"
-import { mkdtempSync, readFileSync, rmSync } from "fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -220,6 +220,14 @@ function stubOps(opts?: {
   }
 }
 
+/** Extract the JSON payload from a `<task_supervision>` tool output. */
+function supervisionJson(text: string) {
+  const start = text.indexOf("{")
+  const end = text.lastIndexOf("}")
+  if (start < 0 || end < start) throw new Error(`no JSON in supervision output: ${text.slice(0, 200)}`)
+  return JSON.parse(text.slice(start, end + 1)) as { subagents?: Array<{ task_id: string }> }
+}
+
 const bindEngagement = Effect.fn("TaskHierarchyTest.bindEngagement")(function* (
   sessionID: SessionID,
   engagementId: string,
@@ -285,6 +293,15 @@ describe("tool.task hierarchy and delegation rights", () => {
           expect(entry.record.agent?.parent_agent_id).toBe(String(chat.id))
           expect(entry.record.agent?.depth).toBe(1)
         }
+        // F3: the child's effective tool grant is computed and persisted, so a
+        // narrowed role does not inherit the parent coordinator's `*` grant.
+        const reconTools = (observed[0]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(reconTools).toContain("httpx")
+        expect(reconTools).not.toContain("*")
+        expect(reconTools).not.toContain("sqlmap")
+        const attackerTools = (observed[1]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(attackerTools).toEqual(["*"])
+
         expect(recon.metadata.state).toBe("completed")
         expect(attacker.metadata.state).toBe("completed")
 
@@ -326,6 +343,20 @@ describe("tool.task hierarchy and delegation rights", () => {
         // Three registered levels: coordinator root, attacker child, grandchild.
         const rootRecord = lookup(env.env, env.engagementId, String(chat.id))
         expect(rootRecord.agent?.depth).toBe(0)
+
+        // AC2.5 (F2): the list action is scoped to the caller's descendant
+        // tree. The attacker child sees its grandchild only, never its sibling
+        // recon branch; the coordinator (root) sees every descendant.
+        const attackerList = supervisionJson(
+          (yield* def.execute({ action: "list" }, ctxFor(attackerSession, attackerTurn.id, stubOps()))).output,
+        )
+        expect((attackerList.subagents ?? []).map((row) => row.task_id)).toEqual([grandchildSession])
+        const rootList = supervisionJson(
+          (yield* def.execute({ action: "list" }, ctxFor(chat.id, assistant.id, stubOps()))).output,
+        )
+        expect((rootList.subagents ?? []).map((row) => row.task_id).sort()).toEqual(
+          [String(recon.metadata.sessionId), String(attacker.metadata.sessionId), grandchildSession].sort(),
+        )
       })
       return Effect.ensuring(body, Effect.sync(() => env.restore()))
     },
@@ -448,4 +479,50 @@ describe("tool.task best-effort visibility", () => {
     })
     return Effect.ensuring(body, Effect.sync(() => env.restore()))
   })
+
+  it.instance(
+    "F4. a resolved collaboration success=false is reported, not silently swallowed",
+    () => {
+      const env = setupEnv()
+      const body = Effect.gen(function* () {
+        const { chat, assistant } = yield* seed("coordinator")
+        yield* bindEngagement(chat.id, env.engagementId)
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        // The lifecycle bridge resolves valid JSON even when the update was
+        // refused. Before the fix only a rejected promise was reported, so a
+        // `success: false` completion vanished from the log.
+        const wrapper = join(env.dir, "injected-python.sh")
+        writeFileSync(
+          wrapper,
+          [
+            "#!/bin/sh",
+            'case "$*" in',
+            '  *"--lifecycle-command completed"*) echo \'{"success":false,"error":"injected lifecycle failure"}\'; exit 0 ;;',
+            "esac",
+            `exec "${env.env.ARGUS_PYTHON}" "$@"`,
+            "",
+          ].join("\n"),
+          { mode: 0o755 },
+        )
+        process.env.ARGUS_PYTHON = wrapper
+        const result = yield* def.execute(
+          { description: "Probe partner API", prompt: "Probe it", subagent_type: "general" },
+          ctxFor(chat.id, assistant.id, stubOps()),
+        )
+        expect(result.metadata.state).toBe("completed")
+        const logfile = Log.file()
+        const text = logfile ? readFileSync(logfile, "utf-8") : ""
+        expect(text).toContain("collaboration lifecycle call failed")
+        expect(text).toContain("injected lifecycle failure")
+      })
+      return Effect.ensuring(
+        body,
+        Effect.sync(() => {
+          process.env.ARGUS_PYTHON = env.env.ARGUS_PYTHON
+          env.restore()
+        }),
+      )
+    },
+  )
 })
