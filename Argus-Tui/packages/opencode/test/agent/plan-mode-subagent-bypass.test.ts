@@ -253,3 +253,52 @@ it.instance("R20. a parent pattern-scoped ask rule survives with its pattern int
     expect(Permission.evaluate("bash", "ls", effective).action).toBe("allow")
   }),
 )
+
+// ── Milestone 2 (AC2.2, AC2.3, AC2.8) ─────────────────────────────────────
+// The security roles carry explicit delegation grants. These tests use the
+// production derivation helper, so a regression in either the role roster or
+// the helper trips them.
+
+it.instance("AC2.8/AC2.2. an attacker child has the delegation grant and cannot widen past a parent deny", () =>
+  Effect.gen(function* () {
+    const attacker = yield* Agent.use.get("attacker")
+    expect(attacker).toBeDefined()
+    // The attacker role carries an explicit `task` grant (milestone 2).
+    expect(attacker!.permission.some((rule) => rule.permission === "task")).toBe(true)
+
+    const parentSession = Permission.fromConfig({ sqlmap: "deny" })
+    const effective = Permission.merge(
+      attacker!.permission,
+      deriveSubagentSessionPermission({
+        parentSessionPermission: parentSession,
+        parentAgent: undefined,
+        subagent: attacker!,
+      }),
+    )
+    // The parent's deny is a ceiling the child cannot lift.
+    expect(Permission.evaluate("sqlmap", "*", effective).action).toBe("deny")
+    // Other offensive tools and delegation stay available to the attacker.
+    expect(Permission.evaluate("hydra", "*", effective).action).toBe("allow")
+    expect(Permission.evaluate("task", "*", effective).action).toBe("allow")
+  }),
+)
+
+it.instance("AC2.3/AC2.8. a recon child keeps its role deny: no delegation and no active scanners", () =>
+  Effect.gen(function* () {
+    const recon = yield* Agent.use.get("recon")
+    expect(recon).toBeDefined()
+    const effective = Permission.merge(
+      recon!.permission,
+      deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: undefined,
+        subagent: recon!,
+      }),
+    )
+    expect(Permission.evaluate("task", "*", effective).action).toBe("deny")
+    expect(Permission.evaluate("sqlmap", "*", effective).action).toBe("deny")
+    expect(Permission.evaluate("hydra", "*", effective).action).toBe("deny")
+    // Passive recon tools stay inside the role.
+    expect(Permission.evaluate("httpx", "*", effective).action).toBe("allow")
+  }),
+)

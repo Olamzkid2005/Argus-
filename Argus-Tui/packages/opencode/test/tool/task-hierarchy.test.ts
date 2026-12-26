@@ -1,0 +1,451 @@
+/**
+ * Milestone 2 — subagent hierarchy, autonomy and delegation rights (AC2.1–AC2.3,
+ * AC2.7).
+ *
+ * These run the real TaskTool against the real Session service and the real
+ * Python collaboration store, so the hierarchy that is asserted is the one that
+ * was actually persisted, not a mock.
+ */
+import { describe, expect } from "bun:test"
+import { execFileSync } from "child_process"
+import { mkdtempSync, readFileSync, rmSync } from "fs"
+import { tmpdir } from "os"
+import { join } from "path"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Database } from "@opencode-ai/core/database/database"
+import { Effect, Exit, Layer } from "effect"
+import { Agent } from "../../src/agent/agent"
+import { BackgroundJob } from "@/background/job"
+import { EventV2Bridge } from "@/event-v2-bridge"
+import { Config } from "@/config/config"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { Session } from "@/session/session"
+import type { SessionPrompt } from "../../src/session/prompt"
+import { MessageID, PartID, SessionID } from "../../src/session/schema"
+import { SessionRunState } from "@/session/run-state"
+import { SessionStatus } from "@/session/status"
+import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { callCollaborationLifecycle } from "@/argus/engagement/collaboration-lifecycle"
+import { Permission } from "@/permission"
+import { Truncate } from "@/tool/truncate"
+import { ToolRegistry } from "@/tool/registry"
+import { RuntimeFlags } from "@/effect/runtime-flags"
+import { testEffect } from "../lib/effect"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { PROJECT_ROOT } from "@/argus/shared/path"
+import { resolveIntelligencePython } from "@/tool/argus-intelligence"
+import * as Log from "@opencode-ai/core/util/log"
+
+const ref = {
+  providerID: ProviderV2.ID.make("test"),
+  modelID: ProviderV2.ModelID.make("test-model"),
+}
+
+const layer = () =>
+  Layer.mergeAll(
+    Agent.defaultLayer,
+    BackgroundJob.defaultLayer,
+    EventV2Bridge.defaultLayer,
+    Config.defaultLayer,
+    CrossSpawnSpawner.defaultLayer,
+    Session.defaultLayer,
+    SessionRunState.defaultLayer,
+    SessionStatus.defaultLayer,
+    Truncate.defaultLayer,
+    ToolRegistry.defaultLayer,
+    Database.defaultLayer,
+    RuntimeFlags.layer({ experimentalBackgroundSubagents: true }),
+  )
+
+const it = testEffect(layer())
+
+function workersDir() {
+  return join(PROJECT_ROOT, "argus-workers")
+}
+
+type TestEnv = { dir: string; env: Record<string, string>; engagementId: string; restore: () => void }
+
+function setupEnv(): TestEnv {
+  const dir = mkdtempSync(join(tmpdir(), "argus-m2-hierarchy-"))
+  const saved = {
+    ARGUS_RUN_DB: process.env.ARGUS_RUN_DB,
+    ARGUS_DATA_DIR: process.env.ARGUS_DATA_DIR,
+    ARGUS_LOCAL_MODE: process.env.ARGUS_LOCAL_MODE,
+    ARGUS_ENGAGEMENT_ID: process.env.ARGUS_ENGAGEMENT_ID,
+  }
+  const env: Record<string, string> = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== undefined) as [string, string][]),
+    ARGUS_RUN_DB: join(dir, "engagement.db"),
+    ARGUS_DATA_DIR: join(dir, "data"),
+    ARGUS_LOCAL_MODE: "1",
+  }
+  const python = resolveIntelligencePython(env, workersDir())
+  env.ARGUS_PYTHON = python
+  process.env.ARGUS_RUN_DB = env.ARGUS_RUN_DB
+  process.env.ARGUS_DATA_DIR = env.ARGUS_DATA_DIR
+  process.env.ARGUS_LOCAL_MODE = "1"
+  process.env.ARGUS_PYTHON = python
+  delete process.env.ARGUS_ENGAGEMENT_ID
+  const stdout = execFileSync(
+    python,
+    [join(workersDir(), "tools", "run_engagement.py"), "--target", "https://app.example.test", "--json"],
+    { cwd: workersDir(), env, encoding: "utf-8" },
+  )
+  const engagementId = String(JSON.parse(stdout).engagement_id)
+  return {
+    dir,
+    env,
+    engagementId,
+    restore: () => {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      rmSync(dir, { recursive: true, force: true })
+    },
+  }
+}
+
+/** Read the collaboration agent record for a session straight from the store. */
+function lookup(env: Record<string, string>, engagementId: string, sessionID: string) {
+  const python = env.ARGUS_PYTHON ?? resolveIntelligencePython(env, workersDir())
+  const stdout = execFileSync(
+    python,
+    [
+      join(workersDir(), "tools", "collaboration_tool.py"),
+      "--engagement-id",
+      engagementId,
+      "--lifecycle-command",
+      "lookup",
+      "--arguments",
+      JSON.stringify({ engagement_id: engagementId, session_id: sessionID }),
+    ],
+    { cwd: workersDir(), env, encoding: "utf-8" },
+  )
+  return JSON.parse(stdout) as Record<string, any>
+}
+
+const seed = Effect.fn("TaskHierarchyTest.seed")(function* (title: string) {
+  const session = yield* Session.Service
+  const chat = yield* session.create({ title })
+  const user = yield* session.updateMessage({
+    id: MessageID.ascending(),
+    role: "user",
+    sessionID: chat.id,
+    agent: "build",
+    model: ref,
+    time: { created: Date.now() },
+  })
+  const assistant: SessionV1.Assistant = {
+    id: MessageID.ascending(),
+    role: "assistant",
+    parentID: user.id,
+    sessionID: chat.id,
+    mode: "build",
+    agent: "build",
+    cost: 0,
+    path: { cwd: "/tmp", root: "/tmp" },
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    modelID: ref.modelID,
+    providerID: ref.providerID,
+    time: { created: Date.now() },
+  }
+  yield* session.updateMessage(assistant)
+  return { chat, assistant }
+})
+
+/** Add a user/assistant turn to an existing session so the task tool can run in it. */
+const seedTurn = Effect.fn("TaskHierarchyTest.seedTurn")(function* (sessionID: SessionID, agentName: string) {
+  const session = yield* Session.Service
+  const user = yield* session.updateMessage({
+    id: MessageID.ascending(),
+    role: "user",
+    sessionID,
+    agent: agentName,
+    model: ref,
+    time: { created: Date.now() },
+  })
+  const assistant: SessionV1.Assistant = {
+    id: MessageID.ascending(),
+    role: "assistant",
+    parentID: user.id,
+    sessionID,
+    mode: agentName,
+    agent: agentName,
+    cost: 0,
+    path: { cwd: "/tmp", root: "/tmp" },
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    modelID: ref.modelID,
+    providerID: ref.providerID,
+    time: { created: Date.now() },
+  }
+  yield* session.updateMessage(assistant)
+  return assistant
+})
+
+function reply(input: SessionPrompt.PromptInput, text: string): SessionV1.WithParts {
+  const id = MessageID.ascending()
+  return {
+    info: {
+      id,
+      role: "assistant",
+      parentID: input.messageID ?? MessageID.ascending(),
+      sessionID: input.sessionID,
+      mode: input.agent ?? "general",
+      agent: input.agent ?? "general",
+      cost: 0,
+      path: { cwd: "/tmp", root: "/tmp" },
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      modelID: input.model?.modelID ?? ref.modelID,
+      providerID: input.model?.providerID ?? ref.providerID,
+      time: { created: Date.now() },
+      finish: "stop",
+    },
+    parts: [{ id: PartID.ascending(), messageID: id, sessionID: input.sessionID, type: "text", text }],
+  }
+}
+
+function stubOps(opts?: {
+  onPrompt?: (input: SessionPrompt.PromptInput) => void
+  text?: string
+}): TaskPromptOps {
+  return {
+    cancel: () => Effect.void,
+    resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
+    prompt: (input) =>
+      Effect.sync(() => {
+        opts?.onPrompt?.(input)
+        return reply(input, opts?.text ?? "done")
+      }),
+  }
+}
+
+const bindEngagement = Effect.fn("TaskHierarchyTest.bindEngagement")(function* (
+  sessionID: SessionID,
+  engagementId: string,
+) {
+  const sessions = yield* Session.Service
+  yield* sessions.setMetadata({
+    sessionID,
+    metadata: { "argus.engagement": { engagementId, target: "https://app.example.test", boundAt: Date.now(), source: "assess" } },
+  })
+})
+
+function ctxFor(sessionID: SessionID, messageID: MessageID, ops: TaskPromptOps) {
+  return {
+    sessionID,
+    messageID,
+    agent: "build",
+    abort: new AbortController().signal,
+    extra: { promptOps: ops, bypassAgentCheck: true },
+    messages: [],
+    metadata: () => Effect.void,
+    ask: () => Effect.void,
+  }
+}
+
+describe("tool.task hierarchy and delegation rights", () => {
+  it.instance(
+    "AC2.1/AC2.2 — the coordinator registers two children before they run and an attacker child can create a grandchild",
+    () => {
+      const env = setupEnv()
+      const body = Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed("coordinator")
+        yield* bindEngagement(chat.id, env.engagementId)
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+
+        // AC2.1: both children exist in the collaboration store at the moment
+        // their prompt is sent, and their parent is the coordinator session.
+        const observed: Array<{ session: string; record: Record<string, any>; tools: Record<string, boolean> }> = []
+        const ops = stubOps({
+          onPrompt: (input) => {
+            const session = String(input.sessionID)
+            observed.push({
+              session,
+              record: lookup(env.env, env.engagementId, session),
+              tools: { ...((input.tools ?? {}) as Record<string, boolean>) },
+            })
+          },
+        })
+
+        const recon = yield* def.execute(
+          { description: "Map the login surface", prompt: "Map it", subagent_type: "recon" },
+          ctxFor(chat.id, assistant.id, ops),
+        )
+        const attacker = yield* def.execute(
+          { description: "Test credential stuffing", prompt: "Test it", subagent_type: "attacker" },
+          ctxFor(chat.id, assistant.id, ops),
+        )
+        expect(observed).toHaveLength(2)
+        for (const entry of observed) {
+          expect(entry.record.success).toBe(true)
+          expect(entry.record.agent?.id).toBe(entry.session)
+          expect(entry.record.agent?.parent_agent_id).toBe(String(chat.id))
+          expect(entry.record.agent?.depth).toBe(1)
+        }
+        expect(recon.metadata.state).toBe("completed")
+        expect(attacker.metadata.state).toBe("completed")
+
+        // AC2.2: the attacker child delegates to a grandchild. Its own session
+        // permits the task tool, and the grandchild is registered under it.
+        const attackerSession = SessionID.make(String(attacker.metadata.sessionId))
+        const childRow = yield* sessions.get(attackerSession)
+        const attackerTurn = yield* seedTurn(attackerSession, "attacker")
+        let grandchildPrompt = ""
+        let grandchildTools: Record<string, boolean> = {}
+        const grandchildOps = stubOps({
+          onPrompt: (input) => {
+            grandchildPrompt = input.parts.map((part: any) => part.text ?? "").join("\n")
+            grandchildTools = { ...(input.tools as Record<string, boolean>) }
+          },
+        })
+        const grandchild = yield* def.execute(
+          { description: "Enumerate partner tokens", prompt: "Enumerate", subagent_type: "general" },
+          ctxFor(attackerSession, attackerTurn.id, grandchildOps),
+        )
+        expect(grandchild.metadata.state).toBe("completed")
+
+        // The attacker child itself received the delegation grant: its own
+        // session ruleset does not deny `task` and the prompt did not disable
+        // the toggle. The grandchild is a general agent, which has no grant, so
+        // it is told it cannot delegate further.
+        expect(Permission.evaluate("task", "*", childRow.permission ?? []).action).not.toBe("deny")
+        expect(observed[1]!.tools.task).not.toBe(false)
+        expect(grandchildTools.task).toBe(false)
+        expect(grandchildPrompt).toContain("This role does not delegate")
+
+        const grandchildSession = String(grandchild.metadata.sessionId)
+        const grandchildRecord = lookup(env.env, env.engagementId, grandchildSession)
+        expect(grandchildRecord.success).toBe(true)
+        expect(grandchildRecord.agent?.parent_agent_id).toBe(String(attackerSession))
+        expect(grandchildRecord.agent?.depth).toBe(2)
+        expect(grandchildRecord.agent?.root_agent_id).toBe(String(chat.id))
+
+        // Three registered levels: coordinator root, attacker child, grandchild.
+        const rootRecord = lookup(env.env, env.engagementId, String(chat.id))
+        expect(rootRecord.agent?.depth).toBe(0)
+      })
+      return Effect.ensuring(body, Effect.sync(() => env.restore()))
+    },
+  )
+
+  it.instance("AC2.3 — a role without a delegation grant is told so and its child cannot delegate", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed("coordinator")
+      yield* bindEngagement(chat.id, env.engagementId)
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      let childPrompt = ""
+      let childTools: Record<string, boolean> = {}
+      const ops = stubOps({
+        onPrompt: (input) => {
+          childPrompt = input.parts.map((part: any) => part.text ?? "").join("\n")
+          childTools = { ...(input.tools as Record<string, boolean>) }
+        },
+      })
+      const result = yield* def.execute(
+        { description: "Map the login surface", prompt: "Map it", subagent_type: "recon" },
+        ctxFor(chat.id, assistant.id, ops),
+      )
+      expect(result.metadata.state).toBe("completed")
+      expect(childPrompt).toContain("This role does not delegate")
+      expect(childTools.task).toBe(false)
+      const child = yield* sessions.get(SessionID.make(String(result.metadata.sessionId)))
+      // The derived child session ruleset keeps the deny; the prompt toggle is
+      // not the only gate.
+      const toggles = [{ permission: "task", pattern: "*", action: childTools.task ? ("allow" as const) : ("deny" as const) }]
+      expect(Permission.evaluate("task", "*", child.permission ?? [], toggles).action).toBe("deny")
+
+      // A recon child cannot reach the task tool at all: attempting the same
+      // delegation from its session is refused by the tool's permission ask.
+      const reconTurn = yield* seedTurn(child.id, "recon")
+      const askDenied = {
+        ...ctxFor(child.id, reconTurn.id, stubOps()),
+        extra: { promptOps: stubOps() },
+        ask: (input: { permission: string }) =>
+          input.permission === "task"
+            ? Effect.fail(new Error("permission denied: task"))
+            : Effect.void,
+      }
+      const exit = yield* Effect.exit(
+        def.execute({ description: "Nested", prompt: "Nested", subagent_type: "general" }, askDenied as any),
+      )
+      expect(Exit.isFailure(exit)).toBe(true)
+      const children = yield* sessions.children(child.id)
+      expect(children).toHaveLength(0)
+    })
+    return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
+
+  it.instance("AC2.7 — exceeding the delegation depth refuses the grandchild and leaves no orphan session", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed("coordinator")
+      yield* bindEngagement(chat.id, env.engagementId)
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const attacker = yield* def.execute(
+        { description: "Test credential stuffing", prompt: "Test it", subagent_type: "attacker" },
+        ctxFor(chat.id, assistant.id, stubOps()),
+      )
+      const attackerSession = SessionID.make(String(attacker.metadata.sessionId))
+      const attackerTurn = yield* seedTurn(attackerSession, "attacker")
+      process.env.ARGUS_DELEGATION_MAX_DEPTH = "1"
+      let prompts = 0
+      const exit = yield* Effect.exit(
+        def.execute(
+          { description: "Enumerate partner tokens", prompt: "Enumerate", subagent_type: "general" },
+          ctxFor(attackerSession, attackerTurn.id, stubOps({ onPrompt: () => (prompts += 1) })),
+        ),
+      )
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(prompts).toBe(0)
+      expect(yield* sessions.children(attackerSession)).toHaveLength(0)
+      // The coordinator's own child is still there: only the limit-breaking
+      // grandchild was refused.
+      expect(yield* sessions.children(chat.id)).toHaveLength(1)
+    })
+    return Effect.ensuring(
+      body,
+      Effect.sync(() => {
+        delete process.env.ARGUS_DELEGATION_MAX_DEPTH
+        env.restore()
+      }),
+    )
+  })
+})
+
+describe("tool.task best-effort visibility", () => {
+  it.instance("AC2.5/supervision visibility — a failing supervision store is logged and does not fail the child", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const { chat, assistant } = yield* seed("coordinator")
+      yield* bindEngagement(chat.id, env.engagementId)
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      // The child starts under a valid store, then the store path becomes
+      // unusable before its terminal lifecycle event. Supervision must degrade
+      // to a logged warning, not a failed task and not a silent hole.
+      const ops = stubOps({
+        onPrompt: () => {
+          process.env.ARGUS_RUN_DB = "/dev/null/argus-m2-unwritable/engagement.db"
+        },
+      })
+      const result = yield* def.execute(
+        { description: "Probe partner API", prompt: "Probe it", subagent_type: "general" },
+        ctxFor(chat.id, assistant.id, ops),
+      )
+      expect(result.metadata.state).toBe("completed")
+      const logfile = Log.file()
+      const text = logfile ? readFileSync(logfile, "utf-8") : ""
+      expect(text).toContain("call failed")
+      expect(text).toContain(String(chat.id))
+    })
+    return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
+})

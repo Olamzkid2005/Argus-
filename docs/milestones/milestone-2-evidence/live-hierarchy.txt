@@ -1,0 +1,26 @@
+engagement=cb961f53-4aae-4f70-9cb4-5230e8cef1c2
+True ses_coordino parent=None depth=0 TUI Agent
+True ses_attacker parent=ses_coordino depth=1 TUI Agent
+True ses_grandchild parent=ses_attacker depth=2 TUI Agent
+--- publish (child) ---
+True disc-113b3d1d11e945f5b541e2bd247d0107 cb961f53-4aae-4f70-9cb4-5230e8cef1c2
+--- query (sibling) ---
+True ['GET /api/partner/token issues tenant-scoped JWT']
+--- query (coordinator) ---
+True ['GET /api/partner/token issues tenant-scoped JWT']
+--- depth-limit refusal (max depth 2, grandchild delegates) ---
+{"success": false, "command": "register", "error": "delegation depth 3 exceeds configured maximum depth 2", "reason": "max_depth"}
+--- persisted agents ---
+agents: id | parent | root | depth | status | role
+ses_coordino | None | ses_coordino | 0 | running | TUI Agent
+ses_attacker | ses_coordino | ses_coordino | 1 | created | TUI Agent
+ses_grandchild | ses_attacker | ses_coordino | 2 | created | TUI Agent
+discoveries: id | agent | engagement | summary
+discovery columns: ['id', 'engagement_id', 'origin_agent_id', 'discovery_type', 'summary', 'payload', 'confidence', 'status', 'evidence_refs', 'provenance', 'fingerprint', 'content_hash', 'conflict_of', 'superseded_by', 'created_at', 'updated_at']
+disc-113b3d1d11e945f5b541e2bd247d0107 | ses_attacker | cb961f53-4aae-4f70-9cb4-5230e8cef1c2 | observed | GET /api/partner/token issues tenant-scoped JWT
+--- supervision start (coordinator -> attacker) ---
+duplicate_start False lifecycle.parent ses_coordino status running
+--- supervision list ---
+[('ses_attacker', 'running', 'ses_coordino')]
+--- supervision state ---
+found True lifecycle.parent ses_coordino

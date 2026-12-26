@@ -227,7 +227,9 @@ function coordinationNote(engagementId: string, mayDelegate: boolean): string {
     mayDelegate
       ? "[Coordination] You may spawn your own subagents with the task tool for independent chunks of work."
       : "[Coordination] This role does not delegate: do the work directly and return a complete result.",
-    `You can publish and query shared discoveries with the argus-collaboration tool (action="query_discoveries" or action="publish_discovery").${scope}`,
+    `Shared discoveries: publish yours with the argus-collaboration tool (action="publish_discovery") and read what other agents found with action="query_discoveries"; do not repeat work that is already published.${scope}`,
+    "Parent messages arrive through action=\"read_messages\" and are cleared with action=\"acknowledge_messages\"; record your own progress with action=\"update_progress\".",
+    "Report a tool failure as a failure (tool, input, error) and never state a result you did not observe.",
   ]
   return lines.join(" ")
 }
@@ -419,8 +421,35 @@ export const TaskTool = Tool.define(
         catch: (error) => (error instanceof Error ? error : new Error(String(error))),
       })
 
+    /**
+     * A supervision or collaboration call that fails must not fail the child,
+     * but it must not disappear either: a silent `catch` hid broken supervision
+     * for a whole run. Each failure is logged with the engagement, the task and
+     * the error, so an operator can tell "no progress recorded" from "store
+     * unreachable" (programme 6.3).
+     */
+    const reportBestEffortFailure = (
+      channel: "subagent supervision" | "collaboration lifecycle",
+      command: string,
+      payload: Record<string, unknown>,
+      error: unknown,
+    ) =>
+      Log.Default.warn(`${channel} call failed`, {
+        command,
+        engagement_id: String(payload.engagement_id ?? ""),
+        session_id: String(payload.session_id ?? payload.task_id ?? ""),
+        error: error instanceof Error ? error.message : String(error),
+      })
+
     const bridgeBestEffort = (command: string, payload: Record<string, unknown>) =>
-      bridge(command, payload).pipe(Effect.catch(() => Effect.succeed(undefined as Record<string, any> | undefined)))
+      bridge(command, payload).pipe(
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            reportBestEffortFailure("subagent supervision", command, payload, error)
+            return undefined as Record<string, any> | undefined
+          }),
+        ),
+      )
 
     const callCollaboration = (command: string, payload: Record<string, unknown>) =>
       Effect.tryPromise({
@@ -430,7 +459,12 @@ export const TaskTool = Tool.define(
 
     const collaborationBestEffort = (command: string, payload: Record<string, unknown>) =>
       callCollaboration(command, payload).pipe(
-        Effect.catch(() => Effect.succeed(undefined as Record<string, any> | undefined)),
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            reportBestEffortFailure("collaboration lifecycle", command, payload, error)
+            return undefined as Record<string, any> | undefined
+          }),
+        ),
       )
 
     const startMonitor = Effect.fn("TaskTool.startMonitor")(function* (input: {

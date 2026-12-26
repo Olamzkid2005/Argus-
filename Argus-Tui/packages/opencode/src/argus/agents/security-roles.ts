@@ -176,6 +176,13 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       // against any future rule-ordering change. argus-intelligence is a
       // native tool outside the registry, so it is listed explicitly.
       "*": "allow",
+      // Delegation is an explicit grant in this harness, not something the
+      // wildcard implies: `deriveSubagentSessionPermission` and the task tool's
+      // tool toggles both look for a literal `task` rule. Without this line an
+      // attacker child received `task: deny` and could not create a grandchild
+      // (programme milestone 2, AC2.2). Roles that keep `*: deny` (recon,
+      // verifier, reporter) still cannot delegate.
+      task: "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
       ...classifiedToolAllow(),
