@@ -296,3 +296,111 @@ ACCEPTED until the existing Verifier performs that review.
 
 Stop after Milestone 1 — do not proceed to Milestone 2 without explicit
 approval.
+
+---
+
+## 11. Verifier rejection and corrective rework (commit d163fe0b)
+
+The independent Verifier reviewed pushed commit
+`24d72ff0fb9871e30d24228b820744926ffe1c0d` and returned **REJECTED** with
+required corrections R1–R13 and 14 required regression scenarios. The direction
+(session metadata as identity authority) was approved; the defects were that it
+was not enforced at every execution boundary.
+
+Corrective commit `d163fe0b` on the same branch, on top of the reviewed
+baseline (no reset, no rewrite).
+
+### R1–R4 — task resolution and supervision
+
+- `tool/task.ts` now resolves the authoritative binding via
+  `resolveValidatedEngagement(sessions, sessionID)`, returning a discriminated
+  result `{kind: "bound"|"unbound"|"invalid"}`. `ctx.extra.engagementId` is no
+  longer trusted as identity.
+- Validation and store errors produce `{kind: "invalid"}` and child creation
+  fails before the child is spawned; they never collapse into an empty id or
+  an ordinary unbound session.
+- An ordinary session with no binding stays `{kind: "unbound"}` and can still
+  run a general-purpose subagent.
+- Child metadata is derived from the validated binding only.
+- Supervision verifies the caller's own binding, that the task belongs to the
+  calling session or a descendant (`isSessionDescendant` walking the session
+  tree, or the supervision record's `parent_agent_id`) and that both are in the
+  same engagement. A task's own engagement metadata is no longer a substitute
+  for caller authorization.
+
+### R5–R7, R11 — /assess binding authority
+
+- The HTTP `session.update` handler routes `argus.engagement` metadata through
+  `bindSessionEngagement`, which validates the engagement against the store and
+  refuses to replace a different existing binding. Fixed an additional defect
+  found while testing: after writing the binding the handler then wrote the
+  remaining metadata with `setMetadata({metadata: rest})`, which replaced the
+  whole metadata object and erased the binding just written. It now merges the
+  remaining keys over the stored metadata.
+- `onEngagement` is `void | Promise<void>` through `WorkflowRunner`,
+  `AssessmentHooks` and `runAssessment`, and is awaited in the TUI
+  `assessment-run` callback before the assessment proceeds past the engagement
+  boundary.
+- The TUI `/assess` binding awaits `sdk.client.session.update`; a non-2xx
+  result throws and is surfaced to the operator via an error toast. Binding
+  persistence failure aborts the assessment.
+- `registerRunEngagement` registers the TypeScript-created `ENG-*` id in the
+  Python store before binding (R12).
+
+### R8–R9 — child permissions and delegation notes
+
+- `session/prompt.ts` narrows the existing session ruleset with `input.tools`
+  using `Permission.evaluate` instead of replacing it; an enabled toggle can
+  never re-grant a denied tool, and inherited parent denials survive child
+  initialization and later prompting.
+- `effectiveCanDelegate(derived, toggles)` computes the delegation note from
+  the effective permission set; the old `canDelegate` helper is removed.
+
+### R13 — validation cache
+
+- The validation cache stores `checkedAt`, is bounded by a TTL and fails closed
+  when a stored engagement record has no target.
+
+### Regression scenarios (all 14 required)
+
+| # | Scenario | Test location |
+|---|----------|---------------|
+| 1–6 | unbound subagent; nonexistent id; malformed metadata; store failure; real child binding; real grandchild binding | `test/tool/task-engagement-binding.test.ts` scenarios 1–6 |
+| 7–8 | unbound session cannot supervise another engagement's task; unrelated-parent supervision refused | `test/tool/task-engagement-binding.test.ts` scenarios 7–8 |
+| 9–10 | `/assess` binds its session; a different existing binding is refused | `test/server/httpapi-session.test.ts` ("binds and preserves an engagement through session.update") + `test/argus/unit/tui/assessment-run.test.ts` |
+| 11 | binding persistence failure is visible to the operator and aborts | `test/argus/unit/tui/assessment-run.test.ts` "/assess propagates a binding persistence failure instead of continuing" |
+| 12–13 | parent restrictions survive child prompting; child denied delegation cannot regain it through toggles | `test/session/prompt.test.ts` |
+| 14 | ENG-style id resolves through the real Python-store lookup | `test/argus/unit/engagement/session-binding.test.ts` scenario 14 |
+
+### Test evidence (this commit)
+
+- `bun typecheck`: clean (`tsgo --noEmit`).
+- `test/tool/task-engagement-binding.test.ts` + `task-supervision.test.ts`: 16 pass.
+- `test/argus/unit/engagement/session-binding.test.ts`,
+  `tool/argus-tools.test.ts`, `assessment/service.test.ts`,
+  `tui/assessment-run.test.ts`: 98 pass.
+- `test/server/httpapi-session.test.ts`: 18 pass.
+- `test/session/prompt.test.ts`: 49 pass, 1 skip, 6 fail. All six failures
+  (metadata-on-error, slash-command cancel propagation, three queue/timing
+  timeouts, interrupted bash truncation) reproduce at baseline with the
+  `session/prompt.ts` change stashed, so they are pre-existing and not
+  introduced by this milestone.
+- Python `pytest tests/test_engagement_id_formats.py tests/test_run_engagement.py`:
+  19 passed (unchanged).
+
+### Notes and open items
+
+- Two rows (`ENG-21`, `ENG-22`) were written to the operator's real engagement
+  store by an early version of the `/assess` binding tests before that test was
+  isolated with a temporary `ARGUS_SPEC_DB`. The test is now isolated; removing
+  those two rows from `~/.argus/assessments/assessments.db` was blocked by the
+  review gate and is left for the operator.
+- The full model-turn live check remains unrun (no LLM provider configured);
+  the regression paths are covered by service-level integration tests.
+- Milestone 2 has not been started.
+
+### Revised verdict
+
+**CORRECTIVE REWORK COMPLETE — AWAITING VERIFIER RE-REVIEW.**
+
+Stop after Milestone 1; do not proceed to Milestone 2 without explicit approval.
