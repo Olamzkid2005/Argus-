@@ -791,3 +791,83 @@ it.instance(
     },
   },
 )
+
+// ── Milestone 2 corrective 7 (F1-B overlapping wildcard permission names) ─
+// The permission evaluator matches permission names with Wildcard.match, so
+// `b?sh` and `ba*` both apply to `bash`. Replaying them independently under a
+// parent wildcard deny dropped the later denial and let `git push origin`
+// resolve to allow. The replay must keep overlapping wildcard names in order.
+
+it.instance(
+  "F1-B. overlapping wildcard permission names keep the later narrower deny and ask under a parent wildcard deny",
+  () =>
+    Effect.gen(function* () {
+      const denyChild = yield* Agent.use.get("wildcard-overlap-deny-executor")
+      expect(denyChild).toBeDefined()
+      expect(Permission.evaluate("bash", "git status", denyChild!.permission).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", denyChild!.permission).action).toBe("deny")
+      const denyParent = testAgent({
+        name: "wildcard-deny-coordinator",
+        mode: "primary",
+        permission: { "*": "deny", task: { "wildcard-overlap-deny-executor": "allow" } },
+      })
+      const denyDerived = deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: denyParent,
+        subagent: denyChild!,
+      })
+      const denyEffective = Permission.merge(denyChild!.permission, denyDerived)
+      expect(Permission.evaluate("bash", "git status", denyEffective).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", denyEffective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "ls", denyEffective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", denyEffective).action).toBe("deny")
+      expect(Permission.evaluate("read", "README.md", denyEffective).action).toBe("deny")
+      const denyGrant = effectiveToolAuthorization(denyChild!.permission, denyDerived, ["bash", "read", "glob"])
+      expect(denyGrant).not.toContain("bash")
+      expect(denyGrant).not.toContain("b?sh")
+      expect(denyGrant).not.toContain("ba*")
+      expect(denyGrant).not.toContain("*")
+
+      const askChild = yield* Agent.use.get("wildcard-overlap-ask-executor")
+      expect(askChild).toBeDefined()
+      expect(Permission.evaluate("bash", "git status", askChild!.permission).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", askChild!.permission).action).toBe("ask")
+      const askParent = testAgent({
+        name: "wildcard-deny-coordinator",
+        mode: "primary",
+        permission: { "*": "deny", task: { "wildcard-overlap-ask-executor": "allow" } },
+      })
+      const askDerived = deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: askParent,
+        subagent: askChild!,
+      })
+      const askEffective = Permission.merge(askChild!.permission, askDerived)
+      expect(Permission.evaluate("bash", "git status", askEffective).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", askEffective).action).toBe("ask")
+      expect(Permission.evaluate("bash", "ls", askEffective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", askEffective).action).toBe("deny")
+    }),
+  {
+    config: {
+      agent: {
+        "wildcard-overlap-deny-executor": {
+          description: "Executor with overlapping wildcard-name allow and deny",
+          mode: "subagent",
+          permission: {
+            "b?sh": { "git *": "allow" },
+            "ba*": { "git push *": "deny" },
+          },
+        },
+        "wildcard-overlap-ask-executor": {
+          description: "Executor with overlapping wildcard-name allow and ask",
+          mode: "subagent",
+          permission: {
+            "b?sh": { "git *": "allow" },
+            "ba*": { "git push *": "ask" },
+          },
+        },
+      },
+    },
+  },
+)

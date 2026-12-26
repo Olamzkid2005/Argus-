@@ -374,3 +374,52 @@ Evidence: `docs/milestones/milestone-2-evidence/corrective-6-tests.txt` —
 
 Still not verified: no live TUI model turn; no independent re-review of this
 round yet.
+
+---
+
+## 10. Round 7 — re-review of `7e88abbe`
+
+The seventh review kept F1-B open for overlapping **wildcard permission
+names**. Round 6 matched a wildcard permission key against the affected tool
+with `Wildcard.match`, but selected and scoped rules one allow at a time. With
+`"b?sh": { "git *": "allow" }` and `"ba*": { "git push *": "deny" }`
+under a parent `"*": "deny"`, both keys match `bash`, but `b?sh` and `ba*`
+do not match each other as strings. The replay dropped the later `ba*` deny,
+so `git push origin` resolved to allow.
+
+### Fix
+
+- `subagent-permissions.ts`:
+  - `roleRestatements` now derives targets from each forwarded whole-tool
+    restriction:
+    - `*` restriction: every role allow permission pattern (including
+      wildcard permission names such as `b?sh`);
+    - wildcard restriction (`ba*`): every role allow pattern that can overlap
+      it;
+    - concrete restriction (`bash`): the concrete target when a role allow
+      overlaps it.
+  - New `hasWildcard`, `permissionOverlaps` and `globsIntersect` (dynamic
+    programming over `*` and `?`) decide whether two wildcard permission
+    names can match a common tool name.
+  - For each target with a role allow, every overlapping role rule is replayed
+    in original order: concrete targets are scoped to the target; wildcard
+    targets keep the rule's own permission key (so `b?sh`/`ba*` never widen to
+    another tool). Global `*` deny/ask rules are replayed scoped to the
+    target; global `*` allow rules are skipped.
+  - Duplicate restated rules collapse to the **last** occurrence, matching
+    `Permission.evaluate`'s `findLast` precedence. Keeping the first
+    occurrence dropped a later deny after the scoped global deny and let an
+    earlier allow win.
+
+### Tests added
+
+| Area | Test |
+| --- | --- |
+| F1-B overlapping wildcard names (real Agent layer) | `plan-mode-subagent-bypass.test.ts` — configured `wildcard-overlap-deny-executor` (`"b?sh": { "git *": "allow" }`, `"ba*": { "git push *": "deny" }`) and `wildcard-overlap-ask-executor` (`ba*` `git push *` ask) under a parent `"*": "deny"`: `git status` allow; `git push origin` deny/ask; `ls`, whole-tool `bash` and `read` deny; persisted grant has no `bash`, `b?sh`, `ba*` or `*` |
+| F1-B overlapping wildcard names (real TaskTool) | `task-hierarchy.test.ts` — wildcard-denying coordinator (`"*": "deny"`, `task` allow for both children) delegates through the real TaskTool to both executors: child sessions resolve `git status` allow, `git push origin` deny/ask, `ls`/`bash *`/`read` deny; stored grants exclude `bash`, `b?sh`, `ba*` and `*` |
+
+Evidence: `docs/milestones/milestone-2-evidence/corrective-7-tests.txt` —
+`bun typecheck` exit 0; 48 pass / 0 fail across the three task/agent files.
+
+Still not verified: no live TUI model turn; no independent re-review of this
+round yet.

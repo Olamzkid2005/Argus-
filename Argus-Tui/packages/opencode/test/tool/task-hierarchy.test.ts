@@ -684,6 +684,119 @@ describe("F1/F3 restricted coordinator hierarchy", () => {
   )
 
   it.instance(
+    "F1-B — overlapping wildcard permission names through the real TaskTool keep the later narrower deny and ask",
+    () => {
+      const env = setupEnv()
+      const body = Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed("restricted coordinator", "restricted-coordinator")
+        yield* bindEngagement(chat.id, env.engagementId)
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const denyAgent = yield* Agent.use.get("overlap-wildcard-deny-executor")
+        const askAgent = yield* Agent.use.get("overlap-wildcard-ask-executor")
+        expect(denyAgent).toBeDefined()
+        expect(askAgent).toBeDefined()
+
+        const observed: Array<{ record: Record<string, any> }> = []
+        const ops = stubOps({
+          onPrompt: (input) => {
+            observed.push({
+              record: lookup(env.env, env.engagementId, String(input.sessionID)),
+            })
+          },
+        })
+
+        // Coordinator config declares `{ "*": "deny", task: { ...: "allow" } }`.
+        // Each child role declares `{ "b?sh": { "git *": "allow" }, "ba*": { "git push *": "deny" | "ask" } }`.
+        // Both wildcard permission names match `bash`, so the later narrower
+        // rule must keep its precedence after the parent wildcard deny.
+        const denyResult = yield* def.execute(
+          {
+            description: "Check the git remote",
+            prompt: "Check it",
+            subagent_type: "overlap-wildcard-deny-executor",
+          },
+          ctxFor(chat.id, assistant.id, ops, "restricted-coordinator"),
+        )
+        expect(denyResult.metadata.state).toBe("completed")
+        expect(observed).toHaveLength(1)
+        expect(observed[0]!.record.success).toBe(true)
+        const denyRow = yield* sessions.get(SessionID.make(String(denyResult.metadata.sessionId)))
+        const denyEffective = Permission.merge(denyAgent!.permission, denyRow.permission ?? [])
+        expect(Permission.evaluate("bash", "git status", denyEffective).action).toBe("allow")
+        expect(Permission.evaluate("bash", "git push origin", denyEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "ls", denyEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "*", denyEffective).action).toBe("deny")
+        expect(Permission.evaluate("read", "README.md", denyEffective).action).toBe("deny")
+        const denyGrant = (observed[0]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(denyGrant).not.toContain("bash")
+        expect(denyGrant).not.toContain("b?sh")
+        expect(denyGrant).not.toContain("ba*")
+        expect(denyGrant).not.toContain("*")
+
+        const askResult = yield* def.execute(
+          {
+            description: "Check the git remote",
+            prompt: "Check it",
+            subagent_type: "overlap-wildcard-ask-executor",
+          },
+          ctxFor(chat.id, assistant.id, ops, "restricted-coordinator"),
+        )
+        expect(askResult.metadata.state).toBe("completed")
+        expect(observed).toHaveLength(2)
+        expect(observed[1]!.record.success).toBe(true)
+        const askRow = yield* sessions.get(SessionID.make(String(askResult.metadata.sessionId)))
+        const askEffective = Permission.merge(askAgent!.permission, askRow.permission ?? [])
+        expect(Permission.evaluate("bash", "git status", askEffective).action).toBe("allow")
+        expect(Permission.evaluate("bash", "git push origin", askEffective).action).toBe("ask")
+        expect(Permission.evaluate("bash", "ls", askEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "*", askEffective).action).toBe("deny")
+        expect(Permission.evaluate("read", "README.md", askEffective).action).toBe("deny")
+        const askGrant = (observed[1]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(askGrant).not.toContain("bash")
+        expect(askGrant).not.toContain("b?sh")
+        expect(askGrant).not.toContain("ba*")
+        expect(askGrant).not.toContain("*")
+      })
+      return Effect.ensuring(body, Effect.sync(() => env.restore()))
+    },
+    {
+      config: {
+        agent: {
+          "restricted-coordinator": {
+            description: "Wildcard-denying coordinator that delegates to the overlapping wildcard-name executors",
+            mode: "all",
+            permission: {
+              "*": "deny",
+              task: {
+                "overlap-wildcard-deny-executor": "allow",
+                "overlap-wildcard-ask-executor": "allow",
+              },
+            },
+          },
+          "overlap-wildcard-deny-executor": {
+            description: "Custom executor with overlapping wildcard-name allow and deny",
+            mode: "subagent",
+            permission: {
+              "b?sh": { "git *": "allow" },
+              "ba*": { "git push *": "deny" },
+            },
+          },
+          "overlap-wildcard-ask-executor": {
+            description: "Custom executor with overlapping wildcard-name allow and ask",
+            mode: "subagent",
+            permission: {
+              "b?sh": { "git *": "allow" },
+              "ba*": { "git push *": "ask" },
+            },
+          },
+        },
+      },
+    },
+  )
+
+  it.instance(
     "F1-B — overlapping role patterns through the real TaskTool keep the later narrower deny",
     () => {
       const env = setupEnv()

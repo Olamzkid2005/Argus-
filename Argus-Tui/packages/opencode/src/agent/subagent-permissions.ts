@@ -46,6 +46,59 @@ function permissionMatches(tool: string, permission: string): boolean {
   return Wildcard.match(tool, permission)
 }
 
+/** True when a permission name contains a glob wildcard. */
+function hasWildcard(value: string): boolean {
+  return value.includes("*") || value.includes("?")
+}
+
+/**
+ * Whether two permission patterns can match at least one common tool name.
+ * Concrete names use the evaluator's own `Wildcard.match`; two glob patterns
+ * (for example `b?sh` and `ba*`) are checked for intersection so overlapping
+ * wildcard permission names keep their order instead of being replayed
+ * independently.
+ */
+function permissionOverlaps(target: string, permission: string): boolean {
+  if (target === "external_directory" || permission === "external_directory") return false
+  if (!hasWildcard(target)) return Wildcard.match(target, permission)
+  if (!hasWildcard(permission)) return Wildcard.match(permission, target)
+  return globsIntersect(target, permission)
+}
+
+/** True when there is a string matched by both glob patterns (`*`, `?`). */
+function globsIntersect(a: string, b: string): boolean {
+  const seen = new Set<number>()
+  const width = b.length + 1
+  const onlyStars = (value: string) => {
+    for (const ch of value) {
+      if (ch !== "*") return false
+    }
+    return true
+  }
+  const walk = (i: number, j: number): boolean => {
+    if (i === a.length && j === b.length) return true
+    if (i === a.length) return onlyStars(b.slice(j))
+    if (j === b.length) return onlyStars(a.slice(i))
+    const key = i * width + j
+    if (seen.has(key)) return false
+    seen.add(key)
+    const ca = a[i]
+    const cb = b[j]
+    if (ca === "*" || cb === "*") {
+      // A star matches zero characters on its side, or consumes one character
+      // from the other side.
+      if (ca === "*" && walk(i + 1, j)) return true
+      if (cb === "*" && walk(i, j + 1)) return true
+      if (ca === "*" && walk(i, j + 1)) return true
+      if (cb === "*" && walk(i + 1, j)) return true
+      return false
+    }
+    if (ca !== cb && ca !== "?" && cb !== "?") return false
+    return walk(i + 1, j + 1)
+  }
+  return walk(0, 0)
+}
+
 /**
  * The child ROLE's rules that must be replayed after a forwarded parent
  * whole-tool restriction, in the role's original order and precedence.
@@ -75,32 +128,60 @@ function permissionMatches(tool: string, permission: string): boolean {
  * are path ceilings, not tool grants.
  */
 function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: PermissionV1.Ruleset): PermissionV1.Ruleset {
-  const allAffected = wholeTool.some((rule) => rule.permission === "*")
-  const affected = new Set<string>()
-  if (allAffected) {
-    for (const rule of roleRules) {
-      if (rule.permission === "*" || rule.permission === "external_directory") continue
-      affected.add(rule.permission)
-    }
-  } else {
-    for (const rule of wholeTool) {
-      if (rule.permission !== "external_directory") affected.add(rule.permission)
+  const restrictions = wholeTool.filter((rule) => rule.permission !== "external_directory")
+  if (restrictions.length === 0) return []
+  const roleAllows = roleRules.filter(
+    (rule) => rule.action === "allow" && rule.permission !== "*" && rule.permission !== "external_directory",
+  )
+
+  const targets = new Set<string>()
+  for (const restriction of restrictions) {
+    if (restriction.permission === "*") {
+      for (const allow of roleAllows) targets.add(allow.permission)
+    } else if (hasWildcard(restriction.permission)) {
+      for (const allow of roleAllows) {
+        if (permissionOverlaps(restriction.permission, allow.permission)) targets.add(allow.permission)
+      }
+    } else if (roleAllows.some((allow) => permissionOverlaps(restriction.permission, allow.permission))) {
+      targets.add(restriction.permission)
     }
   }
 
   const restated: PermissionV1.Rule[] = []
-  for (const permission of affected) {
+  const keyOf = (rule: PermissionV1.Rule) => `${rule.permission}\u0000${rule.pattern}\u0000${rule.action}`
+  const push = (rule: PermissionV1.Rule) => {
+    // Keep the last occurrence in place, matching `Permission.evaluate`'s
+    // findLast precedence. Deduplicating by first occurrence would keep an
+    // earlier allow after a later deny for the same target.
+    const key = keyOf(rule)
+    const existing = restated.findIndex((item) => keyOf(item) === key)
+    if (existing !== -1) restated.splice(existing, 1)
+    restated.push(rule)
+  }
+  for (const target of targets) {
     const allowed = roleRules.some(
       (rule) =>
-        rule.action === "allow" && rule.permission !== "*" && permissionMatches(permission, rule.permission),
+        rule.action === "allow" &&
+        rule.permission !== "*" &&
+        rule.permission !== "external_directory" &&
+        permissionOverlaps(target, rule.permission),
     )
     if (!allowed) continue
+    const concrete = !hasWildcard(target)
     for (const rule of roleRules) {
-      if (rule.permission === "*" && rule.action === "allow") continue
-      if (!permissionMatches(permission, rule.permission)) continue
-      restated.push(
-        rule.permission === permission ? rule : { permission, pattern: rule.pattern, action: rule.action },
-      )
+      if (rule.permission === "external_directory") continue
+      if (rule.permission === "*") {
+        if (rule.action === "allow") continue
+        // Global deny/ask rules keep their precedence for this tool only.
+        push({ permission: target, pattern: rule.pattern, action: rule.action })
+        continue
+      }
+      if (!permissionOverlaps(target, rule.permission)) continue
+      // A concrete affected tool gets every overlapping role rule scoped to
+      // it. For a wildcard target keep the rule's own permission pattern so
+      // an overlapping wildcard (e.g. `ba*` vs `b?sh`) never widens to tool
+      // names it did not originally match.
+      push(concrete ? { permission: target, pattern: rule.pattern, action: rule.action } : rule)
     }
   }
   return restated
