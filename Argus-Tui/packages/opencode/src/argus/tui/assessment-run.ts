@@ -12,7 +12,12 @@
  */
 
 import * as Log from "@opencode-ai/core/util/log"
-import { runAssessment, type AssessmentDeps, type AssessmentRequest } from "../assessment/service"
+import {
+  runAssessment,
+  type AssessmentDeps,
+  type AssessmentEngagement,
+  type AssessmentRequest,
+} from "../assessment/service"
 import type { WorkflowRunResult } from "../workflow-runner"
 import { navigateTo } from "./navigator"
 import { ReportGenerator, persistedReportOptions } from "../reporting/generator"
@@ -70,6 +75,12 @@ export interface TuiAssessmentOutcome {
 export type TuiAssessmentOptions = AssessmentDeps & {
   /** Skip navigating to the scan route (tests, headless callers). */
   navigate?: boolean
+  /**
+   * Called when the assessment's engagement is created or reused. The prompt
+   * uses it to bind the engagement to the originating session (Session.metadata),
+   * which is the authoritative identity tools resolve from.
+   */
+  onEngagement?: (engagement: AssessmentEngagement) => void | Promise<void>
 }
 
 function message(error: unknown): string {
@@ -185,6 +196,7 @@ async function executeTuiAssessment(
           if (options.navigate !== false) {
             navigateTo({ type: "scan", target: engagement.target, engagementId: engagement.id })
           }
+          void options.onEngagement?.(engagement)
         },
         onProgress(event) {
           if (typeof event !== "string") {

@@ -1,0 +1,394 @@
+/**
+ * Session-bound engagement identity (Milestone 1).
+ *
+ * The authoritative engagement identity for a session is the binding persisted
+ * in that session's own `Session.metadata` (`argus.engagement`). It is created
+ * explicitly through the engagement lifecycle, validated against the stored
+ * engagement record, and propagated to child/grandchild sessions by copying the
+ * binding when the child is created.
+ *
+ * Deliberately NOT used as identity sources:
+ *   - the process-global run context (`run-context.ts` `current`),
+ *   - `ARGUS_ENGAGEMENT_ID` from the environment,
+ *   - the on-disk `run-engagement.json` pointer.
+ * Those are shared across sessions and/or survive restarts, so they can attach
+ * a previous engagement to a new conversation.
+ *
+ * An ordinary OpenCode session has no binding and resolves to `undefined`; the
+ * security tools refuse to run without one instead of falling back.
+ */
+
+import { Effect } from "effect"
+import type { SessionID } from "@/session/schema"
+import { createRunEngagement, lookupRunEngagement } from "./run-context"
+
+/** Key under `Session.metadata` that holds the validated engagement binding. */
+export const ENGAGEMENT_METADATA_KEY = "argus.engagement"
+
+export type EngagementBindingSource = "freeform" | "assess" | "resume" | "inherit"
+
+export interface EngagementBinding {
+  engagementId: string
+  target: string
+  boundAt: number
+  source: EngagementBindingSource
+}
+
+export class EngagementBindingError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "EngagementBindingError"
+  }
+}
+
+/** Structural slice of `Session.Service` this module needs. */
+export interface SessionBindingStore {
+  get(id: SessionID): Effect.Effect<{ metadata?: Record<string, unknown> }, unknown>
+  setMetadata(input: { sessionID: SessionID; metadata: Record<string, any> }): Effect.Effect<void, unknown>
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const ENG_PATTERN = /^ENG-[a-z0-9]+-[a-z0-9]+$/i
+
+/** Engagement ids we accept in session binding. Mirrors Python's format gate. */
+export function isValidEngagementId(value: unknown): value is string {
+  if (typeof value !== "string") return false
+  const text = value.trim()
+  return UUID_PATTERN.test(text) || ENG_PATTERN.test(text)
+}
+
+export function validateEngagementId(value: unknown, field = "engagementId"): string {
+  if (typeof value !== "string") {
+    throw new EngagementBindingError(`${field} must be a string`)
+  }
+  const text = value.trim()
+  if (UUID_PATTERN.test(text)) return text.toLowerCase()
+  if (ENG_PATTERN.test(text)) return text
+  throw new EngagementBindingError(
+    `${field} '${String(value)}' is not a UUID or ENG-<id>-<seq> engagement id`,
+  )
+}
+
+/** Compare engagement targets by host[:port]; scheme/path differences are the same target. */
+export function targetHost(value: unknown): string {
+  const raw = typeof value === "string" ? value.trim() : ""
+  if (!raw) return ""
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `https://${raw}`
+  try {
+    const url = new URL(withScheme)
+    const host = url.hostname.toLowerCase()
+    const port = url.port ? `:${url.port}` : ""
+    return `${host}${port}`
+  } catch {
+    return raw.toLowerCase()
+  }
+}
+
+export function targetsMatch(a: unknown, b: unknown): boolean {
+  const ha = targetHost(a)
+  const hb = targetHost(b)
+  if (!ha || !hb) return false
+  return ha === hb
+}
+
+function asBindingError(error: unknown): EngagementBindingError {
+  return error instanceof EngagementBindingError
+    ? error
+    : new EngagementBindingError(error instanceof Error ? error.message : String(error))
+}
+
+function normalizeSource(value: unknown): EngagementBindingSource {
+  return value === "assess" || value === "resume" || value === "inherit" || value === "freeform"
+    ? value
+    : "freeform"
+}
+
+/**
+ * Read a binding from session metadata.
+ *
+ * Absent key -> `undefined` (ordinary session). A present but malformed binding
+ * throws: it must fail visibly, never silently behave like an unbound session.
+ */
+export function readEngagementBinding(metadata: unknown): EngagementBinding | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined
+  const raw = (metadata as Record<string, unknown>)[ENGAGEMENT_METADATA_KEY]
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new EngagementBindingError(
+      `session metadata '${ENGAGEMENT_METADATA_KEY}' must be an object`,
+    )
+  }
+  const record = raw as Record<string, unknown>
+  const engagementId = validateEngagementId(record.engagementId, "session engagement id")
+  const target = typeof record.target === "string" ? record.target.trim() : ""
+  if (!target) {
+    throw new EngagementBindingError(
+      `session engagement binding for ${engagementId} has no target`,
+    )
+  }
+  const boundAt =
+    typeof record.boundAt === "number" && Number.isFinite(record.boundAt) ? record.boundAt : 0
+  return { engagementId, target, boundAt, source: normalizeSource(record.source) }
+}
+
+/** Metadata object that binds a child session to its parent's engagement. */
+export function childEngagementMetadata(binding: EngagementBinding): Record<string, unknown> {
+  const inherited: EngagementBinding = {
+    engagementId: binding.engagementId,
+    target: binding.target,
+    boundAt: Date.now(),
+    source: "inherit",
+  }
+  return { [ENGAGEMENT_METADATA_KEY]: inherited }
+}
+
+export function metadataWithBinding(
+  metadata: Record<string, unknown> | undefined,
+  binding: EngagementBinding,
+): Record<string, unknown> {
+  return { ...(metadata ?? {}), [ENGAGEMENT_METADATA_KEY]: binding }
+}
+
+// ── Validation cache ─────────────────────────────────────────────────
+// Avoids a Python lookup on every tool call. This caches only the verdict
+// ("this engagement exists with this target"); the identity itself always
+// comes from the session binding.
+const validated = new Map<string, { target: string }>()
+const creationLocks = new Map<string, Promise<{ engagementId: string; target: string }>>()
+
+export function resetSessionBindingCache(): void {
+  validated.clear()
+  creationLocks.clear()
+}
+
+function validateBindingRecord(binding: EngagementBinding): void {
+  const cached = validated.get(binding.engagementId)
+  if (cached) {
+    if (!targetsMatch(cached.target, binding.target)) {
+      throw new EngagementBindingError(
+        `session binding target '${binding.target}' does not match engagement ` +
+          `${binding.engagementId} (target '${cached.target}')`,
+      )
+    }
+    return
+  }
+  const record = lookupRunEngagement(binding.engagementId)
+  if (!record.found) {
+    const detail = record.error ? ` (${record.error})` : ""
+    throw new EngagementBindingError(
+      `engagement ${binding.engagementId} bound to this session does not exist in the store${detail}. ` +
+        "Refusing to attribute work to a missing engagement.",
+    )
+  }
+  if (record.target && !targetsMatch(record.target, binding.target)) {
+    throw new EngagementBindingError(
+      `engagement ${binding.engagementId} is recorded for target '${record.target}', ` +
+        `but the session binding says '${binding.target}'. Refusing the mismatch.`,
+    )
+  }
+  validated.set(binding.engagementId, { target: record.target || binding.target })
+}
+
+function loadSessionMetadata(
+  sessions: SessionBindingStore,
+  sessionID: SessionID,
+  action: string,
+): Effect.Effect<Record<string, unknown> | undefined, EngagementBindingError> {
+  return sessions.get(sessionID).pipe(
+    Effect.map((session) => session.metadata),
+    Effect.mapError((cause) => new EngagementBindingError(`${action}: cannot load session ${sessionID}: ${cause}`)),
+  )
+}
+
+/**
+ * Resolve the validated binding for a session, or `undefined` when the session
+ * is not part of a security engagement (ordinary OpenCode conversation).
+ */
+export function resolveSessionBinding(
+  sessions: SessionBindingStore,
+  sessionID: SessionID,
+): Effect.Effect<EngagementBinding | undefined, EngagementBindingError> {
+  return Effect.gen(function* () {
+    const metadata = yield* loadSessionMetadata(sessions, sessionID, "resolveSessionBinding")
+    const binding = yield* Effect.try({
+      try: () => readEngagementBinding(metadata),
+      catch: asBindingError,
+    })
+    if (!binding) return undefined
+    yield* Effect.try({
+      try: () => validateBindingRecord(binding),
+      catch: asBindingError,
+    })
+    return binding
+  })
+}
+
+function writeBinding(
+  sessions: SessionBindingStore,
+  sessionID: SessionID,
+  binding: EngagementBinding,
+): Effect.Effect<EngagementBinding, EngagementBindingError> {
+  return Effect.gen(function* () {
+    const metadata = yield* loadSessionMetadata(sessions, sessionID, "bindSessionEngagement")
+    yield* sessions
+      .setMetadata({ sessionID, metadata: metadataWithBinding(metadata, binding) })
+      .pipe(
+        Effect.mapError(
+          (cause) => new EngagementBindingError(`cannot persist engagement binding for ${sessionID}: ${cause}`),
+        ),
+      )
+    validated.set(binding.engagementId, { target: binding.target })
+    return binding
+  })
+}
+
+/**
+ * Explicitly bind an existing, validated engagement to a session.
+ *
+ * Refuses to replace a different existing binding: a session must not be
+ * silently rebound to another engagement.
+ */
+export function bindSessionEngagement(
+  sessions: SessionBindingStore,
+  sessionID: SessionID,
+  input: { engagementId: string; target?: string; source?: EngagementBindingSource },
+): Effect.Effect<EngagementBinding, EngagementBindingError> {
+  return Effect.gen(function* () {
+    const engagementId = yield* Effect.try({
+      try: () => validateEngagementId(input.engagementId, "engagementId"),
+      catch: asBindingError,
+    })
+    const explicitTarget = typeof input.target === "string" ? input.target.trim() : ""
+    const record = lookupRunEngagement(engagementId)
+    if (!record.found) {
+      return yield* Effect.fail(
+        new EngagementBindingError(
+          `engagement ${engagementId} does not exist in the store` +
+            (record.error ? ` (${record.error})` : "") +
+            "; refusing to bind a session to it.",
+        ),
+      )
+    }
+    const recordTarget = record.target ?? ""
+    if (explicitTarget && recordTarget && !targetsMatch(explicitTarget, recordTarget)) {
+      return yield* Effect.fail(
+        new EngagementBindingError(
+          `engagement ${engagementId} is recorded for target '${recordTarget}', not '${explicitTarget}'`,
+        ),
+      )
+    }
+    const target = recordTarget || explicitTarget
+    if (!target) {
+      return yield* Effect.fail(
+        new EngagementBindingError(`engagement ${engagementId} has no recorded target; cannot validate the binding`),
+      )
+    }
+    const existing = yield* resolveSessionBinding(sessions, sessionID)
+    if (existing) {
+      if (existing.engagementId !== engagementId) {
+        return yield* Effect.fail(
+          new EngagementBindingError(
+            `session ${sessionID} is already bound to engagement ${existing.engagementId}; ` +
+              `refusing to rebind it to ${engagementId}`,
+          ),
+        )
+      }
+      return existing
+    }
+    const binding: EngagementBinding = {
+      engagementId,
+      target,
+      boundAt: Date.now(),
+      source: input.source ?? "freeform",
+    }
+    return yield* writeBinding(sessions, sessionID, binding)
+  })
+}
+
+/**
+ * Resolve the session's engagement, or open and bind one for `target` when the
+ * session has none yet (free-flow security work start).
+ *
+ * Fails explicitly when a target is required but absent, when the requested
+ * target does not match the session's engagement, or when the engagement store
+ * cannot open an engagement.
+ */
+export function ensureSessionBinding(
+  sessions: SessionBindingStore,
+  sessionID: SessionID,
+  target?: string,
+): Effect.Effect<EngagementBinding, EngagementBindingError> {
+  return Effect.gen(function* () {
+    const wanted = typeof target === "string" ? target.trim() : ""
+    const existing = yield* resolveSessionBinding(sessions, sessionID)
+    if (existing) {
+      if (wanted && !targetsMatch(existing.target, wanted)) {
+        return yield* Effect.fail(
+          new EngagementBindingError(
+            `this session is bound to engagement ${existing.engagementId} for target '${existing.target}'; ` +
+              `refusing to attribute target '${wanted}' to it. Open a new session for a different target.`,
+          ),
+        )
+      }
+      return existing
+    }
+    if (!wanted) {
+      return yield* Effect.fail(
+        new EngagementBindingError(
+          `this session is not bound to a security engagement. Pass a target to open one, ` +
+            "or start a dedicated workflow with /assess.",
+        ),
+      )
+    }
+    const key = String(sessionID)
+    let pending = creationLocks.get(key)
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() => {
+          const created = createRunEngagement(wanted)
+          if (!created) {
+            throw new EngagementBindingError(`could not open an engagement for target '${wanted}'`)
+          }
+          return created
+        })
+        .finally(() => {
+          creationLocks.delete(key)
+        })
+      creationLocks.set(key, pending)
+    }
+    const created = yield* Effect.tryPromise({
+      try: () => pending!,
+      catch: asBindingError,
+    })
+    // Another tool call in the same session may have bound while we waited for
+    // the shared creation promise; re-resolve before writing.
+    const raced = yield* resolveSessionBinding(sessions, sessionID)
+    if (raced) return raced
+    const binding: EngagementBinding = {
+      engagementId: created.engagementId,
+      target: created.target,
+      boundAt: Date.now(),
+      source: "freeform",
+    }
+    return yield* writeBinding(sessions, sessionID, binding)
+  })
+}
+
+/**
+ * Validate a requested target against a session binding for a tool invocation.
+ * Returns the explicit error message instead of attributing another target.
+ */
+export function targetMismatchError(
+  binding: EngagementBinding,
+  requested: unknown,
+  tool: string,
+): string | undefined {
+  const target = typeof requested === "string" ? requested.trim() : ""
+  if (!target) return undefined
+  if (targetsMatch(binding.target, target)) return undefined
+  return (
+    `refusing ${tool}: target '${target}' does not match engagement ${binding.engagementId} ` +
+    `bound to this session (target '${binding.target}'). ` +
+    "Open a new session for a different target instead of attributing it to this engagement."
+  )
+}

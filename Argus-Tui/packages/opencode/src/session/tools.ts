@@ -10,6 +10,7 @@ import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 
 import { Plugin } from "@/plugin"
+import { readEngagementBinding, type EngagementBinding } from "@/argus/engagement/session-binding"
 import type { TaskPromptOps } from "@/tool/task"
 import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
 import { Effect } from "effect"
@@ -41,12 +42,30 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const mcp = yield* MCP.Service
   const truncate = yield* Truncate.Service
 
+  // Engagement identity comes from this session's own validated binding
+  // (Session.metadata), never from a process-global or on-disk pointer. An
+  // ordinary session has no binding, so no engagement is attached. A malformed
+  // binding is left absent here; the engagement-dependent tools fail explicitly
+  // when they resolve it from the persisted session.
+  let engagement: EngagementBinding | undefined
+  try {
+    engagement = readEngagementBinding(input.session.metadata)
+  } catch {
+    engagement = undefined
+  }
+
   const context = (args: Record<string, unknown>, options: ToolExecutionOptions): Tool.Context => ({
     sessionID: input.session.id,
     abort: options.abortSignal!,
     messageID: input.processor.message.id,
     callID: options.toolCallId,
-    extra: { model: input.model, bypassAgentCheck: input.bypassAgentCheck, promptOps: input.promptOps },
+    extra: {
+      model: input.model,
+      bypassAgentCheck: input.bypassAgentCheck,
+      promptOps: input.promptOps,
+      engagementId: engagement?.engagementId,
+      engagementTarget: engagement?.target,
+    },
     agent: input.agent.name,
     messages: input.messages,
     metadata: (val) =>

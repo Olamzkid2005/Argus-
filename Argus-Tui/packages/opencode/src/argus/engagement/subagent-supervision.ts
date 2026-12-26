@@ -157,7 +157,10 @@ export function callSubagentSupervision(
 ): Promise<Record<string, any>> {
   const workers = join(PROJECT_ROOT, "argus-workers")
   const env = buildIntelligenceEnv(options?.env ?? process.env, workers)
-  const engagementId = String(payload.engagement_id ?? env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+  // The engagement id comes from the caller's validated binding (payload).
+  // The ambient env var is not an identity source; propagation below is an
+  // explicit handoff of the payload's value.
+  const engagementId = String(payload.engagement_id ?? "").trim()
   if (engagementId) env.ARGUS_ENGAGEMENT_ID = engagementId
   const script = join(workers, "tools", "subagent_supervision.py")
   return new Promise((resolve, reject) => {

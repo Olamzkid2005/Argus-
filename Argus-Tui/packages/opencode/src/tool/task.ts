@@ -18,6 +18,12 @@ import * as Log from "@opencode-ai/core/util/log"
 import { recordSubagentResult } from "@/argus/engagement/subagent-results"
 import { callCollaborationLifecycle } from "@/argus/engagement/collaboration-lifecycle"
 import {
+  childEngagementMetadata,
+  readEngagementBinding,
+  resolveSessionBinding,
+  type SessionBindingStore,
+} from "@/argus/engagement/session-binding"
+import {
   buildProgressSnapshot,
   buildSnapshotFromText,
   callSubagentSupervision,
@@ -89,6 +95,66 @@ function limitsFromParams(params: {
     hardRuntimeMs: params.hard_runtime_ms,
   }
   return resolveSubagentLimits(overrides)
+}
+
+/**
+ * Engagement identity for a task-tool call.
+ *
+ * The authoritative value is the calling session's validated binding, which
+ * `session/tools.ts` read from `Session.metadata` and put in `ctx.extra`. When
+ * the tool is invoked without that extra (a direct `def.execute` call), the
+ * session's own persisted binding is read and validated here. An existing child
+ * record (its supervision job metadata) is a legitimate second source for a
+ * supervision action on that existing child. Process environment and the
+ * legacy process-global/on-disk pointer are NEVER identity sources: they are
+ * shared across sessions and survive restarts.
+ */
+function resolveEngagementId(ctx: Tool.Context, existing?: string): string {
+  const explicit =
+    typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : ""
+  if (explicit) return explicit
+  return String(existing ?? "").trim()
+}
+
+function resolveEngagementFromSession(
+  sessions: unknown,
+  ctx: Tool.Context,
+  existing?: string,
+): Effect.Effect<string> {
+  const direct = resolveEngagementId(ctx, existing)
+  if (direct) return Effect.succeed(direct)
+  const bindingStore = sessions as SessionBindingStore
+  return resolveSessionBinding(bindingStore, ctx.sessionID).pipe(
+    Effect.map((binding) => binding?.engagementId ?? ""),
+    Effect.catch(() => Effect.succeed("")),
+  )
+}
+
+/**
+ * Whether this child's effective permissions allow it to delegate further.
+ * Coordination guidance must not tell a child it may spawn subagents when its
+ * own ruleset denies `task`.
+ */
+function canDelegate(agent: { permission?: Array<{ permission: string; pattern: string; action: string }> } | undefined): boolean {
+  if (!agent?.permission) return false
+  let allowed = false
+  for (const rule of agent.permission) {
+    if (rule.permission !== "task" && rule.permission !== "*") continue
+    if (rule.action === "deny") return false
+    if (rule.action === "allow") allowed = true
+  }
+  return allowed
+}
+
+function coordinationNote(engagementId: string, mayDelegate: boolean): string {
+  const scope = engagementId ? ` Use engagement_id "${engagementId}" when calling it.` : ""
+  const lines = [
+    mayDelegate
+      ? "[Coordination] You may spawn your own subagents with the task tool for independent chunks of work."
+      : "[Coordination] This role does not delegate: do the work directly and return a complete result.",
+    `You can publish and query shared discoveries with the argus-collaboration tool (action="query_discoveries" or action="publish_discovery").${scope}`,
+  ]
+  return lines.join(" ")
 }
 
 function supervisionOutput(action: string, payload: unknown): string {
@@ -395,13 +461,18 @@ export const TaskTool = Tool.define(
       }
       const taskIdText = String(params.task_id ?? "").trim()
       const existingJob = taskIdText ? yield* background.get(taskIdText) : undefined
-      const engagementId =
-        (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
-        String(existingJob?.metadata?.engagementId ?? "").trim() ||
-        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+      const engagementId = yield* resolveEngagementFromSession(
+        sessions,
+        ctx,
+        typeof existingJob?.metadata?.engagementId === "string"
+          ? existingJob.metadata.engagementId
+          : undefined,
+      )
       if (!engagementId) {
         return yield* Effect.fail(
-          new Error("Subagent supervision requires an engagement id (ARGUS_ENGAGEMENT_ID or ctx.extra.engagementId)"),
+          new Error(
+            "Subagent supervision requires an engagement bound to this session (no engagement is bound to this session)",
+          ),
         )
       }
       if (action !== "list" && !taskIdText) {
@@ -567,9 +638,20 @@ export const TaskTool = Tool.define(
       const parentAgent = parent.agent
         ? yield* agent.get(parent.agent).pipe(Effect.catch(() => Effect.succeed(undefined)))
         : undefined
+      const replacementBinding = (() => {
+        try {
+          return readEngagementBinding(parent.metadata)
+        } catch {
+          return undefined
+        }
+      })()
       const newSession = yield* sessions.create({
         parentID: ctx.sessionID,
         title: `${description} (@${next.name} replacement)`,
+        metadata:
+          replacementBinding && replacementBinding.engagementId === engagementId
+            ? childEngagementMetadata(replacementBinding)
+            : undefined,
         permission: [
           ...deriveSubagentSessionPermission({
             parentSessionPermission: parent.permission ?? [],
@@ -593,6 +675,8 @@ export const TaskTool = Tool.define(
         "",
         "### Additional parent instruction",
         extraInstruction || "Continue from the handover. Do not repeat completed work.",
+        "",
+        coordinationNote(engagementId, canDelegate(next)),
       ].join("\n")
       // Enforce both delegation limits atomically through DelegationAuthority
       // before stopping the old task. A refused replacement leaves the old
@@ -861,10 +945,13 @@ export const TaskTool = Tool.define(
           const canExtendRunning = existing.status === "running" && !wantsRetrieve
           if (!canExtendRunning) {
             if (existing.status === "running") {
-              const resumeEngagement =
-                (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
-                String(existing.metadata?.engagementId ?? "").trim() ||
-                (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+              const resumeEngagement = yield* resolveEngagementFromSession(
+                sessions,
+                ctx,
+                typeof existing.metadata?.engagementId === "string"
+                  ? existing.metadata.engagementId
+                  : undefined,
+              )
               if (resumeEngagement) {
                 yield* startMonitor({
                   taskId: SessionID.make(params.task_id),
@@ -935,14 +1022,28 @@ export const TaskTool = Tool.define(
       const parentAgent = parent.agent
         ? yield* agent.get(parent.agent).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
         : undefined
-      const engagementId =
-        (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
-        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+      const engagementId = yield* resolveEngagementFromSession(sessions, ctx)
+      // A child inherits its parent's validated engagement by copying the
+      // binding into the child's own session metadata. The child then resolves
+      // the engagement from its own binding, never from a shared process
+      // global or environment variable.
+      const parentBinding = (() => {
+        try {
+          return readEngagementBinding(parent.metadata)
+        } catch {
+          return undefined
+        }
+      })()
+      const childMetadata =
+        parentBinding && parentBinding.engagementId === engagementId
+          ? childEngagementMetadata(parentBinding)
+          : undefined
       const nextSession =
         session ??
         (yield* sessions.create({
           parentID: ctx.sessionID,
           title: description + ` (@${next.name} subagent)`,
+          metadata: childMetadata,
           permission: [
             ...deriveSubagentSessionPermission({
               parentSessionPermission: parent.permission ?? [],
@@ -1043,7 +1144,10 @@ export const TaskTool = Tool.define(
             progress: description,
           })
         }
-        const parts = yield* ops.resolvePromptParts(promptText)
+        const effectivePrompt = session
+          ? promptText
+          : `${promptText}\n\n${coordinationNote(engagementId, canDelegate(next))}`
+        const parts = yield* ops.resolvePromptParts(effectivePrompt)
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),
           sessionID: nextSession.id,

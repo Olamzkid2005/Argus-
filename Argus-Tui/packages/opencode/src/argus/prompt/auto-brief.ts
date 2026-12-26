@@ -7,7 +7,7 @@
  * returns undefined and never blocks the conversation.
  */
 import { join } from "node:path"
-import { currentRunContext } from "../engagement/run-context"
+import { readEngagementBinding, type EngagementBinding } from "../engagement/session-binding"
 import { PROJECT_ROOT } from "../shared/path"
 import {
   buildIntelligenceEnv,
@@ -151,11 +151,11 @@ export function formatAutoBrief(
   return lines.join("\n")
 }
 
-export async function loadAutoArgusBrief(): Promise<string | undefined> {
+export async function loadAutoArgusBrief(binding?: EngagementBinding): Promise<string | undefined> {
   if (process.env.ARGUS_MODE !== "1") return undefined
   if ((process.env.ARGUS_AUTO_BRIEF ?? "").trim() === "0") return undefined
-  const context = currentRunContext()
-  if (!context?.engagementId) return undefined
+  if (!binding?.engagementId) return undefined
+  const context = { engagementId: binding.engagementId, target: binding.target }
   const key = `${context.engagementId}|${context.target}`
   if (cache && cache.key === key && Date.now() - cache.at < CACHE_TTL_MS) return cache.text
   try {

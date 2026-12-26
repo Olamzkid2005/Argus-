@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { execFileSync } from "child_process"
-import { mkdtempSync, rmSync } from "fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -17,6 +17,7 @@ import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
 import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { resetRunEngagement } from "@/argus/engagement/run-context"
 import { ArgusCollaborationTool } from "@/tool/argus-collaboration"
 import { callCollaborationLifecycle } from "@/argus/engagement/collaboration-lifecycle"
 import { Truncate } from "@/tool/truncate"
@@ -225,6 +226,36 @@ async function waitFor<T>(
   }
   return value
 }
+
+/**
+ * Bind the engagement to the session's own metadata (Milestone 1).
+ *
+ * The engagement identity for a session is the validated binding persisted in
+ * `Session.metadata["argus.engagement"]`; the env/global/disk fallbacks are no
+ * longer identity sources, so tests establish the binding explicitly here.
+ */
+type SessionMetadataWriter = {
+  setMetadata(input: { sessionID: SessionID; metadata: Record<string, any> }): Effect.Effect<void, unknown>
+}
+
+const bindEngagement = Effect.fn("TaskSupervisionTest.bindEngagement")(function* (
+  sessions: SessionMetadataWriter,
+  sessionID: SessionID,
+  engagementId: string,
+  target: string,
+) {
+  yield* sessions.setMetadata({
+    sessionID,
+    metadata: {
+      "argus.engagement": {
+        engagementId,
+        target,
+        boundAt: Date.now(),
+        source: "assess",
+      },
+    },
+  })
+})
 
 function ctxFor(chat: SessionID, assistant: MessageID, engagementId: string, ops: TaskPromptOps, extra: Record<string, any> = {}) {
   return {
@@ -510,12 +541,15 @@ describe("tool.task supervision actions", () => {
       const { chat, assistant } = yield* seed()
       const tool = yield* TaskTool
       const def = yield* tool.init()
-      process.env.ARGUS_ENGAGEMENT_ID = env.engagementId
+      // Milestone 1: the session's own binding is the engagement identity.
+      yield* bindEngagement(sessions, chat.id, env.engagementId, "https://app.example.test")
       let childTask = ""
+      let childPrompt = ""
       const ops = stubOps({
         text: "EVIDENCE: partner token has tenant_id\nFINDING: JWT confusion on partner profile",
         onPrompt: (input) => {
           childTask = String(input.sessionID)
+          childPrompt = input.parts.map((part: any) => part.text ?? "").join("\n")
         },
       })
       const result = yield* def.execute(
@@ -540,6 +574,9 @@ describe("tool.task supervision actions", () => {
       expect(result.metadata.state).toBe("completed")
       expect(childTask).toBeTruthy()
       expect(String(result.metadata.sessionId)).toBe(childTask)
+      expect(childPrompt).toContain("spawn your own subagents with the task tool")
+      expect(childPrompt).toContain("argus-collaboration")
+      expect(childPrompt).toContain(env.engagementId)
       const state = yield* Effect.promise(() =>
         waitFor(
           () => bridge(env.env, "state", { engagement_id: env.engagementId, task_id: childTask }),
@@ -740,6 +777,9 @@ describe("tool.task supervision actions", () => {
       const sessions = yield* Session.Service
       const background = yield* BackgroundJob.Service
       const { chat, assistant } = yield* seed()
+      // Milestone 1: the collaboration tool resolves the engagement from the
+      // session's own binding, so the test binds it explicitly (no env fallback).
+      yield* bindEngagement(sessions, chat.id, env.engagementId, "https://app.example.test")
       const taskTool = yield* TaskTool
       const taskDef = yield* taskTool.init()
       const collaborationTool = yield* ArgusCollaborationTool
@@ -837,5 +877,89 @@ describe("tool.task supervision actions", () => {
       yield* sessions.get(chat.id)
     })
     return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
+
+  it.instance("supervision actions resolve the engagement from the session's own binding", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const taskId = "ses_boundtask"
+      bridge(env.env, "start", {
+        engagement_id: env.engagementId,
+        task_id: taskId,
+        parent_agent_id: chat.id,
+        child_agent_id: taskId,
+        agent: "general",
+        objective: "Bound engagement supervision",
+      })
+      const ctx = (ops: TaskPromptOps) => ({
+        sessionID: chat.id,
+        messageID: assistant.id,
+        agent: "build",
+        abort: new AbortController().signal,
+        extra: { promptOps: ops, bypassAgentCheck: true },
+        messages: [],
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+      })
+
+      // Milestone 1: the binding persisted in Session.metadata is authoritative.
+      yield* bindEngagement(sessions, chat.id, env.engagementId, "https://app.example.test")
+      const list = yield* def.execute({ action: "list" }, ctx(stubOps()))
+      expect(list.metadata.engagementId).toBe(env.engagementId)
+      expect(supervisionPayload(list.output).subagents.some((item: any) => item.task_id === taskId)).toBe(true)
+
+      // A stale process-global/env/disk pointer must NOT be used when the
+      // session has no binding of its own: the action fails explicitly.
+      const unbound = yield* seed("Unbound")
+      yield* sessions.setMetadata({ sessionID: unbound.chat.id, metadata: {} })
+      process.env.ARGUS_ENGAGEMENT_ID = env.engagementId
+      mkdirSync(env.env.ARGUS_DATA_DIR, { recursive: true })
+      writeFileSync(
+        join(env.env.ARGUS_DATA_DIR, "run-engagement.json"),
+        JSON.stringify({ target: "https://app.example.test", engagementId: env.engagementId }),
+        "utf-8",
+      )
+      resetRunEngagement()
+      const refusalExit = yield* def
+        .execute(
+          { action: "list" },
+          {
+            sessionID: unbound.chat.id,
+            messageID: unbound.assistant.id,
+            agent: "build",
+            abort: new AbortController().signal,
+            extra: { promptOps: stubOps(), bypassAgentCheck: true },
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          },
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(refusalExit)).toBe(true)
+      if (Exit.isFailure(refusalExit)) {
+        expect(String(refusalExit.cause)).toContain("no engagement is bound to this session")
+      }
+
+      const redirect = yield* def.execute(
+        { action: "redirect", task_id: taskId, instruction: "Continue from binding", reason: "bound" },
+        ctx(stubOps()),
+      )
+      expect(redirect.metadata.engagementId).toBe(env.engagementId)
+      expect(supervisionPayload(redirect.output).recorded).toBe(true)
+      yield* Effect.sleep("100 millis")
+      yield* sessions.get(chat.id)
+    })
+    return Effect.ensuring(
+      body,
+      Effect.sync(() => {
+        delete process.env.ARGUS_ENGAGEMENT_ID
+        resetRunEngagement()
+        env.restore()
+      }),
+    )
   })
 })

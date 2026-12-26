@@ -25,7 +25,24 @@ import {
   BLOCKED_TARGETS_ENV_VAR,
   SCOPE_MODE_ENV_VAR,
 } from "../argus/shared/target-validator"
-import { engagementForRun } from "../argus/engagement/run-context"
+import { Effect, Option } from "effect"
+import { Session } from "@/session/session"
+import type { SessionID } from "@/session/schema"
+import {
+  ensureSessionBinding,
+  resolveSessionBinding,
+  targetMismatchError,
+  validateEngagementId,
+  type EngagementBinding,
+  type EngagementBindingError,
+  type SessionBindingStore,
+} from "../argus/engagement/session-binding"
+
+/** Validated engagement identity attached to one registry-tool invocation. */
+export interface ToolEngagement {
+  engagementId: string
+  target: string
+}
 
 /** One declared parameter, in registry declaration order. */
 export interface RegistryToolParamSpec {
@@ -1097,34 +1114,135 @@ function stripEngagementFlag(argv: string[]): string[] {
 }
 
 /**
- * Bind one invocation to the run's engagement.
+ * Bind one invocation to a validated engagement.
  *
- * A native tool used to run with no engagement identity, so its findings had
- * nowhere to be stored and its evidence was never written. The run's engagement
- * is opened once per run (see `engagementForRun`) and passed two ways: the
- * shims that accept it take `--engagement-id`, and every child receives
- * `ARGUS_ENGAGEMENT_ID` so a nested process can resolve the same engagement.
- * Model-supplied engagement ids are stripped: the run binding is authoritative.
+ * The engagement id arrives from the caller's validated session binding (see
+ * `resolveRegistryToolEngagement`). It is passed two ways: shims that accept it
+ * take `--engagement-id`, and every child receives `ARGUS_ENGAGEMENT_ID` so a
+ * nested worker process operates on the same engagement. Model-supplied
+ * engagement ids are stripped: the resolved binding is authoritative.
  *
- * All tools, including path-only tools, need an engagement. If none can be
- * opened the call fails closed before spawning anything.
+ * There is no fallback to a process-global pointer, `ARGUS_ENGAGEMENT_ID` from
+ * the parent environment, or the on-disk `run-engagement.json`: those are
+ * shared across sessions. All tools, including path-only tools, require a
+ * binding; without one the call fails closed before spawning anything.
  */
+function checkEngagementBinding(
+  spec: RegistryToolSpec,
+  params: Record<string, unknown>,
+  engagement: ToolEngagement | undefined,
+): { ok: true; engagement: ToolEngagement } | { ok: false; error: string } {
+  if (!engagement?.engagementId) {
+    return {
+      ok: false,
+      error:
+        `refusing to run ${spec.id}: no engagement is bound to this session or run. ` +
+        "Start an assessment with /assess, /recon, or /blitz, or open one by passing a target.",
+    }
+  }
+  let engagementId: string
+  try {
+    engagementId = validateEngagementId(engagement.engagementId, "engagementId")
+  } catch (error) {
+    return {
+      ok: false,
+      error: `refusing to run ${spec.id}: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const target = typeof engagement.target === "string" ? engagement.target.trim() : ""
+  if (spec.targetKind !== "path") {
+    const binding: EngagementBinding = {
+      engagementId,
+      target,
+      boundAt: 0,
+      source: "freeform",
+    }
+    const mismatch = targetMismatchError(binding, params["target"], spec.id)
+    if (mismatch) return { ok: false, error: mismatch }
+  }
+  return { ok: true, engagement: { engagementId, target } }
+}
+
+type Attempt<T> = { ok: true; value: T } | { ok: false; error: EngagementBindingError }
+
+function attempt<T>(effect: Effect.Effect<T, EngagementBindingError>): Effect.Effect<Attempt<T>> {
+  return effect.pipe(
+    Effect.map((value) => ({ ok: true as const, value })),
+    Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+  )
+}
+
+/**
+ * Resolve the validated engagement for a registry tool from the calling
+ * session's own binding (`Session.metadata`).
+ *
+ * - Existing binding: authoritative; a mismatched target is refused.
+ * - No binding, target supplied: opens and binds an engagement for this
+ *   session (free-flow security start).
+ * - No binding, no target: fails explicitly.
+ * - No session context: fails explicitly, never falls back to env/global/disk.
+ */
+export function resolveRegistryToolEngagement(
+  sessionID: SessionID,
+  spec: RegistryToolSpec,
+  params: Record<string, unknown>,
+): Effect.Effect<{ ok: true; binding: ToolEngagement } | { ok: false; error: string }> {
+  return Effect.gen(function* () {
+    const maybeService = yield* Effect.serviceOption(Session.Service)
+    if (Option.isNone(maybeService)) {
+      return {
+        ok: false as const,
+        error: `refusing to run ${spec.id}: no session context is available to resolve a validated engagement`,
+      }
+    }
+    const sessions = maybeService.value as unknown as SessionBindingStore
+    const rawTarget = typeof params["target"] === "string" ? String(params["target"]).trim() : ""
+    const target = spec.targetKind === "path" ? "" : rawTarget
+
+    const resolved = yield* attempt(resolveSessionBinding(sessions, sessionID))
+    if (!resolved.ok) {
+      return { ok: false as const, error: `refusing to run ${spec.id}: ${resolved.error.message}` }
+    }
+    const existing = resolved.value
+    if (existing) {
+      if (spec.targetKind !== "path") {
+        const mismatch = targetMismatchError(existing, rawTarget, spec.id)
+        if (mismatch) return { ok: false as const, error: mismatch }
+      }
+      return {
+        ok: true as const,
+        binding: { engagementId: existing.engagementId, target: existing.target },
+      }
+    }
+    if (!target) {
+      return {
+        ok: false as const,
+        error:
+          `refusing to run ${spec.id}: no engagement is bound to this session. ` +
+          "Start an assessment with /assess, /recon, or /blitz, or pass a target.",
+      }
+    }
+    const ensured = yield* attempt(ensureSessionBinding(sessions, sessionID, target))
+    if (!ensured.ok) {
+      return { ok: false as const, error: `refusing to run ${spec.id}: ${ensured.error.message}` }
+    }
+    return {
+      ok: true as const,
+      binding: { engagementId: ensured.value.engagementId, target: ensured.value.target },
+    }
+  })
+}
+
 function bindRunEngagement(
   spec: RegistryToolSpec,
   params: Record<string, unknown>,
   argv: string[],
+  engagement: ToolEngagement | undefined,
 ): { argv: string[]; env: Record<string, string>; error?: string } {
   const env = buildNativeToolEnv(spec)
-  const engagementId = engagementForRun(params["target"])
-  if (!engagementId) {
-    return {
-      argv,
-      env,
-      error:
-        `refusing to run ${spec.id}: no engagement is bound to this run. ` +
-        "Start an assessment with /assess, /recon, or /blitz, or set ARGUS_ENGAGEMENT_ID.",
-    }
-  }
+  const checked = checkEngagementBinding(spec, params, engagement)
+  if (!checked.ok) return { argv, env, error: checked.error }
+  const engagementId = checked.engagement.engagementId
   env["ARGUS_ENGAGEMENT_ID"] = engagementId
   const checkpoint = loadAuthCheckpointEnv(engagementId, spec, params)
   if (checkpoint.error) {
@@ -1257,6 +1375,7 @@ function shapeLauncherOutput(stdout: string, start: number, failed: boolean, fal
 export function runRegistryInvocation(
   spec: RegistryToolSpec,
   params: Record<string, unknown>,
+  engagement?: ToolEngagement,
 ): RegistryToolResult {
   const start = Date.now()
   const refused = preflight(spec, params, start)
@@ -1271,6 +1390,7 @@ export function runRegistryInvocation(
     spec,
     params,
     isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params)),
+    engagement,
   )
   if (binding.error) {
     return { success: false, data: "", error: binding.error, durationMs: Date.now() - start }
@@ -1337,6 +1457,7 @@ export function runRegistryInvocation(
 export function runRegistryInvocationAsync(
   spec: RegistryToolSpec,
   params: Record<string, unknown>,
+  engagement?: ToolEngagement,
 ): Promise<RegistryToolResult> {
   const start = Date.now()
   const refused = preflight(spec, params, start)
@@ -1356,6 +1477,7 @@ export function runRegistryInvocationAsync(
     spec,
     params,
     isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params)),
+    engagement,
   )
   if (binding.error) {
     return Promise.resolve({

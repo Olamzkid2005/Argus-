@@ -155,7 +155,7 @@ describe("buildRegistryArgv", () => {
 describe("runRegistryInvocation", () => {
   test("missing required env fails fast without spawning", () => {
     const spec: RegistryToolSpec = { ...KATANA_LIKE, requiredEnv: ["ARGUS_TEST_MISSING_KEY_XYZ"] }
-    const result = runRegistryInvocation(spec, { target: "https://t.example" })
+    const result = runRegistryInvocation(spec, { target: "https://t.example" }, ENGAGEMENT)
     expect(result.success).toBe(false)
     expect(result.error).toContain("ARGUS_TEST_MISSING_KEY_XYZ")
   })
@@ -177,7 +177,7 @@ describe("runRegistryInvocation", () => {
     process.env["ARGUS_SCOPE_MODE"] = "allowlist"
     process.env["ARGUS_ALLOWED_TARGETS"] = "https://allowed.example"
     try {
-      const result = runRegistryInvocation(KATANA_LIKE, { target: "https://evil.example" })
+      const result = runRegistryInvocation(KATANA_LIKE, { target: "https://evil.example" }, ENGAGEMENT)
       expect(result.success).toBe(false)
       expect(result.error).toContain("outside the engagement scope")
     } finally {
@@ -199,6 +199,10 @@ describe("runRegistryInvocation", () => {
 const ENV_FIXTURE = join(import.meta.dir, "..", "..", "fixtures", "env-dump.ts")
 const FIXTURE_TARGET = "https://t.example"
 const MARKER_VAR = "ARGUS_ENV_FIXTURE_MARKER"
+// Explicit validated engagement binding for every invocation in this file.
+// Milestone 1 removed the ARGUS_ENGAGEMENT_ID / on-disk / process-global
+// fallbacks: a native tool invocation must be handed a validated binding.
+const ENGAGEMENT = { engagementId: "ENG-native-test", target: FIXTURE_TARGET }
 
 function envFixtureSpec(overrides: Partial<RegistryToolSpec> = {}): RegistryToolSpec {
   return {
@@ -327,7 +331,7 @@ describe("native tool child environment", () => {
     const token = "ghp_fixture_optional_token"
     withEnv({ GITHUB_TOKEN: token }, () => {
       const spec = envFixtureSpec({ optionalEnv: ["GITHUB_TOKEN"] })
-      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET }, ENGAGEMENT)
       expect(result.success).toBe(true)
       expect(childEnvOf(result.data)["GITHUB_TOKEN"]).toBe(token)
     })
@@ -336,7 +340,7 @@ describe("native tool child environment", () => {
   test("a tool that does not declare GITHUB_TOKEN never receives it", () => {
     const token = "ghp_fixture_undeclared_token"
     withEnv({ GITHUB_TOKEN: token }, () => {
-      const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET }, ENGAGEMENT)
       expect(result.success).toBe(true)
       const childEnv = childEnvOf(result.data)
       expect(childEnv).not.toHaveProperty("GITHUB_TOKEN")
@@ -348,7 +352,7 @@ describe("native tool child environment", () => {
     const value = "fixture-required-value"
     withEnv({ ARGUS_TEST_REQUIRED_KEY: value }, () => {
       const spec = envFixtureSpec({ requiredEnv: ["ARGUS_TEST_REQUIRED_KEY"] })
-      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET }, ENGAGEMENT)
       expect(result.success).toBe(true)
       expect(childEnvOf(result.data)["ARGUS_TEST_REQUIRED_KEY"]).toBe(value)
     })
@@ -361,7 +365,7 @@ describe("native tool child environment", () => {
         requiredEnv: ["ARGUS_TEST_MISSING_KEY_XYZ"],
         optionalEnv: [MARKER_VAR],
       })
-      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET }, ENGAGEMENT)
       expect(result.success).toBe(false)
       expect(result.error).toContain("ARGUS_TEST_MISSING_KEY_XYZ")
       // The fixture writes this marker when it runs: absent proves no spawn.
@@ -375,7 +379,7 @@ describe("native tool child environment", () => {
       const spec = envFixtureSpec({
         optionalEnv: ["ARGUS_TEST_MISSING_OPTIONAL_XYZ", MARKER_VAR],
       })
-      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET }, ENGAGEMENT)
       expect(result.success).toBe(true)
       expect(existsSync(marker)).toBe(true)
       expect(readFileSync(marker, "utf-8")).toContain("spawned")
@@ -393,7 +397,7 @@ describe("native tool child environment", () => {
       UNRELATED_SETTING: "plain-fixture-unexposed",
     }
     withEnv(secrets, () => {
-      const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET }, ENGAGEMENT)
       expect(result.success).toBe(true)
       const childEnv = childEnvOf(result.data)
       for (const name of Object.keys(secrets)) {
@@ -416,7 +420,7 @@ describe("native tool child environment", () => {
       },
       async () => {
         const spec = envFixtureSpec({ optionalEnv: ["GITHUB_TOKEN"] })
-        const result = await runRegistryInvocationAsync(spec, { target: FIXTURE_TARGET })
+        const result = await runRegistryInvocationAsync(spec, { target: FIXTURE_TARGET }, ENGAGEMENT)
         expect(result.success).toBe(true)
         const childEnv = childEnvOf(result.data)
         expect(childEnv["GITHUB_TOKEN"]).toBe(token)
@@ -679,6 +683,7 @@ describe("native child I/O and environment boundaries", () => {
     const result = runRegistryInvocation(
       { ...KATANA_LIKE, command: process.execPath, args: ["-e", code] },
       { target: FIXTURE_TARGET },
+      ENGAGEMENT,
     )
 
     expect(result.success).toBe(true)
@@ -700,6 +705,7 @@ describe("native child I/O and environment boundaries", () => {
     const result = await runRegistryInvocationAsync(
       { ...KATANA_LIKE, command: process.execPath, args: ["-e", code] },
       { target: FIXTURE_TARGET },
+      ENGAGEMENT,
     )
 
     expect(result.success).toBe(true)
@@ -712,6 +718,7 @@ describe("native child I/O and environment boundaries", () => {
     const result = runRegistryInvocation(
       { ...KATANA_LIKE, command: process.execPath, args: ["-e", code] },
       { target: FIXTURE_TARGET },
+      ENGAGEMENT,
     )
 
     expect(result.success).toBe(false)
@@ -726,7 +733,7 @@ describe("native child I/O and environment boundaries", () => {
         requiredEnv: ["ARGUS_TEST_SECRET_TOKEN"],
       })
 
-      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET }, ENGAGEMENT)
 
       expect(result.success).toBe(false)
       expect(result.error).not.toContain("fixture-only-super-secret")
@@ -738,6 +745,7 @@ describe("native child I/O and environment boundaries", () => {
     const result = runRegistryInvocation(
       { ...KATANA_LIKE, command: process.execPath, args: ["-e", "process.stdout.write(process.cwd())"] },
       { target: FIXTURE_TARGET },
+      ENGAGEMENT,
     )
 
     expect(result.success).toBe(true)
@@ -748,6 +756,7 @@ describe("native child I/O and environment boundaries", () => {
     const result = runRegistryInvocation(
       { ...KATANA_LIKE, command: process.execPath, args: ["-e", "process.stdout.write(process.env.PATH ?? '')"] },
       { target: FIXTURE_TARGET },
+      ENGAGEMENT,
     )
 
     expect(result.success).toBe(true)
@@ -770,9 +779,10 @@ describe("engagement binding", () => {
           ARGUS_DATA_DIR: scratch,
         },
         () => {
-          const result = runRegistryInvocation(envFixtureSpec({ optionalEnv: [MARKER_VAR] }), {
-            target: FIXTURE_TARGET,
-          })
+          const result = runRegistryInvocation(
+            envFixtureSpec({ optionalEnv: [MARKER_VAR] }),
+            { target: FIXTURE_TARGET },
+          )
           expect(result.success).toBe(false)
           expect(result.error).toContain("no engagement is bound")
           expect(result.error).toContain("/assess")
@@ -817,15 +827,17 @@ describe("engagement binding", () => {
   })
 
   test("every child receives the run engagement id", () => {
-    const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET })
+    const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET }, ENGAGEMENT)
     expect(result.success).toBe(true)
     expect(childEnvOf(result.data)["ARGUS_ENGAGEMENT_ID"]).toBe("ENG-native-test")
   })
 
   test("a path-only tool is bound to the run engagement", () => {
-    const result = runRegistryInvocation(envFixtureSpec({ targetKind: "path" }), {
-      target: ENV_FIXTURE,
-    })
+    const result = runRegistryInvocation(
+      envFixtureSpec({ targetKind: "path" }),
+      { target: ENV_FIXTURE },
+      ENGAGEMENT,
+    )
     expect(result.success).toBe(true)
     expect(childEnvOf(result.data)["ARGUS_ENGAGEMENT_ID"]).toBe("ENG-native-test")
   })
@@ -837,10 +849,14 @@ describe("engagement binding", () => {
         { name: "engagement_id", flag: "--engagement-id" },
       ],
     })
-    const result = runRegistryInvocation(spec, {
-      target: FIXTURE_TARGET,
-      engagement_id: "ENG-model-supplied",
-    })
+    const result = runRegistryInvocation(
+      spec,
+      {
+        target: FIXTURE_TARGET,
+        engagement_id: "ENG-model-supplied",
+      },
+      ENGAGEMENT,
+    )
     expect(result.success).toBe(true)
     const body = JSON.parse(result.data) as { argv: string[]; env: Record<string, string> }
     expect(body.argv).toContain("--engagement-id")
@@ -916,7 +932,7 @@ describe("engagement attach failure (BUG-004)", () => {
         "process.exit(3)",
       ].join(";")
 
-      const result = runRegistryInvocation(attachSpec(code), { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(attachSpec(code), { target: FIXTURE_TARGET }, ENGAGEMENT)
 
       expect(result.success).toBe(true)
       expect(result.data).toContain("AI_ENDPOINT_EXPOSURE")
@@ -930,7 +946,7 @@ describe("engagement attach failure (BUG-004)", () => {
         "process.exit(3)",
       ].join(";")
 
-      const result = runRegistryInvocation(attachSpec(code), { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(attachSpec(code), { target: FIXTURE_TARGET }, ENGAGEMENT)
       const formatted = formatRegistryResult("ai-surface", result)
 
       expect(formatted.output).toContain("completed with issues")
@@ -946,7 +962,7 @@ describe("engagement attach failure (BUG-004)", () => {
         "process.exit(3)",
       ].join(";")
 
-      const result = await runRegistryInvocationAsync(attachSpec(code), { target: FIXTURE_TARGET })
+      const result = await runRegistryInvocationAsync(attachSpec(code), { target: FIXTURE_TARGET }, ENGAGEMENT)
 
       expect(result.success).toBe(true)
       expect(result.error).toContain("could not attach the run")
@@ -954,7 +970,7 @@ describe("engagement attach failure (BUG-004)", () => {
 
   test("any other non-zero exit is still a failure", () =>
     withEngagementId(() => {
-      const result = runRegistryInvocation(attachSpec("process.exit(2)"), { target: FIXTURE_TARGET })
+      const result = runRegistryInvocation(attachSpec("process.exit(2)"), { target: FIXTURE_TARGET }, ENGAGEMENT)
       expect(result.success).toBe(false)
     }))
 })

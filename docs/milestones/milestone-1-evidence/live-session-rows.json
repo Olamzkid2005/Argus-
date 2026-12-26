@@ -1,0 +1,31 @@
+{
+  "S1": {
+    "id": "ses_d4fa82851ffezZgVhXltK6NqLw",
+    "title": "M1-live-A",
+    "metadata": {
+      "argus.engagement": {
+        "engagementId": "7d05c690-f178-4333-ba9a-31e39498f398",
+        "target": "https://lab-live.example",
+        "boundAt": 1798255000000,
+        "source": "assess"
+      }
+    }
+  },
+  "S2": {
+    "id": "ses_d4fa827eeffePfmd3Wa7n0Y3xo",
+    "title": "M1-live-B",
+    "metadata": {
+      "argus.engagement": {
+        "engagementId": "719ea93c-0e3a-4642-91d3-31a46274ddfd",
+        "target": "https://other-live.example",
+        "boundAt": 1798255100000,
+        "source": "freeform"
+      }
+    }
+  },
+  "S3": {
+    "id": "ses_d4fa7154fffeupd6tHvDxkrpEf",
+    "title": "M1-live-S3-new",
+    "metadata": null
+  }
+}

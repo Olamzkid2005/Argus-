@@ -189,6 +189,33 @@ def create_engagement(
     return ensure_engagement(new_id, target, org_id=org_id, db_path=db_path)
 
 
+def lookup_engagement(
+    engagement_id: str,
+    *,
+    db_path: Path | None = None,
+) -> dict | None:
+    """Return the stored engagement row for *engagement_id*, or ``None``.
+
+    Read-only: used to validate a session's engagement binding on resume
+    without creating or mutating a record. The id is matched exactly as stored.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id:
+        return None
+    path = db_path or default_db_path()
+    if not path.exists():
+        return None
+    conn = _open(path)
+    try:
+        row = conn.execute(
+            "SELECT id, target, target_url, org_id, status FROM engagements WHERE id = ?",
+            (engagement_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        conn.close()
+
+
 def evidence_path(engagement_id: str, tool: str) -> Path:
     """Where one tool's raw output for *engagement_id* is kept."""
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -777,10 +804,28 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Open one engagement for a TUI run and print its id."
     )
-    parser.add_argument("--target", required=True)
+    parser.add_argument("--target", default="")
     parser.add_argument("--engagement-id", default="")
+    parser.add_argument(
+        "--lookup",
+        default="",
+        help="Print the stored engagement row for this id as JSON (read-only)",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON")
     args = parser.parse_args()
+
+    if args.lookup:
+        row = lookup_engagement(args.lookup)
+        payload = {
+            "found": row is not None,
+            "engagement": row,
+            "db": str(default_db_path()),
+        }
+        print(json.dumps(payload))
+        return 0
+
+    if not args.target:
+        parser.error("--target is required unless --lookup is used")
 
     engagement_id = create_engagement(args.target, engagement_id=args.engagement_id or None)
     payload = {

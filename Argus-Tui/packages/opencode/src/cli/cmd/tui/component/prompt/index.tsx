@@ -1316,13 +1316,54 @@ export function Prompt(props: PromptProps) {
               void (async () => {
                 try {
                   const { runTuiAssessment } = await import("@/argus/tui/assessment-run")
-                  await runTuiAssessment({
-                    target: parsed.target,
-                    mode: cmdName === "recon" ? "recon" : "assess",
-                    cacheMode: parsed.cacheMode,
-                    verbose: parsed.verbose,
-                    model: `${selectedModel.providerID}/${selectedModel.modelID}`,
-                  })
+                  const { ENGAGEMENT_METADATA_KEY } = await import("@/argus/engagement/session-binding")
+                  const outcome = await runTuiAssessment(
+                    {
+                      target: parsed.target,
+                      mode: cmdName === "recon" ? "recon" : "assess",
+                      cacheMode: parsed.cacheMode,
+                      verbose: parsed.verbose,
+                      model: `${selectedModel.providerID}/${selectedModel.modelID}`,
+                    },
+                    {
+                      onEngagement: async (engagement) => {
+                        // Bind this engagement explicitly to the originating
+                        // session: the session's own metadata is the
+                        // authoritative identity every tool resolves from.
+                        if (!sessionID) return
+                        const current = sync.session.get(sessionID)
+                        const metadata = {
+                          ...(current?.metadata ?? {}),
+                          [ENGAGEMENT_METADATA_KEY]: {
+                            engagementId: engagement.id,
+                            target: engagement.target,
+                            boundAt: Date.now(),
+                            source: "assess",
+                          },
+                        }
+                        await sdk.client.session.update({ sessionID, metadata }).catch(() => undefined)
+                      },
+                    },
+                  )
+                  if (outcome?.engagementId && sessionID) {
+                    const current = sync.session.get(sessionID)
+                    if (!current?.metadata?.[ENGAGEMENT_METADATA_KEY]) {
+                      await sdk.client.session
+                        .update({
+                          sessionID,
+                          metadata: {
+                            ...(current?.metadata ?? {}),
+                            [ENGAGEMENT_METADATA_KEY]: {
+                              engagementId: outcome.engagementId,
+                              target: parsed.target,
+                              boundAt: Date.now(),
+                              source: "assess",
+                            },
+                          },
+                        })
+                        .catch(() => undefined)
+                    }
+                  }
                 } catch (err) {
                   toast.show({
                     variant: "error",

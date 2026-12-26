@@ -379,3 +379,33 @@ def test_attach_run_accepts_numeric_parser_severity(store):
     rows = _rows(store, engagement_id)
     assert len(rows) == 1
     assert rows[0]["severity"] == "HIGH"
+
+
+def test_lookup_engagement_is_read_only_and_matches_target(store):
+    engagement_id = run_engagement.create_engagement("https://target.test")
+    row = run_engagement.lookup_engagement(engagement_id)
+    assert row is not None
+    assert row["id"] == engagement_id
+    assert row["target"] == "https://target.test"
+    # Unknown or malformed ids are a clean absence, never an exception.
+    assert run_engagement.lookup_engagement("00000000-0000-0000-0000-000000000000") is None
+    assert run_engagement.lookup_engagement("") is None
+    assert run_engagement.lookup_engagement("not-an-id") is None
+
+
+def test_lookup_engagement_cli_reports_found_and_missing(store, capsys):
+    engagement_id = run_engagement.create_engagement("https://target.test")
+    original = sys.argv
+    try:
+        sys.argv = ["run_engagement.py", "--lookup", engagement_id]
+        assert run_engagement.main() == 0
+        found = json.loads(capsys.readouterr().out)
+        assert found["found"] is True
+        assert found["engagement"]["id"] == engagement_id
+
+        sys.argv = ["run_engagement.py", "--lookup", "00000000-0000-0000-0000-000000000000"]
+        assert run_engagement.main() == 0
+        missing = json.loads(capsys.readouterr().out)
+        assert missing["found"] is False
+    finally:
+        sys.argv = original

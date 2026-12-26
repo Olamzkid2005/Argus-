@@ -61,6 +61,7 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { argusFreeformPrompt } from "@/argus/prompt/freeform"
 import { loadAutoArgusBrief } from "@/argus/prompt/auto-brief"
+import { readEngagementBinding } from "@/argus/engagement/session-binding"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
@@ -1444,7 +1445,16 @@ export const layer = Layer.effect(
               MessageV2.toModelMessagesEffect(msgs, model),
             ])
             const argus = argusFreeformPrompt()
-            const autoBrief = yield* Effect.promise(() => loadAutoArgusBrief()).pipe(
+            // The pre-recon brief belongs to the engagement this session is
+            // bound to (Session.metadata), never a process-global pointer.
+            const briefBinding = (() => {
+              try {
+                return readEngagementBinding(session.metadata)
+              } catch {
+                return undefined
+              }
+            })()
+            const autoBrief = yield* Effect.promise(() => loadAutoArgusBrief(briefBinding)).pipe(
               Effect.catch(() => Effect.succeed(undefined)),
             )
             const system = [

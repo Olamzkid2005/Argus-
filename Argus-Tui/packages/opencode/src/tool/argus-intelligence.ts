@@ -18,10 +18,13 @@ import * as Tool from "./tool"
 import { isSensitiveEnvName, redactSensitiveEnvValues } from "./argus-tools"
 import { PROJECT_ROOT } from "../argus/shared/path"
 import {
-  currentRunContext,
-  engagementForRun,
-  resetRunEngagement,
-} from "../argus/engagement/run-context"
+  ensureSessionBinding,
+  resolveSessionBinding,
+  targetMismatchError,
+  validateEngagementId,
+  type SessionBindingStore,
+} from "../argus/engagement/session-binding"
+import { Session } from "@/session/session"
 import { Todo } from "../session/todo"
 import { loadSkillGuidanceForPlanning } from "../argus/skills/planner-bridge"
 import type { SkillReference } from "../argus/skills/types"
@@ -493,10 +496,11 @@ function unavailable(reason: string, engagementID = "", target = ""): IntelBrief
   return { available: false, reason, engagement_id: engagementID, target }
 }
 
-export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, Todo.Service>(
+export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, Todo.Service | Session.Service>(
   "argus-intelligence",
   Effect.gen(function* () {
     const todo = yield* Todo.Service
+    const sessions = yield* Session.Service
 
     return {
       description: DESCRIPTION,
@@ -512,25 +516,44 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
 
           const explicitTarget =
             typeof params.target === "string" ? params.target.trim() : ""
-          const context = currentRunContext()
-          const scope = resolveIntelligenceScope(explicitTarget, context)
-          const target = scope.target
-          let engagementId = scope.engagementId
-          if (scope.reopen) {
-            const targetChanged = Boolean(
-              explicitTarget && context?.target && explicitTarget !== context.target,
+          // Engagement identity comes from this session's own validated
+          // binding (Session.metadata), never from the process-global run
+          // context, the environment or the on-disk pointer. An unbound
+          // session with an explicit target opens and binds one; a target
+          // that differs from the bound target is refused.
+          const bindingStore = sessions as unknown as SessionBindingStore
+          const resolved = yield* resolveSessionBinding(bindingStore, ctx.sessionID).pipe(
+            Effect.map((value) => ({ ok: true as const, value })),
+            Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+          )
+          const refused = (reason: string) => ({
+            title: "Argus intelligence refused",
+            output: JSON.stringify(unavailable(reason, "", explicitTarget)),
+            metadata: {
+              engagementID: "",
+              target: explicitTarget,
+              available: false,
+              suggestedTodos: 0,
+              todosAdded: 0,
+              synced: false,
+            },
+          })
+          if (!resolved.ok) return refused(resolved.error.message)
+          let binding = resolved.value
+          if (!binding && explicitTarget) {
+            const ensured = yield* ensureSessionBinding(bindingStore, ctx.sessionID, explicitTarget).pipe(
+              Effect.map((value) => ({ ok: true as const, value })),
+              Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
             )
-            if (targetChanged) resetRunEngagement()
-            const opened = engagementForRun(target)
-            if (opened) {
-              // resetRunEngagement cleared the prior run binding, so a new
-              // engagement is opened unless ARGUS_ENGAGEMENT_ID pins one —
-              // and an operator pin always wins, even for another target.
-              engagementId = opened
-            } else if (targetChanged) {
-              engagementId = ""
-            }
+            if (!ensured.ok) return refused(ensured.error.message)
+            binding = ensured.value
           }
+          if (binding && explicitTarget) {
+            const mismatch = targetMismatchError(binding, explicitTarget, "argus-intelligence")
+            if (mismatch) return refused(mismatch)
+          }
+          const engagementId = binding ? validateEngagementId(binding.engagementId, "engagementId") : ""
+          const target = binding ? binding.target.trim() : explicitTarget
 
           const objective = typeof params.objective === "string" ? params.objective.trim() : ""
           const maxObjectives = resolveMaxObjectives(params.max_objectives)

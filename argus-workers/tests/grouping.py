@@ -106,6 +106,9 @@ IMPORT_GROUPS: dict[str, tuple[str, ...]] = {
 # Files whose content overlaps subsystems and whose dominant group cannot be
 # inferred from a single rule. Keep this list short and justified.
 EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
+    # Engagement-id format compatibility spans local persistence, structured
+    # logging and policy/scope lookups; it protects security attribution.
+    "test_engagement_id_formats.py": ("security", "workers"),
     # The registry validation runs inside every group so membership is verified
     # automatically whichever group a developer executes.
     "test_test_grouping.py": GROUPS,

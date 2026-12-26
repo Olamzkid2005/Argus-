@@ -17,6 +17,7 @@ import * as Tool from "./tool"
 import {
   describeRegistryTool,
   formatRegistryResult,
+  resolveRegistryToolEngagement,
   runRegistryInvocationAsync,
 } from "./argus-tools"
 import {
@@ -122,8 +123,12 @@ export const AiSurfaceTool = Tool.define(
       parameters: AiSurfaceToolParameters,
       execute: (params: Schema.Schema.Type<typeof AiSurfaceToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, AiSurfaceToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(AiSurfaceToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(AiSurfaceToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(AiSurfaceToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(AiSurfaceToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -143,8 +148,12 @@ export const AiVulnScannerTool = Tool.define(
       parameters: AiVulnScannerToolParameters,
       execute: (params: Schema.Schema.Type<typeof AiVulnScannerToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, AiVulnScannerToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(AiVulnScannerToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(AiVulnScannerToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(AiVulnScannerToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(AiVulnScannerToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -163,8 +172,12 @@ export const AlterxTool = Tool.define(
       parameters: AlterxToolParameters,
       execute: (params: Schema.Schema.Type<typeof AlterxToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, AlterxToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(AlterxToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(AlterxToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(AlterxToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(AlterxToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -183,8 +196,12 @@ export const AmassTool = Tool.define(
       parameters: AmassToolParameters,
       execute: (params: Schema.Schema.Type<typeof AmassToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, AmassToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(AmassToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(AmassToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(AmassToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(AmassToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -204,8 +221,12 @@ export const ApiSpecTool = Tool.define(
       parameters: ApiSpecToolParameters,
       execute: (params: Schema.Schema.Type<typeof ApiSpecToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ApiSpecToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ApiSpecToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ApiSpecToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ApiSpecToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ApiSpecToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -224,8 +245,12 @@ export const ArjunTool = Tool.define(
       parameters: ArjunToolParameters,
       execute: (params: Schema.Schema.Type<typeof ArjunToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ArjunToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ArjunToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ArjunToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ArjunToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ArjunToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -245,8 +270,12 @@ export const AssessmentOrchestratorTool = Tool.define(
       parameters: AssessmentOrchestratorToolParameters,
       execute: (params: Schema.Schema.Type<typeof AssessmentOrchestratorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, AssessmentOrchestratorToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(AssessmentOrchestratorToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(AssessmentOrchestratorToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(AssessmentOrchestratorToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(AssessmentOrchestratorToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -266,8 +295,12 @@ export const AttackPathGeneratorTool = Tool.define(
       parameters: AttackPathGeneratorToolParameters,
       execute: (params: Schema.Schema.Type<typeof AttackPathGeneratorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, AttackPathGeneratorToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(AttackPathGeneratorToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(AttackPathGeneratorToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(AttackPathGeneratorToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(AttackPathGeneratorToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -287,8 +320,12 @@ export const AttackSurfaceMapperTool = Tool.define(
       parameters: AttackSurfaceMapperToolParameters,
       execute: (params: Schema.Schema.Type<typeof AttackSurfaceMapperToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, AttackSurfaceMapperToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(AttackSurfaceMapperToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(AttackSurfaceMapperToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(AttackSurfaceMapperToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(AttackSurfaceMapperToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -307,8 +344,12 @@ export const BanditTool = Tool.define(
       parameters: BanditToolParameters,
       execute: (params: Schema.Schema.Type<typeof BanditToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, BanditToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(BanditToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(BanditToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(BanditToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(BanditToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -327,8 +368,12 @@ export const BrakemanTool = Tool.define(
       parameters: BrakemanToolParameters,
       execute: (params: Schema.Schema.Type<typeof BrakemanToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, BrakemanToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(BrakemanToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(BrakemanToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(BrakemanToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(BrakemanToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -348,8 +393,12 @@ export const BrowserSecurityOperatorTool = Tool.define(
       parameters: BrowserSecurityOperatorToolParameters,
       execute: (params: Schema.Schema.Type<typeof BrowserSecurityOperatorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, BrowserSecurityOperatorToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(BrowserSecurityOperatorToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(BrowserSecurityOperatorToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(BrowserSecurityOperatorToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(BrowserSecurityOperatorToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -368,8 +417,12 @@ export const BucketUploadTool = Tool.define(
       parameters: BucketUploadToolParameters,
       execute: (params: Schema.Schema.Type<typeof BucketUploadToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, BucketUploadToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(BucketUploadToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(BucketUploadToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(BucketUploadToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(BucketUploadToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -388,8 +441,12 @@ export const ChaosTool = Tool.define(
       parameters: ChaosToolParameters,
       execute: (params: Schema.Schema.Type<typeof ChaosToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ChaosToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ChaosToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ChaosToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ChaosToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ChaosToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -408,8 +465,12 @@ export const CloudEnumTool = Tool.define(
       parameters: CloudEnumToolParameters,
       execute: (params: Schema.Schema.Type<typeof CloudEnumToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, CloudEnumToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(CloudEnumToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(CloudEnumToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(CloudEnumToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(CloudEnumToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -429,8 +490,12 @@ export const CloudMetadataProbeTool = Tool.define(
       parameters: CloudMetadataProbeToolParameters,
       execute: (params: Schema.Schema.Type<typeof CloudMetadataProbeToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, CloudMetadataProbeToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(CloudMetadataProbeToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(CloudMetadataProbeToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(CloudMetadataProbeToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(CloudMetadataProbeToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -449,8 +514,12 @@ export const CommixTool = Tool.define(
       parameters: CommixToolParameters,
       execute: (params: Schema.Schema.Type<typeof CommixToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, CommixToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(CommixToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(CommixToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(CommixToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(CommixToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -472,8 +541,12 @@ export const CoverageReportTool = Tool.define(
       parameters: CoverageReportToolParameters,
       execute: (params: Schema.Schema.Type<typeof CoverageReportToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, CoverageReportToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(CoverageReportToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(CoverageReportToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(CoverageReportToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(CoverageReportToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -494,8 +567,12 @@ export const DalfoxTool = Tool.define(
       parameters: DalfoxToolParameters,
       execute: (params: Schema.Schema.Type<typeof DalfoxToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, DalfoxToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(DalfoxToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(DalfoxToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(DalfoxToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(DalfoxToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -514,8 +591,12 @@ export const DnsxTool = Tool.define(
       parameters: DnsxToolParameters,
       execute: (params: Schema.Schema.Type<typeof DnsxToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, DnsxToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(DnsxToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(DnsxToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(DnsxToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(DnsxToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -535,8 +616,12 @@ export const EngagementAnalyticsEngineTool = Tool.define(
       parameters: EngagementAnalyticsEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof EngagementAnalyticsEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, EngagementAnalyticsEngineToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(EngagementAnalyticsEngineToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(EngagementAnalyticsEngineToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(EngagementAnalyticsEngineToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(EngagementAnalyticsEngineToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -555,8 +640,12 @@ export const EslintTool = Tool.define(
       parameters: EslintToolParameters,
       execute: (params: Schema.Schema.Type<typeof EslintToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, EslintToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(EslintToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(EslintToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(EslintToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(EslintToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -576,8 +665,12 @@ export const EvidenceIntelligenceEngineTool = Tool.define(
       parameters: EvidenceIntelligenceEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof EvidenceIntelligenceEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, EvidenceIntelligenceEngineToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(EvidenceIntelligenceEngineToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(EvidenceIntelligenceEngineToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(EvidenceIntelligenceEngineToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(EvidenceIntelligenceEngineToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -597,8 +690,12 @@ export const ExecutiveReportGeneratorTool = Tool.define(
       parameters: ExecutiveReportGeneratorToolParameters,
       execute: (params: Schema.Schema.Type<typeof ExecutiveReportGeneratorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ExecutiveReportGeneratorToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ExecutiveReportGeneratorToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ExecutiveReportGeneratorToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ExecutiveReportGeneratorToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ExecutiveReportGeneratorToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -619,8 +716,12 @@ export const FfufTool = Tool.define(
       parameters: FfufToolParameters,
       execute: (params: Schema.Schema.Type<typeof FfufToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, FfufToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(FfufToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(FfufToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(FfufToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(FfufToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -640,8 +741,12 @@ export const FindingCorrelationEngineTool = Tool.define(
       parameters: FindingCorrelationEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof FindingCorrelationEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, FindingCorrelationEngineToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(FindingCorrelationEngineToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(FindingCorrelationEngineToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(FindingCorrelationEngineToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(FindingCorrelationEngineToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -664,8 +769,12 @@ export const FindingVerifierTool = Tool.define(
       parameters: FindingVerifierToolParameters,
       execute: (params: Schema.Schema.Type<typeof FindingVerifierToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, FindingVerifierToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(FindingVerifierToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(FindingVerifierToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(FindingVerifierToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(FindingVerifierToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -684,8 +793,12 @@ export const GauTool = Tool.define(
       parameters: GauToolParameters,
       execute: (params: Schema.Schema.Type<typeof GauToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, GauToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(GauToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(GauToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(GauToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(GauToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -704,8 +817,12 @@ export const GithubEndpointsTool = Tool.define(
       parameters: GithubEndpointsToolParameters,
       execute: (params: Schema.Schema.Type<typeof GithubEndpointsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, GithubEndpointsToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(GithubEndpointsToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(GithubEndpointsToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(GithubEndpointsToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(GithubEndpointsToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -725,8 +842,12 @@ export const GitleaksTool = Tool.define(
       parameters: GitleaksToolParameters,
       execute: (params: Schema.Schema.Type<typeof GitleaksToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, GitleaksToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(GitleaksToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(GitleaksToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(GitleaksToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(GitleaksToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -745,8 +866,12 @@ export const GosecTool = Tool.define(
       parameters: GosecToolParameters,
       execute: (params: Schema.Schema.Type<typeof GosecToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, GosecToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(GosecToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(GosecToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(GosecToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(GosecToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -766,8 +891,12 @@ export const GospiderTool = Tool.define(
       parameters: GospiderToolParameters,
       execute: (params: Schema.Schema.Type<typeof GospiderToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, GospiderToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(GospiderToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(GospiderToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(GospiderToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(GospiderToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -786,8 +915,12 @@ export const GraphqlTool = Tool.define(
       parameters: GraphqlToolParameters,
       execute: (params: Schema.Schema.Type<typeof GraphqlToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, GraphqlToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(GraphqlToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(GraphqlToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(GraphqlToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(GraphqlToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -809,8 +942,12 @@ export const HttpRequestTool = Tool.define(
       parameters: HttpRequestToolParameters,
       execute: (params: Schema.Schema.Type<typeof HttpRequestToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, HttpRequestToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(HttpRequestToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(HttpRequestToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(HttpRequestToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(HttpRequestToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -829,8 +966,12 @@ export const HttpxTool = Tool.define(
       parameters: HttpxToolParameters,
       execute: (params: Schema.Schema.Type<typeof HttpxToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, HttpxToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(HttpxToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(HttpxToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(HttpxToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(HttpxToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -856,8 +997,12 @@ export const HydraTool = Tool.define(
       parameters: HydraToolParameters,
       execute: (params: Schema.Schema.Type<typeof HydraToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, HydraToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(HydraToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(HydraToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(HydraToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(HydraToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -877,8 +1022,12 @@ export const InfrastructureSecurityAnalyzerTool = Tool.define(
       parameters: InfrastructureSecurityAnalyzerToolParameters,
       execute: (params: Schema.Schema.Type<typeof InfrastructureSecurityAnalyzerToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, InfrastructureSecurityAnalyzerToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(InfrastructureSecurityAnalyzerToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(InfrastructureSecurityAnalyzerToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(InfrastructureSecurityAnalyzerToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(InfrastructureSecurityAnalyzerToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -898,8 +1047,12 @@ export const InjectorTool = Tool.define(
       parameters: InjectorToolParameters,
       execute: (params: Schema.Schema.Type<typeof InjectorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, InjectorToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(InjectorToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(InjectorToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(InjectorToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(InjectorToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -918,8 +1071,12 @@ export const JwtToolTool = Tool.define(
       parameters: JwtToolToolParameters,
       execute: (params: Schema.Schema.Type<typeof JwtToolToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, JwtToolToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(JwtToolToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(JwtToolToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(JwtToolToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(JwtToolToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -939,8 +1096,12 @@ export const KatanaTool = Tool.define(
       parameters: KatanaToolParameters,
       execute: (params: Schema.Schema.Type<typeof KatanaToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, KatanaToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(KatanaToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(KatanaToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(KatanaToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(KatanaToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -959,8 +1120,12 @@ export const ListTool = Tool.define(
       parameters: ListToolParameters,
       execute: (params: Schema.Schema.Type<typeof ListToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ListToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ListToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ListToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ListToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ListToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -982,8 +1147,12 @@ export const LlmExploitSampleTool = Tool.define(
       parameters: LlmExploitSampleToolParameters,
       execute: (params: Schema.Schema.Type<typeof LlmExploitSampleToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, LlmExploitSampleToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(LlmExploitSampleToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(LlmExploitSampleToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(LlmExploitSampleToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(LlmExploitSampleToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1003,8 +1172,12 @@ export const LlmPolyglotTool = Tool.define(
       parameters: LlmPolyglotToolParameters,
       execute: (params: Schema.Schema.Type<typeof LlmPolyglotToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, LlmPolyglotToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(LlmPolyglotToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(LlmPolyglotToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(LlmPolyglotToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(LlmPolyglotToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1026,8 +1199,12 @@ export const LoginTool = Tool.define(
       parameters: LoginToolParameters,
       execute: (params: Schema.Schema.Type<typeof LoginToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, LoginToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(LoginToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(LoginToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(LoginToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(LoginToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1047,8 +1224,12 @@ export const MasscanTool = Tool.define(
       parameters: MasscanToolParameters,
       execute: (params: Schema.Schema.Type<typeof MasscanToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, MasscanToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(MasscanToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(MasscanToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(MasscanToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(MasscanToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1069,8 +1250,12 @@ export const NaabuTool = Tool.define(
       parameters: NaabuToolParameters,
       execute: (params: Schema.Schema.Type<typeof NaabuToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, NaabuToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(NaabuToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(NaabuToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(NaabuToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(NaabuToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1089,8 +1274,12 @@ export const NiktoTool = Tool.define(
       parameters: NiktoToolParameters,
       execute: (params: Schema.Schema.Type<typeof NiktoToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, NiktoToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(NiktoToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(NiktoToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(NiktoToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(NiktoToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1110,8 +1299,12 @@ export const NmapTool = Tool.define(
       parameters: NmapToolParameters,
       execute: (params: Schema.Schema.Type<typeof NmapToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, NmapToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(NmapToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(NmapToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(NmapToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(NmapToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1130,8 +1323,12 @@ export const NpmAuditTool = Tool.define(
       parameters: NpmAuditToolParameters,
       execute: (params: Schema.Schema.Type<typeof NpmAuditToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, NpmAuditToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(NpmAuditToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(NpmAuditToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(NpmAuditToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(NpmAuditToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1153,8 +1350,12 @@ export const NucleiTool = Tool.define(
       parameters: NucleiToolParameters,
       execute: (params: Schema.Schema.Type<typeof NucleiToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, NucleiToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(NucleiToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(NucleiToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(NucleiToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(NucleiToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1173,8 +1374,12 @@ export const PhpcsTool = Tool.define(
       parameters: PhpcsToolParameters,
       execute: (params: Schema.Schema.Type<typeof PhpcsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, PhpcsToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(PhpcsToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(PhpcsToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(PhpcsToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(PhpcsToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1193,8 +1398,12 @@ export const PipAuditTool = Tool.define(
       parameters: PipAuditToolParameters,
       execute: (params: Schema.Schema.Type<typeof PipAuditToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, PipAuditToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(PipAuditToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(PipAuditToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(PipAuditToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(PipAuditToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1222,8 +1431,12 @@ export const PlaywrightBolaTool = Tool.define(
       parameters: PlaywrightBolaToolParameters,
       execute: (params: Schema.Schema.Type<typeof PlaywrightBolaToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, PlaywrightBolaToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(PlaywrightBolaToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(PlaywrightBolaToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(PlaywrightBolaToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(PlaywrightBolaToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1249,8 +1462,12 @@ export const PlaywrightPrivescTool = Tool.define(
       parameters: PlaywrightPrivescToolParameters,
       execute: (params: Schema.Schema.Type<typeof PlaywrightPrivescToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, PlaywrightPrivescToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(PlaywrightPrivescToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(PlaywrightPrivescToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(PlaywrightPrivescToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(PlaywrightPrivescToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1280,8 +1497,12 @@ export const PlaywrightXssTool = Tool.define(
       parameters: PlaywrightXssToolParameters,
       execute: (params: Schema.Schema.Type<typeof PlaywrightXssToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, PlaywrightXssToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(PlaywrightXssToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(PlaywrightXssToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(PlaywrightXssToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(PlaywrightXssToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1301,8 +1522,12 @@ export const RegisterTool = Tool.define(
       parameters: RegisterToolParameters,
       execute: (params: Schema.Schema.Type<typeof RegisterToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, RegisterToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(RegisterToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(RegisterToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(RegisterToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(RegisterToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1321,8 +1546,12 @@ export const S3scannerTool = Tool.define(
       parameters: S3scannerToolParameters,
       execute: (params: Schema.Schema.Type<typeof S3scannerToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, S3scannerToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(S3scannerToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(S3scannerToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(S3scannerToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(S3scannerToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1342,8 +1571,12 @@ export const SecureCodeIntelligenceEngineTool = Tool.define(
       parameters: SecureCodeIntelligenceEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof SecureCodeIntelligenceEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, SecureCodeIntelligenceEngineToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(SecureCodeIntelligenceEngineToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(SecureCodeIntelligenceEngineToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(SecureCodeIntelligenceEngineToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(SecureCodeIntelligenceEngineToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1363,8 +1596,12 @@ export const SemgrepTool = Tool.define(
       parameters: SemgrepToolParameters,
       execute: (params: Schema.Schema.Type<typeof SemgrepToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, SemgrepToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(SemgrepToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(SemgrepToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(SemgrepToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(SemgrepToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1383,8 +1620,12 @@ export const SessionHijackTool = Tool.define(
       parameters: SessionHijackToolParameters,
       execute: (params: Schema.Schema.Type<typeof SessionHijackToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, SessionHijackToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(SessionHijackToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(SessionHijackToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(SessionHijackToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(SessionHijackToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1404,8 +1645,12 @@ export const ShufflednsTool = Tool.define(
       parameters: ShufflednsToolParameters,
       execute: (params: Schema.Schema.Type<typeof ShufflednsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ShufflednsToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ShufflednsToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ShufflednsToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ShufflednsToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ShufflednsToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1424,8 +1669,12 @@ export const Sn1perTool = Tool.define(
       parameters: Sn1perToolParameters,
       execute: (params: Schema.Schema.Type<typeof Sn1perToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, Sn1perToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(Sn1perToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(Sn1perToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(Sn1perToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(Sn1perToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1448,8 +1697,12 @@ export const SourceMapExtractorTool = Tool.define(
       parameters: SourceMapExtractorToolParameters,
       execute: (params: Schema.Schema.Type<typeof SourceMapExtractorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, SourceMapExtractorToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(SourceMapExtractorToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(SourceMapExtractorToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(SourceMapExtractorToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(SourceMapExtractorToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1468,8 +1721,12 @@ export const SpotbugsTool = Tool.define(
       parameters: SpotbugsToolParameters,
       execute: (params: Schema.Schema.Type<typeof SpotbugsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, SpotbugsToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(SpotbugsToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(SpotbugsToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(SpotbugsToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(SpotbugsToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1488,8 +1745,12 @@ export const SqliPolyglotTool = Tool.define(
       parameters: SqliPolyglotToolParameters,
       execute: (params: Schema.Schema.Type<typeof SqliPolyglotToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, SqliPolyglotToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(SqliPolyglotToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(SqliPolyglotToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(SqliPolyglotToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(SqliPolyglotToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1508,8 +1769,12 @@ export const SqlmapTool = Tool.define(
       parameters: SqlmapToolParameters,
       execute: (params: Schema.Schema.Type<typeof SqlmapToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, SqlmapToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(SqlmapToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(SqlmapToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(SqlmapToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(SqlmapToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1528,8 +1793,12 @@ export const SubfinderTool = Tool.define(
       parameters: SubfinderToolParameters,
       execute: (params: Schema.Schema.Type<typeof SubfinderToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, SubfinderToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(SubfinderToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(SubfinderToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(SubfinderToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(SubfinderToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1548,8 +1817,12 @@ export const TestsslTool = Tool.define(
       parameters: TestsslToolParameters,
       execute: (params: Schema.Schema.Type<typeof TestsslToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, TestsslToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(TestsslToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(TestsslToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(TestsslToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(TestsslToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1569,8 +1842,12 @@ export const ThreatIntelligenceAggregatorTool = Tool.define(
       parameters: ThreatIntelligenceAggregatorToolParameters,
       execute: (params: Schema.Schema.Type<typeof ThreatIntelligenceAggregatorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ThreatIntelligenceAggregatorToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ThreatIntelligenceAggregatorToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ThreatIntelligenceAggregatorToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ThreatIntelligenceAggregatorToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ThreatIntelligenceAggregatorToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1590,8 +1867,12 @@ export const TrivyTool = Tool.define(
       parameters: TrivyToolParameters,
       execute: (params: Schema.Schema.Type<typeof TrivyToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, TrivyToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(TrivyToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(TrivyToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(TrivyToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(TrivyToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1610,8 +1891,12 @@ export const UncoverTool = Tool.define(
       parameters: UncoverToolParameters,
       execute: (params: Schema.Schema.Type<typeof UncoverToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, UncoverToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(UncoverToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(UncoverToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(UncoverToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(UncoverToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1632,8 +1917,12 @@ export const VerificationAgentTool = Tool.define(
       parameters: VerificationAgentToolParameters,
       execute: (params: Schema.Schema.Type<typeof VerificationAgentToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, VerificationAgentToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(VerificationAgentToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(VerificationAgentToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(VerificationAgentToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(VerificationAgentToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1653,8 +1942,12 @@ export const VulnerabilityKnowledgeEngineTool = Tool.define(
       parameters: VulnerabilityKnowledgeEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof VulnerabilityKnowledgeEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, VulnerabilityKnowledgeEngineToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(VulnerabilityKnowledgeEngineToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(VulnerabilityKnowledgeEngineToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(VulnerabilityKnowledgeEngineToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(VulnerabilityKnowledgeEngineToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1673,8 +1966,12 @@ export const Wafw00fTool = Tool.define(
       parameters: Wafw00fToolParameters,
       execute: (params: Schema.Schema.Type<typeof Wafw00fToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, Wafw00fToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(Wafw00fToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(Wafw00fToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(Wafw00fToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(Wafw00fToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1693,8 +1990,12 @@ export const WaybackurlsTool = Tool.define(
       parameters: WaybackurlsToolParameters,
       execute: (params: Schema.Schema.Type<typeof WaybackurlsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, WaybackurlsToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(WaybackurlsToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(WaybackurlsToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(WaybackurlsToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(WaybackurlsToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1714,8 +2015,12 @@ export const WebScannerTool = Tool.define(
       parameters: WebScannerToolParameters,
       execute: (params: Schema.Schema.Type<typeof WebScannerToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, WebScannerToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(WebScannerToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(WebScannerToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(WebScannerToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(WebScannerToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1734,8 +2039,12 @@ export const WhatwebTool = Tool.define(
       parameters: WhatwebToolParameters,
       execute: (params: Schema.Schema.Type<typeof WhatwebToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, WhatwebToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(WhatwebToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(WhatwebToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(WhatwebToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(WhatwebToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1755,8 +2064,12 @@ export const WorkflowIntelligenceEngineTool = Tool.define(
       parameters: WorkflowIntelligenceEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof WorkflowIntelligenceEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, WorkflowIntelligenceEngineToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(WorkflowIntelligenceEngineToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(WorkflowIntelligenceEngineToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(WorkflowIntelligenceEngineToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(WorkflowIntelligenceEngineToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1775,8 +2088,12 @@ export const WpscanTool = Tool.define(
       parameters: WpscanToolParameters,
       execute: (params: Schema.Schema.Type<typeof WpscanToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, WpscanToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(WpscanToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(WpscanToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(WpscanToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(WpscanToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1797,8 +2114,12 @@ export const ZwordCalleesTool = Tool.define(
       parameters: ZwordCalleesToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordCalleesToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordCalleesToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordCalleesToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordCalleesToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordCalleesToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordCalleesToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1819,8 +2140,12 @@ export const ZwordCallersTool = Tool.define(
       parameters: ZwordCallersToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordCallersToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordCallersToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordCallersToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordCallersToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordCallersToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordCallersToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1842,8 +2167,12 @@ export const ZwordDecompileTool = Tool.define(
       parameters: ZwordDecompileToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordDecompileToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordDecompileToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordDecompileToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordDecompileToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordDecompileToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordDecompileToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1865,8 +2194,12 @@ export const ZwordDiffBinariesTool = Tool.define(
       parameters: ZwordDiffBinariesToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordDiffBinariesToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordDiffBinariesToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordDiffBinariesToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordDiffBinariesToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordDiffBinariesToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordDiffBinariesToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1887,8 +2220,12 @@ export const ZwordFindFunctionTool = Tool.define(
       parameters: ZwordFindFunctionToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordFindFunctionToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordFindFunctionToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordFindFunctionToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordFindFunctionToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordFindFunctionToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordFindFunctionToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1909,8 +2246,12 @@ export const ZwordFindStringTool = Tool.define(
       parameters: ZwordFindStringToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordFindStringToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordFindStringToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordFindStringToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordFindStringToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordFindStringToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordFindStringToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1930,8 +2271,12 @@ export const ZwordImportArtifactTool = Tool.define(
       parameters: ZwordImportArtifactToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordImportArtifactToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordImportArtifactToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordImportArtifactToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordImportArtifactToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordImportArtifactToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordImportArtifactToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1951,8 +2296,12 @@ export const ZwordInspectArtifactTool = Tool.define(
       parameters: ZwordInspectArtifactToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordInspectArtifactToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordInspectArtifactToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordInspectArtifactToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordInspectArtifactToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordInspectArtifactToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordInspectArtifactToolSpec.id, result)
         }).pipe(Effect.orDie),
@@ -1973,8 +2322,12 @@ export const ZwordXrefsTool = Tool.define(
       parameters: ZwordXrefsToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordXrefsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, ZwordXrefsToolSpec, params as Record<string, unknown>)
+          if (!resolved.ok) {
+            return formatRegistryResult(ZwordXrefsToolSpec.id, { success: false, data: "", error: resolved.error, durationMs: 0 })
+          }
           const result = yield* Effect.promise(() =>
-            runRegistryInvocationAsync(ZwordXrefsToolSpec, params as Record<string, unknown>),
+            runRegistryInvocationAsync(ZwordXrefsToolSpec, params as Record<string, unknown>, resolved.binding),
           )
           return formatRegistryResult(ZwordXrefsToolSpec.id, result)
         }).pipe(Effect.orDie),

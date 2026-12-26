@@ -34,7 +34,10 @@ export function callCollaborationLifecycle(
 ): Promise<CollaborationLifecycleResult> {
   const workers = options?.workers ?? join(PROJECT_ROOT, "argus-workers")
   const env = options?.env ?? buildIntelligenceEnv(process.env, workers)
-  const engagementId = String(payload.engagement_id ?? env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+  // The engagement id must come from the caller's validated binding (passed in
+  // the payload). The ambient env var is not an identity source: propagation to
+  // the child below is an explicit handoff of the payload's value, not a read.
+  const engagementId = String(payload.engagement_id ?? "").trim()
   if (engagementId) env.ARGUS_ENGAGEMENT_ID = engagementId
   const script = join(workers, "tools", "collaboration_tool.py")
   const argv = [
