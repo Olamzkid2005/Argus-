@@ -289,20 +289,27 @@ export function bindSessionEngagement(
         ),
       )
     }
-    const recordTarget = record.target ?? ""
-    if (explicitTarget && recordTarget && !targetsMatch(explicitTarget, recordTarget)) {
+    // The store's target is the only authority. A caller-supplied target may
+    // confirm a binding but must never substitute for a missing stored target:
+    // otherwise a record with no target could be bound to any target the caller
+    // names, and the positive cache would then launder that verdict.
+    const recordTarget = String(record.target ?? "").trim()
+    if (!recordTarget) {
+      return yield* Effect.fail(
+        new EngagementBindingError(
+          `engagement ${engagementId} has no recorded target in the store; ` +
+            "a caller-supplied target cannot substitute for it. Refusing the binding.",
+        ),
+      )
+    }
+    if (explicitTarget && !targetsMatch(explicitTarget, recordTarget)) {
       return yield* Effect.fail(
         new EngagementBindingError(
           `engagement ${engagementId} is recorded for target '${recordTarget}', not '${explicitTarget}'`,
         ),
       )
     }
-    const target = recordTarget || explicitTarget
-    if (!target) {
-      return yield* Effect.fail(
-        new EngagementBindingError(`engagement ${engagementId} has no recorded target; cannot validate the binding`),
-      )
-    }
+    const target = recordTarget
     const existing = yield* resolveSessionBinding(sessions, sessionID)
     if (existing) {
       if (existing.engagementId !== engagementId) {

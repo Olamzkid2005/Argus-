@@ -423,4 +423,118 @@ describe("milestone 1 corrective — task engagement identity", () => {
     })
     return Effect.ensuring(body, Effect.sync(() => env.restore()))
   })
+
+  it.instance("R15.1 an unrelated unbound session cannot retrieve a completed task's result", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat: owner, assistant: ownerAssistant } = yield* seed("Owner", {
+        [ENGAGEMENT_METADATA_KEY]: {
+          engagementId: env.engagementId,
+          target: "https://app.example.test",
+          boundAt: Date.now(),
+          source: "assess",
+        },
+      })
+      const { chat: stranger, assistant: strangerAssistant } = yield* seed("Stranger")
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const started = yield* def.execute(
+        { description: "Owned child", prompt: "work", subagent_type: "general", background: true },
+        ctxFor(owner.id, ownerAssistant.id, stubOps()),
+      )
+      const taskId = String((started.metadata as any).sessionId)
+      const exit = yield* def
+        .execute(
+          { description: "Owned child", prompt: "work", subagent_type: "general", task_id: taskId, retrieve: true },
+          ctxFor(stranger.id, strangerAssistant.id, stubOps()),
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        expect(String(exit.cause)).toContain("refusing to access task")
+      }
+    })
+    return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
+
+  it.instance("R15.2 an unrelated session cannot wait on another session's running task", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const { chat: owner, assistant: ownerAssistant } = yield* seed("Owner", {
+        [ENGAGEMENT_METADATA_KEY]: {
+          engagementId: env.engagementId,
+          target: "https://app.example.test",
+          boundAt: Date.now(),
+          source: "assess",
+        },
+      })
+      const { chat: stranger, assistant: strangerAssistant } = yield* seed("Stranger", {
+        [ENGAGEMENT_METADATA_KEY]: {
+          engagementId: env.engagementId,
+          target: "https://app.example.test",
+          boundAt: Date.now(),
+          source: "assess",
+        },
+      })
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const started = yield* def.execute(
+        { description: "Owned child", prompt: "work", subagent_type: "general", background: true },
+        ctxFor(owner.id, ownerAssistant.id, stubOps()),
+      )
+      const taskId = String((started.metadata as any).sessionId)
+      const exit = yield* def
+        .execute(
+          { description: "other", prompt: "work", subagent_type: "general", task_id: taskId, wait_timeout_ms: 0 },
+          ctxFor(stranger.id, strangerAssistant.id, stubOps()),
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        expect(String(exit.cause)).toContain("refusing to access task")
+      }
+    })
+    return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
+
+  it.instance("R15.3 a different parent in the same engagement cannot retrieve or extend the task", () => {
+    const env = setupEnv()
+    const body = Effect.gen(function* () {
+      const binding = (source: string) => ({
+        [ENGAGEMENT_METADATA_KEY]: {
+          engagementId: env.engagementId,
+          target: "https://app.example.test",
+          boundAt: Date.now(),
+          source,
+        },
+      })
+      const { chat: owner, assistant: ownerAssistant } = yield* seed("Owner", binding("assess"))
+      const { chat: sibling, assistant: siblingAssistant } = yield* seed("Sibling", binding("assess"))
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const started = yield* def.execute(
+        { description: "Owned child", prompt: "work", subagent_type: "general", background: true },
+        ctxFor(owner.id, ownerAssistant.id, stubOps()),
+      )
+      const taskId = String((started.metadata as any).sessionId)
+      // Retrieve
+      const retrieve = yield* def
+        .execute(
+          { description: "Owned child", prompt: "work", subagent_type: "general", task_id: taskId, retrieve: true },
+          ctxFor(sibling.id, siblingAssistant.id, stubOps()),
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(retrieve)).toBe(true)
+      // Extend / re-prompt the existing child session
+      const extend = yield* def
+        .execute(
+          { description: "different work", prompt: "more", subagent_type: "general", task_id: taskId },
+          ctxFor(sibling.id, siblingAssistant.id, stubOps()),
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(extend)).toBe(true)
+    })
+    return Effect.ensuring(body, Effect.sync(() => env.restore()))
+  })
 })

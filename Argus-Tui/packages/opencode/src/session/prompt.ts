@@ -1240,8 +1240,13 @@ export const layer = Layer.effect(
       const merged: PermissionV1.Rule[] = [...existing]
       for (const [t, enabled] of Object.entries(input.tools ?? {})) {
         if (enabled) {
+          // A toggle may only make the ruleset looser where it was already an
+          // unconditional allow. An existing deny OR an existing "ask" (an
+          // explicit approval requirement) is preserved: appending a later
+          // allow rule would otherwise silently drop the approval step, since
+          // the evaluator resolves with findLast.
           const verdict = Permission.evaluate(t, "*", existing)
-          if (verdict.action === "deny") continue
+          if (verdict.action !== "allow") continue
           merged.push({ permission: t, action: "allow", pattern: "*" })
         } else {
           merged.push({ permission: t, action: "deny", pattern: "*" })

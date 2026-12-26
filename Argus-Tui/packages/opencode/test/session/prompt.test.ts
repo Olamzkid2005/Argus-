@@ -2382,6 +2382,30 @@ it.instance("prompt tool toggles narrow the session ruleset and never discard an
   }),
 )
 
+it.instance("R16. an explicit ask rule survives an enabled prompt tool toggle", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "AskSurvives",
+      permission: [
+        { permission: "*", pattern: "*", action: "allow" },
+        { permission: "bash", pattern: "*", action: "ask" },
+      ],
+    })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      tools: { bash: true },
+      parts: [{ type: "text", text: "hello" }],
+    })
+    const after = yield* sessions.get(chat.id)
+    // The approval requirement must still be in force, not silently allowed.
+    expect(Permission.evaluate("bash", "*", after.permission ?? []).action).toBe("ask")
+  }),
+)
+
 it.instance("a child denied delegation cannot gain it through prompt tool toggles", () =>
   Effect.gen(function* () {
     const prompt = yield* SessionPrompt.Service

@@ -285,6 +285,35 @@ describe("milestone 1 — engagement identity, session binding and isolation", (
     expect((await run(resolveSessionBinding(sessions, id)))?.engagementId).toBe(first.engagementId)
   })
 
+  // R14 — a caller-supplied target must never substitute for a missing
+  // authoritative store target.
+  test("R14. an engagement with no stored target cannot be bound using a caller-supplied target", async () => {
+    const { Database } = await import("bun:sqlite")
+    const db = new Database(process.env.ARGUS_SPEC_DB!)
+    db.run(
+      "CREATE TABLE IF NOT EXISTS engagements (id TEXT PRIMARY KEY, org_id TEXT, target TEXT, target_url TEXT, status TEXT, scan_type TEXT, created_at TEXT)",
+    )
+    db.run("INSERT OR REPLACE INTO engagements (id, org_id, target, target_url) VALUES (?, 'local', '', '')", [
+      "ENG-notarget-1",
+    ])
+    db.close()
+
+    const sessions = new FakeSessions()
+    const id = sessions.seed("ses_notarget") as SessionID
+    const refused = await run(
+      bindSessionEngagement(sessions, id, {
+        engagementId: "ENG-notarget-1",
+        target: "https://any-target.example",
+        source: "freeform",
+      }).pipe(Effect.flip),
+    )
+    expect(refused.message).toMatch(/no recorded target|caller-supplied target/i)
+    // Nothing was persisted and nothing was cached as a positive verdict.
+    expect(readEngagementBinding(sessions.rows.get("ses_notarget")?.metadata)).toBeUndefined()
+    const probe = await run(resolveSessionBinding(sessions, id))
+    expect(probe).toBeUndefined()
+  })
+
   test("a binding whose engagement does not exist in the store is refused", async () => {
     const sessions = new FakeSessions()
     const binding: EngagementBinding = {

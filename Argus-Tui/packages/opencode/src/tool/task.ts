@@ -158,6 +158,46 @@ function isSessionDescendant(
 }
 
 /**
+ * Whether `caller` is authorized to access the existing task `taskId`.
+ *
+ * Two independent conditions, both required:
+ *
+ * 1. Ownership — the caller is the task's session, an ancestor of it in the
+ *    session tree, or the session recorded as the job's `parentId` (or an
+ *    ancestor of that). Being in the same engagement is NOT ownership: a
+ *    different parent inside one engagement must not read another's task.
+ * 2. Engagement — when the task's session carries an engagement binding, the
+ *    caller's own validated binding must name the same engagement. An unbound
+ *    caller can never reach an engagement-scoped task.
+ */
+function authorizeExistingTask(
+  sessions: { get(id: SessionID): Effect.Effect<{ parentID?: SessionID; metadata?: Record<string, unknown> }, unknown> },
+  caller: SessionID,
+  callerEngagement: string,
+  taskId: SessionID,
+  jobParentId: string | undefined,
+): Effect.Effect<boolean> {
+  return Effect.gen(function* () {
+    const owned =
+      String(caller) === String(taskId) ||
+      (yield* isSessionDescendant(sessions, caller, taskId)) ||
+      (jobParentId !== undefined &&
+        (String(jobParentId) === String(caller) ||
+          (yield* isSessionDescendant(sessions, caller, SessionID.make(jobParentId)))))
+    if (!owned) return false
+
+    // Ownership established. Now the engagement must agree: an engagement-scoped
+    // task is not reachable by an unbound caller or by another engagement.
+    const task = yield* sessions.get(taskId).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+    const binding = task?.metadata?.["argus.engagement"] as { engagementId?: unknown } | undefined
+    const taskEngagement =
+      binding && typeof binding.engagementId === "string" ? binding.engagementId.trim() : ""
+    if (!taskEngagement) return true // unbound owner-owned task: ordinary OpenCode behaviour
+    return Boolean(callerEngagement) && taskEngagement === callerEngagement
+  })
+}
+
+/**
  * Whether the child's *effective* permission set allows it to delegate further.
  *
  * The effective set is the derived child-session ruleset (parent agent denies,
@@ -1008,6 +1048,39 @@ export const TaskTool = Tool.define(
       // again) with the same task_id.
       if (params.task_id) {
         const existing = yield* background.get(params.task_id)
+        // Every path that touches an existing task — retrieve, wait, extend,
+        // reuse its session — is gated on ownership of that task. Being in the
+        // same engagement is not ownership. The caller's own binding is
+        // resolved first (fail closed on an invalid binding), then the task's
+        // session/job owner must be the caller or an ancestor of it.
+        const callerResolution = yield* resolveValidatedEngagement(sessions, ctx.sessionID)
+        const callerEngagement =
+          callerResolution.kind === "bound" ? callerResolution.binding.engagementId : ""
+        const taskIdSession = SessionID.make(params.task_id)
+        // Only an *existing* task needs ownership authorization. A task_id that
+        // matches no job and no session is a fresh child creation request (the
+        // existing OpenCode resume semantics), not access to someone's task.
+        const taskRow = yield* sessions
+          .get(taskIdSession)
+          .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        if (existing || taskRow) {
+          const jobParentId = (existing as { parentId?: string } | undefined)?.parentId
+          const authorized = yield* authorizeExistingTask(
+            sessions,
+            ctx.sessionID,
+            callerEngagement,
+            taskIdSession,
+            typeof jobParentId === "string" ? jobParentId : undefined,
+          )
+          if (!authorized) {
+            return yield* Effect.fail(
+              new Error(
+                `refusing to access task ${params.task_id}: it is not owned by this session or an authorized ancestor, ` +
+                  "or it belongs to a different engagement",
+              ),
+            )
+          }
+        }
         if (existing) {
           const sameObjective =
             typeof existing.metadata?.objective === "string" &&
@@ -1085,6 +1158,8 @@ export const TaskTool = Tool.define(
       const session = params.task_id
         ? yield* sessions.get(SessionID.make(params.task_id)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
         : undefined
+      // Reusing an existing task session to extend its work was authorized
+      // above; this guard catches a row that appeared between the two reads.
       const parent = yield* sessions.get(ctx.sessionID)
       const parentAgent = parent.agent
         ? yield* agent.get(parent.agent).pipe(Effect.catchCause(() => Effect.succeed(undefined)))

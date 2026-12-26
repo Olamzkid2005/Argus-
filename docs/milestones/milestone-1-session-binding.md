@@ -313,13 +313,15 @@ baseline (no reset, no rewrite).
 ### R1–R4 — task resolution and supervision
 
 - `tool/task.ts` now resolves the authoritative binding via
-  `resolveValidatedEngagement(sessions, sessionID)`, returning a discriminated
-  result `{kind: "bound"|"unbound"|"invalid"}`. `ctx.extra.engagementId` is no
-  longer trusted as identity.
-- Validation and store errors produce `{kind: "invalid"}` and child creation
-  fails before the child is spawned; they never collapse into an empty id or
-  an ordinary unbound session.
-- An ordinary session with no binding stays `{kind: "unbound"}` and can still
+  `resolveValidatedEngagement(sessions, sessionID)`, whose successful result is
+  a discriminated union `{kind: "bound", binding} | {kind: "unbound"}`. An
+  invalid or unverifiable binding is an Effect *failure* (the effect fails
+  closed), not a third case: it is represented as an error, and the caller
+  never receives a value it could treat as identity. `ctx.extra.engagementId`
+  is no longer trusted as identity.
+- A validation or store error fails the effect before the child is spawned;
+  it never collapses into an empty id or an ordinary unbound session.
+- An ordinary session with no binding resolves to `{kind: "unbound"}` and can still
   run a general-purpose subagent.
 - Child metadata is derived from the validated binding only.
 - Supervision verifies the caller's own binding, that the task belongs to the
@@ -404,3 +406,99 @@ baseline (no reset, no rewrite).
 **CORRECTIVE REWORK COMPLETE — AWAITING VERIFIER RE-REVIEW.**
 
 Stop after Milestone 1; do not proceed to Milestone 2 without explicit approval.
+
+---
+
+## 12. Second verifier rejection and targeted corrections (R14–R19)
+
+The re-review of `d163fe0b` confirmed R1–R13 fixed, and returned **NOT
+ACCEPTED** with two new P1 blockers (VER-04, VER-05) and a P2 (VER-06), plus a
+report accuracy item (R18) and an evidence item (R19). Targeted additions on
+top of `d163fe0b`; no reset, no rewrite.
+
+### R14 — missing authoritative target must not be bypassable
+
+`bindSessionEngagement` previously did `target = recordTarget || explicitTarget`.
+An engagement record with an empty stored target could therefore be bound to a
+caller-supplied target, and `writeBinding` then put a positive verdict in the
+30-second validation cache — laundering the unverifiable binding past the R13
+missing-target protection.
+
+Now the store's target is the only authority: an empty stored target is
+refused outright, and a caller-supplied target can only confirm (match) a
+record, never substitute for a missing one. Nothing is written or cached on
+refusal.
+
+Test: `session-binding.test.ts` "R14. an engagement with no stored target
+cannot be bound using a caller-supplied target" seeds an engagements row with
+an empty target and asserts the bind is refused, nothing is persisted, and
+`resolveSessionBinding` returns nothing.
+
+### R15 — ownership required before existing-task access
+
+The `params.task_id` path in `TaskTool.execute` could return a completed task's
+output, wait on a running one, or reuse/extend an existing child session
+without checking that the caller owned the task.
+
+Added `authorizeExistingTask(sessions, caller, callerEngagement, taskId,
+jobParentId)` and gated every existing-task access on it. Two independent
+conditions, both required:
+
+1. **Ownership** — the caller is the task's session, an ancestor of it in the
+   session tree, or the job's recorded `parentId` (or an ancestor of that).
+   Same-engagement is explicitly *not* ownership: a different parent inside one
+   engagement cannot read another's task.
+2. **Engagement** — when the task's session carries a binding, the caller's own
+   validated binding must name the same engagement; an unbound caller can never
+   reach an engagement-scoped task.
+
+A `task_id` that matches no job and no session is still treated as a fresh
+child creation (existing OpenCode resume semantics); the gate only applies to a
+task that actually exists.
+
+Tests: `task-engagement-binding.test.ts` R15.1 (unrelated unbound session cannot
+retrieve a completed result), R15.2 (unrelated session cannot wait on a running
+task), R15.3 (different parent in the same engagement cannot retrieve or
+extend). All assert a refusal that never returns the task output.
+
+### R16 — explicit `ask` preserved by prompt toggles
+
+The toggle narrowing only guarded against `deny`. An existing `ask` rule (an
+explicit approval requirement) was silently dropped when an enabled toggle
+appended a later `allow` rule. Now an enabled toggle is applied only when the
+effective verdict is already `allow`; `deny` *and* `ask` are preserved.
+
+Test: `prompt.test.ts` "R16. an explicit ask rule survives an enabled prompt
+tool toggle".
+
+### R17 — regression tests
+
+Covered by the R14, R15.x and R16 tests above (missing-target binding;
+cross-session retrieval, waiting, extension; ask preservation).
+
+### R18 — report accuracy
+
+§11 corrected: `resolveValidatedEngagement` yields `{kind: "bound"} |
+{kind: "unbound"}` on success, and an invalid/unverifiable binding is an Effect
+failure, not a third union member.
+
+### R19 — baseline reproduction evidence retained
+
+`docs/milestones/milestone-1-evidence/prompt-baseline-reproduction.md` records
+the exact command and output showing the six `prompt.test.ts` failures reproduce
+with the milestone change stashed.
+
+### Test evidence (this corrective commit)
+
+- `bun typecheck`: clean.
+- `task-engagement-binding.test.ts` + `task-supervision.test.ts` +
+  `session-binding.test.ts`: 33 pass.
+- `task.test.ts`: 21 pass.
+- `prompt.test.ts` R16: pass.
+- Existing task/supervision suites unaffected by the ownership gate.
+
+### Revised verdict
+
+**TARGETED CORRECTIONS COMPLETE — AWAITING VERIFIER RE-REVIEW.**
+
+Stop after Milestone 1; Milestone 2 not started.
