@@ -148,6 +148,8 @@ export interface CapabilityCatalogueInput {
   installationReason?: (spec: RegistryToolSpec) => string | null
   /** Read-only circuit-breaker status probe: returns a reason when temporarily unavailable. */
   health?: (tool: string) => string | null
+  /** Platform used for wildcard pattern analysis (Windows matching is case-insensitive); defaults to process.platform. */
+  platform?: NodeJS.Platform
 }
 
 /**
@@ -185,15 +187,28 @@ function collectEffectiveRules(permissionKey: string, rules: PermissionV1.Rulese
 }
 
 /**
+ * Canonical form used for pattern analysis, matching how `Wildcard.match`
+ * treats the pattern: backslashes are converted to forward slashes on every
+ * platform and matching is case-insensitive on Windows. Repeated `*` tokens
+ * are collapsed because they are language-equivalent to one `*`.
+ */
+function normalizeGlobPattern(pattern: string, caseInsensitive: boolean): string {
+  const normalized = pattern.replaceAll("\\", "/").replace(/\*+/g, "*")
+  return caseInsensitive ? normalized.toLowerCase() : normalized
+}
+
+/**
  * True when `candidate` matches at least one input that no blocker pattern
  * matches, for the `*` / `?` glob semantics used by `Wildcard.match`. The
  * candidate and every blocker are walked together as NFAs until a
  * counterexample input is found (returns true) or the product automaton is
  * exhausted (returns false). This accounts for the union of all blockers,
- * not only a single blocker that covers the candidate on its own.
+ * not only a single blocker that covers the candidate on its own. Patterns use
+ * the same slash normalization and Windows case-insensitivity as the real
+ * wildcard matcher.
  */
-function patternHasReachableInput(candidate: string, blockers: readonly string[]): boolean {
-  const normalize = (value: string) => value.replace(/\*+/g, "*")
+function patternHasReachableInput(candidate: string, blockers: readonly string[], caseInsensitive: boolean): boolean {
+  const normalize = (value: string) => normalizeGlobPattern(value, caseInsensitive)
   const c = normalize(candidate)
   const unique = [...new Set(blockers.map(normalize))]
   if (unique.length === 0) return true
@@ -253,7 +268,12 @@ function patternHasReachableInput(candidate: string, blockers: readonly string[]
 }
 
 /** True when later rules with a different action collectively shadow this pattern. */
-function shadowedByLaterRule(patterns: CapabilityPattern[], index: number, action: "allow" | "ask"): boolean {
+function shadowedByLaterRule(
+  patterns: CapabilityPattern[],
+  index: number,
+  action: "allow" | "ask",
+  caseInsensitive: boolean,
+): boolean {
   const candidate = patterns[index]!
   const blockers: string[] = []
   for (let later = index + 1; later < patterns.length; later++) {
@@ -261,7 +281,7 @@ function shadowedByLaterRule(patterns: CapabilityPattern[], index: number, actio
     if (rule.action === action) continue
     blockers.push(rule.pattern)
   }
-  return !patternHasReachableInput(candidate.pattern, blockers)
+  return !patternHasReachableInput(candidate.pattern, blockers, caseInsensitive)
 }
 
 function describeRules(patterns: CapabilityPattern[]): string {
@@ -318,8 +338,9 @@ function buildEntry(input: {
   availabilityReason: (spec: RegistryToolSpec) => string | null
   installationReason: (spec: RegistryToolSpec) => string | null
   health: (tool: string) => string | null
+  caseInsensitivePatterns: boolean
 }): ToolCapability {
-  const { tool, role, rules, enabled, source, spec } = input
+  const { tool, role, rules, enabled, source, spec, caseInsensitivePatterns } = input
   const permissionKey = EDIT_TOOL_IDS.has(tool) ? "edit" : tool
   const verdict = Permission.evaluate(permissionKey, "*", rules)
   const patterns = collectEffectiveRules(permissionKey, rules)
@@ -338,14 +359,18 @@ function buildEntry(input: {
     .map((item, index) => ({ item, index }))
     .filter(
       ({ item, index }) =>
-        item.action === "allow" && item.pattern !== "*" && !shadowedByLaterRule(patterns, index, "allow"),
+        item.action === "allow" &&
+        item.pattern !== "*" &&
+        !shadowedByLaterRule(patterns, index, "allow", caseInsensitivePatterns),
     )
     .map(({ item }) => item.pattern)
   const approvalPatterns = patterns
     .map((item, index) => ({ item, index }))
     .filter(
       ({ item, index }) =>
-        item.action === "ask" && item.pattern !== "*" && !shadowedByLaterRule(patterns, index, "ask"),
+        item.action === "ask" &&
+        item.pattern !== "*" &&
+        !shadowedByLaterRule(patterns, index, "ask", caseInsensitivePatterns),
     )
     .map(({ item }) => item.pattern)
   const patternScoped = verdict.action !== "allow" && allowedPatterns.length > 0
@@ -498,6 +523,7 @@ export function buildCapabilityCatalogue(input: CapabilityCatalogueInput): Capab
   const availabilityReason = input.availabilityReason ?? checkNativeAvailability
   const installationReason = input.installationReason ?? checkNativeInstallation
   const health = input.health ?? defaultHealth
+  const caseInsensitivePatterns = (input.platform ?? process.platform) === "win32"
 
   const tools = ids.map((tool) => {
     const spec = specById.get(tool)
@@ -518,6 +544,7 @@ export function buildCapabilityCatalogue(input: CapabilityCatalogueInput): Capab
       availabilityReason,
       installationReason,
       health,
+      caseInsensitivePatterns,
     })
   })
 

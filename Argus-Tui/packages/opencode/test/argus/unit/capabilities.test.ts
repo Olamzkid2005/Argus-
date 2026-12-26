@@ -475,6 +475,85 @@ describe("runtime capability catalogue", () => {
     expect(askBash.state).toBe("executable")
   })
 
+  test("shadow reachability uses the same slash normalization and Windows case folding as Wildcard.match", () => {
+    const build = (permission: Record<string, unknown>, platform?: NodeJS.Platform) =>
+      buildCapabilityCatalogue({
+        role: "custom-role",
+        rules: Permission.fromConfig({ "*": "deny", ...permission } as any),
+        registeredTools: ["edit"],
+        registrySpecs: REGISTRY_TOOL_SPECS,
+        availabilityReason: () => null,
+        installationReason: () => null,
+        health: () => null,
+        platform,
+      })
+
+    // Backslash and forward slash patterns describe the same path language to
+    // Wildcard.match on every platform, so the later deny shadows the allow.
+    const backslashAllow = entry(
+      build({ edit: { "workspace\\*": "allow", "workspace/*": "deny" } }, "linux"),
+      "edit",
+    )
+    expect(backslashAllow.patterns).toEqual([
+      { pattern: "*", action: "deny" },
+      { pattern: "workspace\\*", action: "allow" },
+      { pattern: "workspace/*", action: "deny" },
+    ])
+    expect(backslashAllow.candidate_allowed_patterns).toEqual(["workspace\\*"])
+    expect(backslashAllow.allowed_patterns).toEqual([])
+    expect(backslashAllow.pattern_scoped).toBe(false)
+    expect(backslashAllow.permitted).toBe(false)
+    expect(backslashAllow.state).toBe("denied")
+    expect(backslashAllow.permission_reason).toContain("shadowed")
+
+    // The same applies when the candidate uses a forward slash and the later
+    // denial uses a backslash.
+    const slashAllow = entry(
+      build({ edit: { "workspace/*": "allow", "workspace\\*": "deny" } }, "linux"),
+      "edit",
+    )
+    expect(slashAllow.candidate_allowed_patterns).toEqual(["workspace/*"])
+    expect(slashAllow.allowed_patterns).toEqual([])
+    expect(slashAllow.permitted).toBe(false)
+    expect(slashAllow.state).toBe("denied")
+
+    // On Windows the real matcher is case-insensitive, so a case-differing
+    // later denial covers the allow; on other platforms it does not.
+    const caseRules = { edit: { "Workspace/*": "allow", "workspace/*": "deny" } }
+    const windows = entry(build(caseRules, "win32"), "edit")
+    expect(windows.candidate_allowed_patterns).toEqual(["Workspace/*"])
+    expect(windows.allowed_patterns).toEqual([])
+    expect(windows.permitted).toBe(false)
+    expect(windows.state).toBe("denied")
+
+    const linux = entry(build(caseRules, "linux"), "edit")
+    expect(linux.candidate_allowed_patterns).toEqual(["Workspace/*"])
+    expect(linux.allowed_patterns).toEqual(["Workspace/*"])
+    expect(linux.permitted).toBe(true)
+    expect(linux.state).toBe("restricted")
+
+    // Case-insensitive `?` patterns follow the same canonical form: a
+    // case-differing `?` denial covers the allow, while `workspace/*` alone
+    // leaves inputs such as `workxpace/...` reachable through the `?`.
+    const windowsQuestion = entry(
+      build({ edit: { "Work?pace/*": "allow", "work?pace/*": "deny" } }, "win32"),
+      "edit",
+    )
+    expect(windowsQuestion.candidate_allowed_patterns).toEqual(["Work?pace/*"])
+    expect(windowsQuestion.allowed_patterns).toEqual([])
+    expect(windowsQuestion.permitted).toBe(false)
+    expect(windowsQuestion.state).toBe("denied")
+
+    const windowsQuestionGap = entry(
+      build({ edit: { "Work?pace/*": "allow", "workspace/*": "deny" } }, "win32"),
+      "edit",
+    )
+    expect(windowsQuestionGap.candidate_allowed_patterns).toEqual(["Work?pace/*"])
+    expect(windowsQuestionGap.allowed_patterns).toEqual(["Work?pace/*"])
+    expect(windowsQuestionGap.permitted).toBe(true)
+    expect(windowsQuestionGap.state).toBe("restricted")
+  })
+
   test("reflects dynamic changes on the next call: permissions, install, health", () => {
     let rules = Permission.fromConfig({ "*": "deny", nmap: "deny" } as any)
     let missing = "Tool nmap is unavailable: binary nmap is not installed on PATH."

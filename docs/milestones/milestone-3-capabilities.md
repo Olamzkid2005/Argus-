@@ -1,10 +1,10 @@
 # Milestone 3 — capability discovery and role-specific tool access
 
-Status: implemented on `remediation/programme-2026-12-26`; corrective rounds 2-4
-address the independent review findings. The re-review of `31bbd84d` accepted
-the M2 ordering P1 and the M3 pattern-aware plugin-gate P1; corrective round 4
-fixes the remaining capability-reporting P2 (union shadowing) and awaits
-re-review. Built on the existing 88-tool generated registry and the existing
+Status: implemented on `remediation/programme-2026-12-26`; corrective rounds 2-5
+address the independent review findings. The re-review of `38ac4cee` accepted
+the union-shadowing correction and kept one capability-catalogue accuracy P2
+open (wildcard normalization mismatch); corrective round 5 fixes that P2 and
+awaits re-review. Built on the existing 88-tool generated registry and the existing
 permission evaluator; the registry and policy system were not replaced. This
 milestone is separate from the FIVE-MANDATES WP4/WP5 self-repair workstream;
 see the `code-refactor` runtime boundary below.
@@ -317,6 +317,51 @@ shadow check left `foo*` in `allowed_patterns` and reported `permitted: true`,
   tool-interface calls, not process isolation against a malicious plugin
   package.
 
+## 2.3 Corrective round 5 — re-review of `38ac4cee`
+
+The independent re-review accepted the round 4 union-shadowing fix and kept
+one capability-catalogue accuracy P2 open: the automaton normalized only
+repeated `*` tokens, while the real `Wildcard.match` also converts backslashes
+to forward slashes on every platform and matches case-insensitively on
+Windows (`process.platform === "win32"`). Backslash/slash-equivalent patterns,
+or case-differing patterns on Windows, could therefore be reported as
+reachable when the real permission evaluator denies them.
+
+### P2 — wildcard normalization parity in pattern reachability
+
+Re-review counterexample:
+
+```ts
+permission: {
+  "*": "deny",
+  edit: {
+    "workspace\\*": "allow",
+    "workspace/*": "deny"
+  }
+}
+```
+
+- `catalog.ts` adds `normalizeGlobPattern(pattern, caseInsensitive)`:
+  `replaceAll("\\", "/")`, collapse repeated `*`, and lowercase when matching
+  is case-insensitive. `patternHasReachableInput` and `shadowedByLaterRule`
+  use this canonical form for the candidate and every blocker, so reachability
+  is computed over the same pattern language as `Wildcard.match`.
+- `CapabilityCatalogueInput` gains an optional `platform` field (default
+  `process.platform`); `platform === "win32"` enables case-insensitive
+  pattern comparison, matching the `i` flag in `Wildcard.match`. The capability
+  tool does not pass it, so runtime calls use the real platform.
+- The trailing-space `" *"` quirk remains outside this narrow correction, as
+  the re-review accepted.
+- Regression: `capabilities.test.ts` adds a test covering the backslash allow
+  / slash deny counterexample (`candidate_allowed_patterns: ["workspace\\*"]`,
+  `allowed_patterns: []`, `permitted: false`, `state: "denied"`, reason names
+  `shadowed`), the reverse slash allow / backslash deny case, Windows
+  case-insensitive shadowing (`platform: "win32"`: `Workspace/*` allow covered
+  by `workspace/*` deny), the Linux contrast (case-differing allow remains
+  reachable and `restricted`), and case-insensitive `?` patterns (a
+  case-differing `?` denial covers the allow; `workspace/*` alone leaves a
+  reachable gap such as `workxpace/...`).
+
 ## 3. Acceptance criteria mapping
 
 | AC | Evidence |
@@ -346,6 +391,10 @@ Corrective round 4 evidence: `docs/milestones/milestone-3-evidence/corrective-4-
 — `bun typecheck` exit 0; generator `--check` exit 0; focused batch (11 files,
 234 tests) **234 pass, 0 fail**, including the new union-shadowing allow/ask
 catalogue regression.
+Corrective round 5 evidence: `docs/milestones/milestone-3-evidence/corrective-5-tests.txt`
+— `bun typecheck` exit 0; generator `--check` exit 0; focused batch (12 files,
+243 tests) **243 pass, 0 fail**, including the slash-normalization and Windows
+case-folding reachability regression and `test/util/wildcard.test.ts`.
 
 - `bun typecheck` — exit 0.
 - `generate_argus_tools_ts.py --check` — both generated files consistent.
@@ -402,14 +451,13 @@ real native availability/install probes + real permission evaluator) that:
 - The `code-refactor` role's worktree/branch isolation is not enforced at
   runtime (see corrective round 2); only the prompt/description now state that
   boundary. Testing a separately isolated worktree session is future work.
-- The corrective round 4 changes have not had an independent re-review yet.
-  The re-review of `31bbd84d` accepted the round 3 M2 ordering and M3
-  pattern-aware plugin-gate P1 fixes; the round 4 union-shadowing P2 fix is
-  pending re-review.
+- The corrective round 5 changes have not had an independent re-review yet.
+  The re-review of `38ac4cee` accepted the round 4 union-shadowing fix; the
+  round 5 pattern-normalization P2 fix is pending re-review.
 
 ## 6. Verdict
 
 Milestone 3 is implemented on the branch with runtime behaviour demonstrated by
-the focused tests and the live Agent-layer check. Corrective rounds 2-4 fix
+the focused tests and the live Agent-layer check. Corrective rounds 2-5 fix
 the review P1/P2 findings and state the `code-refactor` limitation truthfully.
-Independent re-review of the round 4 fix is still pending.
+Independent re-review of the round 5 fix is still pending.
