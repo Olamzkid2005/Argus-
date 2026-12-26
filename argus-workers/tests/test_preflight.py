@@ -394,6 +394,15 @@ class TestCheckLLMConfig:
             assert result.severity == CheckSeverity.OK
             assert "LLM_API_KEY" in result.message
 
+    def test_with_uncensoredlabs_key_returns_ok(self):
+        """When UNCENSOREDLABS_API_KEY is set, returns OK."""
+        from runtime.preflight import CheckSeverity, _check_llm_config
+
+        with patch.dict(os.environ, {"UNCENSOREDLABS_API_KEY": "ul-test-key-12345"}, clear=True):
+            result = _check_llm_config()
+            assert result.severity == CheckSeverity.OK
+            assert "UncensoredLabs" in result.message
+
     def test_with_only_ambient_key_returns_warning(self):
         """An ambient OPENAI_API_KEY does not configure Argus, so it must not report OK."""
         from runtime.preflight import CheckSeverity, _check_llm_config

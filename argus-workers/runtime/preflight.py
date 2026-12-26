@@ -569,6 +569,7 @@ def _check_llm_config() -> CheckResult:
     """
     _OWN_ENV_KEYS = {
         "LLM_API_KEY": "Argus LLM_API_KEY",
+        "UNCENSOREDLABS_API_KEY": "UncensoredLabs",
         "REFUSELESS_API_KEY": "Refuseless",
     }
     _AMBIENT_ENV_KEYS = {

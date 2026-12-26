@@ -6,6 +6,7 @@ const realFetch = globalThis.fetch
 const ENV_KEYS = [
   "LLM_API_KEY",
   "REFUSELESS_API_KEY",
+  "UNCENSOREDLABS_API_KEY",
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
   "LLM_API_URL",
@@ -120,5 +121,24 @@ describe("LlmClientImpl", () => {
     await new LlmClientImpl().complete("hi")
 
     expect(captured.urls[0]).toBe("https://api.openai.com/v1/chat/completions")
+  })
+
+  test("routes an UNCENSOREDLABS_API_KEY to the UncensoredLabs endpoint", async () => {
+    process.env.UNCENSOREDLABS_API_KEY = "ul-test-key"
+    const captured = captureFetch()
+
+    await new LlmClientImpl().complete("hi")
+
+    expect(captured.urls[0]).toBe("https://uncensoredlabs.dev/v1/chat/completions")
+  })
+
+  test("keeps LLM_API_URL as the override for the UncensoredLabs endpoint", async () => {
+    process.env.UNCENSOREDLABS_API_KEY = "ul-test-key"
+    process.env.LLM_API_URL = "https://proxy.internal/v1/chat/completions"
+    const captured = captureFetch()
+
+    await new LlmClientImpl().complete("hi")
+
+    expect(captured.urls[0]).toBe("https://proxy.internal/v1/chat/completions")
   })
 })

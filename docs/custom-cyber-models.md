@@ -49,6 +49,15 @@ endpoint as the `refuseless` provider, so no snippet is needed for the TUI:
 select `refuseless/<model>` (for example
 `ARGUS_PLANNER_MODEL=refuseless/deepseek-v4.1-flash-abliterated`).
 
+## Shipped: UncensoredLabs
+
+The registry also registers
+[UncensoredLabs](https://uncensoredlabs.dev/docs)'s
+`qwen4-35b-a3b-abliterated` at `https://uncensoredlabs.dev/v1`, reading
+`UNCENSOREDLABS_API_KEY`. The root `opencode.json` declares the same endpoint
+as the `uncensoredlabs` provider, so no snippet is needed for the TUI: select
+`uncensoredlabs/qwen4-35b-a3b-abliterated`.
+
 ## Examples
 
 The `examples` section of the registry shows the two common shapes (inert —

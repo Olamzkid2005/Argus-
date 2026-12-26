@@ -22,6 +22,8 @@ def _isolate_llm_configuration(monkeypatch):
         "LLM_MODEL",
         "LLM_API_URL",
         "LLM_API_KEY",
+        "REFUSELESS_API_KEY",
+        "UNCENSOREDLABS_API_KEY",
         "ARGUS_ALLOW_AMBIENT_LLM_ENV",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -112,6 +114,13 @@ class TestLLMClientInit:
         client = LLMClient(api_key="sk-or-v1-test123")
         assert client.provider == "generic"
         assert "openrouter.ai" in client.api_url
+
+    def test_uncensoredlabs_auto_detect(self):
+        """ul_ prefix should set provider to generic with UncensoredLabs URL."""
+        with patch.dict(os.environ, {}, clear=True):
+            client = LLMClient(api_key="ul_test-key-value")
+        assert client.provider == "generic"
+        assert "uncensoredlabs.dev" in client.api_url
 
     def test_gemini_auto_detect(self):
         """AIzaSy prefix should set provider to generic with Gemini URL."""

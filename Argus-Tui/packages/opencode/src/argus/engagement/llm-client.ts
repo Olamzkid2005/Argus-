@@ -6,11 +6,12 @@
  * the appropriate chat completion endpoint.
  *
  * Environment variables:
- *   LLM_API_KEY | REFUSELESS_API_KEY | OPENAI_API_KEY | ANTHROPIC_API_KEY — API key
+ *   LLM_API_KEY | REFUSELESS_API_KEY | UNCENSOREDLABS_API_KEY | OPENAI_API_KEY | ANTHROPIC_API_KEY — API key
  *     (first defined wins; REFUSELESS_API_KEY precedes OPENAI_API_KEY because
  *     an OpenRouter key is rejected with 403 by refuseless.com endpoints).
  *     A key sourced from REFUSELESS_API_KEY defaults to the Refuseless
- *     endpoint, so it is never sent to api.openai.com.
+ *     endpoint, and one sourced from UNCENSOREDLABS_API_KEY defaults to the
+ *     UncensoredLabs endpoint, so a key is never sent to api.openai.com.
  *   LLM_API_URL — Base URL override (defaults to OpenAI or provider default)
  *   LLM_MODEL      — Model name (defaults to "gpt-4o-mini")
  *   LLM_MAX_TOKENS — Completion budget (defaults to 2000; reasoning models
@@ -44,8 +45,10 @@ export class LlmClientImpl implements LlmClient {
 
   constructor() {
     const refuselessKey = process.env.REFUSELESS_API_KEY
+    const uncensoredlabsKey = process.env.UNCENSOREDLABS_API_KEY
     this.apiKey = process.env.LLM_API_KEY
       ?? refuselessKey
+      ?? uncensoredlabsKey
       ?? process.env.OPENAI_API_KEY
       ?? process.env.ANTHROPIC_API_KEY
       ?? ""
@@ -80,6 +83,11 @@ export class LlmClientImpl implements LlmClient {
       // rejects it. Keep LLM_API_URL as the override.
       this.provider = "refuseless"
       this.apiUrl = process.env.LLM_API_URL ?? "https://api.refuseless.com/v1/chat/completions"
+    } else if (uncensoredlabsKey !== undefined && this.apiKey === uncensoredlabsKey) {
+      // UncensoredLabs — OpenAI-compatible gateway keyed with UNCENSOREDLABS_API_KEY.
+      // Default the endpoint so the key never goes to api.openai.com; LLM_API_URL wins.
+      this.provider = "uncensoredlabs"
+      this.apiUrl = process.env.LLM_API_URL ?? "https://uncensoredlabs.dev/v1/chat/completions"
     } else {
       // Default: OpenAI-compatible
       this.provider = "openai"

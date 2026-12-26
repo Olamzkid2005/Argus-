@@ -1046,6 +1046,7 @@ function maskKey(key: string): string {
 
 /** Match an API key to its likely provider based on known prefixes */
 function matchKeyToProvider(key: string): string | null {
+  if (key.startsWith("ul_")) return "uncensoredlabs"
   if (key.startsWith("sk-ant-")) return "anthropic"
   if (key.startsWith("sk-or-")) return "openrouter"
   if (key.startsWith("sk-") && !key.startsWith("sk-ant-")) return "openai"
@@ -1054,9 +1055,10 @@ function matchKeyToProvider(key: string): string | null {
 
 /** Known endpoint URLs for common providers used in connectivity pings */
 const PROVIDER_ENDPOINTS: Record<string, string> = {
-  // The custom Refuseless endpoint works with the operator key in this build, so
-  // try it first: a non-401 from an earlier public provider otherwise stops the
-  // probe before a valid key is ever checked.
+  // The custom UncensoredLabs/Refuseless endpoints work with the operator key in
+  // this build, so try them first: a non-401 from an earlier public provider
+  // otherwise stops the probe before a valid key is ever checked.
+  uncensoredlabs: "https://uncensoredlabs.dev/v1/models",
   refuseless: "https://api.refuseless.com/v1/models",
   openai: "https://api.openai.com/v1/models",
   anthropic: "https://api.anthropic.com/v1/messages",
@@ -1085,6 +1087,7 @@ async function llmProviderCheck(): Promise<CheckResult> {
   // Collect API keys from all sources
   const envKeys: Array<{ key: string; source: string }> = []
   if (process.env.LLM_API_KEY) envKeys.push({ key: process.env.LLM_API_KEY, source: "LLM_API_KEY" })
+  if (process.env.UNCENSOREDLABS_API_KEY) envKeys.push({ key: process.env.UNCENSOREDLABS_API_KEY, source: "UNCENSOREDLABS_API_KEY" })
   if (process.env.ANTHROPIC_API_KEY) envKeys.push({ key: process.env.ANTHROPIC_API_KEY, source: "ANTHROPIC_API_KEY" })
   if (process.env.OPENAI_API_KEY) envKeys.push({ key: process.env.OPENAI_API_KEY, source: "OPENAI_API_KEY" })
 
