@@ -2,10 +2,10 @@
 
 Status: implemented on `remediation/programme-2026-12-26`; corrective rounds 2-6
 address the independent review findings. The re-review of `38ac4cee` accepted
-the union-shadowing correction, and the re-review of `c4f02d0e` accepted the
-slash-normalization correction while keeping one capability-catalogue accuracy
-P2 open (Unicode case-folding parity with JavaScript regex `/i`); corrective
-round 6 fixes that P2 and awaits re-review. Built on the existing 88-tool
+the union-shadowing correction, the re-review of `c4f02d0e` accepted the
+slash-normalization correction, and the re-review of `23c31643` accepted the
+round 6 Unicode case-folding parity fix. All original findings are accepted
+and the review cycle is closed. Built on the existing 88-tool
 generated registry and the existing
 permission evaluator; the registry and policy system were not replaced. This
 milestone is separate from the FIVE-MANDATES WP4/WP5 self-repair workstream;
@@ -404,6 +404,10 @@ Re-review counterexamples (Windows):
   - `k*` allow + `K*` deny: `candidate_allowed_patterns: ["k*"]`,
     `allowed_patterns: ["k*"]`, `pattern_scoped: true`, `permitted: true`,
     `state: "restricted"`.
+- Re-review of `23c31643`: P2 fix accepted. The reviewer independently checked
+  the JavaScript regex behavior and the catalogue fields, and closed the review
+  cycle with all original M2/M3 findings accepted. The trailing-space `" *"`
+  wildcard quirk remains outside the agreed scope.
 
 ## 3. Acceptance criteria mapping
 
@@ -498,13 +502,14 @@ real native availability/install probes + real permission evaluator) that:
 - The `code-refactor` role's worktree/branch isolation is not enforced at
   runtime (see corrective round 2); only the prompt/description now state that
   boundary. Testing a separately isolated worktree session is future work.
-- The corrective round 6 changes have not had an independent re-review yet.
-  The re-review of `c4f02d0e` accepted the round 5 slash-normalization fix; the
-  round 6 Unicode case-folding P2 fix is pending re-review.
+- The re-review of `23c31643` accepted the round 6 Unicode case-folding parity
+  fix. No corrective re-review is pending for this milestone.
 
 ## 6. Verdict
 
 Milestone 3 is implemented on the branch with runtime behaviour demonstrated by
 the focused tests and the live Agent-layer check. Corrective rounds 2-6 fix
 the review P1/P2 findings and state the `code-refactor` limitation truthfully.
-Independent re-review of the round 6 fix is still pending.
+The re-review of `23c31643` accepted corrective round 6; all original M2/M3
+findings are accepted and no findings remain open. The trailing-space `" *"`
+wildcard quirk remains outside the agreed scope.
