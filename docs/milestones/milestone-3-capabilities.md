@@ -1,10 +1,12 @@
 # Milestone 3 — capability discovery and role-specific tool access
 
-Status: implemented on `remediation/programme-2026-12-26`; corrective rounds 2-5
+Status: implemented on `remediation/programme-2026-12-26`; corrective rounds 2-6
 address the independent review findings. The re-review of `38ac4cee` accepted
-the union-shadowing correction and kept one capability-catalogue accuracy P2
-open (wildcard normalization mismatch); corrective round 5 fixes that P2 and
-awaits re-review. Built on the existing 88-tool generated registry and the existing
+the union-shadowing correction, and the re-review of `c4f02d0e` accepted the
+slash-normalization correction while keeping one capability-catalogue accuracy
+P2 open (Unicode case-folding parity with JavaScript regex `/i`); corrective
+round 6 fixes that P2 and awaits re-review. Built on the existing 88-tool
+generated registry and the existing
 permission evaluator; the registry and policy system were not replaced. This
 milestone is separate from the FIVE-MANDATES WP4/WP5 self-repair workstream;
 see the `code-refactor` runtime boundary below.
@@ -362,6 +364,47 @@ permission: {
   case-differing `?` denial covers the allow; `workspace/*` alone leaves a
   reachable gap such as `workxpace/...`).
 
+## 2.4 Corrective round 6 — re-review of `c4f02d0e`
+
+The independent re-review accepted the round 5 slash-normalization fix and kept
+one capability-catalogue accuracy P2 open: `normalizeGlobPattern` used
+`toLowerCase()` for Windows case folding, but `Wildcard.match` uses the
+non-Unicode JavaScript regex `i` flag (`new RegExp("^" + escaped + "$", "si")`).
+Lowercase conversion is not the same equivalence relation.
+
+### P2 — Unicode case-folding parity with JavaScript regex `/i`
+
+Re-review counterexamples (Windows):
+
+```ts
+// False positive: σ and ς are equal under /i, so the later denial shadows
+// the allow, but toLowerCase() keeps them distinct.
+{ "*": "deny", edit: { "σ*": "allow", "ς*": "deny" } }
+
+// False negative: k and Kelvin sign K are not equal under non-Unicode /i, so
+// `kabc` stays allowed, but toLowerCase() maps both to k.
+{ "*": "deny", edit: { "k*": "allow", "K*": "deny" } }
+```
+
+- `catalog.ts` keeps slash normalization and repeated-`*` collapsing in
+  `normalizeGlobPattern`, and replaces the lowercase fold with
+  `buildRegexCaseEquivalenceMap` + `foldPatternCase`. The map classifies the
+  literal code units of the candidate and blockers by asking the runtime regex
+  engine itself (`^char$` with the `si` flags) which literals are equivalent,
+  then rewrites literals to a shared representative before the NFA walk. It
+  therefore follows JavaScript regex `/i` semantics directly, instead of
+  `toLowerCase()` or an assumed Unicode case table.
+- Reachability uses the folded candidate and blockers, so both allow and ask
+  shadow analysis have the same equivalence classes as the real matcher. The
+  permission evaluator and `Wildcard.match` were not changed.
+- Windows regressions in `capabilities.test.ts` cover both examples:
+  - `σ*` allow + `ς*` deny: `candidate_allowed_patterns: ["σ*"]`,
+    `allowed_patterns: []`, `pattern_scoped: false`, `permitted: false`,
+    `state: "denied"`, reason names `shadowed`.
+  - `k*` allow + `K*` deny: `candidate_allowed_patterns: ["k*"]`,
+    `allowed_patterns: ["k*"]`, `pattern_scoped: true`, `permitted: true`,
+    `state: "restricted"`.
+
 ## 3. Acceptance criteria mapping
 
 | AC | Evidence |
@@ -395,6 +438,10 @@ Corrective round 5 evidence: `docs/milestones/milestone-3-evidence/corrective-5-
 — `bun typecheck` exit 0; generator `--check` exit 0; focused batch (12 files,
 243 tests) **243 pass, 0 fail**, including the slash-normalization and Windows
 case-folding reachability regression and `test/util/wildcard.test.ts`.
+Corrective round 6 evidence: `docs/milestones/milestone-3-evidence/corrective-6-tests.txt`
+— `bun typecheck` exit 0; generator `--check` exit 0; focused batch (12 files,
+244 tests) **244 pass, 0 fail**, including the new Unicode regex `/i`
+case-folding allow/shadow regression.
 
 - `bun typecheck` — exit 0.
 - `generate_argus_tools_ts.py --check` — both generated files consistent.
@@ -451,13 +498,13 @@ real native availability/install probes + real permission evaluator) that:
 - The `code-refactor` role's worktree/branch isolation is not enforced at
   runtime (see corrective round 2); only the prompt/description now state that
   boundary. Testing a separately isolated worktree session is future work.
-- The corrective round 5 changes have not had an independent re-review yet.
-  The re-review of `38ac4cee` accepted the round 4 union-shadowing fix; the
-  round 5 pattern-normalization P2 fix is pending re-review.
+- The corrective round 6 changes have not had an independent re-review yet.
+  The re-review of `c4f02d0e` accepted the round 5 slash-normalization fix; the
+  round 6 Unicode case-folding P2 fix is pending re-review.
 
 ## 6. Verdict
 
 Milestone 3 is implemented on the branch with runtime behaviour demonstrated by
-the focused tests and the live Agent-layer check. Corrective rounds 2-5 fix
+the focused tests and the live Agent-layer check. Corrective rounds 2-6 fix
 the review P1/P2 findings and state the `code-refactor` limitation truthfully.
-Independent re-review of the round 5 fix is still pending.
+Independent re-review of the round 6 fix is still pending.

@@ -554,6 +554,53 @@ describe("runtime capability catalogue", () => {
     expect(windowsQuestionGap.state).toBe("restricted")
   })
 
+  test("Windows case folding uses JavaScript regex /i equivalence, not toLowerCase()", () => {
+    const build = (permission: Record<string, unknown>) =>
+      buildCapabilityCatalogue({
+        role: "custom-role",
+        rules: Permission.fromConfig({ "*": "deny", ...permission } as any),
+        registeredTools: ["edit"],
+        registrySpecs: REGISTRY_TOOL_SPECS,
+        availabilityReason: () => null,
+        installationReason: () => null,
+        health: () => null,
+        platform: "win32",
+      })
+
+    // The real non-Unicode /i matcher treats `σ` and final sigma `ς` as the
+    // same character (both canonicalize to `Σ`), so the later `ς*` denial
+    // covers every input of the `σ*` allow. toLowerCase() keeps them distinct
+    // and would wrongly report an allowed pattern.
+    const sigma = entry(build({ edit: { "σ*": "allow", "ς*": "deny" } }), "edit")
+    expect(sigma.patterns).toEqual([
+      { pattern: "*", action: "deny" },
+      { pattern: "σ*", action: "allow" },
+      { pattern: "ς*", action: "deny" },
+    ])
+    expect(sigma.candidate_allowed_patterns).toEqual(["σ*"])
+    expect(sigma.allowed_patterns).toEqual([])
+    expect(sigma.pattern_scoped).toBe(false)
+    expect(sigma.permitted).toBe(false)
+    expect(sigma.state).toBe("denied")
+    expect(sigma.permission_reason).toContain("shadowed")
+
+    // The real non-Unicode /i matcher does not equate `k` with the Kelvin sign
+    // `K` (`k` canonicalizes to `K`, `K` stays `K`), so `kabc` remains allowed
+    // by `k*` and is not caught by the later `K*` denial. toLowerCase() maps
+    // both to `k` and would wrongly report that no input is allowed.
+    const kelvin = entry(build({ edit: { "k*": "allow", "K*": "deny" } }), "edit")
+    expect(kelvin.patterns).toEqual([
+      { pattern: "*", action: "deny" },
+      { pattern: "k*", action: "allow" },
+      { pattern: "K*", action: "deny" },
+    ])
+    expect(kelvin.candidate_allowed_patterns).toEqual(["k*"])
+    expect(kelvin.allowed_patterns).toEqual(["k*"])
+    expect(kelvin.pattern_scoped).toBe(true)
+    expect(kelvin.permitted).toBe(true)
+    expect(kelvin.state).toBe("restricted")
+  })
+
   test("reflects dynamic changes on the next call: permissions, install, health", () => {
     let rules = Permission.fromConfig({ "*": "deny", nmap: "deny" } as any)
     let missing = "Tool nmap is unavailable: binary nmap is not installed on PATH."

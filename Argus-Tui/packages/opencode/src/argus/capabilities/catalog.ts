@@ -148,7 +148,7 @@ export interface CapabilityCatalogueInput {
   installationReason?: (spec: RegistryToolSpec) => string | null
   /** Read-only circuit-breaker status probe: returns a reason when temporarily unavailable. */
   health?: (tool: string) => string | null
-  /** Platform used for wildcard pattern analysis (Windows matching is case-insensitive); defaults to process.platform. */
+  /** Platform used for wildcard pattern analysis (Windows matching uses JavaScript regex /i case equivalence); defaults to process.platform. */
   platform?: NodeJS.Platform
 }
 
@@ -188,13 +188,56 @@ function collectEffectiveRules(permissionKey: string, rules: PermissionV1.Rulese
 
 /**
  * Canonical form used for pattern analysis, matching how `Wildcard.match`
- * treats the pattern: backslashes are converted to forward slashes on every
- * platform and matching is case-insensitive on Windows. Repeated `*` tokens
- * are collapsed because they are language-equivalent to one `*`.
+ * treats the pattern shape on every platform: backslashes are converted to
+ * forward slashes and repeated `*` tokens are collapsed because they are
+ * language-equivalent to one `*`.
  */
-function normalizeGlobPattern(pattern: string, caseInsensitive: boolean): string {
-  const normalized = pattern.replaceAll("\\", "/").replace(/\*+/g, "*")
-  return caseInsensitive ? normalized.toLowerCase() : normalized
+function normalizeGlobPattern(pattern: string): string {
+  return pattern.replaceAll("\\", "/").replace(/\*+/g, "*")
+}
+
+/**
+ * Build the literal equivalence map for the case-insensitive regex flags
+ * (`/i`, non-Unicode) that `Wildcard.match` uses on Windows. Equivalence is
+ * decided by the runtime regex engine itself, not by `toLowerCase()` or
+ * `toUpperCase()`: for example `σ` and final sigma `ς` match each other under
+ * `/i`, while `k` and the Kelvin sign `K` do not. Each literal maps to the
+ * first code unit in its regex equivalence class.
+ */
+function buildRegexCaseEquivalenceMap(patterns: readonly string[]): Map<string, string> {
+  const literals = new Set<string>()
+  for (const pattern of patterns) {
+    for (let index = 0; index < pattern.length; index++) {
+      const char = pattern[index]!
+      if (char !== "*" && char !== "?") literals.add(char)
+    }
+  }
+  const representatives: string[] = []
+  const matchers = new Map<string, RegExp>()
+  const equivalence = new Map<string, string>()
+  for (const char of literals) {
+    const matcher = new RegExp("^" + char.replace(/[.+^${}()|[\]\\]/g, "\\$&") + "$", "si")
+    let representative = representatives.find(
+      (existing) => matcher.test(existing) && matchers.get(existing)!.test(char),
+    )
+    if (representative === undefined) {
+      representative = char
+      representatives.push(char)
+      matchers.set(char, matcher)
+    }
+    equivalence.set(char, representative)
+  }
+  return equivalence
+}
+
+/** Replace literal code units with their regex `/i` equivalence-class representative. */
+function foldPatternCase(pattern: string, equivalence: ReadonlyMap<string, string>): string {
+  let folded = ""
+  for (let index = 0; index < pattern.length; index++) {
+    const char = pattern[index]!
+    folded += char === "*" || char === "?" ? char : (equivalence.get(char) ?? char)
+  }
+  return folded
 }
 
 /**
@@ -204,14 +247,22 @@ function normalizeGlobPattern(pattern: string, caseInsensitive: boolean): string
  * counterexample input is found (returns true) or the product automaton is
  * exhausted (returns false). This accounts for the union of all blockers,
  * not only a single blocker that covers the candidate on its own. Patterns use
- * the same slash normalization and Windows case-insensitivity as the real
- * wildcard matcher.
+ * the same slash normalization and Windows regex `/i` character equivalence
+ * as the real wildcard matcher.
  */
 function patternHasReachableInput(candidate: string, blockers: readonly string[], caseInsensitive: boolean): boolean {
-  const normalize = (value: string) => normalizeGlobPattern(value, caseInsensitive)
-  const c = normalize(candidate)
-  const unique = [...new Set(blockers.map(normalize))]
-  if (unique.length === 0) return true
+  const candidatePattern = normalizeGlobPattern(candidate)
+  const blockerPatterns = blockers.map(normalizeGlobPattern)
+  if (blockerPatterns.length === 0) return true
+  let c = candidatePattern
+  let unique: string[]
+  if (caseInsensitive) {
+    const equivalence = buildRegexCaseEquivalenceMap([candidatePattern, ...blockerPatterns])
+    c = foldPatternCase(candidatePattern, equivalence)
+    unique = [...new Set(blockerPatterns.map((pattern) => foldPatternCase(pattern, equivalence)))]
+  } else {
+    unique = [...new Set(blockerPatterns)]
+  }
   if (unique.includes("*") || unique.includes(c)) return false
   const closure = (pattern: string, states: Set<number>) => {
     const out = new Set(states)
