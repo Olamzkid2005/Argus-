@@ -394,6 +394,87 @@ describe("runtime capability catalogue", () => {
     expect(askBash.state).toBe("executable")
   })
 
+  test("an allow pattern covered only by the union of later denials is a candidate, not permitted", () => {
+    const rules = Permission.fromConfig({
+      "*": "deny",
+      bash: { "foo*": "allow", "foo": "deny", "foo?*": "deny" },
+    } as any)
+    const catalogue = buildCapabilityCatalogue({
+      role: "custom-role",
+      rules,
+      registeredTools: ["bash"],
+      registrySpecs: REGISTRY_TOOL_SPECS,
+      availabilityReason: () => null,
+      installationReason: () => null,
+      health: () => null,
+    })
+    const bash = entry(catalogue, "bash")
+    expect(bash.patterns).toEqual([
+      { pattern: "*", action: "deny" },
+      { pattern: "foo*", action: "allow" },
+      { pattern: "foo", action: "deny" },
+      { pattern: "foo?*", action: "deny" },
+    ])
+    // No single later denial covers `foo*`: `foo` denies the exact input and
+    // `foo?*` denies every longer input. Their union plus the global `*` denial
+    // leaves no input that `foo*` actually permits.
+    expect(bash.candidate_allowed_patterns).toEqual(["foo*"])
+    expect(bash.allowed_patterns).toEqual([])
+    expect(bash.pattern_scoped).toBe(false)
+    expect(bash.permitted).toBe(false)
+    expect(bash.executable).toBe(false)
+    expect(bash.state).toBe("denied")
+    expect(bash.permission_reason).toContain("shadowed")
+    expect(bash.permission_reason).toContain("foo*")
+
+    // A gap left by the union keeps the allow pattern reachable.
+    const gapRules = Permission.fromConfig({
+      "*": "deny",
+      bash: { "foo*": "allow", "foo": "deny", "foo??": "deny" },
+    } as any)
+    const gapCatalogue = buildCapabilityCatalogue({
+      role: "custom-role",
+      rules: gapRules,
+      registeredTools: ["bash"],
+      registrySpecs: REGISTRY_TOOL_SPECS,
+      availabilityReason: () => null,
+      installationReason: () => null,
+      health: () => null,
+    })
+    const gapBash = entry(gapCatalogue, "bash")
+    expect(gapBash.candidate_allowed_patterns).toEqual(["foo*"])
+    expect(gapBash.allowed_patterns).toEqual(["foo*"])
+    expect(gapBash.permitted).toBe(true)
+    expect(gapBash.state).toBe("restricted")
+
+    // The same union rule applies to an ask pattern collectively covered by
+    // later allow rules.
+    const askRules = Permission.fromConfig({
+      "*": "deny",
+      bash: { "*": "allow", "foo*": "ask", "foo": "allow", "foo?*": "allow" },
+    } as any)
+    const asked = buildCapabilityCatalogue({
+      role: "custom-role",
+      rules: askRules,
+      registeredTools: ["bash"],
+      registrySpecs: REGISTRY_TOOL_SPECS,
+      availabilityReason: () => null,
+      installationReason: () => null,
+      health: () => null,
+    })
+    const askBash = entry(asked, "bash")
+    expect(askBash.patterns).toEqual([
+      { pattern: "*", action: "allow" },
+      { pattern: "foo*", action: "ask" },
+      { pattern: "foo", action: "allow" },
+      { pattern: "foo?*", action: "allow" },
+    ])
+    expect(askBash.candidate_approval_patterns).toEqual(["foo*"])
+    expect(askBash.approval_patterns).toEqual([])
+    expect(askBash.permitted).toBe(true)
+    expect(askBash.state).toBe("executable")
+  })
+
   test("reflects dynamic changes on the next call: permissions, install, health", () => {
     let rules = Permission.fromConfig({ "*": "deny", nmap: "deny" } as any)
     let missing = "Tool nmap is unavailable: binary nmap is not installed on PATH."

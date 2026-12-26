@@ -1,11 +1,13 @@
 # Milestone 3 — capability discovery and role-specific tool access
 
-Status: implemented on `remediation/programme-2026-12-26`; corrective round 2
-addresses the first independent review findings and awaits re-review. Built on
-the existing 88-tool generated registry and the existing permission evaluator;
-the registry and policy system were not replaced. This milestone is separate
-from the FIVE-MANDATES WP4/WP5 self-repair workstream; see the `code-refactor`
-runtime boundary below.
+Status: implemented on `remediation/programme-2026-12-26`; corrective rounds 2-4
+address the independent review findings. The re-review of `31bbd84d` accepted
+the M2 ordering P1 and the M3 pattern-aware plugin-gate P1; corrective round 4
+fixes the remaining capability-reporting P2 (union shadowing) and awaits
+re-review. Built on the existing 88-tool generated registry and the existing
+permission evaluator; the registry and policy system were not replaced. This
+milestone is separate from the FIVE-MANDATES WP4/WP5 self-repair workstream;
+see the `code-refactor` runtime boundary below.
 
 ## 1. What changed
 
@@ -262,6 +264,59 @@ though no command is permitted.
   (candidate listed, genuine allowed list empty, permitted false, state denied)
   and an ask pattern shadowed by a later `*` allow.
 
+## 2.2 Corrective round 4 — re-review of `31bbd84d`
+
+The independent re-review accepted the Milestone 2 multi-target rule-ordering
+P1 and the Milestone 3 pattern-aware plugin authorization P1, and kept one P2
+open: the shadow check tested each later different-action rule individually,
+so it missed cases where several later rules collectively cover the candidate
+pattern.
+
+### P2 — union reachability for candidate allow/ask patterns
+
+The re-review counterexample:
+
+```ts
+permission: {
+  "*": "deny",
+  bash: { "foo*": "allow", "foo": "deny", "foo?*": "deny" }
+}
+```
+
+`foo*` matches `foo` and every longer string beginning with `foo`; `foo`
+denies the exact input, `foo?*` denies every longer `foo...` input, and the
+global `*` denial covers the rest. No input is permitted, yet the single-rule
+shadow check left `foo*` in `allowed_patterns` and reported `permitted: true`,
+`state: "restricted"`.
+
+- `catalog.ts` replaces the single-rule `patternCovers` / shadow check with
+  `patternHasReachableInput(candidate, blockers)`: the candidate and every
+  later rule with a different action are walked together as NFAs over the
+  `*` / `?` glob semantics. The function returns true only when a string is
+  accepted by the candidate and rejected by every blocker (the product
+  automaton is exhausted otherwise), so the union of all later opposing rules
+  is accounted for.
+- `shadowedByLaterRule` now collects all later rules with a different action
+  as blockers and marks the candidate shadowed when no reachable input exists.
+  The same check governs both `allowed_patterns` and `approval_patterns`.
+- `permitted`, `pattern_scoped`, `state` and `permission_reason` keep using
+  the genuine (non-shadowed) patterns; the shadowed allow is retained only in
+  `candidate_allowed_patterns` and the tool reports `permitted: false`,
+  `state: "denied"` with a reason naming the candidate as wholly shadowed.
+- Regression: `capabilities.test.ts` adds the `foo*` / `foo` / `foo?*`
+  counterexample (asserting `candidate_allowed_patterns: ["foo*"]`,
+  `allowed_patterns: []`, `permitted: false`, `state: "denied"`, reason names
+  `foo*`), a gap case (`foo??` instead of `foo?*`) that keeps `foo*` reachable
+  and `restricted`, and the matching union-shadowed ask case (`foo*` ask
+  covered by later `foo` and `foo?*` allow rules, reporting no approval
+  patterns and `executable`).
+- Trust boundary recorded from the re-review: `permissionPatterns(args)` is
+  supplied by the plugin/tool author. The host checks the reported patterns,
+  but it does not independently prove that they describe what the plugin will
+  do. The mapping is a trusted plugin-author contract and host enforcement for
+  tool-interface calls, not process isolation against a malicious plugin
+  package.
+
 ## 3. Acceptance criteria mapping
 
 | AC | Evidence |
@@ -287,6 +342,10 @@ Corrective round 3 evidence: `docs/milestones/milestone-3-evidence/corrective-3-
 — `bun typecheck` exit 0; focused batch (11 files, 233 tests) **233 pass, 0 fail**,
 including the pattern-specific plugin deny/ask/fail-closed host-boundary tests
 and the shadowed-allow catalogue regression.
+Corrective round 4 evidence: `docs/milestones/milestone-3-evidence/corrective-4-tests.txt`
+— `bun typecheck` exit 0; generator `--check` exit 0; focused batch (11 files,
+234 tests) **234 pass, 0 fail**, including the new union-shadowing allow/ask
+catalogue regression.
 
 - `bun typecheck` — exit 0.
 - `generate_argus_tools_ts.py --check` — both generated files consistent.
@@ -343,11 +402,14 @@ real native availability/install probes + real permission evaluator) that:
 - The `code-refactor` role's worktree/branch isolation is not enforced at
   runtime (see corrective round 2); only the prompt/description now state that
   boundary. Testing a separately isolated worktree session is future work.
-- The corrective round 3 changes have not had an independent re-review yet.
+- The corrective round 4 changes have not had an independent re-review yet.
+  The re-review of `31bbd84d` accepted the round 3 M2 ordering and M3
+  pattern-aware plugin-gate P1 fixes; the round 4 union-shadowing P2 fix is
+  pending re-review.
 
 ## 6. Verdict
 
 Milestone 3 is implemented on the branch with runtime behaviour demonstrated by
-the focused tests and the live Agent-layer check. Corrective rounds 2 and 3
-fix the review P1/P2 findings and state the `code-refactor` limitation
-truthfully. Independent re-review of this milestone is still pending.
+the focused tests and the live Agent-layer check. Corrective rounds 2-4 fix
+the review P1/P2 findings and state the `code-refactor` limitation truthfully.
+Independent re-review of the round 4 fix is still pending.

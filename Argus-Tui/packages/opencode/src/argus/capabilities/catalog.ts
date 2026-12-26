@@ -185,16 +185,19 @@ function collectEffectiveRules(permissionKey: string, rules: PermissionV1.Rulese
 }
 
 /**
- * True when every input matched by `narrow` is also matched by `broad` for the
- * `*` / `?` glob semantics used by `Wildcard.match`. Both globs are walked as
- * NFAs until a string accepted by `narrow` and rejected by `broad` is found
- * (returns false), or no such counterexample exists (returns true).
+ * True when `candidate` matches at least one input that no blocker pattern
+ * matches, for the `*` / `?` glob semantics used by `Wildcard.match`. The
+ * candidate and every blocker are walked together as NFAs until a
+ * counterexample input is found (returns true) or the product automaton is
+ * exhausted (returns false). This accounts for the union of all blockers,
+ * not only a single blocker that covers the candidate on its own.
  */
-function patternCovers(broad: string, narrow: string): boolean {
-  if (broad === "*" || broad === narrow) return true
+function patternHasReachableInput(candidate: string, blockers: readonly string[]): boolean {
   const normalize = (value: string) => value.replace(/\*+/g, "*")
-  const b = normalize(broad)
-  const n = normalize(narrow)
+  const c = normalize(candidate)
+  const unique = [...new Set(blockers.map(normalize))]
+  if (unique.length === 0) return true
+  if (unique.includes("*") || unique.includes(c)) return false
   const closure = (pattern: string, states: Set<number>) => {
     const out = new Set(states)
     const pending = [...states]
@@ -218,7 +221,7 @@ function patternCovers(broad: string, narrow: string): boolean {
     return closure(pattern, out)
   }
   const literals = new Set<string>()
-  for (const value of [b, n]) {
+  for (const value of [c, ...unique]) {
     for (const char of value) {
       if (char !== "*" && char !== "?") literals.add(char)
     }
@@ -226,37 +229,39 @@ function patternCovers(broad: string, narrow: string): boolean {
   let other = "\u0000"
   while (literals.has(other)) other += "\u0000"
   const alphabet = [...literals, other]
-  const keyOf = (left: Set<number>, right: Set<number>) =>
-    `${[...left].sort((x, y) => x - y).join(",")}|${[...right].sort((x, y) => x - y).join(",")}`
-  const startNarrow = closure(n, new Set([0]))
-  const startBroad = closure(b, new Set([0]))
-  const queue: Array<readonly [Set<number>, Set<number>]> = [[startNarrow, startBroad]]
-  const seen = new Set<string>([keyOf(startNarrow, startBroad)])
+  const patterns = [c, ...unique]
+  const accepts = (index: number, states: Set<number>) => states.has(patterns[index]!.length)
+  const keyOf = (states: Set<number>[]) =>
+    states.map((set) => [...set].sort((x, y) => x - y).join(",")).join("|")
+  const start = patterns.map((pattern) => closure(pattern, new Set([0])))
+  const queue: Array<Set<number>[]> = [start]
+  const seen = new Set<string>([keyOf(start)])
   while (queue.length > 0) {
-    const [narrowStates, broadStates] = queue.pop()!
-    if (narrowStates.has(n.length) && !broadStates.has(b.length)) return false
+    const states = queue.pop()!
+    const blocked = unique.some((_, index) => accepts(index + 1, states[index + 1]!))
+    if (accepts(0, states[0]!) && !blocked) return true
     for (const char of alphabet) {
-      const nextNarrow = step(n, narrowStates, char)
-      if (nextNarrow.size === 0) continue
-      const nextBroad = step(b, broadStates, char)
-      const key = keyOf(nextNarrow, nextBroad)
+      const next = patterns.map((pattern, index) => step(pattern, states[index]!, char))
+      if (next[0]!.size === 0) continue
+      const key = keyOf(next)
       if (seen.has(key)) continue
       seen.add(key)
-      queue.push([nextNarrow, nextBroad])
+      queue.push(next)
     }
   }
-  return true
+  return false
 }
 
-/** True when a later rule with a different action wholly shadows this pattern. */
+/** True when later rules with a different action collectively shadow this pattern. */
 function shadowedByLaterRule(patterns: CapabilityPattern[], index: number, action: "allow" | "ask"): boolean {
   const candidate = patterns[index]!
+  const blockers: string[] = []
   for (let later = index + 1; later < patterns.length; later++) {
     const rule = patterns[later]!
     if (rule.action === action) continue
-    if (patternCovers(rule.pattern, candidate.pattern)) return true
+    blockers.push(rule.pattern)
   }
-  return false
+  return !patternHasReachableInput(candidate.pattern, blockers)
 }
 
 function describeRules(patterns: CapabilityPattern[]): string {
@@ -325,8 +330,10 @@ function buildEntry(input: {
     .filter((item) => item.action === "ask" && item.pattern !== "*")
     .map((item) => item.pattern)
   // A candidate allow/ask rule only counts when at least one input can reach
-  // it: a later broader rule with a different action wholly shadows it. For
-  // example `git *` allow followed by `*` deny permits no command at all.
+  // it: the union of all later rules with a different action must leave some
+  // input unmatched. For example `git *` allow followed by `*` deny permits
+  // no command, and `foo*` allow followed by both `foo` deny and `foo?*` deny
+  // permits no input even though neither denial covers `foo*` alone.
   const allowedPatterns = patterns
     .map((item, index) => ({ item, index }))
     .filter(
