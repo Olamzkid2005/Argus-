@@ -1,5 +1,6 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Permission } from "@/permission"
+import { Wildcard } from "@opencode-ai/core/util/wildcard"
 import { declaredRolePermission } from "./agent"
 import type { Agent } from "./agent"
 
@@ -29,7 +30,7 @@ function roleAllowsWholeTool(roleRules: PermissionV1.Ruleset, permission: string
  *   allow. A single named grant does not drop a parent wildcard deny, and a
  *   pattern-scoped role grant does not drop a parent whole-tool deny; in
  *   both cases the role's effective pattern grant is restated after the
- *   forwarded restriction instead (`effectiveRoleGrants`).
+ *   forwarded restriction instead (`roleRestatements`).
  */
 function childExplicitlyGrants(roleRules: PermissionV1.Ruleset, restriction: PermissionV1.Rule): boolean {
   if (restriction.pattern !== "*") return false
@@ -39,19 +40,31 @@ function childExplicitlyGrants(roleRules: PermissionV1.Ruleset, restriction: Per
   return roleAllowsWholeTool(roleRules, restriction.permission)
 }
 
+/** Whether a role rule's permission key can match `tool` (exact or wildcard). */
+function permissionMatches(tool: string, permission: string): boolean {
+  if (permission === "external_directory") return false
+  return Wildcard.match(tool, permission)
+}
+
 /**
  * The child ROLE's rules that must be replayed after a forwarded parent
  * whole-tool restriction, in the role's original order and precedence.
  *
  * Only tools covered by a forwarded whole-tool restriction are restated. For
- * each affected tool with a role-level allow, the role's rules for that tool
- * (and its wildcard `*` rules) are replayed in order. An allow keeps its
- * pattern, and a later role deny or ask for a narrower pattern still shadows
- * it: `bash: { "git *": "allow", "git push *": "deny" }` restates both
- * rules, so `git status` stays allowed while `git push origin` stays denied.
+ * each affected tool with a role-level allow, the role's rules that can match
+ * that tool (exact permission, wildcard permission name such as `ba*`, and
+ * wildcard `*` rules) are replayed in order. An allow keeps its pattern, and
+ * a later role deny or ask for a narrower pattern still shadows it:
+ * `bash: { "git *": "allow", "git push *": "deny" }` restates both rules,
+ * so `git status` stays allowed while `git push origin` stays denied.
  * Evaluating each allow's own pattern string is not enough: the literal
  * `"git *"` does not match the `"git push *"` deny, yet that deny must still
  * bound the restated allow.
+ *
+ * A rule with a wildcard permission name (`ba*`) matches the affected tool
+ * through `Wildcard.match`, exactly as `Permission.evaluate` does, and is
+ * replayed scoped to that tool so it keeps precedence without widening to
+ * unrelated tools that the pattern also matches.
  *
  * A tool with no role allow rule gets no restatement, so the parent
  * whole-tool restriction stays in force. Wildcard `*` allow rules are not
@@ -77,12 +90,16 @@ function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: Permission
 
   const restated: PermissionV1.Rule[] = []
   for (const permission of affected) {
-    if (!roleRules.some((rule) => rule.permission === permission && rule.action === "allow")) continue
+    const allowed = roleRules.some(
+      (rule) =>
+        rule.action === "allow" && rule.permission !== "*" && permissionMatches(permission, rule.permission),
+    )
+    if (!allowed) continue
     for (const rule of roleRules) {
-      if (rule.permission !== permission && rule.permission !== "*") continue
       if (rule.permission === "*" && rule.action === "allow") continue
+      if (!permissionMatches(permission, rule.permission)) continue
       restated.push(
-        rule.permission === "*" ? { permission, pattern: rule.pattern, action: rule.action } : rule,
+        rule.permission === permission ? rule : { permission, pattern: rule.pattern, action: rule.action },
       )
     }
   }

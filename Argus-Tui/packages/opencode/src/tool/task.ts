@@ -239,8 +239,10 @@ export function effectiveCanDelegate(
  *
  * Candidate tools are the registered tools the caller supplies (the
  * ToolRegistry ids at runtime; the built-in + registry-spec list otherwise)
- * plus every tool name the ruleset names, so a named restriction cannot hide
- * behind a wildcard. `["*"]` (unrestricted) is returned only when the
+ * plus every concrete tool name the ruleset names, so a named restriction
+ * cannot hide behind a wildcard. Wildcard permission names (`ba*`) are
+ * patterns, not tool ids: `Permission.evaluate` applies them to each concrete
+ * candidate, so they are never recorded in the grant. `["*"]` (unrestricted) is returned only when the
  * resolved wildcard verdict is allow AND every candidate resolves to allow:
  * the wildcard must not hide a named restriction.
  *
@@ -261,6 +263,7 @@ export function effectiveToolAuthorization(
   for (const rule of rules) {
     const name = rule.permission.trim()
     if (!name || name === "*" || name === "external_directory") continue
+    if (name.includes("*") || name.includes("?")) continue
     candidates.add(name)
   }
   const allowed: string[] = []

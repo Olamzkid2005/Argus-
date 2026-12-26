@@ -316,3 +316,14 @@ or ask still wins. Fixed as described in §8 of
 `docs/milestones/milestone-2-evidence/corrective-5-tests.txt`.
 
 Verdict: **CORRECTIVE ROUND 5 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**
+
+### 11.5 Round 6 (2026-12-26)
+
+A sixth review of `82841e5f` accepted the exact overlapping-pattern fix but kept
+F1-B open for wildcard permission names: a role rule such as
+`"ba*": { "git push *": "deny" }` matches `bash` through `Wildcard.match`, but
+`roleRestatements` replayed only exact keys and `*`. Fixed as described in §9 of
+`docs/milestones/milestone-2-corrective.md`; evidence in
+`docs/milestones/milestone-2-evidence/corrective-6-tests.txt`.
+
+Verdict: **CORRECTIVE ROUND 6 COMPLETE — PENDING INDEPENDENT RE-REVIEW.**

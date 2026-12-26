@@ -328,3 +328,49 @@ doctor.
 
 Still not verified: no live TUI model turn; no independent re-review of this
 round yet.
+
+---
+
+## 9. Round 6 — re-review of `82841e5f`
+
+The sixth review accepted the exact overlapping-pattern fix but kept F1-B
+open for wildcard permission names. `roleRestatements` selected role rules
+with `rule.permission === permission || rule.permission === "*"`, while
+`Permission.evaluate` matches permission names with `Wildcard.match`. A role
+rule such as `"ba*": { "git push *": "deny" }` applies to `bash`, but the
+replay skipped it. With a role declaring
+`bash: { "git *": "allow" }` and `"ba*": { "git push *": "deny" }` under a
+parent `bash: "deny"`, the replayed bash allow came last and `git push origin`
+resolved to allow.
+
+### Fix
+
+- `subagent-permissions.ts`:
+  - New `permissionMatches(tool, permission)` uses `Wildcard.match` (and
+    ignores `external_directory`), mirroring the evaluator.
+  - `roleRestatements` checks that the role allows the affected tool with any
+    matching non-`*` allow rule, then replays every role rule whose permission
+    key matches the tool (exact, wildcard permission name such as `ba*`, and
+    `*` deny/ask rules) in their original order. A rule whose permission key
+    differs from the affected tool is restated with `permission: tool`, so
+    `ba*` preserves its precedence for `bash` without widening to other tools.
+    Wildcard `*` allow rules are still skipped, and `external_directory`
+    rules stay path ceilings.
+- `task.ts`: `effectiveToolAuthorization` no longer treats wildcard permission
+  names (`ba*`) as candidate tool ids; `Permission.evaluate` applies them to
+  each concrete candidate instead, so they are never persisted as a grant.
+
+### Tests added
+
+| Area | Test |
+| --- | --- |
+| F1-B wildcard-name deny (real Agent layer) | `plan-mode-subagent-bypass.test.ts` — configured `wildcard-name-deny-executor` (`bash: { "git *": "allow" }`, `"ba*": { "git push *": "deny" }`) under a parent `bash: "deny"`: `git status` allow; `git push origin`, `rm -rf /`, `ls` and whole-tool `bash` deny; persisted grant has no `bash`, `ba*` or `*`, and keeps `read` |
+| F1-B wildcard-name ask (real Agent layer) | `plan-mode-subagent-bypass.test.ts` — configured `wildcard-name-ask-executor` (`"ba*": { "git push *": "ask" }`): `git status` allow; `git push origin` ask; `rm -rf /`, `ls` and whole-tool `bash` deny; persisted grant has no `bash`, `ba*` or `*`, and keeps `read` |
+| F1-B wildcard-name deny (real TaskTool) | `task-hierarchy.test.ts` — restricted coordinator (`bash: "deny"`) delegates to `wildcard-name-deny-executor` through the real TaskTool: child session resolves `git status` allow, `git push origin` deny, `rm -rf /`/`ls`/`bash *` deny; stored grant has no `bash`, `ba*` or `*` and keeps `read` |
+| F1-B wildcard-name ask (real TaskTool) | `task-hierarchy.test.ts` — restricted coordinator (`bash: "deny"`) delegates to `wildcard-name-ask-executor` through the real TaskTool: child session resolves `git status` allow, `git push origin` ask, `rm -rf /`/`ls`/`bash *` deny; stored grant has no `bash`, `ba*` or `*` and keeps `read` |
+
+Evidence: `docs/milestones/milestone-2-evidence/corrective-6-tests.txt` —
+`bun typecheck` exit 0; 46 pass / 0 fail across the three task/agent files.
+
+Still not verified: no live TUI model turn; no independent re-review of this
+round yet.

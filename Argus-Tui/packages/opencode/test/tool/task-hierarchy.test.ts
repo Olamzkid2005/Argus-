@@ -544,6 +544,146 @@ describe("F1/F3 restricted coordinator hierarchy", () => {
   )
 
   it.instance(
+    "F1-B — wildcard permission-name deny through the real TaskTool keeps the narrower deny",
+    () => {
+      const env = setupEnv()
+      const body = Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed("restricted coordinator", "restricted-coordinator")
+        yield* bindEngagement(chat.id, env.engagementId)
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const executorAgent = yield* Agent.use.get("wildcard-name-deny-executor")
+        expect(executorAgent).toBeDefined()
+
+        const observed: Array<{ record: Record<string, any> }> = []
+        const ops = stubOps({
+          onPrompt: (input) => {
+            observed.push({
+              record: lookup(env.env, env.engagementId, String(input.sessionID)),
+            })
+          },
+        })
+        const result = yield* def.execute(
+          { description: "Check the git remote", prompt: "Check it", subagent_type: "wildcard-name-deny-executor" },
+          ctxFor(chat.id, assistant.id, ops, "restricted-coordinator"),
+        )
+        expect(result.metadata.state).toBe("completed")
+        expect(observed).toHaveLength(1)
+        expect(observed[0]!.record.success).toBe(true)
+
+        // The coordinator config declares `{ bash: "deny", task: { "wildcard-name-deny-executor": "allow" } }`.
+        // The child role declares `bash: { "git *": "allow" }` and `"ba*": { "git push *": "deny" }`.
+        const childID = String(result.metadata.sessionId)
+        const childRow = yield* sessions.get(SessionID.make(childID))
+        const childEffective = Permission.merge(executorAgent!.permission, childRow.permission ?? [])
+        expect(Permission.evaluate("bash", "git status", childEffective).action).toBe("allow")
+        expect(Permission.evaluate("bash", "git push origin", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "rm -rf /", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "ls", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "*", childEffective).action).toBe("deny")
+
+        // F3: the persisted grant must not contain unrestricted bash or the
+        // wildcard permission pattern as a tool id.
+        const childGrant = (observed[0]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(childGrant).not.toContain("bash")
+        expect(childGrant).not.toContain("ba*")
+        expect(childGrant).not.toContain("*")
+        expect(childGrant).toContain("read")
+      })
+      return Effect.ensuring(body, Effect.sync(() => env.restore()))
+    },
+    {
+      config: {
+        agent: {
+          "restricted-coordinator": {
+            description: "Restricted coordinator that denies bash and delegates to the wildcard-name executor",
+            mode: "all",
+            permission: { bash: "deny", task: { "wildcard-name-deny-executor": "allow" } },
+          },
+          "wildcard-name-deny-executor": {
+            description: "Custom executor with a wildcard-name deny",
+            mode: "subagent",
+            permission: {
+              bash: { "git *": "allow" },
+              "ba*": { "git push *": "deny" },
+            },
+          },
+        },
+      },
+    },
+  )
+
+  it.instance(
+    "F1-B — wildcard permission-name ask through the real TaskTool keeps the narrower ask",
+    () => {
+      const env = setupEnv()
+      const body = Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed("restricted coordinator", "restricted-coordinator")
+        yield* bindEngagement(chat.id, env.engagementId)
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const executorAgent = yield* Agent.use.get("wildcard-name-ask-executor")
+        expect(executorAgent).toBeDefined()
+
+        const observed: Array<{ record: Record<string, any> }> = []
+        const ops = stubOps({
+          onPrompt: (input) => {
+            observed.push({
+              record: lookup(env.env, env.engagementId, String(input.sessionID)),
+            })
+          },
+        })
+        const result = yield* def.execute(
+          { description: "Check the git remote", prompt: "Check it", subagent_type: "wildcard-name-ask-executor" },
+          ctxFor(chat.id, assistant.id, ops, "restricted-coordinator"),
+        )
+        expect(result.metadata.state).toBe("completed")
+        expect(observed).toHaveLength(1)
+        expect(observed[0]!.record.success).toBe(true)
+
+        // The coordinator config declares `{ bash: "deny", task: { "wildcard-name-ask-executor": "allow" } }`.
+        // The child role declares `bash: { "git *": "allow" }` and `"ba*": { "git push *": "ask" }`.
+        const childID = String(result.metadata.sessionId)
+        const childRow = yield* sessions.get(SessionID.make(childID))
+        const childEffective = Permission.merge(executorAgent!.permission, childRow.permission ?? [])
+        expect(Permission.evaluate("bash", "git status", childEffective).action).toBe("allow")
+        expect(Permission.evaluate("bash", "git push origin", childEffective).action).toBe("ask")
+        expect(Permission.evaluate("bash", "rm -rf /", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "ls", childEffective).action).toBe("deny")
+        expect(Permission.evaluate("bash", "*", childEffective).action).toBe("deny")
+
+        const childGrant = (observed[0]!.record.agent?.tool_authorization ?? []) as string[]
+        expect(childGrant).not.toContain("bash")
+        expect(childGrant).not.toContain("ba*")
+        expect(childGrant).not.toContain("*")
+        expect(childGrant).toContain("read")
+      })
+      return Effect.ensuring(body, Effect.sync(() => env.restore()))
+    },
+    {
+      config: {
+        agent: {
+          "restricted-coordinator": {
+            description: "Restricted coordinator that denies bash and delegates to the wildcard-name executor",
+            mode: "all",
+            permission: { bash: "deny", task: { "wildcard-name-ask-executor": "allow" } },
+          },
+          "wildcard-name-ask-executor": {
+            description: "Custom executor with a wildcard-name ask",
+            mode: "subagent",
+            permission: {
+              bash: { "git *": "allow" },
+              "ba*": { "git push *": "ask" },
+            },
+          },
+        },
+      },
+    },
+  )
+
+  it.instance(
     "F1-B — overlapping role patterns through the real TaskTool keep the later narrower deny",
     () => {
       const env = setupEnv()

@@ -690,3 +690,104 @@ it.instance(
     },
   },
 )
+
+// ── Milestone 2 corrective 6 (F1-B wildcard permission names) ─────────────
+// The permission evaluator matches the permission key with Wildcard.match, so
+// a role rule named `ba*` applies to `bash`. The replay must include such a
+// rule in its original order, scoped to the affected tool.
+
+it.instance(
+  "F1-B. a wildcard permission-name deny still bounds a restated bash allow",
+  () =>
+    Effect.gen(function* () {
+      const child = yield* Agent.use.get("wildcard-name-deny-executor")
+      expect(child).toBeDefined()
+      // Sanity: the role's own rules allow git status and deny git push.
+      expect(Permission.evaluate("bash", "git status", child!.permission).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", child!.permission).action).toBe("deny")
+      const controller = testAgent({
+        name: "restricted-coordinator",
+        mode: "primary",
+        permission: { bash: "deny" },
+      })
+      const derived = deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: child!,
+      })
+      const effective = Permission.merge(child!.permission, derived)
+      expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", effective).action).toBe("deny")
+      // Unrelated commands stay denied.
+      expect(Permission.evaluate("bash", "rm -rf /", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "ls", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", effective).action).toBe("deny")
+      // The persisted grant is not unrestricted and never records the
+      // wildcard permission pattern as a tool id.
+      const grant = effectiveToolAuthorization(child!.permission, derived, ["bash", "read", "glob"])
+      expect(grant).not.toContain("bash")
+      expect(grant).not.toContain("ba*")
+      expect(grant).not.toContain("*")
+      expect(grant).toContain("read")
+    }),
+  {
+    config: {
+      agent: {
+        "wildcard-name-deny-executor": {
+          description: "Executor with bash allow and a wildcard-name deny",
+          mode: "subagent",
+          permission: {
+            bash: { "git *": "allow" },
+            "ba*": { "git push *": "deny" },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "F1-B. a wildcard permission-name ask still bounds a restated bash allow",
+  () =>
+    Effect.gen(function* () {
+      const child = yield* Agent.use.get("wildcard-name-ask-executor")
+      expect(child).toBeDefined()
+      expect(Permission.evaluate("bash", "git status", child!.permission).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", child!.permission).action).toBe("ask")
+      const controller = testAgent({
+        name: "restricted-coordinator",
+        mode: "primary",
+        permission: { bash: "deny" },
+      })
+      const derived = deriveSubagentSessionPermission({
+        parentSessionPermission: [],
+        parentAgent: controller,
+        subagent: child!,
+      })
+      const effective = Permission.merge(child!.permission, derived)
+      expect(Permission.evaluate("bash", "git status", effective).action).toBe("allow")
+      expect(Permission.evaluate("bash", "git push origin", effective).action).toBe("ask")
+      expect(Permission.evaluate("bash", "rm -rf /", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "ls", effective).action).toBe("deny")
+      expect(Permission.evaluate("bash", "*", effective).action).toBe("deny")
+      const grant = effectiveToolAuthorization(child!.permission, derived, ["bash", "read", "glob"])
+      expect(grant).not.toContain("bash")
+      expect(grant).not.toContain("ba*")
+      expect(grant).not.toContain("*")
+      expect(grant).toContain("read")
+    }),
+  {
+    config: {
+      agent: {
+        "wildcard-name-ask-executor": {
+          description: "Executor with bash allow and a wildcard-name ask",
+          mode: "subagent",
+          permission: {
+            bash: { "git *": "allow" },
+            "ba*": { "git push *": "ask" },
+          },
+        },
+      },
+    },
+  },
+)
