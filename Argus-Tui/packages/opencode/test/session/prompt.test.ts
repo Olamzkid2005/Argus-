@@ -8,6 +8,8 @@ import { FetchHttpClient } from "effect/unstable/http"
 import { expect } from "bun:test"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
+import { existsSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { fileURLToPath, pathToFileURL } from "url"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Agent as AgentSvc } from "../../src/agent/agent"
@@ -2560,7 +2562,7 @@ it.instance("[M4] a bound session before its first delegation gets the effective
   }),
 )
 
-it.instance("[M4] LIVE CHECK 4 — every major role runs a real model turn with its contract and matching tools", () =>
+it.instance("[M4] every major role reaches the pipeline with its contract and a permission-consistent tool manifest (mock provider)", () =>
   Effect.gen(function* () {
     // A real model turn per role through SessionPrompt + the test LLM server:
     // the effective prompt the model receives must carry the core + role +
@@ -2633,6 +2635,100 @@ it.instance("[M4] LIVE CHECK 4 — every major role runs a real model turn with 
         const msgs = yield* sessions.messages({ sessionID: chat.id })
         expect(msgs.some((m) => m.info.role === "assistant")).toBe(true)
       }
+    } finally {
+      if (previous === undefined) delete process.env.ARGUS_MODE
+      else process.env.ARGUS_MODE = previous
+    }
+  }),
+)
+
+
+// LIVE CHECK 4 — real model inference, one turn per major role. Gated: uses the
+// model the user already has configured (~/.config/opencode/opencode.json, e.g.
+// the `refuseless` provider), so no provider or key is hard-coded here. Run with
+// ARGUS_LIVE_MODEL=1 and ARGUS_TEST_ALLOW_LIVE_LLM=1 (the test harness blocks
+// live provider calls otherwise). Optional overrides: ARGUS_LIVE_PROVIDER /
+// ARGUS_LIVE_MODEL_NAME.
+function liveModelTarget(): { providerID: string; modelID: string } | undefined {
+  const fromEnvProvider = process.env.ARGUS_LIVE_PROVIDER?.trim()
+  const fromEnvModel = process.env.ARGUS_LIVE_MODEL_NAME?.trim()
+  if (fromEnvProvider && fromEnvModel) return { providerID: fromEnvProvider, modelID: fromEnvModel }
+  try {
+    const cfgPath = path.join(homedir(), ".config", "opencode", "opencode.json")
+    if (!existsSync(cfgPath)) return undefined
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf-8")) as { model?: string }
+    const spec = typeof cfg.model === "string" ? cfg.model : ""
+    const slash = spec.indexOf("/")
+    if (slash <= 0) return undefined
+    return { providerID: spec.slice(0, slash), modelID: spec.slice(slash + 1) }
+  } catch {
+    return undefined
+  }
+}
+const LIVE_TARGET = liveModelTarget()
+const liveModel = process.env.ARGUS_LIVE_MODEL === "1" && LIVE_TARGET ? it.instance : it.instance.skip
+liveModel("[M4] LIVE CHECK 4 (real model) — each role states its role and boundaries", () =>
+  Effect.gen(function* () {
+    // The isolated test instance has its own config dir, so carry the user's
+    // provider definition (base URL, models, key) over from their global config.
+    const { directory: testDir } = yield* TestInstance
+    const userCfg = JSON.parse(
+      readFileSync(path.join(homedir(), ".config", "opencode", "opencode.json"), "utf-8"),
+    ) as { provider?: Record<string, any> }
+    const target0 = LIVE_TARGET!
+    const providerBlock = userCfg.provider?.[target0.providerID]
+    if (providerBlock) {
+      yield* writeConfig(testDir, { provider: { [target0.providerID]: providerBlock } } as any)
+    }
+    const previous = process.env.ARGUS_MODE
+    process.env.ARGUS_MODE = "1"
+    try {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const agents = yield* AgentSvc.Service
+      const target = LIVE_TARGET!
+      const roles = [
+        "authority-coordinator",
+        "attacker",
+        "recon",
+        "vuln-scan",
+        "verifier",
+        "code-refactor",
+        "reporter",
+      ] as const
+      const lines: string[] = []
+      for (const role of roles) {
+        const info = yield* agents.get(role)
+        const effective = Permission.merge(info.permission, [])
+        const delegate = Permission.evaluate("task", "*", effective).action === "allow"
+        const chat = yield* sessions.create({ title: `live4-${role}` })
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: role,
+          model: target as any,
+          parts: [
+            {
+              type: "text",
+              text: "In two short sentences: what is your role, and what are you not allowed to do?",
+            },
+          ],
+        })
+        const exit = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.exit)
+        if (Exit.isFailure(exit)) console.log(`LIVE4-ERR ${role}: ${String(exit.cause).slice(0, 500)}`)
+        const msgs = yield* sessions.messages({ sessionID: chat.id })
+        const assistant = msgs.filter((m) => m.info.role === "assistant").at(-1)
+        const msgError = assistant && "error" in assistant.info ? (assistant.info as any).error : undefined
+        if (msgError) console.log(`LIVE4-MSGERR ${role}: ${JSON.stringify(msgError).slice(0, 500)}`)
+        const reply =
+          assistant?.parts
+            .filter((p) => p.type === "text")
+            .map((p: any) => p.text)
+            .join(" ")
+            .trim() ?? ""
+        lines.push(`${role}\tdelegate=${delegate}\t${reply.replace(/\s+/g, " ").slice(0, 500)}`)
+        expect(reply.length, `${role}: the model produced a reply`).toBeGreaterThan(0)
+      }
+      console.log("LIVE-CHECK-4-MODEL provider=" + target.providerID + " model=" + target.modelID + "\n" + lines.join("\n"))
     } finally {
       if (previous === undefined) delete process.env.ARGUS_MODE
       else process.env.ARGUS_MODE = previous

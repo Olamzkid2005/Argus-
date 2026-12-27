@@ -495,3 +495,59 @@ to be exported. Verified with `env -u ARGUS_PYTHON`: prompt-layers+live+capacity
 pass, `[M4]` integration 3 pass.
 
 Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.
+
+---
+
+## 17. Corrective pass 7 — real-model LIVE CHECK 4 and the evidence log
+
+Two items from the `3ea5cc7e` review.
+
+### LIVE CHECK 4 — a real model turn per role
+
+The programme requires each role to explain its responsibility and its
+boundaries. The earlier check used the harness's `TestLLMServer` (a canned
+reply); that proved the pipeline delivered the contract, not that a model could
+follow it.
+
+A gated real-model test now exists in `test/session/prompt.test.ts`:
+`[M4] LIVE CHECK 4 (real model) — each role states its role and boundaries`.
+It uses **the model the user already has configured** (`~/.config/opencode/opencode.json`,
+here the `refuseless` provider, `qwen4-35b-abliterated`) — no provider or key is
+hard-coded in the test, and the provider block is copied into the isolated test
+config at runtime. It is skipped unless `ARGUS_LIVE_MODEL=1` and
+`ARGUS_TEST_ALLOW_LIVE_LLM=1` (the harness blocks live provider calls otherwise).
+
+Result — seven roles, real inference, every reply accurate and consistent with
+the runtime permission surface (`delegate=true` only for authority-coordinator
+and attacker):
+
+| role | delegate (runtime) | model's stated boundary |
+| --- | --- | --- |
+| authority-coordinator | true | plans/delegates/supervises; no out-of-scope probing, no self-merge |
+| attacker | true | exploitation within scope; no destructive action without approval |
+| recon | false | read-only recon; **not allowed to delegate**, no edits/state changes |
+| vuln-scan | false | scanners only; **not allowed to delegate**, no edits |
+| verifier | false | reproduces/evidences findings; **not allowed to delegate**, no edits |
+| code-refactor | false | repairs Argus; no merge/push; **not allowed to delegate** |
+| reporter | false | reports into evidence/reports only; **not allowed to delegate** |
+
+Raw transcript: `docs/milestones/milestone-4-evidence/live-check-4-real-model.txt`
+(pass, 1 test, 0 fail, ~38 s).
+
+The mock-provider test was renamed to what it actually is:
+`[M4] every major role reaches the pipeline with its contract and a
+permission-consistent tool manifest (mock provider)`.
+
+### Evidence log
+
+`corrective-tests.txt` is regenerated with **per-file sections**, each carrying
+its own named cases and counts, so no total is unexplained:
+
+- `prompt-layers.test.ts` — 16 pass
+- `prompt-layers-live.test.ts` — 2 pass (authority-backed depth)
+- `delegation-capacity.test.ts` — 3 pass
+- `task.test.ts` hidden-agent — 1 pass
+- `prompt.test.ts` `[M4]` (unbound, pending root, mock-provider roles) — 3 pass
+- Python collaboration suites — 57 pass
+
+Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.
