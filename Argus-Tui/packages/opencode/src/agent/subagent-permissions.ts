@@ -226,14 +226,30 @@ function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: Permission
  *    doesn't already permit them.
  */
 /**
- * Whether a subagent role may delegate. Shared by the runtime (the derived
- * `task` deny) and the role contract text, so the prompt and the enforcement
- * can never disagree: a role that does not declare a `task` rule gets an
- * explicit `task: deny` in its child session ruleset and is told it cannot
- * delegate.
+ * Whether a subagent role's own ruleset grants delegation, evaluated with the
+ * permission evaluator's own precedence (findLast — the last matching rule
+ * wins), NOT by scanning for any non-deny `task` rule: `[task allow, * deny]`
+ * resolves to deny and must not count as a grant.
+ *
+ * It requires an explicit `task` rule as well, because that is the runtime's
+ * real admission rule: `deriveSubagentSessionPermission` appends an explicit
+ * `task: deny` to a child session unless the role names `task` itself. So this
+ * predicate returns true exactly when the derived child ruleset will not carry
+ * a delegation deny — the prompt and the enforcement read the same decision.
  */
-export function subagentMayDelegate(role: Pick<Agent.Info, "permission">): boolean {
-  return role.permission.some((rule) => rule.permission === "task" && rule.action !== "deny")
+export function subagentMayDelegate(role: { permission: readonly PermissionV1.Rule[] }): boolean {
+  // The runtime admission rule: a role that never names `task` gets a derived
+  // `task: deny`, so no explicit grant means no delegation.
+  const declaredPatterns = role.permission
+    .filter((rule) => rule.permission === "task")
+    .map((rule) => rule.pattern)
+  if (declaredPatterns.length === 0) return false
+  // The evaluator's own precedence decides whether any declared pattern still
+  // resolves to allow (a later `*: deny` shadows an earlier `task: allow`, while
+  // a pattern-scoped `task: { "*": deny, executor: allow }` still delegates).
+  return declaredPatterns.some(
+    (pattern) => Permission.evaluate("task", pattern, role.permission).action === "allow",
+  )
 }
 
 export function deriveSubagentSessionPermission(input: {

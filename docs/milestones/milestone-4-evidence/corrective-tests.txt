@@ -1,0 +1,14 @@
+(pass) milestone 4 — layered agent instructions > AC4.6 core instructions appear once per composition [74.54ms]
+(pass) milestone 4 — layered agent instructions > delegation predicate follows findLast precedence, not any-non-deny [70.09ms]
+(pass) milestone 4 — layered agent instructions > delegation predicate reads the effective ruleset, so a session deny wins over a role allow [63.42ms]
+(pass) milestone 4 — layered agent instructions > an approval-required permission is not described as unconditional [70.43ms]
+(pass) milestone 4 — layered agent instructions > a role with a wildcard deny is told collaboration/intelligence are unavailable [50.54ms]
+(pass) milestone 4 — layered agent instructions > effectiveSurface counts match the evaluator over the registry [79.38ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries depth, budget, permitted and denied tools [56.62ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 an ordinary unbound session is told it has no engagement [54.97ms]
+(pass) milestone 4 — layered agent instructions > AC4.5 the prompt fingerprint changes when the role prompt or composed text changes [52.57ms]
+
+ 11 pass
+ 0 fail
+ 107 expect() calls
+Ran 11 tests across 2 files. [4.40s]

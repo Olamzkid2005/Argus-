@@ -2430,3 +2430,43 @@ it.instance("a child denied delegation cannot gain it through prompt tool toggle
     expect(Permission.evaluate("todowrite", "*", after.permission ?? []).action).toBe("deny")
   }),
 )
+
+it.instance("[M4] the assembled ARGUS_MODE system prompt carries the runtime contract", () =>
+  Effect.gen(function* () {
+    process.env.ARGUS_MODE = "1"
+    try {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "Contract",
+        permission: [
+          { permission: "*", pattern: "*", action: "allow" },
+          { permission: "bash", pattern: "*", action: "deny" },
+        ],
+      })
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: "hello" }],
+      })
+      yield* llm.text("world")
+      yield* prompt.loop({ sessionID: chat.id })
+      const hit = (yield* llm.hits)[0]
+      const body = JSON.stringify(hit?.body ?? {})
+      // Layer 1 core, Layer 2 role contract, Layer 3 runtime context and version
+      // all reach the model from the production composition.
+      expect(body).toContain("## Argus core instructions")
+      expect(body).toContain("## Your role: build")
+      expect(body).toContain("## Runtime context")
+      expect(body).toContain("Prompt version: argus.prompt.v1")
+      // The session-level bash deny is reflected in the role contract (the
+      // effective ruleset, not the role alone) and the runtime context lists it.
+      expect(body).toContain("Denied tools:")
+      expect(body).toContain("bash")
+    } finally {
+      delete process.env.ARGUS_MODE
+    }
+  }),
+)

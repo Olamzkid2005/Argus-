@@ -158,3 +158,80 @@ Milestone 5.
 **IMPLEMENTED — AWAITING INDEPENDENT REVIEW.** All six acceptance criteria are
 met at the level of prompt composition and runtime permission agreement, with the
 live-turn limitation stated above. Milestone 5 has not been started.
+
+---
+
+## 11. Corrective pass — verifier findings on `91150df7`
+
+Request-changes review found two P1 gaps: the delegation predicate used
+`some(non-deny)` instead of the evaluator's `findLast` precedence and ignored
+session-level restrictions, and the production runtime-context call omitted
+delegation depth and the permitted/denied tool sets. Both are fixed.
+
+### AC4.3 — the contract is now derived from the effective ruleset
+
+- `subagentMayDelegate(role)` is no longer `some(rule => rule.permission ===
+  "task" && action !== "deny")`. It resolves each declared `task` pattern with
+  `Permission.evaluate("task", pattern, role.permission)` (findLast precedence),
+  so `[task allow, * deny]` resolves to deny (no grant), a pattern-scoped
+  `task: { "*": deny, executor: allow }` still delegates, and a role with no
+  `task` rule does not delegate (the runtime derives `task: deny`).
+- `renderRoleContract` and `composeArgusInstructions` take the **effective
+  ruleset** (agent rules merged with `session.permission`), which
+  `session/prompt.ts` now passes. A session-level deny therefore wins in the
+  contract just as it wins at runtime.
+- State is tri-valued: `allow` / `ask` / `deny` from `effectiveSurface`, and an
+  `ask` permission is never described as unconditional ("requires your approval").
+- `effectiveSurface(rules, extraTools?)` counts registry tools plus the builtin
+  tools the model can call, so a builtin deny (for example session `bash: deny`)
+  appears in the Permitted/Denied lists.
+
+### AC4.4 — production runtime context supplies the real fields
+
+`session/prompt.ts` now populates, from live state rather than defaults:
+
+- **delegation depth** — walked from the real session parent chain (bounded 64);
+- **remaining delegation budget** — `delegation.max_depth` setting minus depth,
+  via `resolveSetting`;
+- **permittedTools / deniedTools** — from `effectiveSurface(effectiveRules,
+  Object.keys(tools))`.
+
+An integration assertion in `test/session/prompt.test.ts` (`[M4] the assembled
+ARGUS_MODE system prompt carries the runtime contract`) runs the actual
+`prompt.loop` with `ARGUS_MODE=1` and inspects the system message the model
+receives, proving Layer 1/2/3, the version, and a session-level `bash` deny all
+present in the production composition.
+
+### AC4.5 — prompt auditability by content, not only a manual version
+
+`promptFingerprint(rolePrompt, composed)` (sha256, 16 hex chars) is stamped in
+session metadata as `argus.promptFingerprint` alongside `argus.promptVersion`.
+A role-prompt or user-override change alters the fingerprint, so the recorded
+identity distinguishes it — a bumped global version alone could not.
+
+### Corrected tests (replacing the circular ones)
+
+`test/argus/unit/prompt-layers.test.ts` (9 tests) now asserts the contract
+against `Permission.evaluate` independently — conflicting rules, a session deny
+overriding a role allow, an `ask` permission, a wildcard deny, surface count
+re-projection, and the fingerprint change on a role-prompt/permission change.
+
+`test/argus/unit/prompt-layers-live.test.ts` (LIVE CHECK 4, 2 tests) launches
+all seven roles (`authority-coordinator`, `attacker`, `recon`, `vuln-scan`,
+`verifier`, `code-refactor`, `reporter`), walks a real session tree to obtain
+delegation depth, compares each prompt statement with the evaluator's own
+verdict, and enforces one permitted and one denied tool per role.
+
+### Evidence
+
+- `prompt-layers.test.ts` + `prompt-layers-live.test.ts`: 11 pass (107 expects).
+- `[M4]` integration assertion: pass.
+- Regression suites: `agent.test.ts` + `plan-mode-subagent-bypass.test.ts` +
+  `security-roles.test.ts` + `task.test.ts`: 82 pass; prompt composition 29
+  pass; `bun typecheck` clean.
+- `test/session/prompt.test.ts`: the six documented baseline failures plus
+  load-sensitive 3000ms timing flakes that vary run-to-run; each passes in
+  isolation and the same count reproduces with the milestone change stashed, so
+  they are pre-existing, not a regression.
+
+Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.

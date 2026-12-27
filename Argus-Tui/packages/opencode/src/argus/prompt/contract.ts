@@ -16,6 +16,8 @@
  * The layer version is stamped so an operator can tell which composition an
  * execution used (AC4.5).
  */
+import { createHash } from "node:crypto"
+import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import type { Agent } from "../../agent/agent"
 import { subagentMayDelegate } from "../../agent/subagent-permissions"
 import { Permission } from "../../permission"
@@ -26,6 +28,20 @@ export const ARGUS_PROMPT_VERSION = "argus.prompt.v1"
 
 /** Session metadata key that records which composition version a session used. */
 export const PROMPT_VERSION_KEY = "argus.promptVersion"
+
+/** Session metadata key that records a content fingerprint of the composed prompt. */
+export const PROMPT_FINGERPRINT_KEY = "argus.promptFingerprint"
+
+/**
+ * Content identity of the actual prompt text (the role's own prompt plus the
+ * composed layers), so a change to a role prompt or a user-level override is
+ * distinguishable in the recorded audit metadata — a manually bumped global
+ * version alone cannot tell them apart (AC4.5).
+ */
+export function promptFingerprint(rolePrompt: string, composed: string): string {
+  const hash = createHash("sha256").update(rolePrompt).update("\n\u0000\n").update(composed).digest("hex")
+  return hash.slice(0, 16)
+}
 
 function toolCount(role: Agent.Info): number {
   return REGISTRY_TOOL_SPECS.filter((spec) => {
@@ -49,32 +65,100 @@ export const ARGUS_CORE_INSTRUCTIONS = [
   "Truthful reporting: never claim a step, test or check passed unless you observed it pass. Prefer 'not verified' over a confident guess.",
 ].join("\n")
 
+/** The effective permission verdict for one tool, resolved with the evaluator. */
+export type EffectiveAction = "allow" | "ask" | "deny"
+
+export interface EffectiveSurface {
+  /** Whole-tool verdict for each capability the contract mentions. */
+  delegate: EffectiveAction
+  todo: EffectiveAction
+  collaboration: EffectiveAction
+  intelligence: EffectiveAction
+  /** Tool ids resolved from the registry against this ruleset. */
+  permitted: string[]
+  approval: string[]
+  denied: string[]
+}
+
 /**
- * Layer 2 — a role contract built from the role's effective permissions, so
- * the prompt cannot drift from what the runtime actually allows (AC4.3).
+ * Resolve the effective permission surface from one ruleset, using the same
+ * evaluator the runtime enforces with (findLast precedence). Every statement
+ * the contract makes about a permission is read from this, never from a
+ * parallel approximation.
  */
-export function renderRoleContract(role: Agent.Info): string {
-  // Same predicate the runtime uses to derive the child's `task` deny, so the
-  // prompt can never claim a delegation right the runtime does not grant.
-  const mayDelegate = subagentMayDelegate(role)
-  const mayTodo = Permission.evaluate("todowrite", "*", role.permission).action === "allow"
-  const mayCollaborate = Permission.evaluate("argus-collaboration", "*", role.permission).action !== "deny"
-  const mayIntelligence = Permission.evaluate("argus-intelligence", "*", role.permission).action !== "deny"
+export function effectiveSurface(
+  rules: readonly PermissionV1.Rule[],
+  extraTools: readonly string[] = [],
+): EffectiveSurface {
+  const action = (tool: string): EffectiveAction => Permission.evaluate(tool, "*", rules).action as EffectiveAction
+  const permitted: string[] = []
+  const approval: string[] = []
+  const denied: string[] = []
+  // Registry tools plus the builtins the model can actually call (bash, read,
+  // edit, ...). A session-level deny on a builtin must show in the contract's
+  // permitted/denied lists, not only in the capability surface.
+  const ids = new Set<string>(extraTools)
+  for (const spec of REGISTRY_TOOL_SPECS) {
+    if (spec.commandOnly) continue
+    ids.add(spec.id)
+  }
+  for (const toolId of ids) {
+    const verdict = action(toolId)
+    if (verdict === "allow") permitted.push(toolId)
+    else if (verdict === "ask") approval.push(toolId)
+    else denied.push(toolId)
+  }
+  return {
+    delegate: action("task"),
+    todo: action("todowrite"),
+    collaboration: action("argus-collaboration"),
+    intelligence: action("argus-intelligence"),
+    permitted,
+    approval,
+    denied,
+  }
+}
+
+function describe(action: EffectiveAction, what: string): string {
+  if (action === "allow") return what
+  if (action === "ask") return `${what} — requires your approval for each use`
+  return `NOT available: ${what.replace(/^you may /, "you may not ")}`
+}
+
+/**
+ * Layer 2 — a role contract built from the role's *effective* permission ruleset
+ * (the role's rules plus any session/parent rules), so the prompt cannot drift
+ * from what the runtime actually enforces (AC4.3). `allow`, `ask` and `deny` are
+ * stated distinctly; an `ask` permission is never described as unconditional.
+ */
+export function renderRoleContract(input: {
+  role: Agent.Info
+  rules?: readonly PermissionV1.Rule[]
+}): string {
+  const rules = input.rules ?? input.role.permission
+  const surface = effectiveSurface(rules)
+  // Delegation is additionally bounded by the runtime admission rule: only a
+  // role that names `task` itself escapes the derived `task: deny`.
+  const mayDelegate = subagentMayDelegate({ permission: rules })
   const lines = [
-    `## Your role: ${role.name}`,
-    role.description ? `Mission: ${role.description}` : "",
+    `## Your role: ${input.role.name}`,
+    input.role.description ? `Mission: ${input.role.description}` : "",
     `Operating contract:`,
-    `- Delegation: you are ${mayDelegate ? "authorised to delegate — you may create and supervise subagents with the task tool." : "NOT authorised to delegate — you cannot create subagents; do the work directly and return a complete result."}`,
-    mayTodo
+    `- Delegation: ${
+      mayDelegate
+        ? "you are authorised to delegate — you may create and supervise subagents with the task tool."
+        : surface.delegate === "ask"
+          ? "delegation requires your approval for each use, and this role does not hold an admitted delegation grant — do the work directly unless a delegation is explicitly approved."
+          : "NOT authorised to delegate — you cannot create subagents; do the work directly and return a complete result."
+    }`,
+    surface.todo === "allow"
       ? "- Task tracking: you may use `todowrite` to track your steps."
-      : "- Task tracking: do not rely on `todowrite`; keep your own plan and report it.",
-    mayCollaborate
-      ? "- Collaboration: you may call `argus-collaboration` to publish/query discoveries, message peers and request verification."
-      : "- Collaboration: `argus-collaboration` is not available to your role.",
-    mayIntelligence
-      ? "- Knowledge: you may call `argus-intelligence` for the engagement's read-only planning brief and skill guidance."
-      : "- Knowledge: `argus-intelligence` is not available to your role.",
-    `- Capabilities: your effective permission surface currently covers about ${toolCount(role)} registered tools. Call \`argus-capabilities\` for the exact, live list of what is registered, installed, permitted, denied or needing approval.`,
+      : surface.todo === "ask"
+        ? "- Task tracking: `todowrite` requires approval; keep your own plan and report it if approval is unavailable."
+        : "- Task tracking: do not rely on `todowrite`; keep your own plan and report it.",
+    `- Collaboration: ${describe(surface.collaboration, "you may call `argus-collaboration` to publish/query discoveries, message peers and request verification.")}.`,
+    `- Knowledge: ${describe(surface.intelligence, "you may call `argus-intelligence` for the engagement's read-only planning brief and skill guidance.")}.`,
+    `- Capabilities: your effective permission surface resolves ${surface.permitted.length} registered tool(s) to allow, ${surface.approval.length} to approval-required and ${surface.denied.length} to deny. Call \`argus-capabilities\` for the exact, live list of what is registered, installed, permitted, denied or needing approval.`,
     `- Completion: return a concise handover — what you did, evidence, what is unverified, and anything the parent must decide.`,
   ]
   return lines.filter((line) => line.length > 0).join("\n")
@@ -88,6 +172,8 @@ export interface ArgusRuntimeContext {
   parentSessionID?: string
   parentAgent?: string
   depth?: number
+  /** Remaining delegation budget (max_depth - current depth), from real settings. */
+  remainingDelegation?: number
   permittedTools?: string[]
   deniedTools?: string[]
 }
@@ -102,6 +188,7 @@ export function renderRuntimeContext(ctx: ArgusRuntimeContext): string {
     ctx.target ? `Authorised target: ${ctx.target}` : "",
     ctx.parentSessionID ? `Parent session: ${ctx.parentSessionID}${ctx.parentAgent ? ` (${ctx.parentAgent})` : ""}` : "Root agent (no parent)",
     ctx.depth !== undefined ? `Delegation depth: ${ctx.depth}` : "",
+    ctx.remainingDelegation !== undefined ? `Remaining delegation budget: ${ctx.remainingDelegation}` : "",
     ctx.permittedTools && ctx.permittedTools.length > 0
       ? `Permitted tools: ${ctx.permittedTools.slice(0, 60).join(", ")}${ctx.permittedTools.length > 60 ? ", …" : ""}`
       : "",
@@ -114,11 +201,12 @@ export function renderRuntimeContext(ctx: ArgusRuntimeContext): string {
 /** The full Argus layer stack for one execution (Layers 1–3). */
 export function composeArgusInstructions(input: {
   role: Agent.Info
+  rules?: readonly PermissionV1.Rule[]
   runtime: ArgusRuntimeContext
 }): string {
   return [
     ARGUS_CORE_INSTRUCTIONS,
-    renderRoleContract(input.role),
+    renderRoleContract({ role: input.role, rules: input.rules }),
     renderRuntimeContext({ ...input.runtime, role: input.role.name }),
   ].join("\n\n")
 }

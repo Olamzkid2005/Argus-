@@ -61,7 +61,15 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { argusFreeformPrompt } from "@/argus/prompt/freeform"
-import { ARGUS_PROMPT_VERSION, PROMPT_VERSION_KEY, composeArgusInstructions } from "@/argus/prompt/contract"
+import { SETTINGS, resolveSetting } from "@/argus/config/settings"
+import {
+  ARGUS_PROMPT_VERSION,
+  PROMPT_FINGERPRINT_KEY,
+  PROMPT_VERSION_KEY,
+  composeArgusInstructions,
+  effectiveSurface,
+  promptFingerprint,
+} from "@/argus/prompt/contract"
 import { loadAutoArgusBrief } from "@/argus/prompt/auto-brief"
 import { readEngagementBinding } from "@/argus/engagement/session-binding"
 import { SessionReminders } from "./reminders"
@@ -1497,14 +1505,30 @@ export const layer = Layer.effect(
               // over the stored metadata so the engagement binding survives,
               // and only written when it changes (one write per version).
               const storedVersion = (session.metadata ?? {})[PROMPT_VERSION_KEY]
-              if (storedVersion !== ARGUS_PROMPT_VERSION) {
-                yield* sessions.setMetadata({
-                  sessionID,
-                  metadata: { ...(session.metadata ?? {}), [PROMPT_VERSION_KEY]: ARGUS_PROMPT_VERSION },
-                })
+              const storedFingerprint = (session.metadata ?? {})[PROMPT_FINGERPRINT_KEY]
+              // The effective ruleset the runtime actually enforces (agent
+              // role rules plus session/parent restrictions). The role contract
+              // is derived from THIS, not from the role alone.
+              const effectiveRules = Permission.merge(agent.permission, session.permission ?? [])
+              const surface = effectiveSurface(effectiveRules, Object.keys(tools))
+              // Real delegation depth: walk the session parent chain (bounded),
+              // never a guessed value.
+              let depth = 0
+              let cursor: typeof session | undefined = session
+              for (let i = 0; i < 64 && cursor?.parentID; i++) {
+                depth += 1
+                cursor = yield* sessions
+                  .get(cursor.parentID)
+                  .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
               }
+              // Delegation budget from the real settings resolution.
+              const maxDepth = Number(
+                resolveSetting(SETTINGS.find((s) => s.id === "delegation.max_depth")!).value,
+              )
+              const remainingDelegation = Math.max(0, maxDepth - depth)
               argusContract = composeArgusInstructions({
                 role: agent,
+                rules: effectiveRules,
                 runtime: {
                   sessionID: String(sessionID),
                   role: agent.name,
@@ -1512,8 +1536,25 @@ export const layer = Layer.effect(
                   target: briefBinding?.target,
                   parentSessionID: session.parentID ? String(session.parentID) : undefined,
                   parentAgent: parentInfo?.agent,
+                  depth,
+                  remainingDelegation,
+                  permittedTools: surface.permitted,
+                  deniedTools: surface.denied,
                 },
               })
+              // Stamp version + content fingerprint of the actual composed prompt
+              // so a role-prompt or override change is distinguishable (AC4.5).
+              const fingerprint = promptFingerprint(agent.prompt ?? "", argusContract)
+              if (storedVersion !== ARGUS_PROMPT_VERSION || storedFingerprint !== fingerprint) {
+                yield* sessions.setMetadata({
+                  sessionID,
+                  metadata: {
+                    ...(session.metadata ?? {}),
+                    [PROMPT_VERSION_KEY]: ARGUS_PROMPT_VERSION,
+                    [PROMPT_FINGERPRINT_KEY]: fingerprint,
+                  },
+                })
+              }
             }
             // Runtime capability surface (Milestone 3): derived live from the
             // registry, this agent's effective permissions and local probes,
