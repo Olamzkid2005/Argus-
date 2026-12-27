@@ -1,0 +1,42 @@
+=== test/argus/repair/boundary.test.ts (9) ===
+(pass) milestone 5 — repair boundary paths > a mutation inside the repair worktree is allowed [0.92ms]
+(pass) milestone 5 — repair boundary paths > a mutation outside the repair worktree is refused before it runs [0.63ms]
+(pass) milestone 5 — repair boundary paths > a mutation in the protected original investigation tree is refused [0.66ms]
+(pass) milestone 5 — repair boundary paths > integrating git operations are refused in a repair session [0.98ms]
+(pass) milestone 5 — repair boundary paths > a bash command referencing a path outside the worktree is refused [0.41ms]
+(pass) milestone 5 — repair boundary paths > an ordinary session (no repair binding) is unaffected [0.31ms]
+(pass) milestone 5 — repair boundary paths > a malformed repair binding fails closed [0.21ms]
+(pass) milestone 5 — repair boundary paths > an apply_patch touching a file outside the worktree is refused [0.63ms]
+(pass) milestone 5 — worktree isolation is enforced against a real git repo > a repair worktree on its own branch cannot modify the original tree via git [2256.57ms]
+
+ 9 pass
+ 0 fail
+ 31 expect() calls
+Ran 9 tests across 1 file. [3.14s]
+
+=== test/argus/repair/workflow.test.ts (12) ===
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > the integration handover is explicitly unmerged and awaiting the user [0.25ms]
+
+ 12 pass
+ 0 fail
+ 37 expect() calls
+Ran 12 tests across 1 file. [2.18s]
+
+=== test/argus/repair/runtime-gate.test.ts (2) ===
+(pass) milestone 5 — repair boundary via the real Session service > an ordinary session (no repair binding) is not gated [136.09ms]
+
+ 2 pass
+ 0 fail
+ 6 expect() calls
+Ran 2 tests across 1 file. [2.83s]
+
+=== test/argus/repair/orchestrate.test.ts (6) ===
+(pass) milestone 5 — repair prompts > the verification prompt names the candidate commit, the diff files and the verdict set [0.13ms]
+
+ 6 pass
+ 0 fail
+ 37 expect() calls
+Ran 6 tests across 1 file. [6.01s]
+
+=== bun typecheck ===
+$ tsgo --noEmit
