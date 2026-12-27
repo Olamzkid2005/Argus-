@@ -225,12 +225,23 @@ function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: Permission
  * 3. Default `todowrite` and `task` denies if the subagent's own ruleset
  *    doesn't already permit them.
  */
+/**
+ * Whether a subagent role may delegate. Shared by the runtime (the derived
+ * `task` deny) and the role contract text, so the prompt and the enforcement
+ * can never disagree: a role that does not declare a `task` rule gets an
+ * explicit `task: deny` in its child session ruleset and is told it cannot
+ * delegate.
+ */
+export function subagentMayDelegate(role: Pick<Agent.Info, "permission">): boolean {
+  return role.permission.some((rule) => rule.permission === "task" && rule.action !== "deny")
+}
+
 export function deriveSubagentSessionPermission(input: {
   parentSessionPermission: PermissionV1.Ruleset
   parentAgent: Agent.Info | undefined
   subagent: Agent.Info
 }): PermissionV1.Ruleset {
-  const canTask = input.subagent.permission.some((rule) => rule.permission === "task")
+  const canTask = subagentMayDelegate(input.subagent)
   const canTodo = input.subagent.permission.some((rule) => rule.permission === "todowrite")
   // Agents built by the Agent layer carry their role-declared rules; a
   // manually constructed Agent.Info (no recorded role rules) falls back to its

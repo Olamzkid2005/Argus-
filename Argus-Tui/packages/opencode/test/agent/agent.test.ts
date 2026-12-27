@@ -4,6 +4,7 @@ import path from "path"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { Agent } from "../../src/agent/agent"
+import { subagentMayDelegate } from "../../src/agent/subagent-permissions"
 import { Auth } from "../../src/auth"
 import { Config } from "../../src/config/config"
 import { RuntimeFlags } from "../../src/effect/runtime-flags"
@@ -58,6 +59,20 @@ it.instance("returns default native agents when no config", () =>
     expect(names).toContain("compaction")
     expect(names).toContain("title")
     expect(names).toContain("summary")
+  }),
+)
+
+it.instance("registers the in-repo authority-coordinator root agent with delegation", () =>
+  Effect.gen(function* () {
+    const agent = yield* load((svc) => svc.get("authority-coordinator"))
+    expect(agent).toBeDefined()
+    expect(agent?.native).toBe(true)
+    expect(agent?.mode).toBe("all")
+    // It is the root coordinator: it must be able to delegate and share.
+    expect(subagentMayDelegate(agent!)).toBe(true)
+    expect(evalPerm(agent, "argus-collaboration")).not.toBe("deny")
+    expect(evalPerm(agent, "argus-capabilities")).not.toBe("deny")
+    expect(agent?.prompt).toContain("Authority Coordinator")
   }),
 )
 
@@ -771,6 +786,7 @@ it.instance(
         verifier: { disable: true },
         reporter: { disable: true },
         "code-refactor": { disable: true },
+        "authority-coordinator": { disable: true },
       },
     },
   },

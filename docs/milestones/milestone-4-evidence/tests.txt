@@ -1,0 +1,18 @@
+bun test v1.3.14 (0d9b296a)
+
+test/argus/unit/prompt-layers-live.test.ts:
+(pass) LIVE CHECK 4 — role operating contracts > every major role composes core+role+runtime and agrees with runtime permissions [660.99ms]
+
+test/argus/unit/prompt-layers.test.ts:
+(pass) milestone 4 — layered agent instructions > AC4.1/AC4.6 core instructions appear once and are shared by every role [448.16ms]
+(pass) milestone 4 — layered agent instructions > AC4.3 a role that cannot delegate is told so and the runtime agrees [210.90ms]
+(pass) milestone 4 — layered agent instructions > AC4.3 a role that can delegate is told so and the runtime agrees [87.91ms]
+(pass) milestone 4 — layered agent instructions > role contract reflects collaboration and capability surfaces the role lacks [77.64ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries session, engagement, parent and depth [110.28ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 an ordinary unbound session is told it has no engagement [539.73ms]
+(pass) milestone 4 — layered agent instructions > AC4.5 the composition version is a stable auditable string [94.75ms]
+
+ 8 pass
+ 0 fail
+ 69 expect() calls
+Ran 8 tests across 2 files. [8.69s]

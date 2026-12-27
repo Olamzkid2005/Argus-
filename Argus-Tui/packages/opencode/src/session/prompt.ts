@@ -61,6 +61,7 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { argusFreeformPrompt } from "@/argus/prompt/freeform"
+import { ARGUS_PROMPT_VERSION, PROMPT_VERSION_KEY, composeArgusInstructions } from "@/argus/prompt/contract"
 import { loadAutoArgusBrief } from "@/argus/prompt/auto-brief"
 import { readEngagementBinding } from "@/argus/engagement/session-binding"
 import { SessionReminders } from "./reminders"
@@ -1482,6 +1483,38 @@ export const layer = Layer.effect(
             const autoBrief = yield* Effect.promise(() => loadAutoArgusBrief(briefBinding)).pipe(
               Effect.catch(() => Effect.succeed(undefined)),
             )
+            // Layered Argus operating contract (Milestone 4): Layer 1 core +
+            // Layer 2 role contract (from effective permissions) + Layer 3
+            // runtime context. Gated to Argus sessions so ordinary OpenCode
+            // chats keep their original prompt.
+            let argusContract: string | undefined
+            if (process.env.ARGUS_MODE === "1") {
+              const parentInfo = session.parentID
+                ? yield* sessions.get(session.parentID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+                : undefined
+              // AC4.5: stamp the composition version on the session so an
+              // operator can tell which prompt build an execution used. Merged
+              // over the stored metadata so the engagement binding survives,
+              // and only written when it changes (one write per version).
+              const storedVersion = (session.metadata ?? {})[PROMPT_VERSION_KEY]
+              if (storedVersion !== ARGUS_PROMPT_VERSION) {
+                yield* sessions.setMetadata({
+                  sessionID,
+                  metadata: { ...(session.metadata ?? {}), [PROMPT_VERSION_KEY]: ARGUS_PROMPT_VERSION },
+                })
+              }
+              argusContract = composeArgusInstructions({
+                role: agent,
+                runtime: {
+                  sessionID: String(sessionID),
+                  role: agent.name,
+                  engagementID: briefBinding?.engagementId,
+                  target: briefBinding?.target,
+                  parentSessionID: session.parentID ? String(session.parentID) : undefined,
+                  parentAgent: parentInfo?.agent,
+                },
+              })
+            }
             // Runtime capability surface (Milestone 3): derived live from the
             // registry, this agent's effective permissions and local probes,
             // only in Argus sessions so ordinary OpenCode chats are unchanged.
@@ -1504,6 +1537,7 @@ export const layer = Layer.effect(
             const system = [
               ...env,
               ...instructions,
+              ...(argusContract ? [argusContract] : []),
               ...(argus ? [argus] : []),
               ...(autoBrief ? [autoBrief] : []),
               ...(capabilityContext ? [capabilityContext] : []),

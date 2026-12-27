@@ -19,6 +19,7 @@ import PROMPT_ATTACKER from "./prompt/attacker.txt"
 import PROMPT_VERIFIER from "./prompt/verifier.txt"
 import PROMPT_REPORTER from "./prompt/reporter.txt"
 import PROMPT_CODE_REFACTOR from "./prompt/code-refactor.txt"
+import PROMPT_AUTHORITY_COORDINATOR from "./prompt/authority-coordinator.txt"
 import { SECURITY_ROLES } from "@/argus/agents/security-roles"
 import { Permission } from "@/permission"
 import { mergeDeep, pipe, sortBy, values } from "remeda"
@@ -279,6 +280,28 @@ export const layer = Layer.effect(
           verifier: PROMPT_VERIFIER,
           reporter: PROMPT_REPORTER,
           "code-refactor": PROMPT_CODE_REFACTOR,
+        }
+        // Authority Coordinator — the root agent of an engagement. Source
+        // controlled here; a user-level agent .md of the same name still
+        // overrides it through the cfg.agent merge below.
+        agents["authority-coordinator"] = {
+          name: "authority-coordinator",
+          description:
+            "Root coordination agent for an Argus engagement. Understands the objective, discovers capabilities and knowledge, plans and delegates investigation work, supervises descendants, coordinates discoveries, classifies failures and delivers the verified final result.",
+          prompt: PROMPT_AUTHORITY_COORDINATOR,
+          permission: Permission.merge(
+            defaults,
+            Permission.fromConfig({
+              task: "allow",
+              "argus-capabilities": "allow",
+              "argus-collaboration": "allow",
+              "argus-intelligence": "allow",
+            }),
+            user,
+          ),
+          options: {},
+          mode: "all",
+          native: true,
         }
         for (const role of SECURITY_ROLES) {
           agents[role.name] = {
