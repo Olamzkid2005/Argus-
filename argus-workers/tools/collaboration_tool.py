@@ -204,6 +204,11 @@ def run_lifecycle_command(
             if row is not None:
                 with authority.store.transaction() as conn:
                     count = authority.store.count_children(conn, row["id"])
+            # The persisted depth the authority itself uses for its
+            # `child_depth = parent["depth"] + 1` check. The prompt must derive
+            # the remaining delegation budget from THIS, not from a separate
+            # walk of the OpenCode session tree that can undercount.
+            depth = int(row.get("depth") or 0) if row is not None else None
             return {
                 "success": True,
                 "command": command,
@@ -212,6 +217,10 @@ def run_lifecycle_command(
                 "config_source": config.source,
                 "current_children": count,
                 "remaining_direct_children": max(0, config.max_direct_children - count),
+                "depth": depth,
+                "remaining_depth": (
+                    max(0, config.max_depth - depth) if depth is not None else None
+                ),
                 "agent_id": row["id"] if row is not None else "",
             }
         row = _session_agent(authority, engagement, session_id)

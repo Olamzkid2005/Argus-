@@ -1513,34 +1513,25 @@ export const layer = Layer.effect(
               // is derived from THIS, not from the role alone.
               const effectiveRules = Permission.merge(agent.permission, session.permission ?? [])
               const surface = effectiveSurface(effectiveRules, Object.keys(tools))
-              // Real delegation depth: walk the session parent chain (bounded),
-              // never a guessed value.
-              let depth = 0
-              let cursor: typeof session | undefined = session
-              for (let i = 0; i < 64 && cursor?.parentID; i++) {
-                depth += 1
-                cursor = yield* sessions
-                  .get(cursor.parentID)
-                  .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
-              }
-              // Delegation budget from the real settings resolution.
-              const maxDepth = Number(
-                resolveSetting(SETTINGS.find((s) => s.id === "delegation.max_depth")!).value,
-              )
-              const remainingDelegation = Math.max(0, maxDepth - depth)
-              // Direct-child capacity and the delegation limit come from the
-              // SAME authority the admission check uses (DelegationAuthority's
-              // config resolution + persisted collab_agents count), never from
-              // session rows or the TUI setting resolver which resolve
-              // differently. If it cannot be read, capacity is unknown rather
-              // than assumed available. No engagement -> no authority record ->
-              // limits still apply from settings for the depth budget only.
+              // Delegation depth and capacity come from the SAME persisted
+              // authority record the admission check uses (DelegationAuthority's
+              // own config resolution, collab_agents child count and the
+              // persisted `depth` it adds 1 to), never from a separate session-
+              // tree walk or the TUI setting resolver — those can undercount.
+              // This is only meaningful for a bound engagement: without one,
+              // TaskTool skips registration and its authority limits are not
+              // consulted at all. The three cases are kept distinct.
               const capacity = briefBinding
                 ? yield* Effect.promise(() =>
                     readDelegationCapacity(briefBinding.engagementId, String(sessionID)),
                   )
                 : undefined
-              const remainingDirectChildren = capacity?.remaining_direct_children
+              const capacityState: "available" | "unavailable" | "not_applicable" = !briefBinding
+                ? "not_applicable"
+                : capacity
+                  ? "available"
+                  : "unavailable"
+              const depth = capacity?.depth ?? undefined
               // Real callable subagent names, so a pattern-scoped delegation
               // grant only counts when it names a subagent that actually exists.
               const subagentNames = (yield* agents.list())
@@ -1558,9 +1549,9 @@ export const layer = Layer.effect(
                   parentSessionID: session.parentID ? String(session.parentID) : undefined,
                   parentAgent: parentInfo?.agent,
                   depth,
-                  remainingDelegation: capacity ? Math.max(0, capacity.max_depth - depth) : remainingDelegation,
-                  remainingDirectChildren,
-                  capacityKnown: capacity !== undefined,
+                  remainingDelegation: capacity?.remaining_depth ?? undefined,
+                  remainingDirectChildren: capacity?.remaining_direct_children,
+                  capacityState,
                   permittedTools: surface.permitted,
                   deniedTools: surface.denied,
                 },

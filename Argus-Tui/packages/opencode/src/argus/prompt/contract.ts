@@ -179,8 +179,15 @@ export interface ArgusRuntimeContext {
   remainingDelegation?: number
   /** Remaining direct children this session may still create. */
   remainingDirectChildren?: number
-  /** True when the authority capacity read succeeded; false when it failed. */
-  capacityKnown?: boolean
+  /**
+   * Explicit delegation-capacity state, distinct across three cases:
+   * - "available":   a bound engagement, authority capacity was read;
+   * - "unavailable": a bound engagement, authority capacity could NOT be read;
+   * - "not_applicable": no engagement is bound, so no authority admission
+   *   check applies on that path (TaskTool skips registration without an
+   *   engagement) — this must not be described as a failed lookup.
+   */
+  capacityState?: "available" | "unavailable" | "not_applicable"
   permittedTools?: string[]
   deniedTools?: string[]
 }
@@ -195,12 +202,18 @@ export function renderRuntimeContext(ctx: ArgusRuntimeContext): string {
     ctx.target ? `Authorised target: ${ctx.target}` : "",
     ctx.parentSessionID ? `Parent session: ${ctx.parentSessionID}${ctx.parentAgent ? ` (${ctx.parentAgent})` : ""}` : "Root agent (no parent)",
     ctx.depth !== undefined ? `Delegation depth: ${ctx.depth}` : "",
-    ctx.remainingDelegation !== undefined ? `Remaining delegation budget: ${ctx.remainingDelegation}` : "",
-    ctx.remainingDirectChildren !== undefined
-      ? `Remaining direct children: ${ctx.remainingDirectChildren}`
-      : ctx.capacityKnown === false
-        ? "Remaining direct children: unknown (delegation authority capacity could not be read — do not assume capacity; the runtime will refuse if at its limit)"
+    ctx.remainingDelegation !== undefined
+      ? `Remaining delegation budget: ${ctx.remainingDelegation}`
+      : ctx.capacityState === "unavailable"
+        ? "Remaining delegation budget: unknown (delegation authority data could not be read — do not assume budget; the authority will refuse past its limit)"
         : "",
+    ctx.capacityState === "not_applicable"
+      ? "Delegation capacity: not applicable (no engagement is bound to this session; no delegation authority limit is enforced on this path)"
+      : ctx.capacityState === "unavailable"
+        ? "Remaining direct children: unknown (delegation authority capacity could not be read — do not assume capacity; the authority will refuse past its limit)"
+        : ctx.remainingDirectChildren !== undefined
+          ? `Remaining direct children: ${ctx.remainingDirectChildren}`
+          : "",
     ctx.permittedTools && ctx.permittedTools.length > 0
       ? `Permitted tools: ${ctx.permittedTools.slice(0, 60).join(", ")}${ctx.permittedTools.length > 60 ? ", …" : ""}`
       : "",

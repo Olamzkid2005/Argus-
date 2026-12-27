@@ -2465,10 +2465,12 @@ it.instance("[M4] the assembled ARGUS_MODE system prompt carries the runtime con
       // effective ruleset, not the role alone) and the runtime context lists it.
       expect(body).toContain("Denied tools:")
       expect(body).toContain("bash")
-      // M4 corrective: real direct-child capacity and delegation budget now
-      // appear in the production runtime context.
-      expect(body).toContain("Remaining direct children:")
-      expect(body).toContain("Remaining delegation budget:")
+      // M4 corrective: this session is UNBOUND, so the runtime context must say
+      // delegation capacity is not applicable — not a failed authority lookup
+      // and not a guarantee the authority will refuse.
+      expect(body).toContain("Delegation capacity: not applicable")
+      expect(body).not.toContain("Remaining direct children: unknown")
+      expect(body).not.toContain("could not be read")
     } finally {
       delete process.env.ARGUS_MODE
     }

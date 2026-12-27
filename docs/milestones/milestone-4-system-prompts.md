@@ -327,3 +327,58 @@ DelegationAuthority.
   (15 pass, 115 expects) and `tests.txt`.
 
 Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.
+
+---
+
+## 14. Corrective pass 4 — capacity state and authority depth
+
+Two P2 findings from the `0a81774d` review.
+
+### P2-1 — capacity state is explicit, not conflated
+
+`ArgusRuntimeContext.capacityState` is now one of `available | unavailable |
+not_applicable`:
+
+- **not_applicable** — no engagement is bound to this session. TaskTool skips
+  collaboration registration without an engagement, so no delegation-authority
+  limit applies on that path. The prompt now says "Delegation capacity: not
+  applicable (no engagement is bound …)" and never claims a failed lookup or
+  that the authority will refuse.
+- **unavailable** — a bound engagement whose authority capacity could not be
+  read. This is the only case that says the data could not be read and that the
+  authority will refuse past its limit.
+- **available** — the authority data was read (remaining direct children from
+  its `collab_agents` count).
+
+### P2-2 — depth from the authority's persisted record
+
+The Python `capacity` command now also returns the session agent record's
+persisted `depth` (the exact value the authority adds 1 to in
+`child_depth = parent["depth"] + 1`) and `remaining_depth = max_depth - depth`.
+`session/prompt.ts` no longer walks the OpenCode session tree for depth nor
+falls back to the TUI `resolveSetting` for the budget: it uses the authority
+record's `depth` / `remaining_depth`, and renders the budget as unknown when the
+read failed.
+
+### Tests
+
+- `prompt-layers.test.ts`: "bound-session capacity lookup failure is rendered as
+  unknown" and "an unbound session is 'not applicable', not a failed authority
+  lookup" (14 tests in file).
+- New `test/argus/unit/engagement/delegation-capacity.test.ts` exercises the real
+  Python authority via the bridge: limits (4/2), persisted depth 1,
+  remaining_depth 3, then two children → remaining_direct_children 0.
+- Python `test_lifecycle_capacity_reports_authority_limits_and_child_count` now
+  asserts `depth == 1` and `remaining_depth == 3`.
+- `[M4]` integration assertion updated: the unbound production prompt must say
+  "Delegation capacity: not applicable".
+
+### Evidence
+
+- prompt-layers(14)+live(2): 16 pass; delegation-capacity: 2 pass; task hidden
+  agent + M4 integration: 2 pass; plan-mode+security-roles: 29 pass.
+- Python collaboration suites: 57 pass.
+- Refreshed `milestone-4-evidence/corrective-tests.txt` now includes the
+  TaskTool hidden-agent test and the raw Python 57-pass output.
+
+Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.

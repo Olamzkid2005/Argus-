@@ -240,15 +240,33 @@ describe("milestone 4 — layered agent instructions", () => {
     }),
   )
 
-  it.instance("AC4.4 unknown capacity is rendered as unknown, not as available", () =>
+  it.instance("AC4.4 bound-session capacity lookup failure is rendered as unknown, not as available", () =>
     Effect.sync(() => {
       const text = renderRuntimeContext({
         role: "authority-coordinator",
-        sessionID: "ses_root",
-        remainingDelegation: 3,
-        capacityKnown: false,
+        sessionID: "ses_bound",
+        engagementID: "ENG-bound-1",
+        capacityState: "unavailable",
       })
       expect(text).toContain("Remaining direct children: unknown")
+      expect(text).toContain("Remaining delegation budget: unknown")
+      // A bound session must NOT be described as the no-engagement case.
+      expect(text).not.toContain("not applicable")
+    }),
+  )
+
+  it.instance("AC4.4 an unbound session is 'not applicable', not a failed authority lookup", () =>
+    Effect.sync(() => {
+      const text = renderRuntimeContext({
+        role: "build",
+        sessionID: "ses_unbound",
+        capacityState: "not_applicable",
+      })
+      expect(text).toContain("Delegation capacity: not applicable")
+      // It must not claim a failed lookup or guaranteed authority enforcement.
+      expect(text).not.toContain("could not be read")
+      expect(text).not.toContain("Remaining direct children: unknown")
+      expect(text).not.toContain("authority will refuse")
     }),
   )
 })

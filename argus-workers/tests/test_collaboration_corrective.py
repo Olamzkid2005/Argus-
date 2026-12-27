@@ -1438,6 +1438,10 @@ class TestLifecycleRaceRegressions:
         assert first["max_direct_children"] == 2
         assert first["current_children"] == 0
         assert first["remaining_direct_children"] == 2
+        # The authority's persisted depth (the value it adds 1 to at admission)
+        # is reported, and the remaining depth budget is derived from it.
+        assert first["depth"] == 1
+        assert first["remaining_depth"] == 3
         # Two children fill the direct-child capacity from the same count the
         # admission check reads (collab_agents), so capacity reports zero left.
         for index in range(2):

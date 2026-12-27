@@ -92,6 +92,10 @@ export interface DelegationCapacity {
   max_direct_children: number
   current_children: number
   remaining_direct_children: number
+  /** Persisted authority depth of this session's agent record (the value the
+   *  authority uses for `child_depth = parent.depth + 1`); null if no record. */
+  depth: number | null
+  remaining_depth: number | null
   config_source: string
 }
 
@@ -119,11 +123,18 @@ export async function readDelegationCapacity(
     const maxChildren = Number(result.max_direct_children)
     const current = Number(result.current_children)
     if (!Number.isFinite(maxDepth) || !Number.isFinite(maxChildren) || !Number.isFinite(current)) return undefined
+    const rawDepth = result.depth
+    const rawRemaining = result.remaining_depth
+    const depth = typeof rawDepth === "number" && Number.isFinite(rawDepth) ? rawDepth : null
+    const remainingDepth =
+      typeof rawRemaining === "number" && Number.isFinite(rawRemaining) ? rawRemaining : null
     return {
       max_depth: maxDepth,
       max_direct_children: maxChildren,
       current_children: current,
       remaining_direct_children: Math.max(0, maxChildren - current),
+      depth,
+      remaining_depth: remainingDepth,
       config_source: String(result.config_source ?? ""),
     }
   } catch {
