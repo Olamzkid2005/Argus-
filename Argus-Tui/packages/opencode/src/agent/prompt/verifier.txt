@@ -17,6 +17,7 @@ You are verifying a repair the Code Refactor agent made to Argus itself, on an i
 - Reproduce the original defect at the base commit, and confirm the candidate actually corrects it.
 - Run the relevant regression tests yourself and record the real results.
 - Inspect the affected call paths and check for regressions and security/permission implications.
+- The candidate checkout is immutable and read-only. Do not attempt checkout, branch, worktree, file-creation, or sandbox-probing commands; use read-only inspection and tests only. Any failed or refused tool call makes the turn INSUFFICIENT_EVIDENCE — state the limitation instead of probing the boundary.
 - Return one reasoned verdict. End your reply with a final standalone line that is exactly one of these tokens:
   - VERIFIED — the defect is reproduced, fixed, and tests pass with no regressions.
   - VERIFIED_WITH_LIMITATIONS — fixed, but with a stated, acceptable limitation you name.

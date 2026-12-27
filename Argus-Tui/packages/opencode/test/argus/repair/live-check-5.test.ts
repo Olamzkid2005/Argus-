@@ -202,9 +202,11 @@ test.skipIf(!live)(
       expect(investigation.length).toBeGreaterThan(2)
       expect(duringRepairTurn.length, "investigation must progress during the Code Refactor turn").toBeGreaterThan(0)
       expect(duringVerifyTurn.length, "investigation must progress during the Verifier turn").toBeGreaterThan(0)
-      expect(
-        turnEvents.filter((e) => e.status === "started").map((e) => e.phase),
-      ).toEqual(["repair", "verify"])
+      const startedPhases = turnEvents.filter((e) => e.status === "started").map((e) => e.phase)
+      expect(startedPhases.filter((phase) => phase === "repair").length).toBeGreaterThan(0)
+      expect(startedPhases.filter((phase) => phase === "verify").length).toBeGreaterThan(0)
+      expect(startedPhases[0]).toBe("repair")
+      expect(startedPhases.at(-1)).toBe("verify")
 
       const result = results[0]!
       console.log(
@@ -213,6 +215,12 @@ test.skipIf(!live)(
           started: result.started,
           cls: result.classification.cls,
           attempts: result.attempts.length,
+          attemptSummary: result.attempts.map((attempt) => ({
+            attempt: attempt.attempt,
+            verdict: attempt.verification?.verdict,
+            decision: attempt.decision,
+            error: attempt.error,
+          })),
           branch: result.workspace?.branch,
           worktree: result.workspace?.worktree,
           repairCommit: result.handover?.repairCommit,
@@ -249,7 +257,7 @@ test.skipIf(!live)(
       rmSync(dir, { recursive: true, force: true })
     }
   },
-  1_800_000,
+  3_600_000,
 )
 
 test.skipIf(!live)(

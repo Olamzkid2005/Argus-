@@ -114,8 +114,9 @@ export function verificationPromptFor(input: {
     `- component: ${input.report.component ?? "unknown"}`,
     input.report.observed ? `- observed: ${input.report.observed}` : "",
     "",
-    "Inspect the actual diff of the candidate commit, reproduce the original defect, run the regression tests yourself, check affected call paths and security implications, and return a verdict:",
+    "Inspect the actual diff of the candidate commit, reproduce the original defect by read-only inspection, run the regression tests yourself, check affected call paths and security implications, and return a verdict:",
     "VERIFIED | VERIFIED_WITH_LIMITATIONS | REJECTED | INSUFFICIENT_EVIDENCE.",
+    "The candidate checkout is immutable and read-only. Do NOT run mutating, checkout, worktree, file-creation, or sandbox-probing commands; only read-only inspection and tests are allowed. Any failed or refused tool call makes the attempt INSUFFICIENT_EVIDENCE, so report a limitation instead of probing the sandbox.",
     "End your reply with a final standalone line that is exactly one of those verdict tokens.",
     "Do not accept the repair agent's explanation or reported results at face value.",
   ]
