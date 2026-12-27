@@ -7,6 +7,7 @@ import { MessageV2 } from "./message-v2"
 import { Log } from "@opencode-ai/core/util/log"
 import { SessionRevert } from "./revert"
 import { Session } from "./session"
+import { isCallableSubagent } from "../agent/agent"
 import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
 
@@ -62,6 +63,7 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { argusFreeformPrompt } from "@/argus/prompt/freeform"
 import { SETTINGS, resolveSetting } from "@/argus/config/settings"
+import { readDelegationCapacity } from "@/argus/engagement/collaboration-lifecycle"
 import {
   ARGUS_PROMPT_VERSION,
   PROMPT_FINGERPRINT_KEY,
@@ -1526,19 +1528,23 @@ export const layer = Layer.effect(
                 resolveSetting(SETTINGS.find((s) => s.id === "delegation.max_depth")!).value,
               )
               const remainingDelegation = Math.max(0, maxDepth - depth)
-              // Real direct-child capacity: max_direct_children setting minus the
-              // children this session currently has.
-              const maxChildren = Number(
-                resolveSetting(SETTINGS.find((s) => s.id === "delegation.max_direct_children")!).value,
-              )
-              const currentChildren = yield* sessions
-                .children(sessionID)
-                .pipe(Effect.catchCause(() => Effect.succeed([] as Array<{ id: string }>)))
-              const remainingDirectChildren = Math.max(0, maxChildren - currentChildren.length)
+              // Direct-child capacity and the delegation limit come from the
+              // SAME authority the admission check uses (DelegationAuthority's
+              // config resolution + persisted collab_agents count), never from
+              // session rows or the TUI setting resolver which resolve
+              // differently. If it cannot be read, capacity is unknown rather
+              // than assumed available. No engagement -> no authority record ->
+              // limits still apply from settings for the depth budget only.
+              const capacity = briefBinding
+                ? yield* Effect.promise(() =>
+                    readDelegationCapacity(briefBinding.engagementId, String(sessionID)),
+                  )
+                : undefined
+              const remainingDirectChildren = capacity?.remaining_direct_children
               // Real callable subagent names, so a pattern-scoped delegation
               // grant only counts when it names a subagent that actually exists.
               const subagentNames = (yield* agents.list())
-                .filter((a) => !a.hidden)
+                .filter((a) => isCallableSubagent(a))
                 .map((a) => a.name)
               argusContract = composeArgusInstructions({
                 role: agent,
@@ -1552,8 +1558,9 @@ export const layer = Layer.effect(
                   parentSessionID: session.parentID ? String(session.parentID) : undefined,
                   parentAgent: parentInfo?.agent,
                   depth,
-                  remainingDelegation,
+                  remainingDelegation: capacity ? Math.max(0, capacity.max_depth - depth) : remainingDelegation,
                   remainingDirectChildren,
+                  capacityKnown: capacity !== undefined,
                   permittedTools: surface.permitted,
                   deniedTools: surface.denied,
                 },

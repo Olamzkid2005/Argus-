@@ -57,6 +57,19 @@ export const Info = Schema.Struct({
 }).annotate({ identifier: "Agent" })
 export type Info = DeepMutable<Schema.Schema.Type<typeof Info>>
 
+/**
+ * Whether an agent entry is a callable subagent (Milestone 4, AC4.3).
+ *
+ * The single eligibility rule shared by the prompt's callable-subagent list and
+ * the task tool's admission check: a hidden agent (title, summary, compaction,
+ * ...) is a system helper, never a spawnable subagent. Both sides read this one
+ * predicate so the prompt cannot advertise or deny delegation the runtime does
+ * not match.
+ */
+export function isCallableSubagent(agent: Pick<Info, "hidden">): boolean {
+  return !agent.hidden
+}
+
 const GeneratedAgent = Schema.Struct({
   identifier: Schema.String,
   whenToUse: Schema.String,

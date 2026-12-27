@@ -278,3 +278,52 @@ current children (`sessions.children`), and Layer 3 renders it as
   task + capabilities 43 pass; `bun typecheck` clean.
 
 Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.
+
+---
+
+## 13. Corrective pass 3 — prompt/runtime agreement on callable agents and capacity
+
+Two P2 findings from the `a71d31aa` review: the prompt's callable-subagent list
+and TaskTool's admission disagreed about hidden agents, and the remaining
+delegation capacity was computed from a different source than the Python
+DelegationAuthority.
+
+### Hidden-agent eligibility is now one shared rule
+
+- Added `isCallableSubagent(agent)` in `agent.ts` (a hidden agent is a system
+  helper, never a spawnable subagent).
+- TaskTool admission now rejects a hidden `subagent_type` by that same
+  predicate (`!isCallableSubagent(next)` -> fail), so a permission grant naming
+  `title`/`summary`/`compaction` does not make it spawnable.
+- The prompt's `subagentNames` list uses `isCallableSubagent`, so the prompt and
+  the runtime read exactly the same eligibility rule.
+
+### Delegation capacity from the same authority that enforces it
+
+- New read-only Python lifecycle command `capacity`
+  (`argus-workers/tools/collaboration_tool.py`) returning the
+  `DelegationAuthority`'s own `limits()` (`max_depth`, `max_direct_children`,
+  config source) and `store.count_children` called with `transaction()` — the
+  same table and config resolution the admission check uses, not session rows or
+  the TUI setting resolver.
+- New TypeScript bridge `readDelegationCapacity` in `collaboration-lifecycle.ts`.
+- `session/prompt.ts` now reads capacity from that bridge and supplies
+  `remainingDirectChildren` and the depth budget from it. When the read fails it
+  renders **"Remaining direct children: unknown"** rather than assuming zero
+  children, so a failed lookup cannot be presented as available capacity.
+
+### Tests and evidence
+
+- `prompt-layers.test.ts` now 13 tests (hidden-agent eligibility both sides;
+  capacity unknown rendering).
+- New Python test `test_lifecycle_capacity_reports_authority_limits_and_child_count`
+  (authority limits + real child count from `collab_agents`).
+- New `task.test.ts` case "rejects a hidden system agent as a subagent type".
+- `bun typecheck` clean.
+- Focused suites: prompt-layers(13)+live(2)+task+plan-mode+security-roles = 66
+  pass; Python `test_collaboration_corrective.py` + `test_collaboration_runtime.py`
+  = 57 pass.
+- Committed evidence logs refreshed: `milestone-4-evidence/corrective-tests.txt`
+  (15 pass, 115 expects) and `tests.txt`.
+
+Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.

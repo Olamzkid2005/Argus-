@@ -179,6 +179,8 @@ export interface ArgusRuntimeContext {
   remainingDelegation?: number
   /** Remaining direct children this session may still create. */
   remainingDirectChildren?: number
+  /** True when the authority capacity read succeeded; false when it failed. */
+  capacityKnown?: boolean
   permittedTools?: string[]
   deniedTools?: string[]
 }
@@ -196,7 +198,9 @@ export function renderRuntimeContext(ctx: ArgusRuntimeContext): string {
     ctx.remainingDelegation !== undefined ? `Remaining delegation budget: ${ctx.remainingDelegation}` : "",
     ctx.remainingDirectChildren !== undefined
       ? `Remaining direct children: ${ctx.remainingDirectChildren}`
-      : "",
+      : ctx.capacityKnown === false
+        ? "Remaining direct children: unknown (delegation authority capacity could not be read — do not assume capacity; the runtime will refuse if at its limit)"
+        : "",
     ctx.permittedTools && ctx.permittedTools.length > 0
       ? `Permitted tools: ${ctx.permittedTools.slice(0, 60).join(", ")}${ctx.permittedTools.length > 60 ? ", …" : ""}`
       : "",

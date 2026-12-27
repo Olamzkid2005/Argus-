@@ -6,6 +6,7 @@ import { BackgroundJob } from "@/background/job"
 import { Session } from "@/session/session"
 import { SessionID, MessageID } from "../session/schema"
 import { MessageV2 } from "../session/message-v2"
+import { isCallableSubagent } from "../agent/agent"
 import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import { Permission } from "@/permission"
@@ -1184,6 +1185,14 @@ export const TaskTool = Tool.define(
       const next = yield* agent.get(subagentType)
       if (!next) {
         return yield* Effect.fail(new Error(`Unknown agent type: ${subagentType} is not a valid agent type`))
+      }
+      // A hidden agent (title, summary, compaction, ...) is a system helper, not
+      // a callable subagent. The prompt's callable-subagent list filters hidden
+      // agents, so admission must apply the SAME eligibility rule: a permission
+      // grant naming a hidden agent does not make it spawnable, and the prompt
+      // cannot disagree with what the task tool will accept.
+      if (!isCallableSubagent(next)) {
+        return yield* Effect.fail(new Error(`Agent type "${subagentType}" is not a callable subagent`))
       }
       const registeredTools = (ctx.extra?.toolIDs as string[] | undefined) ?? DEFAULT_TOOL_IDS
 

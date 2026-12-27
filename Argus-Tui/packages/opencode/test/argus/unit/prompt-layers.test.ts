@@ -12,6 +12,7 @@ import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import { Agent } from "../../../src/agent/agent"
 import { Permission } from "../../../src/permission"
+import { isCallableSubagent } from "../../../src/agent/agent"
 import {
   ARGUS_CORE_INSTRUCTIONS,
   ARGUS_PROMPT_VERSION,
@@ -220,6 +221,34 @@ describe("milestone 4 — layered agent instructions", () => {
         remainingDirectChildren: 2,
       })
       expect(text).toContain("Remaining direct children: 2")
+    }),
+  )
+
+  it.instance("hidden agents are not callable subagents on either the prompt or the runtime side", () =>
+    Effect.sync(() => {
+      // A permission grant naming a hidden system agent does not create a
+      // delegation right: the prompt's callable list filters hidden agents and
+      // the task tool rejects them by the same predicate.
+      const hidden = { hidden: true } as const
+      const visible = { hidden: false } as const
+      expect(isCallableSubagent(hidden)).toBe(false)
+      expect(isCallableSubagent(visible)).toBe(true)
+      const rules = Permission.fromConfig({ "*": "deny", task: { title: "allow" } })
+      const r = { name: "scoped", description: "x", mode: "all" as const, permission: rules, options: {} }
+      const contract = renderRoleContract({ role: r, rules, subagentNames: ["general", "attacker"] })
+      expect(contract).toContain("NOT authorised to delegate")
+    }),
+  )
+
+  it.instance("AC4.4 unknown capacity is rendered as unknown, not as available", () =>
+    Effect.sync(() => {
+      const text = renderRuntimeContext({
+        role: "authority-coordinator",
+        sessionID: "ses_root",
+        remainingDelegation: 3,
+        capacityKnown: false,
+      })
+      expect(text).toContain("Remaining direct children: unknown")
     }),
   )
 })

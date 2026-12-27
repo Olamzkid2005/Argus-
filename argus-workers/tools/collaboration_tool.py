@@ -192,6 +192,28 @@ def run_lifecycle_command(
     try:
         runtime = CollaborativeRuntime()
         authority = runtime.authority
+        if command == "capacity":
+            # Read-only: the effective delegation limits from the authority's own
+            # configuration resolution and the current direct-child count from
+            # the same persisted table the admission check counts. The prompt
+            # must not compute capacity from a different source (session rows or
+            # TUI settings) than enforcement uses.
+            config = authority.limits()
+            row = _session_agent(authority, engagement, session_id)
+            count = 0
+            if row is not None:
+                with authority.store.transaction() as conn:
+                    count = authority.store.count_children(conn, row["id"])
+            return {
+                "success": True,
+                "command": command,
+                "max_depth": config.max_depth,
+                "max_direct_children": config.max_direct_children,
+                "config_source": config.source,
+                "current_children": count,
+                "remaining_direct_children": max(0, config.max_direct_children - count),
+                "agent_id": row["id"] if row is not None else "",
+            }
         row = _session_agent(authority, engagement, session_id)
         if command == "register":
             if row is not None:

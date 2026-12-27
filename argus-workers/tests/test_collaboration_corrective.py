@@ -1401,6 +1401,65 @@ class TestLifecycleRaceRegressions:
         assert cancelled["status"] == "cancelled"
         assert cancelled["success"] is True
 
+    def test_lifecycle_capacity_reports_authority_limits_and_child_count(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+        monkeypatch.setenv("ARGUS_COLLABORATION_DB", str(tmp_path / "capacity.db"))
+        monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "capacity-journal.db"))
+        monkeypatch.setenv("ARGUS_DELEGATION_CONFIG", str(tmp_path / "none.yaml"))
+        monkeypatch.setenv("ARGUS_DELEGATION_MAX_DEPTH", "4")
+        monkeypatch.setenv("ARGUS_DELEGATION_MAX_DIRECT_CHILDREN", "2")
+        from tools.collaboration_tool import run_lifecycle_command
+
+        engagement = "ENG-LIFECYCLE-CAPACITY"
+        parent_session = "capacity-parent"
+        common = {
+            "engagement_id": engagement,
+            "parent_session_id": "capacity-root",
+            "objective": "capacity probe",
+            "reason": "validation",
+            "execution_mode": "tui",
+            "agent": "general",
+            "task_type": "tui_task",
+        }
+        registered = run_lifecycle_command(
+            engagement_id=engagement,
+            command="register",
+            payload={**common, "session_id": parent_session},
+        )
+        assert registered["success"] is True
+        # A fresh parent has no children and sees the configured limits.
+        first = run_lifecycle_command(
+            engagement_id=engagement,
+            command="capacity",
+            payload={"engagement_id": engagement, "session_id": parent_session},
+        )
+        assert first["success"] is True
+        assert first["max_depth"] == 4
+        assert first["max_direct_children"] == 2
+        assert first["current_children"] == 0
+        assert first["remaining_direct_children"] == 2
+        # Two children fill the direct-child capacity from the same count the
+        # admission check reads (collab_agents), so capacity reports zero left.
+        for index in range(2):
+            child = run_lifecycle_command(
+                engagement_id=engagement,
+                command="register",
+                payload={
+                    **common,
+                    "parent_session_id": parent_session,
+                    "objective": f"capacity child {index}",
+                    "session_id": f"capacity-child-{index}",
+                },
+            )
+            assert child["success"] is True
+        second = run_lifecycle_command(
+            engagement_id=engagement,
+            command="capacity",
+            payload={"engagement_id": engagement, "session_id": parent_session},
+        )
+        assert second["current_children"] == 2
+        assert second["remaining_direct_children"] == 0
+
     def test_concurrent_lifecycle_running_cannot_resurrect_cancelled(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
         monkeypatch.setenv("ARGUS_COLLABORATION_DB", str(tmp_path / "race.db"))
