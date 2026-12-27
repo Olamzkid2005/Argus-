@@ -48,8 +48,3 @@ Ran 29 tests across 2 files. [11.94s]
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 57 passed, 3 warnings in 16.68s
-
-=== python collaboration suites ===
-
--- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-57 passed, 3 warnings in 16.96s
