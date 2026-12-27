@@ -142,6 +142,9 @@ describe("milestone 5 — verifier context is read-only (finding 6)", () => {
       "git rev-list --all",
       "git ls-tree -r HEAD",
       "git remote -v",
+      "bun -",
+      "echo ok | bun -",
+      "(git status)",
     ]) {
       expect(
         checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", { command, workdir: verifyRoot }),

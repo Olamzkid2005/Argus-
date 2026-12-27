@@ -342,13 +342,19 @@ const VERIFY_ALLOWED = [
   /^\s*(cat|head|tail|ls|grep|rg|find|wc|stat|file|pwd|which|type|command\s+-v|uname|sw_vers|id|whoami|echo|diff|cmp|sort|uniq|cut|tr|dirname|basename|realpath|readlink|shasum|sha256sum|md5|awk|sed\s+-n)\b/,
   /^\s*(bun|npm|npx|node|python3?|pytest|git)\s+(--version|-v|version)\b/,
   /^\s*(bun|npm|npx|node|python3?|pytest)\s+(-e|-c|--eval)\b/,
+  /^\s*(bun|node|python3?)\s+-\s*$/,
   /^\s*(bun|npm|npx|node|python3?|pytest)\s+(test|typecheck|run\b|--test)/,
   /^\s*(bun|npm|npx)\s+(test|typecheck|vitest)\b/,
 ]
 
 export function isReadOnlyCommand(command: string): boolean {
   return segments(command).every((segment) => {
-    const trimmed = segment.trim()
+    // Allow read-only commands wrapped in a simple subshell group.
+    const trimmed = segment
+      .trim()
+      .replace(/^\(+/, "")
+      .replace(/\)+$/, "")
+      .trim()
     if (!trimmed) return true
     return VERIFY_ALLOWED.some((pattern) => pattern.test(trimmed))
   })
