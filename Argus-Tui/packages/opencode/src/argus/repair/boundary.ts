@@ -2,21 +2,29 @@
  * Repair-session boundary — runtime enforcement for the Code Refactor agent
  * (Milestone 5, AC5.3 / AC5.7).
  *
- * A repair session is one whose persisted metadata carries `argus.repair`:
- * the worktree, branch, repo and repair identity it may operate on. When a
- * session carries that binding, the execution boundary refuses operations that
- * would escape the assigned repair worktree or integrate the repair:
+ * A repair session is one whose persisted metadata carries `argus.repair`: the
+ * worktree, branch, repo and repair identity it may operate on. When a session
+ * carries that binding, the execution boundary refuses operations that would
+ * escape the assigned repair worktree or integrate the repair:
  *
- * - `edit` / `write` / `apply_patch` targets outside the repair worktree.
- * - `bash` commands that integrate the repair (git push, merge, rebase,
- *   cherry-pick, tag, worktree, or checkout/switch away from the repair
- *   branch) or that reference paths outside the repair worktree.
+ * - `edit` / `write` / `apply_patch` targets outside the repair worktree
+ *   (symlinks resolved, so a link inside the tree cannot point outside it).
+ * - any mutation inside the protected original investigation tree.
+ * - `task` — a repair session cannot delegate to a child session, which would
+ *   otherwise escape the binding.
+ * - `bash` commands that integrate the repair (git push/merge/rebase/…), move
+ *   out of the worktree (`cd`, `git -C`, absolute paths, redirections), or
+ *   escape through command wrappers (`env`, `sudo`, `sh -c`, …).
  *
- * This is enforcement at the command/tool boundary, not prompt wording. An
- * ordinary session (no repair binding) is unaffected.
+ * An ordinary session (no binding) is unaffected. A malformed binding fails
+ * closed. Bash execution in a repair session is additionally confined by an
+ * OS sandbox where the platform supports one (macOS `sandbox-exec`); when no
+ * sandbox is available the shell is refused rather than run unconfined.
  */
+import { spawnSync } from "node:child_process"
+import { realpathSync } from "node:fs"
 import path from "node:path"
-import type { Session } from "../../session/session"
+import type { SessionID } from "../../session/schema"
 import { Effect } from "effect"
 
 export const REPAIR_METADATA_KEY = "argus.repair"
@@ -29,10 +37,35 @@ export interface RepairBinding {
   baseSha?: string
   /** Original investigation working tree that must not be modified. */
   protectedRoot?: string
+  /**
+   * "repair" (default): the Code Refactor session — writes only inside the
+   * worktree, no integrating git. "verify": the independent Verifier session —
+   * read-only, no mutations at all, only read/verification commands.
+   */
+  mode?: "repair" | "verify"
 }
 
 function str(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
+}
+
+/** Resolve symlinks on the deepest existing ancestor so links cannot escape. */
+export function resolveReal(target: string): string {
+  const absolute = path.resolve(target)
+  const tail: string[] = []
+  let cursor = absolute
+  for (let i = 0; i < 64; i++) {
+    try {
+      const real = realpathSync(cursor)
+      return tail.length ? path.join(real, ...tail.reverse()) : real
+    } catch {
+      const parent = path.dirname(cursor)
+      if (parent === cursor) break
+      tail.push(path.basename(cursor))
+      cursor = parent
+    }
+  }
+  return absolute
 }
 
 /**
@@ -61,12 +94,13 @@ export function readRepairBinding(metadata: unknown): RepairBinding | undefined 
     repo: str(record.repo) || path.resolve(worktree),
     baseSha: str(record.baseSha) || undefined,
     protectedRoot: str(record.protectedRoot) ? path.resolve(str(record.protectedRoot)) : undefined,
+    mode: record.mode === "verify" ? "verify" : "repair",
   }
 }
 
-/** True when `candidate` is `root` or inside it (resolved lexically). */
+/** True when `candidate` is `root` or inside it, after resolving symlinks. */
 export function isInsideRoot(candidate: string, root: string): boolean {
-  const rel = path.relative(path.resolve(root), path.resolve(candidate))
+  const rel = path.relative(resolveReal(root), resolveReal(candidate))
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
 }
 
@@ -75,18 +109,21 @@ export interface RepairViolation {
     | "path_outside_worktree"
     | "protected_tree"
     | "git_integration"
-    | "worktree_escape"
+    | "shell_escape"
+    | "verifier_read_only"
+    | "delegation_refused"
     | "malformed_binding"
+    | "session_unavailable"
   message: string
 }
 
 /**
- * Check a filesystem target against the repair worktree boundary.
- * Returns a violation when the path escapes the assigned worktree or targets
- * the original investigation tree.
+ * Check a filesystem target against the repair worktree boundary, symlinks
+ * resolved. Returns a violation when the path escapes the assigned worktree or
+ * targets the original investigation tree.
  */
 export function checkRepairPath(binding: RepairBinding, target: string): RepairViolation | undefined {
-  const resolved = path.resolve(target)
+  const resolved = resolveReal(target)
   if (binding.protectedRoot && isInsideRoot(resolved, binding.protectedRoot)) {
     return {
       code: "protected_tree",
@@ -104,24 +141,51 @@ export function checkRepairPath(binding: RepairBinding, target: string): RepairV
 
 /** git subcommands that would integrate, publish or re-point the repair. */
 const INTEGRATING_GIT = [
-  /(^|[\s;&|(])git\b[^\n]*\bpush\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\bmerge\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\brebase\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\bcherry-pick\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\btag\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\bworktree\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\bsubmodule\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\bformat-patch\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\bbranch\s+-D\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\bcheckout\s+(?!-b\b|--\b)[a-zA-Z0-9._\/-]+/i,
-  /(^|[\s;&|(])git\b[^\n]*\bswitch\b/i,
-  /(^|[\s;&|(])git\b[^\n]*\breset\b[^\n]*\b--hard\b[^\n]*\b(main|master)\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bpush\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bmerge\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\brebase\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bcherry-pick\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\btag\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bworktree\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bsubmodule\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bformat-patch\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bbranch\s+-D\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bcheckout\s+(?!-b\b|--\b)[a-zA-Z0-9._/-]+/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bswitch\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\breset\b[^\n]*\b--hard\b[^\n]*\b(main|master)\b/i,
 ]
 
+/** Command wrappers that can hide a nested command or relocate cwd. */
+const WRAPPERS = new Set(["env", "sudo", "nohup", "nice", "command", "exec", "time", "xargs", "timeout", "stdbuf"])
+
+/** Split a shell command into rough simple-command segments. */
+function segments(command: string): string[] {
+  return command
+    .split(/(?:\n|;|&&|\|\||\|(?!\|)|`|\$\()/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+/** Split one command segment into tokens, respecting simple quoting. */
+function tokens(segment: string): string[] {
+  const out: string[] = []
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g
+  let match: RegExpExecArray | null
+  while ((match = re.exec(segment))) out.push(match[1] ?? match[2] ?? match[3] ?? "")
+  return out
+}
+
+function expand(token: string, cwd: string): string {
+  let text = token.replace(/\$\{?PWD\}?/g, cwd).replace(/^\$HOME\b/, process.env.HOME ?? "~")
+  if (text === "~" || text.startsWith("~/")) text = (process.env.HOME ?? "~") + text.slice(1)
+  return text
+}
+
 /**
- * Check a shell command against the repair boundary. Refuses integrating /
- * publishing git operations and any absolute path (or `cd`) that leaves the
- * repair worktree.
+ * Check a shell command against the repair boundary. Refuses integrating git
+ * operations, cwd changes (`cd`, `git -C`, `pushd`) that leave the worktree, and
+ * any absolute or relative path argument that leaves the worktree — including
+ * through command wrappers and shell redirections. No path is exempt.
  */
 export function checkRepairCommand(
   binding: RepairBinding,
@@ -130,6 +194,10 @@ export function checkRepairCommand(
 ): RepairViolation | undefined {
   const cwdViolation = checkRepairPath(binding, cwd)
   if (cwdViolation) return cwdViolation
+  if (!isInsideRoot(cwd, binding.worktree)) {
+    return { code: "shell_escape", message: `command cwd ${cwd} is outside the repair worktree` }
+  }
+
   for (const pattern of INTEGRATING_GIT) {
     if (pattern.test(command)) {
       return {
@@ -138,21 +206,87 @@ export function checkRepairCommand(
       }
     }
   }
-  // Absolute paths outside the worktree, and `cd` targets outside it.
-  const absolute = command.match(/(?:^|[\s'"=(])(\/[^\s'"()|;&`]+)/g) ?? []
-  for (const token of absolute) {
-    const candidate = token.replace(/^[\s'"=(]+/, "").replace(/["')|;&`]+$/, "")
-    if (!candidate.startsWith("/")) continue
-    // /dev/null, /tmp scratch and shell builtins are not filesystem mutations.
-    if (/^(\/dev\/null|\/tmp\/?|\/etc\/)/.test(candidate)) continue
-    if (!isInsideRoot(candidate, binding.worktree)) {
-      return {
-        code: "path_outside_worktree",
-        message: `command references a path outside the repair worktree: ${candidate}`,
+
+  for (const segment of segments(command)) {
+    const parts = tokens(segment)
+    if (parts.length === 0) continue
+
+    // `cd <dir>` / `pushd <dir>` move the working context.
+    const head = path.basename(parts[0]!)
+    if (head === "cd" || head === "pushd") {
+      const target = parts[1]
+      if (!target || target === "-") {
+        return { code: "shell_escape", message: `cd without a path is refused in a repair session` }
+      }
+      const resolved = path.resolve(cwd, expand(target, cwd))
+      const bad = checkRepairPath(binding, resolved)
+      if (bad) return { code: "shell_escape", message: `cd escapes the repair worktree: ${resolved}` }
+      continue
+    }
+
+    // Unwrap command wrappers: `env VAR=x sudo sh -c "..."`.
+    let i = 0
+    while (i < parts.length && (WRAPPERS.has(path.basename(parts[i]!)) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(parts[i]!))) i++
+    const inner = parts.slice(i)
+
+    // `git -C <dir>` relocates git.
+    if (inner[0] && path.basename(inner[0]) === "git") {
+      const at = inner.indexOf("-C")
+      if (at !== -1) {
+        const target = inner[at + 1]
+        if (!target) return { code: "shell_escape", message: "git -C without a path is refused" }
+        const resolved = path.resolve(cwd, expand(target, cwd))
+        const bad = checkRepairPath(binding, resolved)
+        if (bad) return { code: "shell_escape", message: `git -C escapes the repair worktree: ${resolved}` }
+      }
+    }
+
+    // Shell redirections write to a target.
+    for (const part of parts) {
+      const redir = part.match(/^(?:>>?|<)\s*(.+)$/) ?? part.match(/^[0-9]?>{1,2}(.+)$/)
+      if (redir?.[1]) {
+        const target = redir[1].replace(/^['"]|['"]$/g, "")
+        if (target === "/dev/null" || target === "&1" || target === "&2") continue
+        const resolved = path.resolve(cwd, expand(target, cwd))
+        const bad = checkRepairPath(binding, resolved)
+        if (bad) return { code: "shell_escape", message: `redirection escapes the repair worktree: ${resolved}` }
+      }
+    }
+
+    // Any absolute path or parent-relative path left after unwrapping, including
+    // paths embedded in a quoted argument such as `sh -c "touch /etc/x"`.
+    for (const part of inner.slice(1)) {
+      const value = part.replace(/^['"]|['"]$/g, "")
+      if (!value) continue
+      for (const word of value.split(/\s+/)) {
+        const candidate = word.replace(/^['"]|['"]$/g, "")
+        if (!candidate || candidate.startsWith("-")) continue
+        const isAbsolute = candidate.startsWith("/") || candidate.startsWith("~")
+        const isRelativeEscape = candidate.includes("..")
+        if (!isAbsolute && !isRelativeEscape) continue
+        const resolved = path.resolve(cwd, expand(candidate, cwd))
+        const bad = checkRepairPath(binding, resolved)
+        if (bad) return { code: "shell_escape", message: `command references a path outside the repair worktree: ${resolved}` }
       }
     }
   }
   return undefined
+}
+
+/** Shell commands the read-only verifier context may run. */
+const VERIFY_ALLOWED = [
+  /^\s*git\s+(status|log|show|diff|rev-parse|branch\s+--list|cat-file|ls-files|blame)\b/,
+  /^\s*(cat|head|tail|ls|grep|rg|find|wc|stat|file|pwd)\b/,
+  /^\s*(bun|npm|npx|node|python3?|pytest)\s+(test|typecheck|run\b|--test)/,
+  /^\s*(bun|npm|npx)\s+(test|typecheck|vitest)\b/,
+]
+
+export function isReadOnlyCommand(command: string): boolean {
+  return segments(command).every((segment) => {
+    const trimmed = segment.trim()
+    if (!trimmed) return true
+    return VERIFY_ALLOWED.some((pattern) => pattern.test(trimmed))
+  })
 }
 
 /**
@@ -175,6 +309,40 @@ export function checkRepairToolCall(
     }
   }
   if (!binding) return undefined
+
+  // Verifier mode is read-only: no file mutations, no delegation, and only
+  // read-only shell commands (git log/show/diff/status, bun test, etc.).
+  if (binding.mode === "verify") {
+    if (tool === "edit" || tool === "write" || tool === "apply_patch") {
+      return {
+        code: "verifier_read_only",
+        message: `the verifier context is read-only; ${tool} is refused`,
+      }
+    }
+    if (tool === "task") {
+      return { code: "verifier_read_only", message: "the verifier context is read-only; delegation is refused" }
+    }
+    if (tool === "bash" || tool === "shell") {
+      const command = typeof args.command === "string" ? args.command : ""
+      const cwd = typeof args.workdir === "string" && args.workdir ? args.workdir : binding.worktree
+      const escape = checkRepairCommand(binding, command, cwd)
+      if (escape) return escape
+      if (!isReadOnlyCommand(command)) {
+        return {
+          code: "verifier_read_only",
+          message: `the verifier context may only run read-only commands: ${command.slice(0, 100)}`,
+        }
+      }
+      return undefined
+    }
+  }
+
+  if (tool === "task") {
+    return {
+      code: "delegation_refused",
+      message: "a repair session cannot delegate to a child session (it would escape the repair worktree)",
+    }
+  }
 
   if (tool === "bash" || tool === "shell") {
     const command = typeof args.command === "string" ? args.command : ""
@@ -202,24 +370,61 @@ export function checkRepairToolCall(
   return undefined
 }
 
+/** True when this platform can confine a shell to one directory tree. */
+export function shellSandboxAvailable(): boolean {
+  if (process.platform !== "darwin") return false
+  const probe = spawnSync("which", ["sandbox-exec"], { encoding: "utf-8" })
+  return probe.status === 0
+}
+
 /**
- * Effect wrapper used by tools: read the session's metadata, apply the boundary
- * and fail the tool call before the prohibited action runs.
+ * Build the sandbox-exec profile that confines writes to the repair worktree
+ * (and reads everywhere, so the toolchain still works).
  */
+export function repairSandboxProfile(worktree: string): string {
+  const escaped = worktree.replace(/"/g, '\\"')
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-write*)",
+    `(allow file-write* (subpath "${escaped}"))`,
+    `(allow file-write* (subpath "/private/var/folders"))`,
+    "(allow file-write* (literal \"/dev/null\"))",
+    "(allow file-write* (literal \"/dev/stdout\"))",
+    "(allow file-write* (literal \"/dev/stderr\"))",
+  ].join(" ")
+}
+
+/**
+ * Effect wrapper used by tools: read the session, apply the boundary and fail
+ * the tool call before the prohibited action runs. Fail closed: when the
+ * session record cannot be read, the call is refused rather than treated as an
+ * ordinary session.
+ */
+export interface BoundarySessionReader {
+  get(id: SessionID): Effect.Effect<{ metadata?: Record<string, unknown> }, unknown>
+}
+
 export function enforceRepairBoundary(
-  sessions: Pick<Session.Interface, "get">,
-  sessionID: Parameters<Session.Interface["get"]>[0],
+  sessions: BoundarySessionReader,
+  sessionID: SessionID,
   tool: string,
   args: Record<string, unknown>,
 ): Effect.Effect<void, Error> {
   return Effect.gen(function* () {
     const session = yield* sessions
       .get(sessionID)
-      .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
-    if (!session) return
+      .pipe(Effect.catchCause(() => Effect.succeed(undefined as { metadata?: Record<string, unknown> } | undefined)))
+    if (!session) {
+      return yield* Effect.fail(
+        new Error(
+          `[repair-boundary:session_unavailable] cannot confirm session ${sessionID} is an ordinary session; refusing ${tool}`,
+        ),
+      )
+    }
     const violation = checkRepairToolCall(session.metadata, tool, args)
     if (violation) {
-      yield* Effect.fail(new Error(`[repair-boundary:${violation.code}] ${violation.message}`))
+      return yield* Effect.fail(new Error(`[repair-boundary:${violation.code}] ${violation.message}`))
     }
   })
 }

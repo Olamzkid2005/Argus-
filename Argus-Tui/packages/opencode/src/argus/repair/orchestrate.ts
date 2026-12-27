@@ -37,9 +37,21 @@ export interface OrchestrationDeps {
   }): Promise<VerifierReport>
 }
 
+export interface RepairAttempt {
+  attempt: number
+  workspace: RepairWorkspace
+  handover?: CodeRefactorHandover
+  verification?: VerifierReport
+  decision: "await_user_approval" | "retry" | "abandon" | "failed"
+  error?: string
+}
+
 export interface OrchestrationResult {
   started: boolean
   classification: RepairClassification
+  /** Every attempt, in order — attempts, commits and verdicts are preserved. */
+  attempts: RepairAttempt[]
+  /** The final/winning attempt (last one), for convenience. */
   workspace?: RepairWorkspace
   handover?: CodeRefactorHandover
   verification?: VerifierReport
@@ -127,84 +139,116 @@ export async function orchestrateRepair(input: {
     return {
       started: false,
       classification,
+      attempts: [],
       decision: "abandon",
       error: `not an Argus defect (${classification.cls}): ${classification.reason}`,
     }
   }
 
-  const created = await createRepairWorkspace({
-    repairId: input.report.failureId,
-    repo: input.repo,
-    protectedRoot: input.protectedRoot,
-    baseSha: input.baseSha,
-    root: input.root,
-  })
-  if ("error" in created) {
-    return { started: false, classification, error: created.error }
-  }
-  const { workspace } = created
+  const maxAttempts = Math.max(1, input.maxAttempts ?? 2)
+  const attempts: RepairAttempt[] = []
 
-  let handover: CodeRefactorHandover
-  try {
-    handover = await input.deps.runRepair({
-      workspace,
-      prompt: repairPromptFor(input.report, workspace),
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // Each attempt gets its own isolated worktree + branch (repair-<id>-aN), so a
+    // failed/rejected attempt never blocks the next and the history is kept.
+    const created = await createRepairWorkspace({
+      repairId: attempt === 1 ? input.report.failureId : `${input.report.failureId}-a${attempt}`,
+      repo: input.repo,
+      protectedRoot: input.protectedRoot,
+      baseSha: input.baseSha,
+      root: input.root,
     })
-  } catch (error) {
-    return {
-      started: true,
-      classification,
-      workspace,
-      error: error instanceof Error ? error.message : String(error),
+    if ("error" in created) {
+      const failed: RepairAttempt = {
+        attempt,
+        workspace: undefined as unknown as RepairWorkspace,
+        decision: "failed",
+        error: created.error,
+      }
+      attempts.push(failed)
+      return { started: true, classification, attempts, decision: "abandon", error: created.error }
     }
-  }
+    const { workspace } = created
 
-  const valid = validateHandover(handover, workspace)
-  if (!valid.ok) {
-    return { started: true, classification, workspace, handover, error: valid.error }
-  }
+    let handover: CodeRefactorHandover
+    try {
+      handover = await input.deps.runRepair({
+        workspace,
+        prompt: repairPromptFor(input.report, workspace),
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      attempts.push({ attempt, workspace, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, decision: "abandon", error: message }
+    }
 
-  let verification: VerifierReport
-  try {
-    verification = await input.deps.runVerifier({
-      workspace,
-      candidateCommit: handover.repairCommit,
-      prompt: verificationPromptFor({
-        report: input.report,
+    const valid = validateHandover(handover, workspace)
+    if (!valid.ok) {
+      attempts.push({ attempt, workspace, handover, decision: "failed", error: valid.error })
+      return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: valid.error }
+    }
+
+    let verification: VerifierReport
+    try {
+      verification = await input.deps.runVerifier({
         workspace,
         candidateCommit: handover.repairCommit,
-        changedFiles: handover.changedFiles,
-        regressionTests: handover.regressionTests,
-      }),
-    })
-  } catch (error) {
-    return {
-      started: true,
-      classification,
-      workspace,
-      handover,
-      error: error instanceof Error ? error.message : String(error),
+        prompt: verificationPromptFor({
+          report: input.report,
+          workspace,
+          candidateCommit: handover.repairCommit,
+          changedFiles: handover.changedFiles,
+          regressionTests: handover.regressionTests,
+        }),
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
     }
+
+    // The verifier must report on exactly the candidate commit it was asked to
+    // review — a mismatch is not a verified repair.
+    if (verification.checkedCommit && verification.checkedCommit !== handover.repairCommit) {
+      const message = `verifier checked ${verification.checkedCommit}, not the candidate ${handover.repairCommit}`
+      attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
+    }
+
+    const decision = decideAfterVerdict({ verdict: verification.verdict, attempts: attempt, maxAttempts })
+    const verified =
+      verification.verdict === "VERIFIED" || verification.verdict === "VERIFIED_WITH_LIMITATIONS"
+
+    attempts.push({ attempt, workspace, handover, verification, decision })
+
+    if (verified && decision === "await_user_approval") {
+      return {
+        started: true,
+        classification,
+        attempts,
+        workspace,
+        handover,
+        verification,
+        decision,
+        integration: buildIntegrationHandover({ workspace, handover, report: verification }),
+      }
+    }
+
+    if (decision === "abandon") {
+      return {
+        started: true,
+        classification,
+        attempts,
+        workspace,
+        handover,
+        verification,
+        decision: "abandon",
+      }
+    }
+    // decision === "retry": loop to the next attempt.
   }
 
-  const decision = decideAfterVerdict({
-    verdict: verification.verdict,
-    attempts: 1,
-    maxAttempts: input.maxAttempts ?? 2,
-  })
-
-  const verified = verification.verdict === "VERIFIED" || verification.verdict === "VERIFIED_WITH_LIMITATIONS"
-  return {
-    started: true,
-    classification,
-    workspace,
-    handover,
-    verification,
-    decision,
-    ...(verified && decision === "await_user_approval"
-      ? { integration: buildIntegrationHandover({ workspace, handover, report: verification }) }
-      : {}),
-  }
+  return { started: true, classification, attempts, decision: "abandon" }
 }
 
 export type { RepairVerdict }

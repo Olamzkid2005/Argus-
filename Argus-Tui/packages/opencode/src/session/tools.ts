@@ -179,6 +179,13 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       run.promise(
         Effect.gen(function* () {
           const ctx = context(args, opts)
+          // Repair-session boundary applies to MCP tools too (Milestone 5).
+          yield* enforceRepairBoundary(
+            { get: (id) => Session.use.get(id) as any },
+            input.session.id,
+            key,
+            (args ?? {}) as Record<string, unknown>,
+          )
           yield* plugin.trigger(
             "tool.execute.before",
             { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId },

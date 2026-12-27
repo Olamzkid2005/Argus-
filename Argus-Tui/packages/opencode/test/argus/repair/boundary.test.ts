@@ -112,7 +112,7 @@ describe("milestone 5 — repair boundary paths", () => {
     try {
       const b = binding(root)
       const v = checkRepairCommand(b, "touch /etc/passwd", root) ?? checkRepairCommand(b, "rm /Users/someone/other/file.ts", root)
-      expect(v?.code).toBe("path_outside_worktree")
+      expect(v?.code).toBe("shell_escape")
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

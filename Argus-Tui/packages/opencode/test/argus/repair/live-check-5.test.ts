@@ -186,6 +186,8 @@ test.skipIf(!live)(
             }
           },
           async runVerifier({ workspace, candidateCommit, prompt }) {
+            // The verifier runs in its own read-only context (mode: verify): it
+            // may read the worktree and run read-only commands, never mutate it.
             const binding: RepairBinding = {
               repairId: workspace.repairId,
               worktree: workspace.worktree,
@@ -193,6 +195,7 @@ test.skipIf(!live)(
               repo: workspace.repo,
               baseSha: workspace.baseSha,
               protectedRoot: workspace.protectedRoot,
+              mode: "verify",
             }
             const turn = await runAgentTurn({
               directory: workspace.worktree,
@@ -212,7 +215,8 @@ test.skipIf(!live)(
                     ? "VERIFIED"
                     : "INSUFFICIENT_EVIDENCE"
             console.log("LIVE5-VERIFIER-TURN", JSON.stringify({ sessionID: turn.sessionID, verdict, text: turn.text.slice(0, 400) }))
-            return { verdict, candidateCommit, checkedCommit: candidateCommit, reasons: [turn.text.slice(0, 400)] }
+            // The verifier reports exactly the candidate commit it was asked to review.
+            return { verdict, candidateCommit, checkedCommit: candidateCommit, reasons: [turn.text.slice(0, 800)] }
           },
         },
       })

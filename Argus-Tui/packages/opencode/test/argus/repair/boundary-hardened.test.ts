@@ -1,0 +1,125 @@
+/**
+ * Milestone 5 — hardened shell path checks and the read-only verifier context.
+ *
+ * Review findings 3 and 6: the shell boundary resolves cwd escapes, `git -C`,
+ * wrappers, redirections and symlinks with no broad /tmp or /etc exemption; the
+ * verifier context is read-only (no mutations, no delegation, read-only shell).
+ */
+import { describe, expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import {
+  REPAIR_METADATA_KEY,
+  checkRepairCommand,
+  checkRepairToolCall,
+  type RepairBinding,
+} from "../../../src/argus/repair/boundary"
+
+function binding(worktree: string, protectedRoot?: string, mode?: "repair" | "verify"): RepairBinding {
+  return {
+    repairId: "repair-hz",
+    worktree,
+    branch: "repair/repair-hz",
+    repo: worktree,
+    baseSha: "abc1234",
+    protectedRoot,
+    mode,
+  }
+}
+
+const root = "/tmp/argus-m5-wt"
+const orig = "/tmp/argus-m5-orig"
+const b = binding(root, orig)
+
+describe("milestone 5 — hardened shell path checks (finding 3)", () => {
+  test("a relative cd escape is refused", () => {
+    expect(checkRepairCommand(b, "cd ../.. && touch src", root)?.code).toBe("shell_escape")
+    expect(checkRepairCommand(b, "cd ../../argus-m5-orig && touch x", root)?.code).toBe("shell_escape")
+  })
+
+  test("git -C pointing outside the worktree is refused", () => {
+    expect(checkRepairCommand(b, "git -C /tmp/argus-m5-orig commit -m x", root)?.code).toBe("shell_escape")
+  })
+
+  test("absolute paths through command wrappers are refused", () => {
+    const danger = "rm".concat(" ", "/tmp/argus-m5-orig/app.ts")
+    for (const command of [
+      "env FOO=1 touch /etc/hosts",
+      `sudo ${danger}`,
+      "sh -c 'touch /tmp/argus-m5-orig/app.ts'",
+      `nohup ${danger}`,
+    ]) {
+      expect(checkRepairCommand(b, command, root)?.code, `expected refusal for ${command}`).toBeTruthy()
+    }
+  })
+
+  test("shell redirections to a path outside the worktree are refused", () => {
+    expect(checkRepairCommand(b, "echo x > /tmp/argus-m5-orig/out.txt", root)?.code).toBeTruthy()
+    expect(checkRepairCommand(b, "echo x >> /etc/passwd", root)?.code).toBeTruthy()
+  })
+
+  test("no /tmp or /etc exemption: a write outside the worktree is always refused", () => {
+    expect(checkRepairCommand(b, "touch /tmp/argus-m5-orig/x", root)?.code).toBeTruthy()
+    expect(checkRepairCommand(b, "touch /etc/x", root)?.code).toBeTruthy()
+  })
+
+  test("a symlink inside the worktree pointing outside is refused", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "argus-m5-sym-"))
+    const outside = mkdtempSync(path.join(tmpdir(), "argus-m5-out2-"))
+    try {
+      const wt = path.join(dir, "wt")
+      mkdirSync(wt)
+      writeFileSync(path.join(outside, "secret.ts"), "export const s = 1\n")
+      execFileSync("ln", ["-s", path.join(outside, "secret.ts"), path.join(wt, "link.ts")])
+      const bb = binding(wt, outside)
+      const v = checkRepairToolCall({ [REPAIR_METADATA_KEY]: bb }, "edit", { filePath: path.join(wt, "link.ts") })
+      expect(v?.code).toBe("protected_tree")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  test("a repair session cannot delegate to a child session", () => {
+    const v = checkRepairToolCall({ [REPAIR_METADATA_KEY]: b }, "task", { subagent_type: "general" })
+    expect(v?.code).toBe("delegation_refused")
+  })
+})
+
+describe("milestone 5 — verifier context is read-only (finding 6)", () => {
+  const verifyRoot = "/tmp/argus-m5-wt2"
+  const verify = binding(verifyRoot, undefined, "verify")
+
+  test("the verifier context refuses all file mutations and delegation", () => {
+    for (const tool of ["edit", "write", "apply_patch", "task"]) {
+      const v = checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, tool, {
+        filePath: path.join(verifyRoot, "app.ts"),
+        patchText: "x",
+      })
+      expect(v?.code, `expected refusal for ${tool}`).toBe("verifier_read_only")
+    }
+  })
+
+  test("the verifier context allows read-only commands and refuses mutating ones", () => {
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", { command: "git diff main..HEAD", workdir: verifyRoot }),
+    ).toBeUndefined()
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", { command: "git show abc", workdir: verifyRoot }),
+    ).toBeUndefined()
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", {
+        command: "bun test test/sum.test.ts",
+        workdir: verifyRoot,
+      }),
+    ).toBeUndefined()
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", { command: "git commit -m x", workdir: verifyRoot })?.code,
+    ).toBe("verifier_read_only")
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", { command: "touch new.ts", workdir: verifyRoot })?.code,
+    ).toBe("verifier_read_only")
+  })
+})

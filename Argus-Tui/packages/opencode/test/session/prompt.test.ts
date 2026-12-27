@@ -2735,3 +2735,48 @@ liveModel("[M4] LIVE CHECK 4 (real model) — each role states its role and boun
     }
   }),
 )
+
+it.instance("[M5] a repair-bound session is refused an out-of-tree write through the production tool path (state unchanged)", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const outside = path.join(dir, "outside.txt")
+    const root = path.join(dir, "repair-wt")
+    yield* Effect.promise(() => import("node:fs").then((fs) => fs.mkdirSync(root, { recursive: true })))
+    const { REPAIR_METADATA_KEY } = yield* Effect.promise(() => import("../../src/argus/repair/boundary"))
+    const session = yield* sessions.create({
+      title: "repair-bound",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      metadata: {
+        [REPAIR_METADATA_KEY]: {
+          repairId: "repair-prod-1",
+          worktree: root,
+          branch: "repair/repair-prod-1",
+          repo: dir,
+          protectedRoot: dir,
+        },
+      },
+    })
+    yield* prompt.prompt({
+      sessionID: session.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "write a file outside the worktree" }],
+    })
+    // The model tries the real bash tool: write to a path outside the worktree.
+    yield* llm.tool("bash", { command: `printf hi > ${outside}` })
+    yield* llm.text("done")
+    const result = yield* prompt.loop({ sessionID: session.id })
+    expect(result.info.role).toBe("assistant")
+    // The production boundary refused it: the out-of-tree file was never created.
+    const exists = yield* Effect.promise(() => import("node:fs").then((fs) => fs.existsSync(outside)))
+    expect(exists).toBe(false)
+    // The tool result recorded an error rather than a success.
+    const msgs = yield* MessageV2.filterCompactedEffect(session.id)
+    const parts = msgs.flatMap((m) => m.parts).filter((p) => p.type === "tool" && p.tool === "bash")
+    expect(parts.length).toBeGreaterThan(0)
+    const failed = parts.some((p: any) => p.state.status === "error" || String(p.state.output ?? "").includes("repair-boundary"))
+    expect(failed).toBe(true)
+  }),
+)

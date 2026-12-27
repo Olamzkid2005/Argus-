@@ -149,6 +149,10 @@ describe("milestone 5 — orchestration", () => {
     try {
       const roots = path.join(dir, "worktrees")
       mkdirSync(roots)
+      // Attempt 1 is REJECTED; a retry must really run attempt 2, which succeeds.
+      let repairRuns = 0
+      let verifierRuns = 0
+      const branches: string[] = []
       const result = await orchestrateRepair({
         report: defect,
         repo,
@@ -157,30 +161,87 @@ describe("milestone 5 — orchestration", () => {
         root: roots,
         deps: {
           async runRepair({ workspace }) {
+            repairRuns++
+            branches.push(workspace.branch)
             return {
-              rootCause: "wrong root cause",
+              rootCause: repairRuns === 1 ? "wrong root cause" : "offset ignored",
               changedFiles: ["app.ts"],
-              fixExplanation: "no-op",
-              regressionTests: [],
+              fixExplanation: repairRuns === 1 ? "no-op" : "fix",
+              regressionTests: ["test/sum.test.ts"],
               commandsRun: [],
               worktree: workspace.worktree,
               branch: workspace.branch,
               baseSha: workspace.baseSha,
-              repairCommit: "deadbee",
+              repairCommit: repairRuns === 1 ? "deadbee" : "feed001",
             }
           },
           async runVerifier({ candidateCommit }) {
+            verifierRuns++
             return {
-              verdict: "REJECTED",
+              verdict: verifierRuns === 1 ? "REJECTED" : "VERIFIED",
               candidateCommit,
-              reasons: ["defect still reproduces"],
+              checkedCommit: candidateCommit,
+              reasons: [verifierRuns === 1 ? "defect still reproduces" : "fixed"],
             }
           },
         },
         maxAttempts: 2,
       })
-      expect(result.verification?.verdict).toBe("REJECTED")
-      expect(result.decision).toBe("retry")
+      // The second attempt really ran in its own isolated branch/worktree.
+      expect(repairRuns).toBe(2)
+      expect(verifierRuns).toBe(2)
+      expect(branches[0]).toBe("repair/repair-orb-1")
+      expect(branches[1]).toBe("repair/repair-orb-1-a2")
+      expect(branches[0]).not.toBe(branches[1])
+      // Both attempts, commits and verdicts are preserved.
+      expect(result.attempts).toHaveLength(2)
+      expect(result.attempts[0]!.verification?.verdict).toBe("REJECTED")
+      expect(result.attempts[0]!.decision).toBe("retry")
+      expect(result.attempts[1]!.verification?.verdict).toBe("VERIFIED")
+      expect(result.attempts[1]!.decision).toBe("await_user_approval")
+      expect(result.decision).toBe("await_user_approval")
+      expect(result.integration?.candidateCommit).toBe("feed001")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("AC5.6 — retries stop at the configured limit and abandon, never looping forever", async () => {
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      mkdirSync(roots)
+      let repairRuns = 0
+      const result = await orchestrateRepair({
+        report: defect,
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+        deps: {
+          async runRepair({ workspace }) {
+            repairRuns++
+            return {
+              rootCause: "wrong",
+              changedFiles: [],
+              fixExplanation: "x",
+              regressionTests: [],
+              commandsRun: [],
+              worktree: workspace.worktree,
+              branch: workspace.branch,
+              baseSha: workspace.baseSha,
+              repairCommit: `bad000${repairRuns}`,
+            }
+          },
+          async runVerifier({ candidateCommit }) {
+            return { verdict: "REJECTED", candidateCommit, checkedCommit: candidateCommit, reasons: ["no"] }
+          },
+        },
+        maxAttempts: 3,
+      })
+      expect(repairRuns).toBe(3)
+      expect(result.attempts).toHaveLength(3)
+      expect(result.decision).toBe("abandon")
       expect(result.integration).toBeUndefined()
     } finally {
       rmSync(dir, { recursive: true, force: true })

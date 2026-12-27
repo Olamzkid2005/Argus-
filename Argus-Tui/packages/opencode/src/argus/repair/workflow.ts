@@ -59,6 +59,18 @@ const SECURITY_OUTCOME_PATTERNS: RegExp[] = [
   /\b(nothing|no results?) found\b/i,
 ]
 
+/** A stack frame that originates in this repository's source (not node_modules). */
+const ARGUS_FRAME = /(?:src[\\/]argus[\\/]|src[\\/]session[\\/]|src[\\/]tool[\\/]|src[\\/]background[\\/]|packages[\\/]opencode[\\/]src[\\/]|argus-workers[\\/])/
+
+function hasArgusProvenance(report: RepairFailureReport): boolean {
+  const stack = report.stack ?? ""
+  if (ARGUS_FRAME.test(stack)) return true
+  // An explicitly Argus-scoped component is provenance when the report names it.
+  const component = (report.component ?? "").trim().toLowerCase()
+  if (component.startsWith("argus.") || component.startsWith("argus/")) return true
+  return false
+}
+
 /** Deterministic classification; model input may confirm but never promote to defect. */
 export function classifyRepairFailure(report: RepairFailureReport): RepairClassification {
   const outcome = `${report.errorType ?? ""} ${report.message ?? ""}`
@@ -71,7 +83,18 @@ export function classifyRepairFailure(report: RepairFailureReport): RepairClassi
   }
   const raw = classifyFailure({ errorType: report.errorType, message: report.message, stack: report.stack })
   if (raw.isArgusDefect) {
-    return { cls: "argus_defect", reason: raw.reason, eligible: true }
+    // A defect signal alone is not enough to claim a repair: require Argus
+    // provenance — at least one stack frame inside this repository's source
+    // (or a component/scoped operation attributed to Argus). A bare TypeError
+    // with no Argus frame is left unresolved rather than auto-repaired.
+    if (hasArgusProvenance(report)) {
+      return { cls: "argus_defect", reason: raw.reason, eligible: true }
+    }
+    return {
+      cls: "unresolved",
+      reason: "defect-like error with no Argus source provenance; not auto-repaired",
+      eligible: false,
+    }
   }
   const category: FailureCategory = raw.category
   if (category === "external_target") return { cls: "security_result", reason: raw.reason, eligible: false }

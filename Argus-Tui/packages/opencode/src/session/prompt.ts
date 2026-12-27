@@ -62,6 +62,7 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { argusFreeformPrompt } from "@/argus/prompt/freeform"
+import { enforceRepairBoundary } from "@/argus/repair/boundary"
 import { SETTINGS, resolveSetting } from "@/argus/config/settings"
 import { readDelegationCapacity } from "@/argus/engagement/collaboration-lifecycle"
 import {
@@ -366,6 +367,14 @@ export const layer = Layer.effect(
         subagent_type: task.agent,
         command: task.command,
       }
+      // The subtask path calls taskTool.execute directly (not through
+      // SessionTools), so the repair boundary must gate it here too.
+      yield* enforceRepairBoundary(
+        { get: (id) => sessions.get(id) as any },
+        sessionID,
+        TaskTool.id,
+        taskArgs as Record<string, unknown>,
+      ).pipe(Effect.orDie)
       yield* plugin.trigger(
         "tool.execute.before",
         { tool: TaskTool.id, sessionID, callID: part.id },

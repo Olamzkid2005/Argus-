@@ -43,9 +43,28 @@ function gitRepo(): { dir: string; repo: string; baseSha: string } {
 
 describe("milestone 5 — failure classification (AC5.1, AC5.8)", () => {
   test("a genuine Argus defect is eligible for repair", () => {
-    const c = classifyRepairFailure(report({ errorType: "TypeError", message: "cannot read x of undefined" }))
+    // A defect signal WITH Argus provenance (an Argus source frame) is eligible.
+    const c = classifyRepairFailure(
+      report({
+        errorType: "TypeError",
+        message: "cannot read x of undefined",
+        stack: "TypeError: cannot read x of undefined\n    at clamp (packages/opencode/src/argus/planner/executor.ts:120:9)",
+      }),
+    )
     expect(c.cls).toBe("argus_defect")
     expect(c.eligible).toBe(true)
+  })
+
+  test("a bare TypeError with no Argus provenance stays unresolved (not auto-repaired)", () => {
+    const c = classifyRepairFailure(
+      report({
+        errorType: "TypeError",
+        message: "cannot read x of undefined",
+        stack: "TypeError: cannot read x of undefined\n    at vendor (node_modules/some-lib/index.js:10:2)",
+      }),
+    )
+    expect(c.cls).toBe("unresolved")
+    expect(c.eligible).toBe(false)
   })
 
   test("an ordinary security result is NOT eligible (AC5.8)", () => {
