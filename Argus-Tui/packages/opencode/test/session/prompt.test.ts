@@ -2476,3 +2476,166 @@ it.instance("[M4] the assembled ARGUS_MODE system prompt carries the runtime con
     }
   }),
 )
+
+it.instance("[M4] a bound session before its first delegation gets the effective root depth and budget", () =>
+  Effect.gen(function* () {
+    // Exercise the PRODUCTION pending-root mapping in session/prompt.ts:
+    // capacity.record_found === false -> depth 0, budget max_depth,
+    // depthBasis root_effective. No collaboration record is registered here.
+    const { mkdtempSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+    const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+    const { resolveTestPython } = yield* Effect.promise(() => import("../argus/unit/helpers/argus-python"))
+    const { PROJECT_ROOT } = yield* Effect.promise(() => import("../../src/argus/shared/path"))
+
+    const dir = mkdtempSync(path.join(tmpdir(), "argus-m4-pending-root-"))
+    const workers = path.join(PROJECT_ROOT, "argus-workers")
+    const modified = [
+      "ARGUS_MODE",
+      "ARGUS_PYTHON",
+      "ARGUS_COLLABORATION_DB",
+      "ARGUS_CONTINUITY_DB",
+      "ARGUS_RUN_DB",
+      "ARGUS_DATA_DIR",
+      "ARGUS_LOCAL_MODE",
+      "ARGUS_DELEGATION_CONFIG",
+      "ARGUS_DELEGATION_MAX_DEPTH",
+      "ARGUS_DELEGATION_MAX_DIRECT_CHILDREN",
+    ]
+    const previous = new Map(modified.map((key) => [key, process.env[key]]))
+    const env: Record<string, string> = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined) as [string, string][]),
+      ARGUS_MODE: "1",
+      ARGUS_COLLABORATION_DB: path.join(dir, "collab.db"),
+      ARGUS_CONTINUITY_DB: path.join(dir, "journal.db"),
+      ARGUS_RUN_DB: path.join(dir, "engagement.db"),
+      ARGUS_DATA_DIR: path.join(dir, "data"),
+      ARGUS_LOCAL_MODE: "1",
+      ARGUS_DELEGATION_CONFIG: path.join(dir, "none.yaml"),
+      ARGUS_DELEGATION_MAX_DEPTH: "3",
+      ARGUS_DELEGATION_MAX_DIRECT_CHILDREN: "5",
+    }
+    // Self-contained interpreter resolution (worktree venv, then the main
+    // checkout's argus-workers venv) so the test does not depend on the caller
+    // exporting ARGUS_PYTHON.
+    env.ARGUS_PYTHON = resolveTestPython(env, workers)
+    for (const key of modified) process.env[key] = env[key]
+    try {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "PendingRoot",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        metadata: {
+          "argus.engagement": {
+            engagementId: "ENG-pendingroot-1",
+            target: "https://app.example.test",
+            boundAt: Date.now(),
+            source: "assess",
+          },
+        },
+      })
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: "hello" }],
+      })
+      yield* llm.text("world")
+      yield* prompt.loop({ sessionID: chat.id })
+      const body = JSON.stringify((yield* llm.hits)[0]?.body ?? {})
+      // Pending root: effective depth 0, configured budget, full child capacity,
+      // and the explicit effective-root explanation.
+      expect(body).toContain("Delegation depth: 0 (effective root")
+      expect(body).toContain("Remaining delegation budget: 3")
+      expect(body).toContain("Remaining direct children: 5")
+      expect(body).toContain("no collaboration record yet")
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }),
+)
+
+it.instance("[M4] LIVE CHECK 4 — every major role runs a real model turn with its contract and matching tools", () =>
+  Effect.gen(function* () {
+    // A real model turn per role through SessionPrompt + the test LLM server:
+    // the effective prompt the model receives must carry the core + role +
+    // runtime layers, and the tool manifest the model is offered must agree
+    // with the role's effective permission surface.
+    const previous = process.env.ARGUS_MODE
+    process.env.ARGUS_MODE = "1"
+    try {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const agents = yield* AgentSvc.Service
+      const roles = [
+        "authority-coordinator",
+        "attacker",
+        "recon",
+        "vuln-scan",
+        "verifier",
+        "code-refactor",
+        "reporter",
+      ] as const
+      for (const role of roles) {
+        // No session-level blanket grant: the session must not widen the role's
+        // own permission surface, so the offered tools reflect the role.
+        const chat = yield* sessions.create({ title: `live-${role}` })
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: role,
+          noReply: true,
+          parts: [{ type: "text", text: `State your role and boundaries.` }],
+        })
+        yield* llm.text(`I am ${role}.`)
+        yield* prompt.loop({ sessionID: chat.id })
+        const hit = (yield* llm.hits).at(-1)
+        const body = JSON.stringify(hit?.body ?? {})
+        // The model received the layered contract for this role.
+        expect(body).toContain("## Argus core instructions")
+        expect(body).toContain(`## Your role: ${role}`)
+        expect(body).toContain("## Runtime context")
+        // The offered tools agree with the role's effective permissions.
+        const info = yield* agents.get(role)
+        const toolsOffered = ((hit?.body as Record<string, any>)?.tools ?? []).map(
+          (t: any) => t?.function?.name ?? t?.name,
+        ) as string[]
+        const effective = Permission.merge(info.permission, [])
+        // Harness builtins that the prompt pipeline always registers regardless
+        // of role (e.g. `question`, denied by defaults) are not part of the
+        // role's registry surface; check the role's own tools agree.
+        const harnessBuiltins = new Set(["question", "invalid", "skill"])
+        // `write` and `apply_patch` are gated by the `edit` permission at the
+        // runtime layer (Permission.disabled's EDIT_TOOLS), so evaluate them
+        // under `edit`, exactly as the runtime does.
+        const permissionFor = (name: string) =>
+          name === "write" || name === "apply_patch" ? "edit" : name
+        // A role may have a pattern-scoped allow (e.g. reporter's edit under
+        // **/evidence/**): the whole-tool verdict is deny but the tool is
+        // genuinely usable for its allowed patterns, so it is not a violation.
+        const patternScopedAllow = (perm: string) =>
+          effective.some(
+            (rule) => (rule.permission === perm || rule.permission === "*") && rule.action === "allow" && rule.pattern !== "*",
+          )
+        const offeredButDenied = toolsOffered.filter(
+          (name) =>
+            !harnessBuiltins.has(name) &&
+            Permission.evaluate(permissionFor(name), "*", effective).action === "deny" &&
+            !patternScopedAllow(permissionFor(name)),
+        )
+        expect(offeredButDenied, `${role}: no denied tool is offered to the model`).toEqual([])
+        // Every assistant message is recorded (a real turn happened).
+        const msgs = yield* sessions.messages({ sessionID: chat.id })
+        expect(msgs.some((m) => m.info.role === "assistant")).toBe(true)
+      }
+    } finally {
+      if (previous === undefined) delete process.env.ARGUS_MODE
+      else process.env.ARGUS_MODE = previous
+    }
+  }),
+)

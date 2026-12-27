@@ -13,7 +13,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { callCollaborationLifecycle, readDelegationCapacity } from "../../../../src/argus/engagement/collaboration-lifecycle"
 import { PROJECT_ROOT } from "../../../../src/argus/shared/path"
-import { resolveIntelligencePython } from "../../../../src/tool/argus-intelligence"
+import { resolveTestPython } from "../helpers/argus-python"
 
 function workersDir() {
   return join(PROJECT_ROOT, "argus-workers")
@@ -43,7 +43,7 @@ function setup() {
     ARGUS_DELEGATION_MAX_DEPTH: "4",
     ARGUS_DELEGATION_MAX_DIRECT_CHILDREN: "2",
   }
-  env.ARGUS_PYTHON = resolveIntelligencePython(env, workersDir())
+  env.ARGUS_PYTHON = resolveTestPython(env, workersDir())
   const python = env.ARGUS_PYTHON
   for (const key of Object.keys(env)) {
     if (key.startsWith("ARGUS_")) process.env[key] = env[key]

@@ -438,3 +438,60 @@ renders unknown depth when the authority depth cannot be established.
   (the obsolete session-tree test and its pass line are gone).
 
 Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.
+
+---
+
+## 16. Corrective pass 6 — test isolation, pending-root integration, LIVE CHECK 4
+
+Four items from the `46dc7ba5` review.
+
+### 1. Test environment cleanup (prompt-layers-live.test.ts)
+
+The old `saved = { ...process.env }` + `if (saved[key] === undefined) delete` never
+restored values. Now the test snapshots the previous value of **every ARGUS_\*
+key it writes** (`const previous = new Map(modified.map(k => [k, process.env[k]]))`)
+and in `finally` puts the old value back when there was one, deleting only keys
+that were originally absent. Verified with a post-test check that no ARGUS_\* DB
+variable still points into the deleted temp dir.
+
+### 2. Pending-root production mapping integration test
+
+New `[M4] a bound session before its first delegation gets the effective root
+depth and budget` in `test/session/prompt.test.ts` drives the **real SessionPrompt**
+with a bound session (metadata engagement binding) and NO collaboration record,
+then inspects the actual system prompt sent to the model:
+`Delegation depth: 0 (effective root…`, `Remaining delegation budget: 3`,
+`Remaining direct children: 5`, and the effective-root explanation — the exact
+`record_found === false` → depth 0 / max_depth / `depthBasis=root_effective`
+mapping in `session/prompt.ts`.
+
+### 3. LIVE CHECK 4 — natural-language role turns
+
+New `[M4] LIVE CHECK 4 — every major role runs a real model turn with its contract
+and matching tools` in `test/session/prompt.test.ts`: for all seven roles
+(authority-coordinator, attacker, recon, vuln-scan, verifier, code-refactor,
+reporter) it runs a real `prompt.prompt` + model turn through the test LLM server,
+asserts the model received core + role + runtime layers, and that the tool
+manifest offered to the model contains no tool the role's effective permission
+denies (with the runtime's `edit`→`write`/`apply_patch` mapping and pattern-scoped
+grants accounted for). This is the programme's LIVE CHECK 4 at the model-turn
+level (mock provider; no paid provider needed).
+
+### 4. Evidence
+
+- `corrective-tests.txt` refreshed and now contains the raw `test/tool/task.test.ts`
+  hidden-agent test output (with the `test/tool/task.test.ts` path), the three
+  `[M4]` production integration tests, prompt-layers(16)+live(2), delegation
+  capacity(3) and the Python 57-pass block.
+- `tests.txt` is now clearly labelled **HISTORICAL BASELINE — superseded** at the
+  top, so its obsolete session-tree line cannot be mistaken for a current run.
+
+### Self-contained interpreter
+
+A shared `test/argus/unit/helpers/argus-python.ts` (`resolveTestPython`) resolves
+the Python interpreter for worktree tests (configured → worktree venv → main
+checkout's argus-workers venv), so these tests no longer require `ARGUS_PYTHON`
+to be exported. Verified with `env -u ARGUS_PYTHON`: prompt-layers+live+capacity 21
+pass, `[M4]` integration 3 pass.
+
+Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.

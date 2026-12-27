@@ -1,52 +1,64 @@
-=== prompt-layers unit + live check ===
-test/argus/unit/prompt-layers-live.test.ts:
-(pass) LIVE CHECK 4 — role operating contracts and enforcement > every major role: prompt agrees with the runtime evaluator, and enforcement matches [799.75ms]
-(pass) LIVE CHECK 4 — role operating contracts and enforcement > delegation depth and budget come from the real DelegationAuthority, not a session walk [5979.39ms]
-
+=== prompt-layers unit + live (authority-backed) ===
 test/argus/unit/prompt-layers.test.ts:
-(pass) milestone 4 — layered agent instructions > AC4.6 core instructions appear once per composition [56.78ms]
-(pass) milestone 4 — layered agent instructions > delegation predicate follows findLast precedence, not any-non-deny [69.37ms]
-(pass) milestone 4 — layered agent instructions > delegation predicate reads the effective ruleset, so a session deny wins over a role allow [62.24ms]
-(pass) milestone 4 — layered agent instructions > an approval-required permission is not described as unconditional [59.11ms]
-(pass) milestone 4 — layered agent instructions > a role with a wildcard deny is told collaboration/intelligence are unavailable [62.04ms]
-(pass) milestone 4 — layered agent instructions > effectiveSurface counts match the evaluator over the registry [63.39ms]
-(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries depth, budget, permitted and denied tools [55.36ms]
-(pass) milestone 4 — layered agent instructions > AC4.4 an ordinary unbound session is told it has no engagement [65.54ms]
-(pass) milestone 4 — layered agent instructions > AC4.5 the prompt fingerprint changes when the role prompt or composed text changes [52.14ms]
-(pass) milestone 4 — layered agent instructions > a scoped delegation grant naming a nonexistent subagent is not reported as a delegation right [62.99ms]
-(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries remaining direct-child capacity [53.83ms]
-(pass) milestone 4 — layered agent instructions > hidden agents are not callable subagents on either the prompt or the runtime side [58.86ms]
-(pass) milestone 4 — layered agent instructions > AC4.4 bound-session capacity lookup failure is rendered as unknown, not as available [60.45ms]
-(pass) milestone 4 — layered agent instructions > AC4.4 an unbound session is 'not applicable', not a failed authority lookup [58.02ms]
-(pass) milestone 4 — layered agent instructions > AC4.4 a bound root before its first delegation gets the effective root depth and budget [50.68ms]
-(pass) milestone 4 — layered agent instructions > AC4.4 a bound session whose authority depth cannot be established renders depth unknown [59.87ms]
+(pass) milestone 4 — layered agent instructions > AC4.6 core instructions appear once per composition [55.58ms]
+(pass) milestone 4 — layered agent instructions > delegation predicate follows findLast precedence, not any-non-deny [54.55ms]
+(pass) milestone 4 — layered agent instructions > delegation predicate reads the effective ruleset, so a session deny wins over a role allow [54.90ms]
+(pass) milestone 4 — layered agent instructions > an approval-required permission is not described as unconditional [63.23ms]
+(pass) milestone 4 — layered agent instructions > a role with a wildcard deny is told collaboration/intelligence are unavailable [48.15ms]
+(pass) milestone 4 — layered agent instructions > effectiveSurface counts match the evaluator over the registry [54.19ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries depth, budget, permitted and denied tools [61.72ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 an ordinary unbound session is told it has no engagement [53.20ms]
+(pass) milestone 4 — layered agent instructions > AC4.5 the prompt fingerprint changes when the role prompt or composed text changes [60.40ms]
+(pass) milestone 4 — layered agent instructions > a scoped delegation grant naming a nonexistent subagent is not reported as a delegation right [51.74ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries remaining direct-child capacity [53.60ms]
+(pass) milestone 4 — layered agent instructions > hidden agents are not callable subagents on either the prompt or the runtime side [50.86ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 bound-session capacity lookup failure is rendered as unknown, not as available [54.55ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 an unbound session is 'not applicable', not a failed authority lookup [56.76ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 a bound root before its first delegation gets the effective root depth and budget [52.58ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 a bound session whose authority depth cannot be established renders depth unknown [50.94ms]
 
  18 pass
  0 fail
  132 expect() calls
-Ran 18 tests across 2 files. [10.47s]
+Ran 18 tests across 2 files. [10.49s]
 === delegation capacity (real authority bridge) ===
+bun test v1.3.14 (0d9b296a)
 
 test/argus/unit/engagement/delegation-capacity.test.ts:
-(pass) milestone 4 — delegation capacity from the authority > capacity returns the authority's limits, persisted depth and child count [3713.58ms]
-(pass) milestone 4 — delegation capacity from the authority > a bound root session with no authority record yet reports no record (record_found=false) [759.94ms]
-(pass) milestone 4 — delegation capacity from the authority > a real bridge failure for a valid bound session returns undefined (unknown) [247.85ms]
+(pass) milestone 4 — delegation capacity from the authority > capacity returns the authority's limits, persisted depth and child count [3844.86ms]
+(pass) milestone 4 — delegation capacity from the authority > a bound root session with no authority record yet reports no record (record_found=false) [769.39ms]
+(pass) milestone 4 — delegation capacity from the authority > a real bridge failure for a valid bound session returns undefined (unknown) [250.37ms]
 
  3 pass
  0 fail
  20 expect() calls
-Ran 3 tests across 1 file. [6.53s]
-=== task tool hidden-agent + M4 integration ===
-test/session/prompt.test.ts:
-(pass) [M4] the assembled ARGUS_MODE system prompt carries the runtime contract [1585.50ms]
+Ran 3 tests across 1 file. [6.67s]
+=== task tool hidden-agent test (raw) ===
+bun test v1.3.14 (0d9b296a)
 
- 2 pass
- 78 filtered out
+test/tool/task.test.ts:
+(pass) tool.task > rejects a hidden system agent as a subagent type [1046.17ms]
+
+ 1 pass
+ 21 filtered out
  0 fail
- 12 expect() calls
-Ran 2 tests across 2 files. [5.44s]
+ 3 expect() calls
+Ran 1 test across 1 file. [3.77s]
+=== [M4] production integration tests (unbound + pending root + LIVE CHECK 4) ===
+bun test v1.3.14 (0d9b296a)
+
+test/session/prompt.test.ts:
+(pass) [M4] the assembled ARGUS_MODE system prompt carries the runtime contract [1995.39ms]
+(pass) [M4] a bound session before its first delegation gets the effective root depth and budget [5969.01ms]
+(pass) [M4] LIVE CHECK 4 — every major role runs a real model turn with its contract and matching tools [1420.16ms]
+
+ 3 pass
+ 57 filtered out
+ 0 fail
+ 48 expect() calls
+Ran 3 tests across 1 file. [12.16s]
 
 === python collaboration suites ===
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-57 passed, 3 warnings in 13.65s
+57 passed, 3 warnings in 13.92s

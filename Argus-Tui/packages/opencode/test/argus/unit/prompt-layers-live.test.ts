@@ -122,11 +122,10 @@ describe("LIVE CHECK 4 — role operating contracts and enforcement", () => {
       const { join } = yield* Effect.promise(() => import("node:path"))
       const { execFileSync } = yield* Effect.promise(() => import("node:child_process"))
       const { PROJECT_ROOT } = yield* Effect.promise(() => import("../../../src/argus/shared/path"))
-      const { resolveIntelligencePython } = yield* Effect.promise(() => import("../../../src/tool/argus-intelligence"))
+      const { resolveTestPython } = yield* Effect.promise(() => import("./helpers/argus-python"))
 
       const dir = mkdtempSync(join(tmpdir(), "argus-m4-live-depth-"))
       const workers = join(PROJECT_ROOT, "argus-workers")
-      const saved = { ...process.env }
       const env: Record<string, string> = {
         ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined) as [string, string][]),
         ARGUS_COLLABORATION_DB: join(dir, "collab.db"),
@@ -138,8 +137,15 @@ describe("LIVE CHECK 4 — role operating contracts and enforcement", () => {
         ARGUS_DELEGATION_MAX_DEPTH: "3",
         ARGUS_DELEGATION_MAX_DIRECT_CHILDREN: "5",
       }
-      env.ARGUS_PYTHON = resolveIntelligencePython(env, workers)
-      for (const key of Object.keys(env)) if (key.startsWith("ARGUS_")) process.env[key] = env[key]
+      env.ARGUS_PYTHON = resolveTestPython(env, workers)
+      // Snapshot the previous value of every ARGUS_* key this test will modify,
+      // so finally can restore it exactly: put the old value back when there was
+      // one, delete the key when it was originally absent.
+      const modified = Object.keys(env).filter((key) => key.startsWith("ARGUS_"))
+      const previous = new Map<string, string | undefined>(
+        modified.map((key) => [key, process.env[key]]),
+      )
+      for (const key of modified) process.env[key] = env[key]
       try {
         const out = execFileSync(
           env.ARGUS_PYTHON,
@@ -192,8 +198,9 @@ describe("LIVE CHECK 4 — role operating contracts and enforcement", () => {
         expect(composed).toContain("Delegation depth: 2")
         expect(composed).toContain("Remaining delegation budget: 1")
       } finally {
-        for (const key of Object.keys(saved)) {
-          if (saved[key] === undefined) delete process.env[key]
+        for (const [key, value] of previous) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
         }
         rmSync(dir, { recursive: true, force: true })
       }
