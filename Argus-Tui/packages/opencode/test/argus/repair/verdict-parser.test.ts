@@ -27,6 +27,18 @@ describe("milestone 5 — verdict parser", () => {
     expect(parseVerdict("- Verdict - INSUFFICIENT_EVIDENCE")).toBe("INSUFFICIENT_EVIDENCE")
   })
 
+  test("an explanatory verdict prose line does not block an exact standalone token", () => {
+    expect(
+      parseVerdict(
+        "**Verdict: defect reproduced at base, candidate corrects it, tests pass.**\n\nVERIFIED",
+      ),
+    ).toBe("VERIFIED")
+    expect(parseVerdict("Verdict: defect reproduced at base, tests pass.")).toBe(
+      "INSUFFICIENT_EVIDENCE",
+    )
+    expect(parseVerdict("Verdict: SOMETHING_ELSE\nVERIFIED")).toBe("INSUFFICIENT_EVIDENCE")
+  })
+
   test("NOT VERIFIED and UNVERIFIED never produce VERIFIED", () => {
     expect(parseVerdict("NOT VERIFIED")).toBe("REJECTED")
     expect(parseVerdict("NOT_VERIFIED")).toBe("REJECTED")

@@ -202,7 +202,10 @@ export function parseVerdict(text: string, opts: { toolFailed?: boolean } = {}):
       const token = value.match(VERDICT_TOKEN_RE)?.[1]
       const parsed = token ? canonicalVerdict(token) : undefined
       if (parsed) declarations.push(parsed)
-      else invalidDeclaration = true
+      // An all-caps unknown token is a malformed declaration. Other text is
+      // explanatory prose (e.g. "**Verdict: defect reproduced.**") and is
+      // ignored; only an exact standalone token line may decide the result.
+      else if (/^[A-Z][A-Z_]{2,}$/.test(value.split(/\s+/)[0] ?? "")) invalidDeclaration = true
       continue
     }
 
