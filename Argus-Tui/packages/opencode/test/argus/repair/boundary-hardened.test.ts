@@ -136,6 +136,12 @@ describe("milestone 5 — verifier context is read-only (finding 6)", () => {
       `bun -e 'const y = [1, 2, 3].slice(1).reduce((a, b) => a + b, 0); console.log(y)'`,
       `node -e "const x = 1; console.log(x)"`,
       "git diff main..HEAD && echo done",
+      "git branch -a",
+      "git branch --show-current",
+      "git show-ref",
+      "git rev-list --all",
+      "git ls-tree -r HEAD",
+      "git remote -v",
     ]) {
       expect(
         checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", { command, workdir: verifyRoot }),
@@ -148,6 +154,12 @@ describe("milestone 5 — verifier context is read-only (finding 6)", () => {
         workdir: verifyRoot,
       })?.code,
     ).toBe("verifier_read_only")
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", {
+        command: "git branch -D repair/x",
+        workdir: verifyRoot,
+      })?.code,
+    ).toBe("git_integration")
   })
 })
 
