@@ -1,42 +1,155 @@
-=== test/argus/repair/boundary.test.ts (9) ===
-(pass) milestone 5 — repair boundary paths > a mutation inside the repair worktree is allowed [0.92ms]
-(pass) milestone 5 — repair boundary paths > a mutation outside the repair worktree is refused before it runs [0.63ms]
-(pass) milestone 5 — repair boundary paths > a mutation in the protected original investigation tree is refused [0.66ms]
-(pass) milestone 5 — repair boundary paths > integrating git operations are refused in a repair session [0.98ms]
-(pass) milestone 5 — repair boundary paths > a bash command referencing a path outside the worktree is refused [0.41ms]
+Milestone 5 — repair boundary review fixes (commit 316e6fd8 + live-check update)
+Captured on darwin (sandbox-exec available). Complete, per-file test output below.
+Note: LIVE CHECK 5 is gated behind ARGUS_LIVE_MODEL=1 and was NOT re-run in this capture.
+
+=== test/argus/repair/boundary.test.ts ===
+bun test v1.3.14 (0d9b296a)
+
+test/argus/repair/boundary.test.ts:
+(pass) milestone 5 — repair boundary paths > a mutation inside the repair worktree is allowed [1.50ms]
+(pass) milestone 5 — repair boundary paths > a mutation outside the repair worktree is refused before it runs [1.13ms]
+(pass) milestone 5 — repair boundary paths > a mutation in the protected original investigation tree is refused [0.92ms]
+(pass) milestone 5 — repair boundary paths > integrating git operations are refused in a repair session [2.62ms]
+(pass) milestone 5 — repair boundary paths > a bash command referencing a path outside the worktree is refused [0.67ms]
 (pass) milestone 5 — repair boundary paths > an ordinary session (no repair binding) is unaffected [0.31ms]
-(pass) milestone 5 — repair boundary paths > a malformed repair binding fails closed [0.21ms]
-(pass) milestone 5 — repair boundary paths > an apply_patch touching a file outside the worktree is refused [0.63ms]
-(pass) milestone 5 — worktree isolation is enforced against a real git repo > a repair worktree on its own branch cannot modify the original tree via git [2256.57ms]
+(pass) milestone 5 — repair boundary paths > a malformed repair binding fails closed [0.20ms]
+(pass) milestone 5 — repair boundary paths > an apply_patch touching a file outside the worktree is refused [1.28ms]
+(pass) milestone 5 — worktree isolation is enforced against a real git repo > a repair worktree on its own branch cannot modify the original tree via git [2343.17ms]
 
  9 pass
  0 fail
  31 expect() calls
-Ran 9 tests across 1 file. [3.14s]
+Ran 9 tests across 1 file. [3.62s]
 
-=== test/argus/repair/workflow.test.ts (12) ===
-(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > the integration handover is explicitly unmerged and awaiting the user [0.25ms]
+=== test/argus/repair/boundary-hardened.test.ts ===
+bun test v1.3.14 (0d9b296a)
 
- 12 pass
+test/argus/repair/boundary-hardened.test.ts:
+(pass) milestone 5 — hardened shell path checks (finding 3) > a relative cd escape is refused [1.97ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > git -C pointing outside the worktree is refused [0.64ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > absolute paths through command wrappers are refused [1.80ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > shell redirections to a path outside the worktree are refused [1.16ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > no /tmp or /etc exemption: a write outside the worktree is always refused [0.91ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > a symlink inside the worktree pointing outside is refused [74.21ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > a repair session cannot delegate to a child session [0.07ms]
+(pass) milestone 5 — verifier context is read-only (finding 6) > the verifier context refuses all file mutations and delegation [0.15ms]
+(pass) milestone 5 — verifier context is read-only (finding 6) > the verifier context allows read-only commands and refuses mutating ones [1.61ms]
+
+ 9 pass
  0 fail
- 37 expect() calls
-Ran 12 tests across 1 file. [2.18s]
+ 22 expect() calls
+Ran 9 tests across 1 file. [950.00ms]
 
-=== test/argus/repair/runtime-gate.test.ts (2) ===
-(pass) milestone 5 — repair boundary via the real Session service > an ordinary session (no repair binding) is not gated [136.09ms]
+=== test/argus/repair/workflow.test.ts ===
+bun test v1.3.14 (0d9b296a)
+
+test/argus/repair/workflow.test.ts:
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > a genuine Argus defect is eligible for repair [1.67ms]
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > a bare TypeError with no Argus provenance stays unresolved (not auto-repaired) [0.17ms]
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > an ordinary security result is NOT eligible (AC5.8) [0.13ms]
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > an environment/dependency failure is not eligible [0.11ms]
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > an ambiguous failure is unresolved and not eligible (no speculative repair) [0.11ms]
+(pass) milestone 5 — isolated repair workspace (AC5.3) > creates a dedicated worktree and branch from the base commit and binds the session metadata [1328.21ms]
+(pass) milestone 5 — Code Refactor handover validation (AC5.4) > a well-formed handover validates [0.20ms]
+(pass) milestone 5 — Code Refactor handover validation (AC5.4) > a handover naming a different branch or worktree is rejected [0.07ms]
+(pass) milestone 5 — Code Refactor handover validation (AC5.4) > a handover without a commit SHA or root cause is rejected [0.05ms]
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > VERIFIED and VERIFIED_WITH_LIMITATIONS await user approval, never auto-merge [0.09ms]
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > REJECTED retries while bounded, then abandons [0.08ms]
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > INSUFFICIENT_EVIDENCE is never treated as VERIFIED [0.04ms]
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > the integration handover is explicitly unmerged and awaiting the user [0.16ms]
+
+ 13 pass
+ 0 fail
+ 39 expect() calls
+Ran 13 tests across 1 file. [2.31s]
+
+=== test/argus/repair/runtime-gate.test.ts ===
+bun test v1.3.14 (0d9b296a)
+
+test/argus/repair/runtime-gate.test.ts:
+(pass) milestone 5 — repair boundary via the real Session service > a repair-bound session is refused an integrating git command and an out-of-tree write [279.65ms]
+(pass) milestone 5 — repair boundary via the real Session service > an ordinary session (no repair binding) is not gated [134.62ms]
 
  2 pass
  0 fail
  6 expect() calls
-Ran 2 tests across 1 file. [2.83s]
+Ran 2 tests across 1 file. [3.62s]
 
-=== test/argus/repair/orchestrate.test.ts (6) ===
-(pass) milestone 5 — repair prompts > the verification prompt names the candidate commit, the diff files and the verdict set [0.13ms]
+=== test/argus/repair/orchestrate.test.ts ===
+bun test v1.3.14 (0d9b296a)
+
+test/argus/repair/orchestrate.test.ts:
+(pass) milestone 5 — orchestration > a genuine Argus defect runs the full isolated repair workflow and ends awaiting the user [3077.88ms]
+(pass) milestone 5 — orchestration > AC5.8 — an ordinary security-assessment outcome never starts a repair [940.17ms]
+(pass) milestone 5 — orchestration > AC5.6 — a rejected repair is retried while bounded, then abandoned; no integration handover [4688.94ms]
+(pass) milestone 5 — orchestration > AC5.6 — retries stop at the configured limit and abandon, never looping forever [6844.31ms]
+(pass) milestone 5 — orchestration > a handover that does not name the isolated worktree is rejected before verification [1178.18ms]
+(pass) milestone 5 — repair prompts > the repair prompt carries the worktree, branch, base commit and the failure [0.12ms]
+(pass) milestone 5 — repair prompts > the verification prompt names the candidate commit, the diff files and the verdict set [0.09ms]
+
+ 7 pass
+ 0 fail
+ 50 expect() calls
+Ran 7 tests across 1 file. [17.59s]
+
+=== test/argus/repair/autonomous.test.ts ===
+bun test v1.3.14 (0d9b296a)
+
+test/argus/repair/autonomous.test.ts:
+[Argus] WARNING: storage.encryption.enabled is true but no master key could be loaded (keychain service "argus-test-68283", account "master-key").
+         Encryption at rest is OFF for this run; engagement databases will be written in plaintext.
+         Run `argus encryption init` to create a master key.
+(pass) milestone 5 — autonomous repair from the failure-reporting path (finding 9) > off by default: a genuine defect does not start a repair [966.30ms]
+(pass) milestone 5 — autonomous repair from the failure-reporting path (finding 9) > when enabled, the failure path starts the isolated repair in the background without blocking or throwing [2894.03ms]
+(pass) milestone 5 — autonomous repair from the failure-reporting path (finding 9) > a security-assessment outcome never starts a repair even when enabled [909.55ms]
+(pass) milestone 5 — autonomous repair from the failure-reporting path (finding 9) > reportFromFailure redacts secrets in the failure message [0.24ms]
+(pass) milestone 5 — session lookup fails closed (finding 2) > an unavailable session record is refused, not treated as an ordinary unbound session [0.96ms]
+
+ 5 pass
+ 0 fail
+ 15 expect() calls
+Ran 5 tests across 1 file. [6.36s]
+
+=== test/argus/repair/sandbox-and-runner.test.ts ===
+bun test v1.3.14 (0d9b296a)
+
+test/argus/repair/sandbox-and-runner.test.ts:
+(pass) milestone 5 — sandbox profile confines writes (finding 1) > the repair profile allows writes only inside the worktree (no broad temp hole) [181.68ms]
+(pass) milestone 5 — sandbox profile confines writes (finding 1) > with a sandbox available, a write inside the worktree succeeds and every escape is refused [1705.67ms]
+(pass) milestone 5 — production runner registration (finding 2) > installProductionRepairRunner registers a real runner (not a mock) and can be observed [0.32ms]
+(pass) milestone 5 — mandatory verifier identity (finding 3) > a missing checkedCommit fails verification (never treated as verified) [1860.51ms]
+(pass) milestone 5 — mandatory verifier identity (finding 3) > a mismatched checkedCommit fails verification [1782.67ms]
+(pass) milestone 5 — mandatory verifier identity (finding 3) > a correct checkedCommit passes and the verifier gets a detached checkout of the candidate [2874.13ms]
 
  6 pass
  0 fail
- 37 expect() calls
-Ran 6 tests across 1 file. [6.01s]
+ 31 expect() calls
+Ran 6 tests across 1 file. [11.10s]
 
-=== bun typecheck ===
+
+=== regression: bun test test/argus/self-maintenance ===
+(pass) failure reporting cannot crash the parent execution > failures originating in the self-maintenance system are excluded (no recursion) [0.21ms]
+
+ 69 pass
+ 0 fail
+ 487 expect() calls
+Ran 69 tests across 7 files. [181.52s]
+
+=== regression: bun test test/tool/task.test.ts ===
+(pass) tool.task > rejects a hidden system agent as a subagent type [338.72ms]
+
+ 22 pass
+ 0 fail
+ 80 expect() calls
+Ran 22 tests across 1 file. [24.49s]
+
+=== regression: bun test test/session/prompt.test.ts (M5 case) ===
+
+ 9 pass
+ 1 skip
+ 0 fail
+ 71 expect() calls
+Ran 10 tests across 1 file. [50.54s]
+
+=== bun run typecheck ===
 $ tsgo --noEmit
