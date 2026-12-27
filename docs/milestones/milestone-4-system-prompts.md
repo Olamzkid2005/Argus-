@@ -235,3 +235,46 @@ verdict, and enforces one permitted and one denied tool per role.
   they are pre-existing, not a regression.
 
 Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.
+
+---
+
+## 12. Corrective pass 2 — remaining partial criteria
+
+The reassessment left two partials: AC4.3 (a scoped delegation grant naming a
+nonexistent subagent could still be reported as a delegation right) and AC4.4
+(direct-child capacity missing from the runtime context).
+
+### AC4.3 — scoped delegation must name a real subagent
+
+`subagentMayDelegate` now takes the real callable subagent names. The runtime
+asks for delegation permission with `patterns: [subagentType]`, so the contract
+is evaluated the same way: a `task: { ghost: allow }` grant is only a delegation
+right if one of the actual subagent names resolves to allow. A grant naming a
+nonexistent target is not reported as authorisation.
+
+`session/prompt.ts` supplies `subagentNames` from `agents.list()` (non-hidden
+agents). `renderRoleContract`/`composeArgusInstructions` thread it through.
+
+### AC4.4 — direct-child capacity
+
+`session/prompt.ts` now computes `remainingDirectChildren` =
+`delegation.max_direct_children` (via `resolveSetting`) minus the session's
+current children (`sessions.children`), and Layer 3 renders it as
+"Remaining direct children: N".
+
+### Tests added
+
+- `prompt-layers.test.ts`: "a scoped delegation grant naming a nonexistent
+  subagent is not reported as a delegation right" and "runtime context carries
+  remaining direct-child capacity" (11 tests in the file, 13 with the live check).
+- `[M4]` integration assertion extended: the production system prompt now also
+  contains "Remaining direct children:" and "Remaining delegation budget:".
+
+### Evidence
+
+- `prompt-layers.test.ts` + `prompt-layers-live.test.ts`: 13 pass (111 expects).
+- `[M4]` integration: pass (8 expects).
+- Regressions: agent + plan-mode + security-roles + live check 74 pass;
+  task + capabilities 43 pass; `bun typecheck` clean.
+
+Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.

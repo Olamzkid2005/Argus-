@@ -194,4 +194,32 @@ describe("milestone 4 — layered agent instructions", () => {
       expect(ARGUS_PROMPT_VERSION).toMatch(/^argus[.]prompt[.]v[0-9]+$/)
     }),
   )
+
+  it.instance("a scoped delegation grant naming a nonexistent subagent is not reported as a delegation right", () =>
+    Effect.sync(() => {
+      // A scoped task grant whose only pattern names a subagent that does not
+      // exist in the real subagent list.
+      const rules = Permission.fromConfig({ "*": "deny", task: { ghost: "allow" } })
+      const r = { name: "scoped", description: "x", mode: "all" as const, permission: rules, options: {} }
+      // Against the real names, nothing is grantable.
+      const contract = renderRoleContract({ role: r, rules, subagentNames: ["general", "attacker", "recon"] })
+      expect(contract).toContain("NOT authorised to delegate")
+      expect(contract).not.toContain("you are authorised to delegate")
+      // The same grant naming a real subagent is a genuine delegation right.
+      const real = renderRoleContract({ role: r, rules, subagentNames: ["ghost"] })
+      expect(real).toContain("you are authorised to delegate")
+    }),
+  )
+
+  it.instance("AC4.4 runtime context carries remaining direct-child capacity", () =>
+    Effect.sync(() => {
+      const text = renderRuntimeContext({
+        role: "authority-coordinator",
+        sessionID: "ses_root",
+        remainingDelegation: 3,
+        remainingDirectChildren: 2,
+      })
+      expect(text).toContain("Remaining direct children: 2")
+    }),
+  )
 })

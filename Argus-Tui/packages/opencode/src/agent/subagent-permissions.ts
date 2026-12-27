@@ -237,16 +237,30 @@ function roleRestatements(roleRules: PermissionV1.Ruleset, wholeTool: Permission
  * predicate returns true exactly when the derived child ruleset will not carry
  * a delegation deny — the prompt and the enforcement read the same decision.
  */
-export function subagentMayDelegate(role: { permission: readonly PermissionV1.Rule[] }): boolean {
-  // The runtime admission rule: a role that never names `task` gets a derived
-  // `task: deny`, so no explicit grant means no delegation.
+export function subagentMayDelegate(
+  role: { permission: readonly PermissionV1.Rule[] },
+  /**
+   * The real subagent names the runtime can spawn. When supplied, a
+   * pattern-scoped `task` grant only counts if at least one of those names
+   * actually resolves to allow — a scoped grant naming a nonexistent target
+   * (no such subagent) must not be reported as a delegation right.
+   */
+  subagentNames?: readonly string[],
+): boolean {
   const declaredPatterns = role.permission
     .filter((rule) => rule.permission === "task")
     .map((rule) => rule.pattern)
   if (declaredPatterns.length === 0) return false
-  // The evaluator's own precedence decides whether any declared pattern still
-  // resolves to allow (a later `*: deny` shadows an earlier `task: allow`, while
-  // a pattern-scoped `task: { "*": deny, executor: allow }` still delegates).
+  // With the real subagent names, test the evaluator the way the runtime asks
+  // for permission (`patterns: [subagentType]`): a scoped grant naming a
+  // subagent that does not exist grants nothing.
+  if (subagentNames !== undefined) {
+    return subagentNames.some(
+      (name) => Permission.evaluate("task", name, role.permission).action === "allow",
+    )
+  }
+  // No name list: fall back to the declared patterns themselves, under the
+  // evaluator's precedence (a later `*: deny` shadows an earlier `task: allow`).
   return declaredPatterns.some(
     (pattern) => Permission.evaluate("task", pattern, role.permission).action === "allow",
   )

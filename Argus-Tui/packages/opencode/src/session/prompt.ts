@@ -1526,9 +1526,24 @@ export const layer = Layer.effect(
                 resolveSetting(SETTINGS.find((s) => s.id === "delegation.max_depth")!).value,
               )
               const remainingDelegation = Math.max(0, maxDepth - depth)
+              // Real direct-child capacity: max_direct_children setting minus the
+              // children this session currently has.
+              const maxChildren = Number(
+                resolveSetting(SETTINGS.find((s) => s.id === "delegation.max_direct_children")!).value,
+              )
+              const currentChildren = yield* sessions
+                .children(sessionID)
+                .pipe(Effect.catchCause(() => Effect.succeed([] as Array<{ id: string }>)))
+              const remainingDirectChildren = Math.max(0, maxChildren - currentChildren.length)
+              // Real callable subagent names, so a pattern-scoped delegation
+              // grant only counts when it names a subagent that actually exists.
+              const subagentNames = (yield* agents.list())
+                .filter((a) => !a.hidden)
+                .map((a) => a.name)
               argusContract = composeArgusInstructions({
                 role: agent,
                 rules: effectiveRules,
+                subagentNames,
                 runtime: {
                   sessionID: String(sessionID),
                   role: agent.name,
@@ -1538,6 +1553,7 @@ export const layer = Layer.effect(
                   parentAgent: parentInfo?.agent,
                   depth,
                   remainingDelegation,
+                  remainingDirectChildren,
                   permittedTools: surface.permitted,
                   deniedTools: surface.denied,
                 },

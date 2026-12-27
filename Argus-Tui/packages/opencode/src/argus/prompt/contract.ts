@@ -134,12 +134,15 @@ function describe(action: EffectiveAction, what: string): string {
 export function renderRoleContract(input: {
   role: Agent.Info
   rules?: readonly PermissionV1.Rule[]
+  /** Real callable subagent names; a scoped grant must name one of these. */
+  subagentNames?: readonly string[]
 }): string {
   const rules = input.rules ?? input.role.permission
   const surface = effectiveSurface(rules)
   // Delegation is additionally bounded by the runtime admission rule: only a
-  // role that names `task` itself escapes the derived `task: deny`.
-  const mayDelegate = subagentMayDelegate({ permission: rules })
+  // role that names `task` itself escapes the derived `task: deny`. When the
+  // real subagent names are supplied, a scoped grant must name one that exists.
+  const mayDelegate = subagentMayDelegate({ permission: rules }, input.subagentNames)
   const lines = [
     `## Your role: ${input.role.name}`,
     input.role.description ? `Mission: ${input.role.description}` : "",
@@ -174,6 +177,8 @@ export interface ArgusRuntimeContext {
   depth?: number
   /** Remaining delegation budget (max_depth - current depth), from real settings. */
   remainingDelegation?: number
+  /** Remaining direct children this session may still create. */
+  remainingDirectChildren?: number
   permittedTools?: string[]
   deniedTools?: string[]
 }
@@ -189,6 +194,9 @@ export function renderRuntimeContext(ctx: ArgusRuntimeContext): string {
     ctx.parentSessionID ? `Parent session: ${ctx.parentSessionID}${ctx.parentAgent ? ` (${ctx.parentAgent})` : ""}` : "Root agent (no parent)",
     ctx.depth !== undefined ? `Delegation depth: ${ctx.depth}` : "",
     ctx.remainingDelegation !== undefined ? `Remaining delegation budget: ${ctx.remainingDelegation}` : "",
+    ctx.remainingDirectChildren !== undefined
+      ? `Remaining direct children: ${ctx.remainingDirectChildren}`
+      : "",
     ctx.permittedTools && ctx.permittedTools.length > 0
       ? `Permitted tools: ${ctx.permittedTools.slice(0, 60).join(", ")}${ctx.permittedTools.length > 60 ? ", …" : ""}`
       : "",
@@ -202,11 +210,12 @@ export function renderRuntimeContext(ctx: ArgusRuntimeContext): string {
 export function composeArgusInstructions(input: {
   role: Agent.Info
   rules?: readonly PermissionV1.Rule[]
+  subagentNames?: readonly string[]
   runtime: ArgusRuntimeContext
 }): string {
   return [
     ARGUS_CORE_INSTRUCTIONS,
-    renderRoleContract({ role: input.role, rules: input.rules }),
+    renderRoleContract({ role: input.role, rules: input.rules, subagentNames: input.subagentNames }),
     renderRuntimeContext({ ...input.runtime, role: input.role.name }),
   ].join("\n\n")
 }
