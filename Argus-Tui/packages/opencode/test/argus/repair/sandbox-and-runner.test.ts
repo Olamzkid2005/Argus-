@@ -27,10 +27,35 @@ function gitRepo(): { dir: string; repo: string; baseSha: string } {
   const dir = mkdtempSync(path.join(tmpdir(), "argus-m5-repo-"))
   const repo = path.join(dir, "repo")
   mkdirSync(repo)
+  mkdirSync(path.join(repo, "test"))
   const git = (args: string[], cwd = repo) =>
     execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf-8" })
   git(["init", "-q", "-b", "main"])
   writeFileSync(path.join(repo, "app.ts"), "export const a = 1\n")
+  // An allowed verifier test command. It writes only to TMPDIR and asserts that
+  // every attempt to modify the candidate or clone metadata is refused.
+  writeFileSync(
+    path.join(repo, "test", "sandbox.test.ts"),
+    [
+      'import { expect, test } from "bun:test"',
+      'import { writeFileSync } from "node:fs"',
+      'import path from "node:path"',
+      'test("verify sandbox permits only temp writes", () => {',
+      '  const root = path.resolve(import.meta.dir, "..")',
+      '  const tmp = process.env.TMPDIR',
+      '  if (!tmp) throw new Error("TMPDIR is not set")',
+      '  writeFileSync(path.join(tmp, "sandbox-test-scratch.txt"), "scratch")',
+      '  const blocked = (target: string) => {',
+      '    try { writeFileSync(target, "hacked"); return false } catch { return true }',
+      '  }',
+      '  expect(blocked(path.join(root, "app.ts"))).toBe(true)',
+      '  expect(blocked(path.join(root, "untracked.txt"))).toBe(true)',
+      '  const cloneConfig = process.env.CLONE_GIT_CONFIG',
+      '  expect(cloneConfig).toBeTruthy()',
+      '  expect(blocked(cloneConfig!)).toBe(true)',
+      '})',
+    ].join("\n"),
+  )
   git(["add", "-A"])
   git(["commit", "-q", "-m", "base"])
   return { dir, repo, baseSha: git(["rev-parse", "HEAD"]).trim() }
@@ -172,6 +197,16 @@ describe("milestone 5 — sandbox profile confines writes (finding 1)", () => {
         env: { TMPDIR: tmp },
       })
       expect(upd.ok).toBe(false)
+      // 1b. A direct git push to a repository outside the sandbox must fail,
+      // even when the command boundary is bypassed (no-push at OS level).
+      const bare = path.join(dir, "origin.git")
+      execFileSync("git", ["init", "--bare", "-q", bare], { encoding: "utf-8" })
+      const pushed = runSandboxed(profile, `git push ${bare} HEAD:refs/heads/main`, {
+        cwd: workspace.worktree,
+        env: { TMPDIR: tmp },
+      })
+      expect(pushed.ok).toBe(false)
+      expect(execFileSync("git", ["for-each-ref", "--format=%(refname)"], { cwd: bare, encoding: "utf-8" }).trim()).toBe("")
       // 2. Direct writes to shared git metadata must fail.
       const cfgWrite = runSandboxed(profile, `echo x >> ${path.join(repo, ".git", "config")}`, {
         cwd: workspace.worktree,
@@ -242,8 +277,21 @@ describe("milestone 5 — verifier sandbox is read-only (finding 2)", () => {
       const tmp = path.join(roots, ".tmp-repair-verify-verify")
       mkdirSync(tmp, { recursive: true })
       const profile = verifySandboxProfile({ tempDir: tmp })
+      const cloneConfig = path.join(workspace.worktree, ".git", "config")
+      const cloneHead = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: workspace.worktree,
+        encoding: "utf-8",
+      }).trim()
+      const cloneConfigBefore = readFileSync(cloneConfig, "utf-8")
       const run = (command: string) =>
-        runSandboxed(profile, command, { cwd: verifyDir, env: { TMPDIR: tmp, GIT_OPTIONAL_LOCKS: "0" } })
+        runSandboxed(profile, command, {
+          cwd: verifyDir,
+          env: {
+            TMPDIR: tmp,
+            GIT_OPTIONAL_LOCKS: "0",
+            CLONE_GIT_CONFIG: cloneConfig,
+          },
+        })
 
       // Writing into the temp dir is allowed (test scratch space).
       expect(run(`echo scratch > ${path.join(tmp, "scratch.txt")}`).ok).toBe(true)
@@ -254,14 +302,27 @@ describe("milestone 5 — verifier sandbox is read-only (finding 2)", () => {
       expect(run("echo x > app.ts").ok).toBe(false)
       expect(run("echo x > untracked.txt").ok).toBe(false)
       expect(run(`echo x > ${path.join(verifyDir, ".git")}`).ok).toBe(false)
+      expect(run(`echo x >> ${cloneConfig}`).ok).toBe(false)
+      expect(run(`echo x >> ${path.join(repo, ".git", "config")}`).ok).toBe(false)
       // A "test" command that tries to mutate the checkout is blocked too.
       expect(run(`node -e "require('fs').writeFileSync('app.ts','hacked')"`).ok).toBe(false)
       expect(run(`python3 -c "open('new.txt','w').write('x')"`).ok).toBe(false)
 
-      // The candidate is unchanged: content identical, checkout clean, HEAD same.
+      // An allowed test command can run and use its temp dir, but cannot modify
+      // any tracked or untracked candidate file or git metadata.
+      const testRun = run(`bun test test/sandbox.test.ts`)
+      expect(testRun.ok, testRun.out).toBe(true)
+      expect(existsSync(path.join(tmp, "sandbox-test-scratch.txt"))).toBe(true)
+
+      // The candidate and shared git metadata are unchanged: content identical,
+      // checkout clean, HEAD same, clone metadata untouched.
       expect(readFileSync(path.join(verifyDir, "app.ts"), "utf-8")).toBe(trackedBefore)
       expect(existsSync(path.join(verifyDir, "untracked.txt"))).toBe(false)
       expect(existsSync(path.join(verifyDir, "new.txt"))).toBe(false)
+      expect(readFileSync(cloneConfig, "utf-8")).toBe(cloneConfigBefore)
+      expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace.worktree, encoding: "utf-8" }).trim()).toBe(
+        cloneHead,
+      )
       expect(
         execFileSync("git", ["status", "--porcelain"], { cwd: verifyDir, encoding: "utf-8" }).trim(),
       ).toBe("")

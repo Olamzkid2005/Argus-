@@ -153,6 +153,9 @@ export async function createRepairWorkspace(input: {
   if (cloned.code !== 0) return { error: `repair workspace creation failed: ${cloned.text.slice(0, 300)}` }
   const branched = await git(["checkout", "--quiet", "-b", branch, input.baseSha], worktree, 60_000)
   if (branched.code !== 0) return { error: `repair branch creation failed: ${branched.text.slice(0, 300)}` }
+  // The original repository is never a push/fetch target for the repair clone.
+  // This is defense in depth; the OS sandbox is what blocks publishing.
+  await git(["remote", "remove", "origin"], worktree)
   const workspace: RepairWorkspace = {
     repairId: input.repairId,
     repo: path.resolve(input.repo),

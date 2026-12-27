@@ -19,6 +19,30 @@ import { setRepairRunner, inFlightRepairs } from "./autonomous"
 import type { OrchestrationDeps } from "./orchestrate"
 import type { CodeRefactorHandover, VerifierReport, RepairVerdict } from "./workflow"
 
+/** Observable stage boundaries for a real repair/verifier turn. */
+export type RepairTurnPhase = "repair" | "verify"
+
+export interface RepairTurnEvent {
+  phase: RepairTurnPhase
+  status: "started" | "completed" | "failed"
+  sessionID?: string
+  /** Full final assistant text, when the turn completed. */
+  text?: string
+  verdict?: RepairVerdict
+  error?: string
+}
+
+export type RepairRunObserver = (event: RepairTurnEvent) => void
+
+function notify(observer: RepairRunObserver | undefined, event: RepairTurnEvent): void {
+  if (!observer) return
+  try {
+    observer(event)
+  } catch {
+    // An observer is diagnostic only and must never change repair execution.
+  }
+}
+
 /** A model the runtime can actually call: config default, else the first provider model. */
 async function resolveModel(): Promise<{ providerID: string; modelID: string } | undefined> {
   try {
@@ -101,30 +125,107 @@ async function runTurn(input: {
  *   INSUFFICIENT_EVIDENCE — never VERIFIED.
  * - A failed tool execution during the turn always yields INSUFFICIENT_EVIDENCE.
  */
+const VERDICT_TOKEN_RE =
+  /^(VERIFIED_WITH_LIMITATIONS|VERIFIED WITH LIMITATIONS|INSUFFICIENT_EVIDENCE|INSUFFICIENT EVIDENCE|VERIFIED|REJECTED)\b/i
+
+function canonicalVerdict(raw: string): RepairVerdict | undefined {
+  const normalized = raw
+    .trim()
+    .replace(/^[#>*`\s]+/, "")
+    .replace(/[*`\s.,;:!]+$/g, "")
+    .replace(/\s+/g, " ")
+    .toUpperCase()
+  if (normalized === "VERIFIED") return "VERIFIED"
+  if (normalized === "VERIFIED_WITH_LIMITATIONS" || normalized === "VERIFIED WITH LIMITATIONS")
+    return "VERIFIED_WITH_LIMITATIONS"
+  if (normalized === "REJECTED") return "REJECTED"
+  if (normalized === "INSUFFICIENT_EVIDENCE" || normalized === "INSUFFICIENT EVIDENCE")
+    return "INSUFFICIENT_EVIDENCE"
+  return undefined
+}
+
+function isNegatedVerdict(raw: string): boolean {
+  const normalized = raw
+    .replace(/[*`]/g, "")
+    .replace(/\s+/g, " ")
+    .toUpperCase()
+  return /\bNOT\s+VERIFIED\b/.test(normalized) || /\bUNVERIFIED\b/.test(normalized) || /\bNOT_VERIFIED\b/.test(normalized)
+}
+
+/**
+ * Parse the verifier's verdict. This is an EXACT standalone parser, never a
+ * substring match:
+ *
+ * - `NOT VERIFIED` and `UNVERIFIED` anywhere in the reply are explicit
+ *   negatives (REJECTED), never VERIFIED.
+ * - A declaration line such as `Verdict: VERIFIED` (or `Final verdict - ...`)
+ *   is structured and wins only when it is unambiguous.
+ * - Otherwise only a line that is exactly one verdict token counts. A verdict
+ *   word embedded in prose does not count.
+ * - Ambiguous/conflicting, missing or empty output yields INSUFFICIENT_EVIDENCE
+ *   — never VERIFIED.
+ * - A failed tool execution during the turn always yields INSUFFICIENT_EVIDENCE.
+ */
 export function parseVerdict(text: string, opts: { toolFailed?: boolean } = {}): RepairVerdict {
   if (opts.toolFailed) return "INSUFFICIENT_EVIDENCE"
   const raw = (text ?? "").trim()
   if (!raw) return "INSUFFICIENT_EVIDENCE"
   const upper = raw.toUpperCase()
   // Explicit negations always win and can never produce VERIFIED.
-  if (/\bNOT\s+VERIFIED\b/.test(upper) || /\bUNVERIFIED\b/.test(upper)) return "REJECTED"
+  if (/\bNOT\s+VERIFIED\b/.test(upper) || /\bUNVERIFIED\b/.test(upper) || /\bNOT_VERIFIED\b/.test(upper)) {
+    return "REJECTED"
+  }
 
-  const normalize = (token: string) => token.replace(/\s+/g, "_") as RepairVerdict
-  const tokenRe = /\b(VERIFIED_WITH_LIMITATIONS|VERIFIED WITH LIMITATIONS|INSUFFICIENT_EVIDENCE|INSUFFICIENT EVIDENCE|VERIFIED|REJECTED)\b/g
+  const declarations: RepairVerdict[] = []
+  const standalone: RepairVerdict[] = []
+  let invalidDeclaration = false
 
-  // 1. An explicit declaration line/field. Bound the token arm so a negated
-  //    declaration ("Verdict: NOT VERIFIED") is not captured here.
-  const declRe =
-    /VERDICT\s*[:\-]\s*\**\s*(VERIFIED_WITH_LIMITATIONS|VERIFIED WITH LIMITATIONS|INSUFFICIENT_EVIDENCE|INSUFFICIENT EVIDENCE|VERIFIED|REJECTED)\b/
-  const decl = upper.match(declRe)
-  if (decl?.[1]) return normalize(decl[1])
+  for (const original of raw.split(/\r?\n/)) {
+    const cleaned = original
+      .trim()
+      .replace(/^#+\s*/, "")
+      .replace(/^[-*+]\s+/, "")
+      .replace(/\*\*/g, "")
+      .replace(/`/g, "")
+      .trim()
+    if (!cleaned) continue
 
-  // 2. Exact standalone tokens only.
-  const found = new Set<string>()
-  let match: RegExpExecArray | null
-  while ((match = tokenRe.exec(upper))) found.add(normalize(match[1]!))
-  if (found.size !== 1) return "INSUFFICIENT_EVIDENCE"
-  return [...found][0] as RepairVerdict
+    // Structured declaration: "Verdict: VERIFIED", "**Final verdict:** ...",
+    // "Verdict - REJECTED", "Verdict is ...".
+    const declaration = cleaned.match(/^(?:(?:final|overall)\s+)?verdict\s*(?:[:=-]|\bis\b)\s*(.+)$/i)
+    if (declaration?.[1]) {
+      const value = declaration[1].trim()
+      if (isNegatedVerdict(value)) {
+        declarations.push("REJECTED")
+        continue
+      }
+      const token = value.match(VERDICT_TOKEN_RE)?.[1]
+      const parsed = token ? canonicalVerdict(token) : undefined
+      if (parsed) declarations.push(parsed)
+      else invalidDeclaration = true
+      continue
+    }
+
+    // A line that is exactly one token (after markdown/punctuation cleanup).
+    const token = canonicalVerdict(cleaned)
+    if (token) standalone.push(token)
+  }
+
+  if (invalidDeclaration) return "INSUFFICIENT_EVIDENCE"
+
+  const unique = (values: RepairVerdict[]) => [...new Set(values)]
+  const declared = unique(declarations)
+  if (declared.length > 1) return "INSUFFICIENT_EVIDENCE"
+  if (declared.length === 1) {
+    const tokens = unique(standalone)
+    // A conflicting standalone verdict makes the reply ambiguous.
+    if (tokens.some((token) => token !== declared[0])) return "INSUFFICIENT_EVIDENCE"
+    return declared[0]!
+  }
+
+  const tokens = unique(standalone)
+  if (tokens.length !== 1) return "INSUFFICIENT_EVIDENCE"
+  return tokens[0]!
 }
 
 /** Read the HEAD SHA of the checkout the verifier just inspected (git state). */
@@ -139,7 +240,7 @@ async function headSha(dir: string): Promise<string> {
 }
 
 /** Build the production deps that drive real Code Refactor and Verifier turns. */
-export function productionRepairDeps(): OrchestrationDeps {
+export function productionRepairDeps(observer?: RepairRunObserver): OrchestrationDeps {
   return {
     async runRepair({ workspace, prompt }): Promise<CodeRefactorHandover> {
       const model = await resolveModel()
@@ -152,12 +253,29 @@ export function productionRepairDeps(): OrchestrationDeps {
         baseSha: workspace.baseSha,
         protectedRoot: workspace.protectedRoot,
       }
-      const turn = await runTurn({
-        directory: workspace.worktree,
-        agent: "code-refactor",
-        metadata: { [REPAIR_METADATA_KEY]: binding },
-        prompt,
-        model,
+      notify(observer, { phase: "repair", status: "started" })
+      let turn: Awaited<ReturnType<typeof runTurn>>
+      try {
+        turn = await runTurn({
+          directory: workspace.worktree,
+          agent: "code-refactor",
+          metadata: { [REPAIR_METADATA_KEY]: binding },
+          prompt,
+          model,
+        })
+      } catch (error) {
+        notify(observer, {
+          phase: "repair",
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
+      notify(observer, {
+        phase: "repair",
+        status: "completed",
+        sessionID: turn.sessionID,
+        text: turn.text,
       })
       const { execFile } = await import("node:child_process")
       const files = await new Promise<string[]>((resolve) => {
@@ -191,18 +309,36 @@ export function productionRepairDeps(): OrchestrationDeps {
         protectedRoot: workspace.protectedRoot,
         mode: "verify",
       }
-      const turn = await runTurn({
-        directory: checkout,
-        agent: "verifier",
-        metadata: { [REPAIR_METADATA_KEY]: binding },
-        prompt: `Candidate commit ${candidateCommit}.\n\n${prompt}`,
-        model,
-      })
+      notify(observer, { phase: "verify", status: "started" })
+      let turn: Awaited<ReturnType<typeof runTurn>>
+      try {
+        turn = await runTurn({
+          directory: checkout,
+          agent: "verifier",
+          metadata: { [REPAIR_METADATA_KEY]: binding },
+          prompt: `Candidate commit ${candidateCommit}.\n\n${prompt}`,
+          model,
+        })
+      } catch (error) {
+        notify(observer, {
+          phase: "verify",
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
       // Derive the checked SHA from the checkout's actual git state, not the prompt.
       const checked = await headSha(checkout)
       const verdict = turn.toolFailed
         ? "INSUFFICIENT_EVIDENCE"
         : parseVerdict(turn.text)
+      notify(observer, {
+        phase: "verify",
+        status: "completed",
+        sessionID: turn.sessionID,
+        text: turn.text,
+        verdict,
+      })
       return {
         verdict,
         candidateCommit,
@@ -217,8 +353,8 @@ export function productionRepairDeps(): OrchestrationDeps {
 }
 
 /** Wire the production runner into the autonomous repair trigger (idempotent). */
-export function installProductionRepairRunner(): void {
-  setRepairRunner(productionRepairDeps())
+export function installProductionRepairRunner(observer?: RepairRunObserver): void {
+  setRepairRunner(productionRepairDeps(observer))
 }
 
 export { inFlightRepairs }

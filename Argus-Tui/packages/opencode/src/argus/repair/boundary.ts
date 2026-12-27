@@ -155,6 +155,7 @@ const INTEGRATING_GIT = [
   /(^|[\s;&|(`])git\b[^\n]*\bcheckout\s+(?!-b\b|--\b)[a-zA-Z0-9._/-]+/i,
   /(^|[\s;&|(`])git\b[^\n]*\bswitch\b/i,
   /(^|[\s;&|(`])git\b[^\n]*\breset\b[^\n]*\b--hard\b[^\n]*\b(main|master)\b/i,
+  /(^|[\s;&|(`])git\b[^\n]*\bupdate-ref\b/i,
 ]
 
 /** Command wrappers that can hide a nested command or relocate cwd. */
@@ -316,11 +317,13 @@ const REPAIR_ALLOWED: ReadonlySet<string> = new Set([
   ...META_TOOLS,
   ...REPAIR_SCAN_TOOLS,
 ])
+// Verifier mode is strictly read-only: only file reads, read-only shell
+// commands, and the read-only Argus metadata tools. Active registry scanners
+// are excluded because they run outside the shell sandbox.
 const VERIFY_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   ...FILE_READ_TOOLS,
   ...SHELL_TOOLS,
   ...META_TOOLS,
-  ...REPAIR_SCAN_TOOLS,
 ])
 const UNKNOWN_TOOLS_DENIED = true
 
@@ -403,6 +406,12 @@ export function checkRepairToolCall(
   if (tool === "apply_patch") {
     const text = typeof args.patchText === "string" ? args.patchText : ""
     for (const match of text.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)) {
+      const target = match[1]?.trim() ?? ""
+      if (!target) continue
+      const violation = checkRepairPath(binding, path.isAbsolute(target) ? target : path.join(binding.worktree, target))
+      if (violation) return violation
+    }
+    for (const match of text.matchAll(/^\*\*\* Move to: (.+)$/gm)) {
       const target = match[1]?.trim() ?? ""
       if (!target) continue
       const violation = checkRepairPath(binding, path.isAbsolute(target) ? target : path.join(binding.worktree, target))

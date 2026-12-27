@@ -116,6 +116,7 @@ export function verificationPromptFor(input: {
     "",
     "Inspect the actual diff of the candidate commit, reproduce the original defect, run the regression tests yourself, check affected call paths and security implications, and return a verdict:",
     "VERIFIED | VERIFIED_WITH_LIMITATIONS | REJECTED | INSUFFICIENT_EVIDENCE.",
+    "End your reply with a final standalone line that is exactly one of those verdict tokens.",
     "Do not accept the repair agent's explanation or reported results at face value.",
   ]
     .filter((line) => line.length > 0)
@@ -176,7 +177,12 @@ async function checkoutState(checkout: string): Promise<CheckoutState> {
   const head = await gitOut(["rev-parse", "HEAD"], checkout)
   if (head.code !== 0) return {}
   const tree = await gitOut(["rev-parse", "HEAD^{tree}"], checkout)
-  const status = await gitOut(["status", "--porcelain"], checkout)
+  // Include ignored files too: any new or changed file in the candidate
+  // checkout, tracked or untracked, means the checkout is not clean.
+  const status = await gitOut(
+    ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"],
+    checkout,
+  )
   return {
     head: head.text,
     tree: tree.code === 0 ? tree.text : undefined,
@@ -275,14 +281,24 @@ export async function orchestrateRepair(input: {
     // Content identity, not just HEAD equality: the checkout must be clean and
     // its tree must match the candidate commit before the verifier runs.
     const candidateTree = await commitTree(workspace.worktree, handover.repairCommit)
+    if (!candidateTree) {
+      const message = `could not read the candidate tree for ${handover.repairCommit}`
+      attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
+    }
     const before = await checkoutState(checkout.checkout)
+    if (before.head !== handover.repairCommit) {
+      const message = `candidate checkout is at ${before.head ?? "unknown"}, not ${handover.repairCommit}`
+      attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
+    }
     if (!before.clean) {
       const message = `candidate checkout is not clean before verification: ${before.status ?? "unknown"}`
       attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
     }
-    if (candidateTree && before.tree !== candidateTree) {
-      const message = `candidate checkout tree ${before.tree} does not match candidate ${candidateTree}`
+    if (before.tree !== candidateTree) {
+      const message = `candidate checkout tree ${before.tree ?? "unknown"} does not match candidate ${candidateTree}`
       attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
     }
@@ -320,20 +336,27 @@ export async function orchestrateRepair(input: {
       return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
     }
     // The candidate checkout must be unchanged after verification: same HEAD,
-    // same tree content, and still clean (no tracked or untracked changes).
+    // same tree content, and still clean (no tracked or untracked changes). The
+    // candidate commit in the isolated clone must also still have the same tree.
     const after = await checkoutState(checkout.checkout)
     if (after.head !== handover.repairCommit) {
       const message = `candidate checkout moved to ${after.head ?? "unknown"} during verification`
       attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
     }
-    if (candidateTree && after.tree !== candidateTree) {
-      const message = `candidate checkout content changed during verification (${after.tree} != ${candidateTree})`
+    if (after.tree !== candidateTree) {
+      const message = `candidate checkout content changed during verification (${after.tree ?? "unknown"} != ${candidateTree})`
       attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
     }
     if (!after.clean) {
       const message = `candidate checkout was modified during verification: ${after.status ?? "unknown"}`
+      attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
+    }
+    const candidateTreeAfter = await commitTree(workspace.worktree, handover.repairCommit)
+    if (candidateTreeAfter !== candidateTree) {
+      const message = `candidate commit ${handover.repairCommit} changed during verification`
       attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
     }

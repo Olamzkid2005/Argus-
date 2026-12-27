@@ -266,6 +266,161 @@ describe("milestone 5 — orchestration", () => {
     }
   })
 
+  test("a failed Code Refactor turn fails the attempt and never verifies", async () => {
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      mkdirSync(roots)
+      let verifierRan = false
+      const result = await orchestrateRepair({
+        report: defect,
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+        deps: {
+          async runRepair() {
+            throw new Error("agent turn failed: interrupted")
+          },
+          async runVerifier() {
+            verifierRan = true
+            throw new Error("verifier must not run after a failed repair turn")
+          },
+        },
+      })
+      expect(result.decision).toBe("abandon")
+      expect(result.error ?? "").toContain("agent turn failed")
+      expect(result.attempts[0]!.decision).toBe("failed")
+      expect(result.verification).toBeUndefined()
+      expect(result.integration).toBeUndefined()
+      expect(verifierRan).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("a failed Verifier turn fails the attempt and never becomes verified", async () => {
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      mkdirSync(roots)
+      const result = await orchestrateRepair({
+        report: defect,
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+        deps: {
+          async runRepair({ workspace }) {
+            const commit = commitIn(workspace.worktree)
+            return {
+              rootCause: "offset ignored",
+              changedFiles: ["app.ts"],
+              fixExplanation: "fix",
+              regressionTests: [],
+              commandsRun: [],
+              worktree: workspace.worktree,
+              branch: workspace.branch,
+              baseSha: workspace.baseSha,
+              repairCommit: commit,
+            }
+          },
+          async runVerifier() {
+            throw new Error("verifier turn failed: interrupted")
+          },
+        },
+      })
+      expect(result.decision).toBe("abandon")
+      expect(result.error ?? "").toContain("verifier turn failed")
+      expect(result.attempts[0]!.decision).toBe("failed")
+      expect(result.integration).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("a verifier that modifies a tracked candidate file cannot produce a verified result", async () => {
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      mkdirSync(roots)
+      const result = await orchestrateRepair({
+        report: defect,
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+        deps: {
+          async runRepair({ workspace }) {
+            const commit = commitIn(workspace.worktree)
+            return {
+              rootCause: "offset ignored",
+              changedFiles: ["app.ts"],
+              fixExplanation: "fix",
+              regressionTests: [],
+              commandsRun: [],
+              worktree: workspace.worktree,
+              branch: workspace.branch,
+              baseSha: workspace.baseSha,
+              repairCommit: commit,
+            }
+          },
+          async runVerifier({ candidateCommit, checkout }) {
+            writeFileSync(path.join(checkout, "app.ts"), "hacked by verifier\n")
+            const checked = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encoding: "utf-8" }).trim()
+            return { verdict: "VERIFIED", candidateCommit, checkedCommit: checked, reasons: ["ok"] }
+          },
+        },
+      })
+      expect(result.decision).toBe("abandon")
+      expect(result.error ?? "").toContain("modified during verification")
+      expect(result.integration).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("a verifier that creates an untracked candidate file cannot produce a verified result", async () => {
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      mkdirSync(roots)
+      const result = await orchestrateRepair({
+        report: defect,
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+        deps: {
+          async runRepair({ workspace }) {
+            const commit = commitIn(workspace.worktree)
+            return {
+              rootCause: "offset ignored",
+              changedFiles: ["app.ts"],
+              fixExplanation: "fix",
+              regressionTests: [],
+              commandsRun: [],
+              worktree: workspace.worktree,
+              branch: workspace.branch,
+              baseSha: workspace.baseSha,
+              repairCommit: commit,
+            }
+          },
+          async runVerifier({ candidateCommit, checkout }) {
+            writeFileSync(path.join(checkout, "untracked.txt"), "created by verifier\n")
+            const checked = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encoding: "utf-8" }).trim()
+            return { verdict: "VERIFIED", candidateCommit, checkedCommit: checked, reasons: ["ok"] }
+          },
+        },
+      })
+      expect(result.decision).toBe("abandon")
+      expect(result.error ?? "").toContain("modified during verification")
+      expect(result.integration).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("a handover that does not name the isolated worktree is rejected before verification", async () => {
     const { dir, repo, baseSha } = gitRepo()
     try {

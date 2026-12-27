@@ -18,6 +18,7 @@ import {
   readRepairBinding,
   type RepairBinding,
 } from "../../../src/argus/repair/boundary"
+import { createRepairWorkspace } from "../../../src/argus/repair/workflow"
 
 function binding(worktree: string, protectedRoot?: string): RepairBinding {
   return {
@@ -94,6 +95,7 @@ describe("milestone 5 — repair boundary paths", () => {
         "git worktree add ../other",
         "git checkout master",
         "git switch main",
+        "git update-ref refs/heads/main abc1234",
       ]) {
         const v = checkRepairCommand(b, command, root)
         expect(v?.code, `expected ${command} to be refused`).toBe("git_integration")
@@ -149,8 +151,8 @@ describe("milestone 5 — repair boundary paths", () => {
   })
 })
 
-describe("milestone 5 — worktree isolation is enforced against a real git repo", () => {
-  test("a repair worktree on its own branch cannot modify the original tree via git", () => {
+describe("milestone 5 — clone isolation is enforced against a real git repo", () => {
+  test("a repair clone on its own branch cannot modify the original tree or refs via git", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "argus-m5-realgit-"))
     try {
       const repo = path.join(dir, "repo")
@@ -166,14 +168,26 @@ describe("milestone 5 — worktree isolation is enforced against a real git repo
       git(["commit", "-q", "-m", "base"])
       const baseSha = git(["rev-parse", "HEAD"]).trim()
 
-      const worktree = path.join(dir, "repair-wt")
-      git(["worktree", "add", "-q", "-b", "repair/repair-1", worktree, baseSha])
+      const created = await createRepairWorkspace({
+        repairId: "repair-1",
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: path.join(dir, "worktrees"),
+      })
+      if ("error" in created) throw new Error(created.error)
+      const worktree = created.workspace.worktree
 
-      // The repair worktree is a separate checkout on its own branch.
+      // The repair workspace is a separate clone on its own branch, and the
+      // original repository has no repair branch or metadata shared with it.
       expect(git(["rev-parse", "--abbrev-ref", "HEAD"], worktree).trim()).toBe("repair/repair-1")
       expect(git(["rev-parse", "--abbrev-ref", "HEAD"], repo).trim()).toBe("main")
+      expect(git(["branch", "--list", "repair/*"], repo).trim()).toBe("")
+      expect(git(["rev-parse", "--absolute-git-dir"], worktree).trim()).not.toBe(
+        git(["rev-parse", "--absolute-git-dir"], repo).trim(),
+      )
 
-      // A commit in the repair worktree does not move the original branch.
+      // A commit in the repair clone does not move the original branch.
       writeFileSync(path.join(worktree, "app.ts"), "export const a = 2\n")
       git(["add", "-A"], worktree)
       git(["commit", "-q", "-m", "repair"], worktree)
@@ -189,7 +203,7 @@ describe("milestone 5 — worktree isolation is enforced against a real git repo
       // ... and refuses to integrate the repair.
       expect(checkRepairCommand(b, "git push origin repair/repair-1", worktree)?.code).toBe("git_integration")
       // From the original repo the refusal is the protected tree; from inside the
-      // worktree the same command is refused as an integrating git operation.
+      // clone the same command is refused as an integrating git operation.
       expect(checkRepairCommand(b, "git merge repair/repair-1", repo)?.code).toBe("protected_tree")
     } finally {
       rmSync(dir, { recursive: true, force: true })

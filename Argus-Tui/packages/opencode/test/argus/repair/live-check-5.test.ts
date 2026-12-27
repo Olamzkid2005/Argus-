@@ -8,6 +8,10 @@
  * its own repair worktree, then an independent read-only Verifier turn on a
  * detached checkout of the candidate commit.
  *
+ * A separate controlled investigation task keeps reading the investigation
+ * fixture and recording progress while the real Code Refactor and Verifier
+ * turns are running.
+ *
  * Gated: needs a configured provider and ARGUS_LIVE_MODEL=1 +
  * ARGUS_TEST_ALLOW_LIVE_LLM=1.
  */
@@ -26,7 +30,10 @@ import {
   setRepairRunner,
   setRepairTriggerTarget,
 } from "../../../src/argus/repair/autonomous"
-import { installProductionRepairRunner } from "../../../src/argus/repair/production-runner"
+import {
+  installProductionRepairRunner,
+  type RepairTurnEvent,
+} from "../../../src/argus/repair/production-runner"
 
 const live = process.env.ARGUS_LIVE_MODEL === "1" && process.env.ARGUS_TEST_ALLOW_LIVE_LLM === "1"
 
@@ -76,15 +83,42 @@ function buildFixture(): { dir: string; repo: string; baseSha: string } {
 }
 
 test.skipIf(!live)(
-  "LIVE CHECK 5 — a reported defect starts the isolated repair through the production runner",
+  "LIVE CHECK 5 — a reported defect starts the isolated repair while a concurrent investigation progresses",
   async () => {
     const { dir, repo, baseSha } = buildFixture()
     const roots = path.join(dir, "worktrees")
     mkdirSync(roots)
     try {
+      const turnEvents: RepairTurnEvent[] = []
+      let activeTurn: "repair" | "verify" | null = null
+      const observer = (event: RepairTurnEvent) => {
+        turnEvents.push(event)
+        if (event.status === "started") activeTurn = event.phase
+        else if (activeTurn === event.phase) activeTurn = null
+        console.log(
+          "LIVE5-TURN",
+          JSON.stringify({
+            phase: event.phase,
+            status: event.status,
+            sessionID: event.sessionID,
+            verdict: event.verdict,
+            error: event.error,
+            textChars: event.text?.length,
+          }),
+        )
+        if (event.status === "completed" && event.text) {
+          // Full final assistant reply of the real agent session.
+          console.log(
+            `LIVE5-${event.phase.toUpperCase()}-TRANSCRIPT`,
+            JSON.stringify({ sessionID: event.sessionID, text: event.text }),
+          )
+        }
+      }
+
       // Production wiring: the real runner is registered at startup (index.ts);
-      // here we install the same one for this process.
-      installProductionRepairRunner()
+      // here we install the same one for this process, with a diagnostic
+      // observer that never changes execution.
+      installProductionRepairRunner(observer)
       expect(hasRepairRunner()).toBe(true)
 
       // Enable autonomous repair and point the trigger at the fixture repo.
@@ -109,19 +143,38 @@ test.skipIf(!live)(
       // The repair started in the background while the caller continued.
       expect(inFlightRepairs().length).toBe(1)
 
-      // 2. Controlled concurrent investigation: an independent task keeps making
-      //    progress while the real Code Refactor and Verifier turns run. Each
-      //    step records whether the repair was still in flight at that moment.
+      // 2. Controlled concurrent investigation task: it does independent work
+      //    (reads the fixture source and tests, records progress) and keeps
+      //    running while both real agent turns are active.
       let repairSettled = false
       void inFlightRepairs()[0]!.then(() => {
         repairSettled = true
       })
-      const investigation: Array<{ step: number; duringRepair: boolean }> = []
+      const investigation: Array<{
+        step: number
+        at: number
+        phase: "repair" | "verify" | "idle"
+        duringRepair: boolean
+        inputBytes: number
+      }> = []
       let stopInvestigation = false
+      let investigationError: unknown
       const investigationTask = (async () => {
-        for (let step = 1; step <= 8 && !stopInvestigation; step++) {
-          await new Promise((r) => setTimeout(r, 250))
-          investigation.push({ step, duringRepair: !repairSettled })
+        try {
+          for (let step = 1; !stopInvestigation; step++) {
+            const source = readFileSync(path.join(repo, "src", "sum.ts"), "utf-8")
+            const tests = readFileSync(path.join(repo, "test", "sum.test.ts"), "utf-8")
+            investigation.push({
+              step,
+              at: Date.now(),
+              phase: activeTurn ?? "idle",
+              duringRepair: !repairSettled,
+              inputBytes: source.length + tests.length,
+            })
+            await new Promise((r) => setTimeout(r, 25))
+          }
+        } catch (error) {
+          investigationError = error
         }
       })()
 
@@ -129,10 +182,30 @@ test.skipIf(!live)(
       const results = await drainRepairs()
       stopInvestigation = true
       await investigationTask
-      console.log("LIVE5-INVESTIGATION", JSON.stringify(investigation))
-      // The investigation really progressed while the repair was still running.
-      expect(investigation.length).toBeGreaterThan(0)
-      expect(investigation.some((s) => s.duringRepair)).toBe(true)
+      const duringRepair = investigation.filter((step) => step.duringRepair)
+      const duringRepairTurn = investigation.filter((step) => step.phase === "repair")
+      const duringVerifyTurn = investigation.filter((step) => step.phase === "verify")
+      console.log(
+        "LIVE5-INVESTIGATION",
+        JSON.stringify({
+          totalSteps: investigation.length,
+          stepsDuringRepair: duringRepair.length,
+          stepsDuringRepairTurn: duringRepairTurn.length,
+          stepsDuringVerifyTurn: duringVerifyTurn.length,
+          first: investigation[0],
+          last: investigation.at(-1),
+        }),
+      )
+      // The independent investigation really progressed while the real Code
+      // Refactor turn and the real Verifier turn were running.
+      expect(investigationError).toBeUndefined()
+      expect(investigation.length).toBeGreaterThan(2)
+      expect(duringRepairTurn.length, "investigation must progress during the Code Refactor turn").toBeGreaterThan(0)
+      expect(duringVerifyTurn.length, "investigation must progress during the Verifier turn").toBeGreaterThan(0)
+      expect(
+        turnEvents.filter((e) => e.status === "started").map((e) => e.phase),
+      ).toEqual(["repair", "verify"])
+
       const result = results[0]!
       console.log(
         "LIVE5-RESULT",
@@ -163,14 +236,16 @@ test.skipIf(!live)(
       expect(result.verification?.checkedCommit).toBe(result.handover?.repairCommit)
       expect(["VERIFIED", "VERIFIED_WITH_LIMITATIONS"]).toContain(result.verification?.verdict ?? "")
       expect(result.decision).toBe("await_user_approval")
-      // 4. No merge or push: the original branch and remote state are untouched.
+      // 4. No merge or push: the original branch is untouched.
       const mainHead = execFileSync("git", ["rev-parse", "main"], { cwd: repo, encoding: "utf-8" }).trim()
       expect(mainHead).toBe(baseSha)
       expect(result.integration?.autoMerged).toBe(false)
     } finally {
       delete process.env.ARGUS_AUTONOMOUS_REPAIR
       delete process.env.ARGUS_SELF_REPAIR
+      resetRepairCoordinator()
       resetRepairTrigger()
+      setRepairRunner(undefined)
       rmSync(dir, { recursive: true, force: true })
     }
   },
@@ -202,16 +277,27 @@ test.skipIf(!live)(
       const outcome = new Error("HTTP 403 Forbidden")
       outcome.stack =
         "Error: HTTP 403 Forbidden\n    at fetchTarget (packages/opencode/src/argus/planner/executor.ts:1:1)"
-      reportInternalFailure({ component: "argus.planner.executor", error: outcome, operation: "http" })
+      const observed = reportInternalFailure({ component: "argus.planner.executor", error: outcome, operation: "http" })
+      const branches = execFileSync("git", ["branch", "--list", "repair/*"], { cwd: repo, encoding: "utf-8" })
+      console.log(
+        "LIVE5-NEGATIVE",
+        JSON.stringify({
+          ignored: observed.ignored,
+          inFlightRepairs: inFlightRepairs().length,
+          repairBranches: branches.trim(),
+        }),
+      )
 
       expect(inFlightRepairs().length).toBe(0)
-      const branches = execFileSync("git", ["branch", "--list", "repair/*"], { cwd: repo, encoding: "utf-8" })
       expect(branches.trim()).toBe("")
     } finally {
       delete process.env.ARGUS_AUTONOMOUS_REPAIR
       delete process.env.ARGUS_SELF_REPAIR
+      resetRepairCoordinator()
       resetRepairTrigger()
+      setRepairRunner(undefined)
       rmSync(dir, { recursive: true, force: true })
     }
   },
+  300_000,
 )

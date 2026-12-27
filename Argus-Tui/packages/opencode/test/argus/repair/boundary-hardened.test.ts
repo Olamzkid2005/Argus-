@@ -160,4 +160,13 @@ describe("milestone 5 — unknown tools are denied in repair and verifier modes 
       checkRepairToolCall({ [REPAIR_METADATA_KEY]: repair }, "read", { filePath: path.join(root, "app.ts") }),
     ).toBeUndefined()
   })
+
+  test("a registry scanner is allowed in repair mode but refused in verifier mode", () => {
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: repair }, "semgrep", { target: root }),
+    ).toBeUndefined()
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "semgrep", { target: root })?.code,
+    ).toBe("tool_not_allowed")
+  })
 })
