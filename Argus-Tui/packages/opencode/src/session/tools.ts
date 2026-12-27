@@ -11,6 +11,7 @@ import { Truncate } from "@/tool/truncate"
 
 import { Plugin } from "@/plugin"
 import { readEngagementBinding, type EngagementBinding } from "@/argus/engagement/session-binding"
+import { enforceRepairBoundary } from "@/argus/repair/boundary"
 import type { TaskPromptOps } from "@/tool/task"
 import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
 import { Effect } from "effect"
@@ -128,6 +129,15 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             // runs before the approval gate. If a handler mutates the
             // arguments, item.execute re-checks the changed pattern signature.
             if (item.authorize) yield* item.authorize(args, ctx)
+            // Repair-session boundary (Milestone 5): a session bound to a repair
+            // worktree may not mutate anything outside it or integrate the
+            // repair. Ordinary sessions carry no binding and are unaffected.
+            yield* enforceRepairBoundary(
+              { get: (id) => Session.use.get(id) as any },
+              input.session.id,
+              item.id,
+              (args ?? {}) as Record<string, unknown>,
+            )
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
