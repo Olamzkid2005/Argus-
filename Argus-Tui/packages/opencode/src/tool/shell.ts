@@ -507,16 +507,26 @@ export const ShellTool = Tool.define(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
           // Repair-session shell confinement (Milestone 5): a repair-bound session
-      // runs bash inside the OS sandbox scoped to its worktree. No supported
-      // sandbox -> refuse rather than run unconfined.
+      // runs bash inside the OS sandbox. Repair mode confines writes to its
+      // isolated clone; verify mode is strictly read-only (only a private temp
+      // dir is writable). No supported sandbox -> refuse rather than run
+      // unconfined.
       const repair = (
         ctx.extra as
-          | { repairBinding?: { worktree?: string; repo?: string; repairId?: string } }
+          | {
+              repairBinding?: {
+                worktree?: string
+                repo?: string
+                repairId?: string
+                mode?: "repair" | "verify"
+              }
+            }
           | undefined
       )?.repairBinding
       let profile: string | undefined
+      let sandboxEnv: NodeJS.ProcessEnv = input.env
       if (repair) {
-        const { shellSandboxAvailable, repairSandboxProfile } = yield* Effect.promise(
+        const { shellSandboxAvailable, repairSandboxProfile, verifySandboxProfile } = yield* Effect.promise(
           () => import("@/argus/repair/boundary"),
         )
         if (!shellSandboxAvailable()) {
@@ -529,10 +539,27 @@ export const ShellTool = Tool.define(
         const worktree = repair.worktree ?? input.cwd
         // Dedicated per-repair temp dir under the repair root (never the system
         // temp root, so the sandbox cannot be used to touch arbitrary temp files).
-        const tempDir = path.join(path.dirname(worktree), `.tmp-${repair.repairId ?? "repair"}`)
-        profile = repairSandboxProfile(worktree, { repo: repair.repo, tempDir })
+        const mode = repair.mode === "verify" ? "verify" : "repair"
+        const tempDir = path.join(
+          path.dirname(worktree),
+          `.tmp-${repair.repairId ?? "repair"}${mode === "verify" ? "-verify" : ""}`,
+        )
+        try {
+          ;(yield* Effect.promise(() => import("node:fs"))).mkdirSync(tempDir, { recursive: true })
+        } catch {
+          // best effort; a missing temp dir simply stays read-only
+        }
+        profile =
+          mode === "verify"
+            ? verifySandboxProfile({ tempDir })
+            : repairSandboxProfile(worktree, { tempDir })
+        // Point tools at the writable temp dir. For a read-only verifier, also
+        // stop git from opportunistically refreshing the index (which would need
+        // a write to the candidate checkout's metadata).
+        sandboxEnv = { ...input.env, TMPDIR: tempDir }
+        if (mode === "verify") sandboxEnv.GIT_OPTIONAL_LOCKS = "0"
       }
-      const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env, profile))
+      const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, sandboxEnv, profile))
 
           yield* Effect.forkScoped(
             Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {

@@ -113,9 +113,29 @@ describe("milestone 5 — isolated repair workspace (AC5.3)", () => {
       expect(ws.branch).toBe("repair/repair-x1")
       expect(existsSync(ws.worktree)).toBe(true)
       expect(ws.worktree).not.toBe(repo)
-      // The branch exists and points at the base commit.
-      const head = execFileSync("git", ["rev-parse", "repair/repair-x1"], { cwd: repo, encoding: "utf-8" }).trim()
+      // The workspace is an isolated clone with its own .git directory: the
+      // repair branch lives there and points at the base commit.
+      const head = execFileSync("git", ["rev-parse", "repair/repair-x1"], {
+        cwd: ws.worktree,
+        encoding: "utf-8",
+      }).trim()
       expect(head).toBe(baseSha)
+      // The original repository is untouched: no repair branch, main unchanged.
+      expect(
+        execFileSync("git", ["rev-parse", "main"], { cwd: repo, encoding: "utf-8" }).trim(),
+      ).toBe(baseSha)
+      expect(
+        execFileSync("git", ["branch", "--list", "repair/*"], { cwd: repo, encoding: "utf-8" }).trim(),
+      ).toBe("")
+      const wtGitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+        cwd: ws.worktree,
+        encoding: "utf-8",
+      }).trim()
+      const origGitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+        cwd: repo,
+        encoding: "utf-8",
+      }).trim()
+      expect(wtGitDir).not.toBe(origGitDir)
       // The session metadata carries the repair binding for the boundary gate.
       const binding = readRepairBinding(result.metadata)
       expect(binding?.worktree).toBe(ws.worktree)

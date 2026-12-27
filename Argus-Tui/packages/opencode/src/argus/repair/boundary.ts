@@ -26,6 +26,7 @@ import { realpathSync } from "node:fs"
 import path from "node:path"
 import type { SessionID } from "../../session/schema"
 import { Effect } from "effect"
+import { REGISTRY_TOOL_SPECS } from "../../tool/argus-tools.specs.generated"
 
 export const REPAIR_METADATA_KEY = "argus.repair"
 
@@ -112,6 +113,7 @@ export interface RepairViolation {
     | "shell_escape"
     | "verifier_read_only"
     | "delegation_refused"
+    | "tool_not_allowed"
     | "malformed_binding"
     | "session_unavailable"
   message: string
@@ -290,9 +292,43 @@ export function isReadOnlyCommand(command: string): boolean {
 }
 
 /**
+ * Tools a repair-mode session may call. Anything not on this explicit list is
+ * refused, so an unknown registry or MCP tool cannot silently pass through.
+ */
+const REPOSCAN_PHASES: ReadonlySet<string> = new Set(["repo_scan", "source_analysis"])
+const REPAIR_SCAN_TOOLS: ReadonlySet<string> = new Set(
+  REGISTRY_TOOL_SPECS.filter(
+    (spec) => spec.risk !== "unclassified" && spec.phases.some((p) => REPOSCAN_PHASES.has(p)),
+  ).map((spec) => spec.id),
+)
+const META_TOOLS: ReadonlySet<string> = new Set([
+  "argus-capabilities",
+  "argus-collaboration",
+  "argus-intelligence",
+])
+const FILE_READ_TOOLS: ReadonlySet<string> = new Set(["read", "glob", "grep", "list"])
+const FILE_WRITE_TOOLS: ReadonlySet<string> = new Set(["edit", "write", "apply_patch"])
+const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "shell"])
+const REPAIR_ALLOWED: ReadonlySet<string> = new Set([
+  ...FILE_READ_TOOLS,
+  ...FILE_WRITE_TOOLS,
+  ...SHELL_TOOLS,
+  ...META_TOOLS,
+  ...REPAIR_SCAN_TOOLS,
+])
+const VERIFY_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  ...FILE_READ_TOOLS,
+  ...SHELL_TOOLS,
+  ...META_TOOLS,
+  ...REPAIR_SCAN_TOOLS,
+])
+const UNKNOWN_TOOLS_DENIED = true
+
+/**
  * Resolve the repair binding for a session, then check one tool call. Returns
  * undefined for an ordinary session or a compliant call; a violation otherwise.
- * A malformed repair binding fails closed.
+ * A malformed repair binding fails closed. Unknown tools fail closed too: the
+ * repair and verifier modes each have an explicit allowlist.
  */
 export function checkRepairToolCall(
   metadata: unknown,
@@ -313,7 +349,7 @@ export function checkRepairToolCall(
   // Verifier mode is read-only: no file mutations, no delegation, and only
   // read-only shell commands (git log/show/diff/status, bun test, etc.).
   if (binding.mode === "verify") {
-    if (tool === "edit" || tool === "write" || tool === "apply_patch") {
+    if (FILE_WRITE_TOOLS.has(tool)) {
       return {
         code: "verifier_read_only",
         message: `the verifier context is read-only; ${tool} is refused`,
@@ -322,7 +358,7 @@ export function checkRepairToolCall(
     if (tool === "task") {
       return { code: "verifier_read_only", message: "the verifier context is read-only; delegation is refused" }
     }
-    if (tool === "bash" || tool === "shell") {
+    if (SHELL_TOOLS.has(tool)) {
       const command = typeof args.command === "string" ? args.command : ""
       const cwd = typeof args.workdir === "string" && args.workdir ? args.workdir : binding.worktree
       const escape = checkRepairCommand(binding, command, cwd)
@@ -335,6 +371,13 @@ export function checkRepairToolCall(
       }
       return undefined
     }
+    if (UNKNOWN_TOOLS_DENIED && !VERIFY_ALLOWED_TOOLS.has(tool)) {
+      return {
+        code: "tool_not_allowed",
+        message: `the verifier context may not call tool ${tool}`,
+      }
+    }
+    return undefined
   }
 
   if (tool === "task") {
@@ -344,7 +387,7 @@ export function checkRepairToolCall(
     }
   }
 
-  if (tool === "bash" || tool === "shell") {
+  if (SHELL_TOOLS.has(tool)) {
     const command = typeof args.command === "string" ? args.command : ""
     const workdir = typeof args.workdir === "string" && args.workdir ? args.workdir : binding.worktree
     return checkRepairCommand(binding, command, workdir)
@@ -367,6 +410,12 @@ export function checkRepairToolCall(
     }
     return undefined
   }
+  if (UNKNOWN_TOOLS_DENIED && !REPAIR_ALLOWED.has(tool)) {
+    return {
+      code: "tool_not_allowed",
+      message: `a repair session may not call tool ${tool}`,
+    }
+  }
   return undefined
 }
 
@@ -378,33 +427,45 @@ export function shellSandboxAvailable(): boolean {
 }
 
 /**
- * Build the sandbox-exec profile that confines writes to the repair worktree.
- * Reads stay open (the toolchain needs them). Writes are allowed only to:
+ * Build the sandbox-exec profile for a sandboxed shell.
  *
- * - the repair worktree itself,
- * - the repository's git metadata directory (a worktree's .git is a pointer, so
- *   a local commit writes into `<repo>/.git`),
- * - a dedicated per-repair temp directory (never the system temp root),
- * - the standard null/stdio devices.
+ * - Repair mode: writes are allowed only inside the isolated repair worktree
+ *   (which holds its own `.git`, because the workspace is a separate clone) and
+ *   a dedicated per-repair temp directory. The original repository's `.git` is
+ *   never writable.
+ * - Verify mode: only the dedicated temp directory is writable; the detached
+ *   candidate checkout and every git metadata directory are read-only.
  *
- * A symlinked path inside the worktree is resolved by the OS sandbox (`subpath`
- * matches the real path), so a link pointing outside is not writable.
+ * Network is denied in both modes so an integrating/publishing command cannot
+ * leave the machine even if the command-string check were evaded. A symlinked
+ * path inside the worktree is resolved by the OS sandbox, so a link pointing
+ * outside is not writable.
  */
-export function repairSandboxProfile(worktree: string, opts?: { repo?: string; tempDir?: string }): string {
+export function repairSandboxProfile(worktree: string, opts?: { tempDir?: string }): string {
+  const roots: string[] = [resolveReal(worktree)]
+  if (opts?.tempDir) roots.push(resolveReal(opts.tempDir))
+  return sandboxProfile(roots)
+}
+
+export function verifySandboxProfile(opts: { tempDir: string }): string {
+  return sandboxProfile([resolveReal(opts.tempDir)])
+}
+
+function sandboxProfile(writableRoots: string[]): string {
   const esc = (value: string) => value.replace(/"/g, '\\"')
-  const roots = new Set<string>([resolveReal(worktree)])
-  if (opts?.repo) roots.add(resolveReal(path.join(opts.repo, ".git")))
-  if (opts?.tempDir) roots.add(resolveReal(opts.tempDir))
-  const allowed = [...roots].map((root) => `(allow file-write* (subpath "${esc(root)}"))`)
+  const allowed = [...new Set(writableRoots)].map(
+    (root) => `(allow file-write* (subpath "${esc(root)}"))`,
+  )
   return [
     "(version 1)",
     "(allow default)",
+    "(deny network*)",
     "(deny file-write*)",
     ...allowed,
-    "(allow file-write* (literal \"/dev/null\"))",
-    "(allow file-write* (literal \"/dev/stdout\"))",
-    "(allow file-write* (literal \"/dev/stderr\"))",
-    "(allow file-write* (literal \"/dev/dtracehelper\"))",
+    '(allow file-write* (literal "/dev/null"))',
+    '(allow file-write* (literal "/dev/stdout"))',
+    '(allow file-write* (literal "/dev/stderr"))',
+    '(allow file-write* (literal "/dev/dtracehelper"))',
   ].join(" ")
 }
 

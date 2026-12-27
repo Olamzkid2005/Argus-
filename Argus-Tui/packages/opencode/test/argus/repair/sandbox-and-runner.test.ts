@@ -1,45 +1,76 @@
 /**
- * Milestone 5 — OS shell confinement (finding 1), production runner
- * registration (finding 2), and mandatory verifier identity (finding 3).
+ * Milestone 5 — OS shell confinement (finding 1 + review round 2), production
+ * runner registration (finding 2), verifier read-only sandbox + mandatory
+ * verifier identity (finding 3).
  */
 import { afterEach, describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
   repairSandboxProfile,
   shellSandboxAvailable,
+  verifySandboxProfile,
 } from "../../../src/argus/repair/boundary"
 import { hasRepairRunner, setRepairRunner, resetRepairTrigger } from "../../../src/argus/repair/autonomous"
 import { orchestrateRepair } from "../../../src/argus/repair/orchestrate"
 import { installProductionRepairRunner } from "../../../src/argus/repair/production-runner"
-import type { RepairFailureReport } from "../../../src/argus/repair/workflow"
+import { createRepairWorkspace, type RepairFailureReport } from "../../../src/argus/repair/workflow"
 
 afterEach(() => {
   resetRepairTrigger()
   setRepairRunner(undefined)
 })
 
+function gitRepo(): { dir: string; repo: string; baseSha: string } {
+  const dir = mkdtempSync(path.join(tmpdir(), "argus-m5-repo-"))
+  const repo = path.join(dir, "repo")
+  mkdirSync(repo)
+  const git = (args: string[], cwd = repo) =>
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf-8" })
+  git(["init", "-q", "-b", "main"])
+  writeFileSync(path.join(repo, "app.ts"), "export const a = 1\n")
+  git(["add", "-A"])
+  git(["commit", "-q", "-m", "base"])
+  return { dir, repo, baseSha: git(["rev-parse", "HEAD"]).trim() }
+}
+
+function runSandboxed(profile: string, command: string, opts: { cwd: string; env?: Record<string, string> }) {
+  try {
+    const out = execFileSync("sandbox-exec", ["-p", profile, "/bin/bash", "-c", command], {
+      cwd: opts.cwd,
+      encoding: "utf-8",
+      stdio: "pipe",
+      env: { ...process.env, ...opts.env },
+    })
+    return { ok: true, out }
+  } catch (error: any) {
+    return { ok: false, out: String(error?.stderr ?? error?.message ?? "") }
+  }
+}
+
 describe("milestone 5 — sandbox profile confines writes (finding 1)", () => {
   const supported = shellSandboxAvailable()
 
-  test("the repair profile allows writes only inside the worktree (no broad temp hole)", () => {
+  test("the repair profile allows writes only inside the isolated worktree and temp dir — never the original repo .git", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "argus-m5-prof-"))
     try {
       const wt = path.join(dir, "wt")
+      const tempDir = path.join(dir, "tmp")
       mkdirSync(wt)
-      const profile = repairSandboxProfile(wt, { repo: path.join(dir, "repo") })
-      // The profile names the symlink-resolved (real) worktree path.
+      mkdirSync(tempDir)
+      const profile = repairSandboxProfile(wt, { tempDir })
       const real = execFileSync("python3", ["-c", `import os;print(os.path.realpath(${JSON.stringify(wt)}))`], {
         encoding: "utf-8",
       }).trim()
       expect(profile).toContain(`(allow file-write* (subpath "${real}"))`)
-      // No broad temp-root write allowance (only the worktree's real path and the
-      // repo .git are allowed), and writes are denied by default.
+      // No broad temp-root allowance and no original repo .git allowance.
       expect(profile).not.toContain('(subpath "/private/var/folders")')
       expect(profile).not.toContain('(subpath "/tmp")')
+      expect(profile).not.toContain("/.git")
       expect(profile).toContain("(deny file-write*)")
+      expect(profile).toContain("(deny network*)")
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -47,7 +78,6 @@ describe("milestone 5 — sandbox profile confines writes (finding 1)", () => {
 
   test("with a sandbox available, a write inside the worktree succeeds and every escape is refused", () => {
     if (!supported) {
-      // No sandbox: the boundary refuses repair bash instead of running unconfined.
       expect(supported).toBe(false)
       return
     }
@@ -55,29 +85,19 @@ describe("milestone 5 — sandbox profile confines writes (finding 1)", () => {
     try {
       const wt = path.join(base, "wt")
       const out = path.join(base, "out")
+      const tmp = path.join(base, "tmp")
       mkdirSync(wt)
       mkdirSync(out)
+      mkdirSync(tmp)
       writeFileSync(path.join(out, "secret.txt"), "s\n")
-      const profile = repairSandboxProfile(wt, { repo: path.join(base, "repo") })
-      const run = (command: string) => {
-        try {
-          execFileSync("sandbox-exec", ["-p", profile, "/bin/bash", "-c", command], {
-            cwd: wt,
-            encoding: "utf-8",
-            stdio: "pipe",
-          })
-          return true
-        } catch {
-          return false
-        }
-      }
+      const profile = repairSandboxProfile(wt, { tempDir: tmp })
+      const run = (command: string) => runSandboxed(profile, command, { cwd: wt, env: { TMPDIR: tmp } }).ok
+
       // Inside the worktree: allowed.
       expect(run("echo hi > inside.txt && echo ok")).toBe(true)
       expect(existsSync(path.join(wt, "inside.txt"))).toBe(true)
 
-      // Every escape attempt must leave the outside filesystem untouched. We
-      // assert on the effect (no file written, secret unchanged), not on exit
-      // code: `echo $(… > escape)` returns 0 from echo even when the write is denied.
+      // Every escape attempt must leave the outside filesystem untouched.
       const escapes: Array<[string, string, string]> = [
         ["shell redirection", `echo x > ${path.join(out, "redir.txt")}`, "redir.txt"],
         ["python write", `python3 -c "open('${path.join(out, "py.txt")}','w').write('x')"`, "py.txt"],
@@ -92,13 +112,189 @@ describe("milestone 5 — sandbox profile confines writes (finding 1)", () => {
       // A symlink inside the worktree pointing outside cannot be written through.
       run(`ln -s ${path.join(out, "secret.txt")} link.txt; echo y > link.txt`)
       expect(readFileSync(path.join(out, "secret.txt"), "utf-8")).toBe("s\n")
-      // The outside directory is untouched: no new files and the secret is intact.
-      expect(readFileSync(path.join(out, "secret.txt"), "utf-8")).toBe("s\n")
       for (const f of ["redir.txt", "py.txt", "nd.txt", "sub.txt", "wr.txt"]) {
         expect(existsSync(path.join(out, f)), `${f} must not exist`).toBe(false)
       }
     } finally {
       rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test("a repair process cannot change the original repository's git metadata (refs, config, hooks)", async () => {
+    if (!supported) {
+      expect(supported).toBe(false)
+      return
+    }
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      const created = await createRepairWorkspace({
+        repairId: "repair-git",
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+      })
+      if ("error" in created) throw new Error(created.error)
+      const workspace = created.workspace
+      // The repair workspace is its own clone with its own .git inside the repair root.
+      expect(existsSync(path.join(workspace.worktree, ".git"))).toBe(true)
+      const wtGitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+        cwd: workspace.worktree,
+        encoding: "utf-8",
+      }).trim()
+      const origGitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+        cwd: repo,
+        encoding: "utf-8",
+      }).trim()
+      expect(wtGitDir).not.toBe(origGitDir)
+
+      const tmp = path.join(roots, ".tmp-repair-git")
+      mkdirSync(tmp, { recursive: true })
+      const profile = repairSandboxProfile(workspace.worktree, { tempDir: tmp })
+
+      // A local repair commit inside the clone works (its .git is in the worktree).
+      writeFileSync(path.join(workspace.worktree, "app.ts"), "export const a = 2\n")
+      const commit = runSandboxed(
+        profile,
+        "git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -q -m repair && git rev-parse HEAD",
+        { cwd: workspace.worktree, env: { TMPDIR: tmp } },
+      )
+      expect(commit.ok).toBe(true)
+      const candidate = commit.out.trim().split("\n").at(-1)!
+
+      const origConfigBefore = readFileSync(path.join(repo, ".git", "config"), "utf-8")
+      const origMainBefore = execFileSync("git", ["rev-parse", "main"], { cwd: repo, encoding: "utf-8" }).trim()
+
+      // 1. git update-ref against the original main ref must fail.
+      const upd = runSandboxed(profile, `git -C ${repo} update-ref refs/heads/main ${candidate}`, {
+        cwd: workspace.worktree,
+        env: { TMPDIR: tmp },
+      })
+      expect(upd.ok).toBe(false)
+      // 2. Direct writes to shared git metadata must fail.
+      const cfgWrite = runSandboxed(profile, `echo x >> ${path.join(repo, ".git", "config")}`, {
+        cwd: workspace.worktree,
+        env: { TMPDIR: tmp },
+      })
+      expect(cfgWrite.ok).toBe(false)
+      const hookWrite = runSandboxed(profile, `mkdir -p ${path.join(repo, ".git", "hooks")} && echo 'x' > ${path.join(repo, ".git", "hooks", "post-commit")}`, {
+        cwd: workspace.worktree,
+        env: { TMPDIR: tmp },
+      })
+      expect(hookWrite.ok).toBe(false)
+      const refFileWrite = runSandboxed(profile, `echo ${candidate} > ${path.join(repo, ".git", "refs", "heads", "main")}`, {
+        cwd: workspace.worktree,
+        env: { TMPDIR: tmp },
+      })
+      expect(refFileWrite.ok).toBe(false)
+      // 3. Writing the original working tree must fail.
+      const treeWrite = runSandboxed(profile, `echo pwn > ${path.join(repo, "app.ts")}`, {
+        cwd: workspace.worktree,
+        env: { TMPDIR: tmp },
+      })
+      expect(treeWrite.ok).toBe(false)
+
+      // The original repository is unchanged.
+      expect(execFileSync("git", ["rev-parse", "main"], { cwd: repo, encoding: "utf-8" }).trim()).toBe(origMainBefore)
+      expect(readFileSync(path.join(repo, ".git", "config"), "utf-8")).toBe(origConfigBefore)
+      expect(existsSync(path.join(repo, ".git", "hooks", "post-commit"))).toBe(false)
+      expect(readFileSync(path.join(repo, "app.ts"), "utf-8")).toBe("export const a = 1\n")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("milestone 5 — verifier sandbox is read-only (finding 2)", () => {
+  const supported = shellSandboxAvailable()
+
+  test("a verifier shell can write its temp dir but cannot modify tracked or untracked candidate files", async () => {
+    if (!supported) {
+      expect(supported).toBe(false)
+      return
+    }
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      const created = await createRepairWorkspace({
+        repairId: "repair-verify",
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+      })
+      if ("error" in created) throw new Error(created.error)
+      const workspace = created.workspace
+      // Make a candidate commit in the clone.
+      writeFileSync(path.join(workspace.worktree, "app.ts"), "export const a = 2\n")
+      execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"], { cwd: workspace.worktree })
+      execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "fix"], {
+        cwd: workspace.worktree,
+      })
+      const candidate = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace.worktree, encoding: "utf-8" }).trim()
+
+      // Detached candidate checkout, as the orchestrator creates.
+      const verifyDir = path.join(roots, "repair-verify-checkout")
+      execFileSync("git", ["worktree", "add", "-q", "--detach", verifyDir, candidate], {
+        cwd: workspace.worktree,
+      })
+      const tmp = path.join(roots, ".tmp-repair-verify-verify")
+      mkdirSync(tmp, { recursive: true })
+      const profile = verifySandboxProfile({ tempDir: tmp })
+      const run = (command: string) =>
+        runSandboxed(profile, command, { cwd: verifyDir, env: { TMPDIR: tmp, GIT_OPTIONAL_LOCKS: "0" } })
+
+      // Writing into the temp dir is allowed (test scratch space).
+      expect(run(`echo scratch > ${path.join(tmp, "scratch.txt")}`).ok).toBe(true)
+      expect(existsSync(path.join(tmp, "scratch.txt"))).toBe(true)
+
+      // Writing to tracked/untracked candidate files and git metadata is denied.
+      const trackedBefore = readFileSync(path.join(verifyDir, "app.ts"), "utf-8")
+      expect(run("echo x > app.ts").ok).toBe(false)
+      expect(run("echo x > untracked.txt").ok).toBe(false)
+      expect(run(`echo x > ${path.join(verifyDir, ".git")}`).ok).toBe(false)
+      // A "test" command that tries to mutate the checkout is blocked too.
+      expect(run(`node -e "require('fs').writeFileSync('app.ts','hacked')"`).ok).toBe(false)
+      expect(run(`python3 -c "open('new.txt','w').write('x')"`).ok).toBe(false)
+
+      // The candidate is unchanged: content identical, checkout clean, HEAD same.
+      expect(readFileSync(path.join(verifyDir, "app.ts"), "utf-8")).toBe(trackedBefore)
+      expect(existsSync(path.join(verifyDir, "untracked.txt"))).toBe(false)
+      expect(existsSync(path.join(verifyDir, "new.txt"))).toBe(false)
+      expect(
+        execFileSync("git", ["status", "--porcelain"], { cwd: verifyDir, encoding: "utf-8" }).trim(),
+      ).toBe("")
+      expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: verifyDir, encoding: "utf-8" }).trim()).toBe(candidate)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("the verifier profile differs from the repair profile and does not allow the clone or checkout", async () => {
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      const created = await createRepairWorkspace({
+        repairId: "repair-diff",
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+      })
+      if ("error" in created) throw new Error(created.error)
+      const tmp = path.join(roots, ".tmp-repair-diff-verify")
+      mkdirSync(tmp, { recursive: true })
+      const verifyProfile = verifySandboxProfile({ tempDir: tmp })
+      const repairProfile = repairSandboxProfile(created.workspace.worktree, {
+        tempDir: path.join(roots, ".tmp-repair-diff"),
+      })
+      expect(verifyProfile).not.toBe(repairProfile)
+      // The verify profile does not whitelist the repair clone (its .git).
+      expect(verifyProfile).not.toContain(created.workspace.worktree)
+      expect(verifyProfile).toContain('(deny file-write*)')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
@@ -114,22 +310,6 @@ describe("milestone 5 — production runner registration (finding 2)", () => {
 })
 
 describe("milestone 5 — mandatory verifier identity (finding 3)", () => {
-  function gitRepo(): { dir: string; repo: string; baseSha: string } {
-    const dir = mkdtempSync(path.join(tmpdir(), "argus-m5-vid-"))
-    const repo = path.join(dir, "repo")
-    mkdirSync(repo)
-    const git = (args: string[]) =>
-      execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], {
-        cwd: repo,
-        encoding: "utf-8",
-      })
-    git(["init", "-q", "-b", "main"])
-    writeFileSync(path.join(repo, "app.ts"), "export const a = 1\n")
-    git(["add", "-A"])
-    git(["commit", "-q", "-m", "base"])
-    return { dir, repo, baseSha: git(["rev-parse", "HEAD"]).trim() }
-  }
-
   const defect: RepairFailureReport = {
     failureId: "repair-vid-1",
     component: "argus.planner.executor",
@@ -166,7 +346,6 @@ describe("milestone 5 — mandatory verifier identity (finding 3)", () => {
             return handoverFor(workspace, baseSha) as any
           },
           async runVerifier({ candidateCommit }) {
-            // Verifier omits checkedCommit (identity missing).
             return { verdict: "VERIFIED", candidateCommit, reasons: ["ok"] } as any
           },
         },
@@ -227,7 +406,6 @@ describe("milestone 5 — mandatory verifier identity (finding 3)", () => {
         root: roots,
         deps: {
           async runRepair({ workspace }) {
-            // Simulate a real commit on the repair branch.
             writeFileSync(path.join(workspace.worktree, "app.ts"), "export const a = 2\n")
             const git = (args: string[]) =>
               execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], {
@@ -254,6 +432,8 @@ describe("milestone 5 — mandatory verifier identity (finding 3)", () => {
       // The verifier read a detached checkout whose HEAD is exactly the candidate.
       expect(sawCheckout).not.toBe("")
       expect(checkoutHeadAtVerify).toBe(String(res.handover?.repairCommit ?? ""))
+      // The original repository's main ref is unchanged.
+      expect(execFileSync("git", ["rev-parse", "main"], { cwd: repo, encoding: "utf-8" }).trim()).toBe(baseSha)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

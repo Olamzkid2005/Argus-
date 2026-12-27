@@ -47,8 +47,8 @@ async function runTurn(input: {
   metadata: Record<string, unknown>
   prompt: string
   model: { providerID: string; modelID: string }
-}): Promise<{ text: string; sessionID: string }> {
-  let out = { text: "", sessionID: "" }
+}): Promise<{ text: string; sessionID: string; toolFailed: boolean }> {
+  let out = { text: "", sessionID: "", toolFailed: false }
   const turn = Effect.gen(function* () {
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
@@ -59,9 +59,14 @@ async function runTurn(input: {
       model: input.model as never,
       parts: [{ type: "text", text: input.prompt }],
     })
-    yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.ignore)
+    // A failed or interrupted agent turn must fail the attempt: do NOT ignore
+    // the loop's failure. The exit is checked after the effect completes.
+    yield* prompt.loop({ sessionID: chat.id })
     const msgs = yield* sessions.messages({ sessionID: chat.id })
     const assistant = msgs.filter((m) => m.info.role === "assistant").at(-1)
+    const toolFailed = msgs.some((m) =>
+      m.parts.some((p: any) => p.type === "tool" && p.state?.status === "error"),
+    )
     out = {
       text:
         assistant?.parts
@@ -70,6 +75,7 @@ async function runTurn(input: {
           .join(" ")
           .trim() ?? "",
       sessionID: String(chat.id),
+      toolFailed,
     }
   })
   // Bind the turn to an instance whose directory IS the repair worktree (or the
@@ -83,15 +89,42 @@ async function runTurn(input: {
   return out
 }
 
-function parseVerdict(text: string): RepairVerdict {
-  const upper = text.toUpperCase()
-  if (upper.includes("REJECTED")) return "REJECTED"
-  if (upper.includes("INSUFFICIENT_EVIDENCE") || upper.includes("INSUFFICIENT EVIDENCE"))
-    return "INSUFFICIENT_EVIDENCE"
-  if (upper.includes("VERIFIED_WITH_LIMITATIONS") || upper.includes("VERIFIED WITH LIMITATIONS"))
-    return "VERIFIED_WITH_LIMITATIONS"
-  if (upper.includes("VERIFIED")) return "VERIFIED"
-  return "INSUFFICIENT_EVIDENCE"
+/**
+ * Parse the verifier's verdict from its reply text. This is an EXACT standalone
+ * parser, never a substring match:
+ *
+ * - `NOT VERIFIED` and `UNVERIFIED` are explicit negatives (REJECTED), never
+ *   VERIFIED.
+ * - An explicit `Verdict: <token>` declaration wins.
+ * - Otherwise every exact standalone verdict token is collected; a single
+ *   verdict is used, and multi-token/ambiguous, missing or empty output yields
+ *   INSUFFICIENT_EVIDENCE — never VERIFIED.
+ * - A failed tool execution during the turn always yields INSUFFICIENT_EVIDENCE.
+ */
+export function parseVerdict(text: string, opts: { toolFailed?: boolean } = {}): RepairVerdict {
+  if (opts.toolFailed) return "INSUFFICIENT_EVIDENCE"
+  const raw = (text ?? "").trim()
+  if (!raw) return "INSUFFICIENT_EVIDENCE"
+  const upper = raw.toUpperCase()
+  // Explicit negations always win and can never produce VERIFIED.
+  if (/\bNOT\s+VERIFIED\b/.test(upper) || /\bUNVERIFIED\b/.test(upper)) return "REJECTED"
+
+  const normalize = (token: string) => token.replace(/\s+/g, "_") as RepairVerdict
+  const tokenRe = /\b(VERIFIED_WITH_LIMITATIONS|VERIFIED WITH LIMITATIONS|INSUFFICIENT_EVIDENCE|INSUFFICIENT EVIDENCE|VERIFIED|REJECTED)\b/g
+
+  // 1. An explicit declaration line/field. Bound the token arm so a negated
+  //    declaration ("Verdict: NOT VERIFIED") is not captured here.
+  const declRe =
+    /VERDICT\s*[:\-]\s*\**\s*(VERIFIED_WITH_LIMITATIONS|VERIFIED WITH LIMITATIONS|INSUFFICIENT_EVIDENCE|INSUFFICIENT EVIDENCE|VERIFIED|REJECTED)\b/
+  const decl = upper.match(declRe)
+  if (decl?.[1]) return normalize(decl[1])
+
+  // 2. Exact standalone tokens only.
+  const found = new Set<string>()
+  let match: RegExpExecArray | null
+  while ((match = tokenRe.exec(upper))) found.add(normalize(match[1]!))
+  if (found.size !== 1) return "INSUFFICIENT_EVIDENCE"
+  return [...found][0] as RepairVerdict
 }
 
 /** Read the HEAD SHA of the checkout the verifier just inspected (git state). */
@@ -167,11 +200,17 @@ export function productionRepairDeps(): OrchestrationDeps {
       })
       // Derive the checked SHA from the checkout's actual git state, not the prompt.
       const checked = await headSha(checkout)
+      const verdict = turn.toolFailed
+        ? "INSUFFICIENT_EVIDENCE"
+        : parseVerdict(turn.text)
       return {
-        verdict: parseVerdict(turn.text),
+        verdict,
         candidateCommit,
         checkedCommit: checked,
-        reasons: [turn.text.slice(0, 800)],
+        reasons: [
+          ...(turn.toolFailed ? ["a tool execution failed during verification"] : []),
+          turn.text.slice(0, 800),
+        ],
       }
     },
   }

@@ -13,7 +13,7 @@
  * types; adds only the worktree/branch/session binding and the verdict gate.
  */
 import { execFile } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, mkdirSync } from "node:fs"
 import path from "node:path"
 import { REPAIR_METADATA_KEY, type RepairBinding } from "./boundary"
 import { classifyFailure } from "../self-maintenance/classification"
@@ -128,9 +128,12 @@ export interface RepairWorkspace {
 }
 
 /**
- * Create an isolated repair worktree and branch at baseSha, under `root`.
- * Returns the binding and the session metadata to persist so the repair session
- * is bound to this worktree and subject to the runtime boundary.
+ * Create an isolated repair workspace and branch at baseSha, under `root`.
+ * The workspace is a separate git clone of the repository (with its own `.git`
+ * directory inside the repair root), so the original repository's git metadata
+ * (`main` ref, config, hooks, other refs) is never writable by the repair
+ * process. Returns the binding and the session metadata to persist so the
+ * repair session is bound to this workspace and subject to the runtime boundary.
  */
 export async function createRepairWorkspace(input: {
   repairId: string
@@ -142,8 +145,14 @@ export async function createRepairWorkspace(input: {
   const branch = `repair/${input.repairId}`
   const worktree = path.join(input.root, input.repairId)
   if (existsSync(worktree)) return { error: `repair worktree already exists: ${worktree}` }
-  const created = await git(["worktree", "add", "-b", branch, worktree, input.baseSha], input.repo, 60_000)
-  if (created.code !== 0) return { error: `git worktree creation failed: ${created.text.slice(0, 300)}` }
+  mkdirSync(input.root, { recursive: true })
+  // A shared-objects clone writes new objects into its OWN `.git/objects` (the
+  // alternates file only reads the original objects), so a local repair commit
+  // works without touching the original repository.
+  const cloned = await git(["clone", "--quiet", "--shared", path.resolve(input.repo), worktree], input.root, 60_000)
+  if (cloned.code !== 0) return { error: `repair workspace creation failed: ${cloned.text.slice(0, 300)}` }
+  const branched = await git(["checkout", "--quiet", "-b", branch, input.baseSha], worktree, 60_000)
+  if (branched.code !== 0) return { error: `repair branch creation failed: ${branched.text.slice(0, 300)}` }
   const workspace: RepairWorkspace = {
     repairId: input.repairId,
     repo: path.resolve(input.repo),

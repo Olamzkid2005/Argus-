@@ -164,9 +164,30 @@ async function checkoutCandidate(input: {
   return { checkout, checkedSha: head.text }
 }
 
-/** Read the SHA the candidate checkout is actually at now (immutability check). */
-function checkoutHead(checkout: string): Promise<string | undefined> {
-  return gitOut(["rev-parse", "HEAD"], checkout).then((r) => (r.code === 0 ? r.text : undefined))
+interface CheckoutState {
+  head?: string
+  tree?: string
+  clean?: boolean
+  status?: string
+}
+
+/** Capture the candidate checkout's content identity and cleanliness. */
+async function checkoutState(checkout: string): Promise<CheckoutState> {
+  const head = await gitOut(["rev-parse", "HEAD"], checkout)
+  if (head.code !== 0) return {}
+  const tree = await gitOut(["rev-parse", "HEAD^{tree}"], checkout)
+  const status = await gitOut(["status", "--porcelain"], checkout)
+  return {
+    head: head.text,
+    tree: tree.code === 0 ? tree.text : undefined,
+    clean: status.code === 0 && status.text === "",
+    status: status.text,
+  }
+}
+
+async function commitTree(repo: string, commit: string): Promise<string | undefined> {
+  const r = await gitOut(["rev-parse", `${commit}^{tree}`], repo)
+  return r.code === 0 ? r.text : undefined
 }
 
 export async function orchestrateRepair(input: {
@@ -234,8 +255,10 @@ export async function orchestrateRepair(input: {
 
     // Independent verifier context: a detached checkout of the exact candidate
     // commit. The checked SHA is derived from git state, not trusted from a string.
+    // The candidate lives in the isolated repair clone, so the checkout is
+    // created from that clone (the original repository is never touched).
     const checkout = await checkoutCandidate({
-      repo: input.repo,
+      repo: workspace.worktree,
       candidateCommit: handover.repairCommit,
       root: input.root,
       name: attempt === 1 ? input.report.failureId : `${input.report.failureId}-a${attempt}`,
@@ -246,6 +269,20 @@ export async function orchestrateRepair(input: {
     }
     if (checkout.checkedSha !== handover.repairCommit) {
       const message = `candidate checkout is at ${checkout.checkedSha}, not ${handover.repairCommit}`
+      attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
+    }
+    // Content identity, not just HEAD equality: the checkout must be clean and
+    // its tree must match the candidate commit before the verifier runs.
+    const candidateTree = await commitTree(workspace.worktree, handover.repairCommit)
+    const before = await checkoutState(checkout.checkout)
+    if (!before.clean) {
+      const message = `candidate checkout is not clean before verification: ${before.status ?? "unknown"}`
+      attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
+    }
+    if (candidateTree && before.tree !== candidateTree) {
+      const message = `candidate checkout tree ${before.tree} does not match candidate ${candidateTree}`
       attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
     }
@@ -282,10 +319,21 @@ export async function orchestrateRepair(input: {
       attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
     }
-    // The candidate checkout must still be at the candidate commit (immutability).
-    const still = await checkoutHead(checkout.checkout)
-    if (still !== handover.repairCommit) {
-      const message = `candidate checkout moved to ${still ?? "unknown"} during verification`
+    // The candidate checkout must be unchanged after verification: same HEAD,
+    // same tree content, and still clean (no tracked or untracked changes).
+    const after = await checkoutState(checkout.checkout)
+    if (after.head !== handover.repairCommit) {
+      const message = `candidate checkout moved to ${after.head ?? "unknown"} during verification`
+      attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
+    }
+    if (candidateTree && after.tree !== candidateTree) {
+      const message = `candidate checkout content changed during verification (${after.tree} != ${candidateTree})`
+      attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
+    }
+    if (!after.clean) {
+      const message = `candidate checkout was modified during verification: ${after.status ?? "unknown"}`
       attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
     }

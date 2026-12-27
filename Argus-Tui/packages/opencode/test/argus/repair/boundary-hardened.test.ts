@@ -123,3 +123,41 @@ describe("milestone 5 — verifier context is read-only (finding 6)", () => {
     ).toBe("verifier_read_only")
   })
 })
+
+describe("milestone 5 — unknown tools are denied in repair and verifier modes (review round 2)", () => {
+  const root = "/tmp/argus-m5-wt3"
+  const repair = binding(root, "/tmp/argus-m5-orig3", "repair")
+  const verify = binding(root, "/tmp/argus-m5-orig3", "verify")
+
+  test("an unknown registry tool is refused in a repair session, not passed through", () => {
+    const v = checkRepairToolCall({ [REPAIR_METADATA_KEY]: repair }, "custom-registry-tool", {
+      target: "/tmp/argus-m5-orig3/app.ts",
+      path: "/etc/passwd",
+    })
+    expect(v?.code).toBe("tool_not_allowed")
+  })
+
+  test("an unknown MCP tool is refused in a repair session, not passed through", () => {
+    const v = checkRepairToolCall({ [REPAIR_METADATA_KEY]: repair }, "mcp__filesystem__write_file", {
+      path: "/tmp/argus-m5-orig3/app.ts",
+      content: "x",
+    })
+    expect(v?.code).toBe("tool_not_allowed")
+  })
+
+  test("an unknown tool is refused in the verifier context too", () => {
+    const v = checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "mcp__shell__exec", {
+      command: "touch /tmp/argus-m5-orig3/x",
+    })
+    expect(v?.code).toBe("tool_not_allowed")
+  })
+
+  test("an allowed read-only tool in the verifier context is still permitted", () => {
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "read", { filePath: path.join(root, "app.ts") }),
+    ).toBeUndefined()
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: repair }, "read", { filePath: path.join(root, "app.ts") }),
+    ).toBeUndefined()
+  })
+})

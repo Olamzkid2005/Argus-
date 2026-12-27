@@ -109,8 +109,30 @@ test.skipIf(!live)(
       // The repair started in the background while the caller continued.
       expect(inFlightRepairs().length).toBe(1)
 
-      // 2. Let the production runner drive Code Refactor + Verifier to completion.
+      // 2. Controlled concurrent investigation: an independent task keeps making
+      //    progress while the real Code Refactor and Verifier turns run. Each
+      //    step records whether the repair was still in flight at that moment.
+      let repairSettled = false
+      void inFlightRepairs()[0]!.then(() => {
+        repairSettled = true
+      })
+      const investigation: Array<{ step: number; duringRepair: boolean }> = []
+      let stopInvestigation = false
+      const investigationTask = (async () => {
+        for (let step = 1; step <= 8 && !stopInvestigation; step++) {
+          await new Promise((r) => setTimeout(r, 250))
+          investigation.push({ step, duringRepair: !repairSettled })
+        }
+      })()
+
+      // 3. Let the production runner drive Code Refactor + Verifier to completion.
       const results = await drainRepairs()
+      stopInvestigation = true
+      await investigationTask
+      console.log("LIVE5-INVESTIGATION", JSON.stringify(investigation))
+      // The investigation really progressed while the repair was still running.
+      expect(investigation.length).toBeGreaterThan(0)
+      expect(investigation.some((s) => s.duringRepair)).toBe(true)
       const result = results[0]!
       console.log(
         "LIVE5-RESULT",
@@ -141,7 +163,7 @@ test.skipIf(!live)(
       expect(result.verification?.checkedCommit).toBe(result.handover?.repairCommit)
       expect(["VERIFIED", "VERIFIED_WITH_LIMITATIONS"]).toContain(result.verification?.verdict ?? "")
       expect(result.decision).toBe("await_user_approval")
-      // 3. No merge or push: the original branch is untouched.
+      // 4. No merge or push: the original branch and remote state are untouched.
       const mainHead = execFileSync("git", ["rev-parse", "main"], { cwd: repo, encoding: "utf-8" }).trim()
       expect(mainHead).toBe(baseSha)
       expect(result.integration?.autoMerged).toBe(false)
