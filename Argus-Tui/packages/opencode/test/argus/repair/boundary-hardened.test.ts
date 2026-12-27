@@ -122,6 +122,24 @@ describe("milestone 5 — verifier context is read-only (finding 6)", () => {
       checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", { command: "touch new.ts", workdir: verifyRoot })?.code,
     ).toBe("verifier_read_only")
   })
+
+  test("the verifier context allows benign read-only probes and version checks", () => {
+    for (const command of [
+      "which bun",
+      "command -v bun",
+      "bun --version",
+      "node --version",
+      "git --version",
+      "echo ok",
+      `bun -e "console.log(1 + 1)"`,
+      "git diff main..HEAD && echo done",
+    ]) {
+      expect(
+        checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", { command, workdir: verifyRoot }),
+        `expected allowed: ${command}`,
+      ).toBeUndefined()
+    }
+  })
 })
 
 describe("milestone 5 — unknown tools are denied in repair and verifier modes (review round 2)", () => {

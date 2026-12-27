@@ -278,8 +278,10 @@ export function checkRepairCommand(
 
 /** Shell commands the read-only verifier context may run. */
 const VERIFY_ALLOWED = [
-  /^\s*git\s+(status|log|show|diff|rev-parse|branch\s+--list|cat-file|ls-files|blame)\b/,
-  /^\s*(cat|head|tail|ls|grep|rg|find|wc|stat|file|pwd)\b/,
+  /^\s*git\s+(status|log|show|diff|rev-parse|branch\s+--list|cat-file|ls-files|blame|grep|merge-base|describe|remote\s+-v)\b/,
+  /^\s*(cat|head|tail|ls|grep|rg|find|wc|stat|file|pwd|which|type|command\s+-v|uname|sw_vers|id|whoami|echo|diff|cmp|sort|uniq|cut|tr|dirname|basename|realpath|readlink|shasum|sha256sum|md5|awk|sed\s+-n)\b/,
+  /^\s*(bun|npm|npx|node|python3?|pytest|git)\s+(--version|-v|version)\b/,
+  /^\s*(bun|npm|npx|node|python3?|pytest)\s+(-e|-c|--eval)\b/,
   /^\s*(bun|npm|npx|node|python3?|pytest)\s+(test|typecheck|run\b|--test)/,
   /^\s*(bun|npm|npx)\s+(test|typecheck|vitest)\b/,
 ]
