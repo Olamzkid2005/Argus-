@@ -132,6 +132,9 @@ describe("milestone 5 — verifier context is read-only (finding 6)", () => {
       "git --version",
       "echo ok",
       `bun -e "console.log(1 + 1)"`,
+      `bun -e "const x = 1; console.log(x)"`,
+      `bun -e 'const y = [1, 2, 3].slice(1).reduce((a, b) => a + b, 0); console.log(y)'`,
+      `node -e "const x = 1; console.log(x)"`,
       "git diff main..HEAD && echo done",
     ]) {
       expect(
@@ -139,6 +142,12 @@ describe("milestone 5 — verifier context is read-only (finding 6)", () => {
         `expected allowed: ${command}`,
       ).toBeUndefined()
     }
+    expect(
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "bash", {
+        command: "bun test && touch new.ts",
+        workdir: verifyRoot,
+      })?.code,
+    ).toBe("verifier_read_only")
   })
 })
 

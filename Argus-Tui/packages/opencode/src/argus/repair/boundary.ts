@@ -161,12 +161,71 @@ const INTEGRATING_GIT = [
 /** Command wrappers that can hide a nested command or relocate cwd. */
 const WRAPPERS = new Set(["env", "sudo", "nohup", "nice", "command", "exec", "time", "xargs", "timeout", "stdbuf"])
 
-/** Split a shell command into rough simple-command segments. */
+/**
+ * Split a shell command into simple-command segments. Semicolons, pipes and
+ * newlines inside single or double quotes are data, not command separators (so
+ * `bun -e "const x = 1; ..."` stays one segment). Command substitution in
+ * backticks or `$()` is still split out for inspection.
+ */
 function segments(command: string): string[] {
-  return command
-    .split(/(?:\n|;|&&|\|\||\|(?!\|)|`|\$\()/)
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const out: string[] = []
+  let current = ""
+  let quote: '"' | "'" | null = null
+  const push = () => {
+    const trimmed = current.trim()
+    if (trimmed) out.push(trimmed)
+    current = ""
+  }
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    if (quote === "'") {
+      current += ch
+      if (ch === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < command.length) {
+        current += ch + command[++i]!
+        continue
+      }
+      if (ch === '"') {
+        quote = null
+        current += ch
+        continue
+      }
+      // Bash still evaluates command substitution inside double quotes.
+      if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+        push()
+        if (ch === "$") i++
+        continue
+      }
+      current += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      current += ch + command[++i]!
+      continue
+    }
+    const two = command.slice(i, i + 2)
+    if (ch === "\n" || ch === ";" || ch === "|" || ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+      push()
+      if (two === "||" || (ch === "$" && command[i + 1] === "(")) i++
+      continue
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      push()
+      i++
+      continue
+    }
+    current += ch
+  }
+  push()
+  return out
 }
 
 /** Split one command segment into tokens, respecting simple quoting. */
