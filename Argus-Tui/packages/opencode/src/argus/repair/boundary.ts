@@ -378,20 +378,33 @@ export function shellSandboxAvailable(): boolean {
 }
 
 /**
- * Build the sandbox-exec profile that confines writes to the repair worktree
- * (and reads everywhere, so the toolchain still works).
+ * Build the sandbox-exec profile that confines writes to the repair worktree.
+ * Reads stay open (the toolchain needs them). Writes are allowed only to:
+ *
+ * - the repair worktree itself,
+ * - the repository's git metadata directory (a worktree's .git is a pointer, so
+ *   a local commit writes into `<repo>/.git`),
+ * - a dedicated per-repair temp directory (never the system temp root),
+ * - the standard null/stdio devices.
+ *
+ * A symlinked path inside the worktree is resolved by the OS sandbox (`subpath`
+ * matches the real path), so a link pointing outside is not writable.
  */
-export function repairSandboxProfile(worktree: string): string {
-  const escaped = worktree.replace(/"/g, '\\"')
+export function repairSandboxProfile(worktree: string, opts?: { repo?: string; tempDir?: string }): string {
+  const esc = (value: string) => value.replace(/"/g, '\\"')
+  const roots = new Set<string>([resolveReal(worktree)])
+  if (opts?.repo) roots.add(resolveReal(path.join(opts.repo, ".git")))
+  if (opts?.tempDir) roots.add(resolveReal(opts.tempDir))
+  const allowed = [...roots].map((root) => `(allow file-write* (subpath "${esc(root)}"))`)
   return [
     "(version 1)",
     "(allow default)",
     "(deny file-write*)",
-    `(allow file-write* (subpath "${escaped}"))`,
-    `(allow file-write* (subpath "/private/var/folders"))`,
+    ...allowed,
     "(allow file-write* (literal \"/dev/null\"))",
     "(allow file-write* (literal \"/dev/stdout\"))",
     "(allow file-write* (literal \"/dev/stderr\"))",
+    "(allow file-write* (literal \"/dev/dtracehelper\"))",
   ].join(" ")
 }
 

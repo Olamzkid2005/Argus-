@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process"
+import path from "node:path"
 /**
  * Milestone 5 — repair orchestration.
  *
@@ -33,6 +35,8 @@ export interface OrchestrationDeps {
   runVerifier(input: {
     workspace: RepairWorkspace
     candidateCommit: string
+    /** Detached, immutable checkout of the candidate commit the verifier reads. */
+    checkout: string
     prompt: string
   }): Promise<VerifierReport>
 }
@@ -125,6 +129,46 @@ export function verificationPromptFor(input: {
  * flow without pretending the repair succeeded. A verified repair is returned
  * awaiting the user; nothing is merged.
  */
+/** Run git and return stdout text + exit code (never throws). */
+function gitOut(args: string[], cwd: string): Promise<{ code: number; text: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-c", "core.hooksPath=/dev/null", ...args],
+      { cwd, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        resolve({ code: error ? 1 : 0, text: String(stdout || stderr || "").trim() })
+      },
+    )
+  })
+}
+
+/**
+ * Create a detached, immutable checkout of the exact candidate commit for the
+ * verifier to read. Returns the checkout path and the SHA git actually checked
+ * out (derived from git state, never from a caller-supplied string).
+ */
+async function checkoutCandidate(input: {
+  repo: string
+  candidateCommit: string
+  root: string
+  name: string
+}): Promise<{ checkout: string; checkedSha: string } | { error: string }> {
+  const exists = await gitOut(["cat-file", "-e", input.candidateCommit + "^{commit}"], input.repo)
+  if (exists.code !== 0) return { error: `candidate commit ${input.candidateCommit} does not exist` }
+  const checkout = path.join(input.root, input.name + "-verify")
+  const created = await gitOut(["worktree", "add", "--detach", checkout, input.candidateCommit], input.repo)
+  if (created.code !== 0) return { error: `candidate checkout failed: ${created.text.slice(0, 200)}` }
+  const head = await gitOut(["rev-parse", "HEAD"], checkout)
+  if (head.code !== 0) return { error: "could not read the candidate checkout HEAD" }
+  return { checkout, checkedSha: head.text }
+}
+
+/** Read the SHA the candidate checkout is actually at now (immutability check). */
+function checkoutHead(checkout: string): Promise<string | undefined> {
+  return gitOut(["rev-parse", "HEAD"], checkout).then((r) => (r.code === 0 ? r.text : undefined))
+}
+
 export async function orchestrateRepair(input: {
   report: RepairFailureReport
   repo: string
@@ -188,11 +232,30 @@ export async function orchestrateRepair(input: {
       return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: valid.error }
     }
 
+    // Independent verifier context: a detached checkout of the exact candidate
+    // commit. The checked SHA is derived from git state, not trusted from a string.
+    const checkout = await checkoutCandidate({
+      repo: input.repo,
+      candidateCommit: handover.repairCommit,
+      root: input.root,
+      name: attempt === 1 ? input.report.failureId : `${input.report.failureId}-a${attempt}`,
+    })
+    if ("error" in checkout) {
+      attempts.push({ attempt, workspace, handover, decision: "failed", error: checkout.error })
+      return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: checkout.error }
+    }
+    if (checkout.checkedSha !== handover.repairCommit) {
+      const message = `candidate checkout is at ${checkout.checkedSha}, not ${handover.repairCommit}`
+      attempts.push({ attempt, workspace, handover, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
+    }
+
     let verification: VerifierReport
     try {
       verification = await input.deps.runVerifier({
         workspace,
         candidateCommit: handover.repairCommit,
+        checkout: checkout.checkout,
         prompt: verificationPromptFor({
           report: input.report,
           workspace,
@@ -207,10 +270,22 @@ export async function orchestrateRepair(input: {
       return { started: true, classification, attempts, workspace, handover, decision: "abandon", error: message }
     }
 
-    // The verifier must report on exactly the candidate commit it was asked to
-    // review — a mismatch is not a verified repair.
-    if (verification.checkedCommit && verification.checkedCommit !== handover.repairCommit) {
+    // The verifier identity is MANDATORY: it must name the commit it checked, and
+    // that must equal the exact candidate SHA. Missing or mismatched is not verified.
+    if (!verification.checkedCommit) {
+      const message = "verifier did not report which commit it checked (checkedCommit missing)"
+      attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
+    }
+    if (verification.checkedCommit !== handover.repairCommit) {
       const message = `verifier checked ${verification.checkedCommit}, not the candidate ${handover.repairCommit}`
+      attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
+      return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
+    }
+    // The candidate checkout must still be at the candidate commit (immutability).
+    const still = await checkoutHead(checkout.checkout)
+    if (still !== handover.repairCommit) {
+      const message = `candidate checkout moved to ${still ?? "unknown"} during verification`
       attempts.push({ attempt, workspace, handover, verification, decision: "failed", error: message })
       return { started: true, classification, attempts, workspace, handover, verification, decision: "abandon", error: message }
     }

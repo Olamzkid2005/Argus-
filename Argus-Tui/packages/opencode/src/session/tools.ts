@@ -11,7 +11,18 @@ import { Truncate } from "@/tool/truncate"
 
 import { Plugin } from "@/plugin"
 import { readEngagementBinding, type EngagementBinding } from "@/argus/engagement/session-binding"
-import { enforceRepairBoundary } from "@/argus/repair/boundary"
+import { enforceRepairBoundary, readRepairBinding } from "@/argus/repair/boundary"
+
+function readRepairBindingSafe(metadata: unknown) {
+  try {
+    return readRepairBinding(metadata)
+  } catch {
+    // A malformed binding is refused by enforceRepairBoundary; here it simply
+    // yields no binding, and the shell treats "malformed present" as fail-closed
+    // only via the boundary gate.
+    return undefined
+  }
+}
 import type { TaskPromptOps } from "@/tool/task"
 import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
 import { Effect } from "effect"
@@ -87,6 +98,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       effectivePermission,
       engagementId: engagement?.engagementId,
       engagementTarget: engagement?.target,
+      repairBinding: readRepairBindingSafe(input.session.metadata),
     },
     agent: input.agent.name,
     messages: input.messages,

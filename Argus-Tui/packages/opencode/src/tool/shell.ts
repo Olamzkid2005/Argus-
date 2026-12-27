@@ -291,7 +291,29 @@ const ask = Effect.fn("ShellTool.ask")(function* (ctx: Tool.Context, scan: Scan)
   })
 })
 
-function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv) {
+/**
+ * Wrap a command in the OS sandbox when a repair binding is present
+ * (Milestone 5). Returns the same ChildProcess.make spec shape. On a platform
+ * without a supported sandbox the caller refuses to run (see run()).
+ */
+function confined(
+  shell: string,
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  profile: string,
+) {
+  // macOS: sandbox-exec -p <profile> <shell> -c <command>
+  return ChildProcess.make("sandbox-exec", ["-p", profile, shell, "-c", command], {
+    cwd,
+    env,
+    stdin: "ignore",
+    detached: false,
+  })
+}
+
+function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv, profile?: string) {
+  if (profile) return confined(shell, command, cwd, env, profile)
   if (process.platform === "win32" && Shell.ps(shell)) {
     return ChildProcess.make(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
       cwd,
@@ -484,7 +506,33 @@ export const ShellTool = Tool.define(
       const code: number | null = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
-          const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
+          // Repair-session shell confinement (Milestone 5): a repair-bound session
+      // runs bash inside the OS sandbox scoped to its worktree. No supported
+      // sandbox -> refuse rather than run unconfined.
+      const repair = (
+        ctx.extra as
+          | { repairBinding?: { worktree?: string; repo?: string; repairId?: string } }
+          | undefined
+      )?.repairBinding
+      let profile: string | undefined
+      if (repair) {
+        const { shellSandboxAvailable, repairSandboxProfile } = yield* Effect.promise(
+          () => import("@/argus/repair/boundary"),
+        )
+        if (!shellSandboxAvailable()) {
+          return yield* Effect.fail(
+            new Error(
+              "repair session requires an OS shell sandbox, which is unavailable on this platform; refusing unconfined bash",
+            ),
+          )
+        }
+        const worktree = repair.worktree ?? input.cwd
+        // Dedicated per-repair temp dir under the repair root (never the system
+        // temp root, so the sandbox cannot be used to touch arbitrary temp files).
+        const tempDir = path.join(path.dirname(worktree), `.tmp-${repair.repairId ?? "repair"}`)
+        profile = repairSandboxProfile(worktree, { repo: repair.repo, tempDir })
+      }
+      const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env, profile))
 
           yield* Effect.forkScoped(
             Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {

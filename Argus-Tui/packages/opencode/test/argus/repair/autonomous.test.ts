@@ -84,6 +84,15 @@ describe("milestone 5 — autonomous repair from the failure-reporting path (fin
       setRepairRunner({
         async runRepair({ workspace }) {
           repairs++
+          writeFileSync(path.join(workspace.worktree, "app.ts"), "export const a = 2\n")
+          const git = (args: string[]) =>
+            execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], {
+              cwd: workspace.worktree,
+              encoding: "utf-8",
+            })
+          git(["add", "-A"])
+          git(["commit", "-q", "-m", "fix"])
+          const commit = git(["rev-parse", "HEAD"]).trim()
           return {
             rootCause: "offset ignored",
             changedFiles: ["app.ts"],
@@ -93,11 +102,12 @@ describe("milestone 5 — autonomous repair from the failure-reporting path (fin
             worktree: workspace.worktree,
             branch: workspace.branch,
             baseSha: workspace.baseSha,
-            repairCommit: "feed123",
+            repairCommit: commit,
           }
         },
-        async runVerifier({ candidateCommit }) {
-          return { verdict: "VERIFIED", candidateCommit, checkedCommit: candidateCommit, reasons: ["ok"] }
+        async runVerifier({ candidateCommit, checkout }) {
+          const checked = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encoding: "utf-8" }).trim()
+          return { verdict: "VERIFIED", candidateCommit, checkedCommit: checked, reasons: ["ok"] }
         },
       })
 

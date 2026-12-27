@@ -14,6 +14,18 @@ import path from "node:path"
 import { orchestrateRepair, repairPromptFor, verificationPromptFor } from "../../../src/argus/repair/orchestrate"
 import type { CodeRefactorHandover, RepairFailureReport, VerifierReport } from "../../../src/argus/repair/workflow"
 
+function commitIn(worktree: string, file = "app.ts", content = "export const a = 2\n") {
+  writeFileSync(path.join(worktree, file), content)
+  const git = (args: string[]) =>
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], {
+      cwd: worktree,
+      encoding: "utf-8",
+    })
+  git(["add", "-A"])
+  git(["commit", "-q", "-m", "change"])
+  return git(["rev-parse", "HEAD"]).trim()
+}
+
 function gitRepo(): { dir: string; repo: string; baseSha: string } {
   const dir = mkdtempSync(path.join(tmpdir(), "argus-m5-orch-"))
   const repo = path.join(dir, "repo")
@@ -72,11 +84,12 @@ describe("milestone 5 — orchestration", () => {
               repairCommit: commit,
             } satisfies CodeRefactorHandover
           },
-          async runVerifier({ candidateCommit }) {
+          async runVerifier({ candidateCommit, checkout }) {
+            const checked = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encoding: "utf-8" }).trim()
             return {
               verdict: "VERIFIED",
               candidateCommit,
-              checkedCommit: candidateCommit,
+              checkedCommit: checked,
               reasons: ["reproduced at base, fixed at candidate, tests pass"],
               testsRun: [{ name: "paging", passed: true }],
             } satisfies VerifierReport
@@ -163,6 +176,7 @@ describe("milestone 5 — orchestration", () => {
           async runRepair({ workspace }) {
             repairRuns++
             branches.push(workspace.branch)
+            const commit = commitIn(workspace.worktree, "app.ts", `export const a = ${repairRuns + 1}\n`)
             return {
               rootCause: repairRuns === 1 ? "wrong root cause" : "offset ignored",
               changedFiles: ["app.ts"],
@@ -172,15 +186,17 @@ describe("milestone 5 — orchestration", () => {
               worktree: workspace.worktree,
               branch: workspace.branch,
               baseSha: workspace.baseSha,
-              repairCommit: repairRuns === 1 ? "deadbee" : "feed001",
+              repairCommit: commit,
             }
           },
-          async runVerifier({ candidateCommit }) {
+          async runVerifier({ candidateCommit, checkout }) {
             verifierRuns++
+            // The verifier reports the SHA it actually read from its checkout.
+            const checked = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encoding: "utf-8" }).trim()
             return {
               verdict: verifierRuns === 1 ? "REJECTED" : "VERIFIED",
               candidateCommit,
-              checkedCommit: candidateCommit,
+              checkedCommit: checked,
               reasons: [verifierRuns === 1 ? "defect still reproduces" : "fixed"],
             }
           },
@@ -200,7 +216,7 @@ describe("milestone 5 — orchestration", () => {
       expect(result.attempts[1]!.verification?.verdict).toBe("VERIFIED")
       expect(result.attempts[1]!.decision).toBe("await_user_approval")
       expect(result.decision).toBe("await_user_approval")
-      expect(result.integration?.candidateCommit).toBe("feed001")
+      expect(result.integration?.candidateCommit).toBe(result.handover?.repairCommit)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -221,6 +237,7 @@ describe("milestone 5 — orchestration", () => {
         deps: {
           async runRepair({ workspace }) {
             repairRuns++
+            const commit = commitIn(workspace.worktree, "app.ts", `export const a = ${repairRuns + 1}\n`)
             return {
               rootCause: "wrong",
               changedFiles: [],
@@ -230,11 +247,12 @@ describe("milestone 5 — orchestration", () => {
               worktree: workspace.worktree,
               branch: workspace.branch,
               baseSha: workspace.baseSha,
-              repairCommit: `bad000${repairRuns}`,
+              repairCommit: commit,
             }
           },
-          async runVerifier({ candidateCommit }) {
-            return { verdict: "REJECTED", candidateCommit, checkedCommit: candidateCommit, reasons: ["no"] }
+          async runVerifier({ candidateCommit, checkout }) {
+            const checked = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encoding: "utf-8" }).trim()
+            return { verdict: "REJECTED", candidateCommit, checkedCommit: checked, reasons: ["no"] }
           },
         },
         maxAttempts: 3,

@@ -45,8 +45,19 @@ import { Heap } from "./cli/heap"
 import { ensureProcessMetadata } from "@opencode-ai/core/util/opencode-process"
 import { isRecord } from "@/util/record"
 import { reportInternalFailure, shutdownSelfMaintenance } from "@/argus/self-maintenance"
+import { installProductionRepairRunner } from "@/argus/repair/production-runner"
 
 const processMetadata = ensureProcessMetadata("main")
+
+// Milestone 5: register the real Code Refactor / Verifier runner so a reported
+// Argus defect can launch an isolated repair (autonomous repair is gated by
+// ARGUS_AUTONOMOUS_REPAIR=1). Registration is cheap and never starts work.
+try {
+  installProductionRepairRunner()
+} catch {
+  // A failure to register must not stop the process; a repair will then be
+  // reported as "runner unavailable" instead of a false success.
+}
 
 const selfMaintenanceExitHook = Symbol.for("@argus/self-maintenance/exit-hook")
 const exitHookFlags = process as unknown as Record<symbol, boolean>

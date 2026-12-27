@@ -117,19 +117,29 @@ export function maybeStartAutonomousRepair(raw: RawFailure, observed: ObserveRes
  * their own isolated session/instance. Kept minimal here: the live check supplies
  * the same shape directly; this hook is the wiring seam for the runtime.
  */
+/**
+ * Deferred runner: when no repair runner is registered, every repair attempt
+ * fails with a clear, observable error (the orchestration records it as a
+ * failed attempt with that message) — never a silent success.
+ */
 function defaultDeps(): OrchestrationDeps {
   const impl = loadRuntimeRunner()
   if (!impl) {
     return {
       async runRepair() {
-        throw new Error("autonomous repair runner unavailable in this runtime")
+        throw new Error("repair runner not registered in this runtime; repair not attempted")
       },
       async runVerifier() {
-        throw new Error("autonomous repair runner unavailable in this runtime")
+        throw new Error("repair runner not registered in this runtime; verification not attempted")
       },
     }
   }
   return impl
+}
+
+/** True when a repair runner has been registered (production integration present). */
+export function hasRepairRunner(): boolean {
+  return loadRuntimeRunner() !== undefined
 }
 
 /** Overridable seam so a runtime (TUI/server) can supply the real agent runner. */
