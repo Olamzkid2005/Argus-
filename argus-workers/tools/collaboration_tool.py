@@ -217,6 +217,13 @@ def run_lifecycle_command(
                 "config_source": config.source,
                 "current_children": count,
                 "remaining_direct_children": max(0, config.max_direct_children - count),
+                # False when this bound session has NO collaboration record yet —
+                # e.g. a root coordinator reaching its first prompt before its
+                # first delegation creates the root record. The caller must decide
+                # the effective depth from that state (the authority creates such
+                # a root at depth 0) rather than treating it as "available, depth
+                # omitted".
+                "record_found": row is not None,
                 "depth": depth,
                 "remaining_depth": (
                     max(0, config.max_depth - depth) if depth is not None else None

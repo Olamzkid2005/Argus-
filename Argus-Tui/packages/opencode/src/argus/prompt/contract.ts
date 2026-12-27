@@ -188,6 +188,14 @@ export interface ArgusRuntimeContext {
    *   engagement) — this must not be described as a failed lookup.
    */
   capacityState?: "available" | "unavailable" | "not_applicable"
+  /**
+   * Where the depth value came from:
+   * - "record":         the authority's persisted agent record;
+   * - "root_effective": a bound root before its first delegation, which the
+   *   authority creates at depth 0 — an effective, not yet persisted, depth;
+   * - "unknown":        a bound session whose authority depth could not be read.
+   */
+  depthBasis?: "record" | "root_effective" | "unknown"
   permittedTools?: string[]
   deniedTools?: string[]
 }
@@ -201,10 +209,16 @@ export function renderRuntimeContext(ctx: ArgusRuntimeContext): string {
     ctx.engagementID ? `Engagement: ${ctx.engagementID}` : "Engagement: none (ordinary conversation; do not start a security engagement unless the user asks for security work)",
     ctx.target ? `Authorised target: ${ctx.target}` : "",
     ctx.parentSessionID ? `Parent session: ${ctx.parentSessionID}${ctx.parentAgent ? ` (${ctx.parentAgent})` : ""}` : "Root agent (no parent)",
-    ctx.depth !== undefined ? `Delegation depth: ${ctx.depth}` : "",
+    ctx.depth !== undefined
+      ? ctx.depthBasis === "root_effective"
+        ? `Delegation depth: ${ctx.depth} (effective root — no collaboration record yet; the authority creates this session as a root at depth 0 on its first delegation)`
+        : `Delegation depth: ${ctx.depth}`
+      : ctx.depthBasis === "unknown"
+        ? "Delegation depth: unknown (delegation authority depth could not be established — do not assume a root)"
+        : "",
     ctx.remainingDelegation !== undefined
       ? `Remaining delegation budget: ${ctx.remainingDelegation}`
-      : ctx.capacityState === "unavailable"
+      : ctx.capacityState === "unavailable" || ctx.depthBasis === "unknown"
         ? "Remaining delegation budget: unknown (delegation authority data could not be read — do not assume budget; the authority will refuse past its limit)"
         : "",
     ctx.capacityState === "not_applicable"

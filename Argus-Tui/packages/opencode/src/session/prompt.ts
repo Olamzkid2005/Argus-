@@ -1531,7 +1531,28 @@ export const layer = Layer.effect(
                 : capacity
                   ? "available"
                   : "unavailable"
-              const depth = capacity?.depth ?? undefined
+              // A bound session can reach its FIRST prompt before its collaboration
+              // record exists (the authority creates a root at depth 0 on the
+              // first delegation via root_for_session). In that state the
+              // effective depth is 0 and the budget is max_depth — so we report
+              // it, marked as the effective root, rather than omitting depth
+              // while calling capacity "available".
+              const pendingRoot = capacity !== undefined && !capacity.record_found
+              const depth = capacity
+                ? (capacity.depth ?? (pendingRoot ? 0 : undefined))
+                : undefined
+              const remainingDelegation = capacity
+                ? (capacity.remaining_depth ?? (pendingRoot ? capacity.max_depth : undefined))
+                : undefined
+              const depthBasis: "record" | "root_effective" | "unknown" | undefined = !capacity
+                ? capacityState === "unavailable"
+                  ? "unknown"
+                  : undefined
+                : pendingRoot
+                  ? "root_effective"
+                  : depth !== undefined
+                    ? "record"
+                    : "unknown"
               // Real callable subagent names, so a pattern-scoped delegation
               // grant only counts when it names a subagent that actually exists.
               const subagentNames = (yield* agents.list())
@@ -1549,9 +1570,10 @@ export const layer = Layer.effect(
                   parentSessionID: session.parentID ? String(session.parentID) : undefined,
                   parentAgent: parentInfo?.agent,
                   depth,
-                  remainingDelegation: capacity?.remaining_depth ?? undefined,
+                  remainingDelegation,
                   remainingDirectChildren: capacity?.remaining_direct_children,
                   capacityState,
+                  depthBasis,
                   permittedTools: surface.permitted,
                   deniedTools: surface.denied,
                 },

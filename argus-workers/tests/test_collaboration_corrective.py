@@ -1440,6 +1440,7 @@ class TestLifecycleRaceRegressions:
         assert first["remaining_direct_children"] == 2
         # The authority's persisted depth (the value it adds 1 to at admission)
         # is reported, and the remaining depth budget is derived from it.
+        assert first["record_found"] is True
         assert first["depth"] == 1
         assert first["remaining_depth"] == 3
         # Two children fill the direct-child capacity from the same count the

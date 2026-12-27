@@ -2,8 +2,8 @@
  * LIVE CHECK 4 — corrective pass.
  *
  * Launches every major agent role through the real Agent layer, composes the
- * prompt the runtime will actually assemble (including the REAL delegation
- * depth walked from the session tree), and then enforces one permitted and one
+ * prompt the runtime will actually assemble (delegation depth and budget from the
+ * real DelegationAuthority, not a session-tree walk), and then enforces one permitted and one
  * denied operation against the real permission evaluator — not against the
  * helper that generated the prompt text. The prompt's statements are compared
  * with the evaluator's independent verdict.
@@ -112,28 +112,91 @@ describe("LIVE CHECK 4 — role operating contracts and enforcement", () => {
     }),
   )
 
-  it.instance("delegation depth is walked from the real session tree, not supplied", () =>
+  it.instance("delegation depth and budget come from the real DelegationAuthority, not a session walk", () =>
     Effect.gen(function* () {
-      const sessions = yield* Session.Service
-      const root = yield* sessions.create({ title: "r" })
-      const mid = yield* sessions.create({ parentID: root.id, title: "m" })
-      const leaf = yield* sessions.create({ parentID: mid.id, title: "l" })
-      // Walk as prompt.ts does.
-      const depthOf = (s: { parentID?: unknown }) =>
-        Effect.gen(function* () {
-          let depth = 0
-          let cursor: any = s
-          while (cursor?.parentID) {
-            depth += 1
-            cursor = yield* sessions
-              .get(cursor.parentID as any)
-              .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
-          }
-          return depth
+      const { callCollaborationLifecycle, readDelegationCapacity } = yield* Effect.promise(
+        () => import("../../../src/argus/engagement/collaboration-lifecycle"),
+      )
+      const { mkdtempSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+      const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+      const { join } = yield* Effect.promise(() => import("node:path"))
+      const { execFileSync } = yield* Effect.promise(() => import("node:child_process"))
+      const { PROJECT_ROOT } = yield* Effect.promise(() => import("../../../src/argus/shared/path"))
+      const { resolveIntelligencePython } = yield* Effect.promise(() => import("../../../src/tool/argus-intelligence"))
+
+      const dir = mkdtempSync(join(tmpdir(), "argus-m4-live-depth-"))
+      const workers = join(PROJECT_ROOT, "argus-workers")
+      const saved = { ...process.env }
+      const env: Record<string, string> = {
+        ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined) as [string, string][]),
+        ARGUS_COLLABORATION_DB: join(dir, "collab.db"),
+        ARGUS_CONTINUITY_DB: join(dir, "journal.db"),
+        ARGUS_RUN_DB: join(dir, "engagement.db"),
+        ARGUS_DATA_DIR: join(dir, "data"),
+        ARGUS_LOCAL_MODE: "1",
+        ARGUS_DELEGATION_CONFIG: join(dir, "none.yaml"),
+        ARGUS_DELEGATION_MAX_DEPTH: "3",
+        ARGUS_DELEGATION_MAX_DIRECT_CHILDREN: "5",
+      }
+      env.ARGUS_PYTHON = resolveIntelligencePython(env, workers)
+      for (const key of Object.keys(env)) if (key.startsWith("ARGUS_")) process.env[key] = env[key]
+      try {
+        const out = execFileSync(
+          env.ARGUS_PYTHON,
+          [join(workers, "tools", "run_engagement.py"), "--target", "https://app.example.test", "--json"],
+          { cwd: workers, env, encoding: "utf-8" },
+        )
+        const engagement = String(JSON.parse(out).engagement_id)
+        const rootSession = "live-root-session"
+        const common = {
+          engagement_id: engagement,
+          parent_session_id: "live-root-parent",
+          objective: "live depth probe",
+          reason: "validation",
+          execution_mode: "tui",
+          agent: "authority-coordinator",
+          task_type: "tui_task",
+        }
+        const registered = yield* Effect.promise(() =>
+          callCollaborationLifecycle("register", { ...common, session_id: rootSession }, { env }),
+        )
+        expect(registered.success).toBe(true)
+        const child = yield* Effect.promise(() =>
+          callCollaborationLifecycle(
+            "register",
+            { ...common, parent_session_id: rootSession, objective: "child depth probe", session_id: "live-child-session" },
+            { env },
+          ),
+        )
+        expect(child.success).toBe(true)
+
+        const childCapacity = yield* Effect.promise(() =>
+          readDelegationCapacity(engagement, "live-child-session", { env }),
+        )
+        expect(childCapacity?.record_found).toBe(true)
+        expect(childCapacity?.depth).toBe(2)
+        expect(childCapacity?.remaining_depth).toBe(1)
+        const composed = composeArgusInstructions({
+          role: yield* Agent.Service.use((a) => a.get("authority-coordinator")),
+          runtime: {
+            role: "authority-coordinator",
+            sessionID: "live-child-session",
+            engagementID: engagement,
+            depth: childCapacity!.depth ?? undefined,
+            remainingDelegation: childCapacity!.remaining_depth ?? undefined,
+            remainingDirectChildren: childCapacity!.remaining_direct_children,
+            capacityState: "available",
+            depthBasis: "record",
+          },
         })
-      expect(yield* depthOf(root)).toBe(0)
-      expect(yield* depthOf(mid)).toBe(1)
-      expect(yield* depthOf(leaf)).toBe(2)
+        expect(composed).toContain("Delegation depth: 2")
+        expect(composed).toContain("Remaining delegation budget: 1")
+      } finally {
+        for (const key of Object.keys(saved)) {
+          if (saved[key] === undefined) delete process.env[key]
+        }
+        rmSync(dir, { recursive: true, force: true })
+      }
     }),
   )
 })

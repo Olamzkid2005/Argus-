@@ -269,4 +269,41 @@ describe("milestone 4 — layered agent instructions", () => {
       expect(text).not.toContain("authority will refuse")
     }),
   )
+
+  it.instance("AC4.4 a bound root before its first delegation gets the effective root depth and budget", () =>
+    Effect.sync(() => {
+      // No collaboration record yet: the authority creates such a root at depth
+      // 0 on the first delegation. The prompt must not silently omit the budget.
+      const text = renderRuntimeContext({
+        role: "authority-coordinator",
+        sessionID: "ses_root_pending",
+        engagementID: "ENG-root-1",
+        depth: 0,
+        remainingDelegation: 3,
+        remainingDirectChildren: 5,
+        capacityState: "available",
+        depthBasis: "root_effective",
+      })
+      expect(text).toContain("Delegation depth: 0 (effective root")
+      expect(text).toContain("Remaining delegation budget: 3")
+      expect(text).toContain("Remaining direct children: 5")
+      expect(text).not.toContain("unknown")
+    }),
+  )
+
+  it.instance("AC4.4 a bound session whose authority depth cannot be established renders depth unknown", () =>
+    Effect.sync(() => {
+      const text = renderRuntimeContext({
+        role: "authority-coordinator",
+        sessionID: "ses_bound_unknown",
+        engagementID: "ENG-unknown-1",
+        capacityState: "available",
+        depthBasis: "unknown",
+      })
+      expect(text).toContain("Delegation depth: unknown")
+      expect(text).toContain("Remaining delegation budget: unknown")
+      // Must not claim it is a root.
+      expect(text).not.toContain("effective root")
+    }),
+  )
 })

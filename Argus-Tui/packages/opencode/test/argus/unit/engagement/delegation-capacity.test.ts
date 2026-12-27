@@ -118,10 +118,41 @@ describe("milestone 4 — delegation capacity from the authority", () => {
     }
   })
 
-  test("capacity returns undefined (unknown) rather than guessing when the authority cannot be read", async () => {
-    // A nonexistent session has no authority record, but the store still exists.
-    // A missing engagement id must return undefined, not a fabricated capacity.
-    const result = await readDelegationCapacity("", "any")
-    expect(result).toBeUndefined()
+  test("a bound root session with no authority record yet reports no record (record_found=false)", async () => {
+    // A bound root reaches its first prompt before its first delegation creates
+    // the root record. The capacity command must say record_found=false and
+    // still report the configured limits, so prompt.ts can derive the effective
+    // root depth (0) instead of omitting depth while calling capacity available.
+    const setupEnv = setup()
+    try {
+      const engagement = setupEnv.engagementId
+      // No `register` call: no collaboration record exists for this session.
+      const capacity = await readDelegationCapacity(engagement, "unregistered-root", { env: setupEnv.env })
+      expect(capacity).toBeDefined()
+      expect(capacity!.record_found).toBe(false)
+      expect(capacity!.depth).toBeNull()
+      expect(capacity!.remaining_depth).toBeNull()
+      expect(capacity!.max_depth).toBe(4)
+      expect(capacity!.max_direct_children).toBe(2)
+      expect(capacity!.current_children).toBe(0)
+    } finally {
+      setupEnv.restore()
+    }
+  })
+
+  test("a real bridge failure for a valid bound session returns undefined (unknown)", async () => {
+    const setupEnv = setup()
+    try {
+      // Valid engagement id, but point the helper at a nonexistent interpreter so
+      // the Python authority genuinely cannot be reached — not the empty-id guard.
+      const broken = { ...setupEnv.env, ARGUS_PYTHON: "/nonexistent/python-does-not-exist" }
+      const result = await readDelegationCapacity(setupEnv.engagementId, "capacity-parent", {
+        env: broken,
+        timeoutMs: 5_000,
+      })
+      expect(result).toBeUndefined()
+    } finally {
+      setupEnv.restore()
+    }
   })
 })

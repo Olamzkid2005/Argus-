@@ -382,3 +382,59 @@ read failed.
   TaskTool hidden-agent test and the raw Python 57-pass output.
 
 Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.
+
+---
+
+## 15. Corrective pass 5 — the no-record root state, and evidence cleanup
+
+One P2 from the `4a702986` review plus two evidence/test-coverage items.
+
+### A bound session with no authority record yet
+
+A bound root reaches its first prompt before its first delegation creates the
+root collaboration record (`root_for_session` -> `create_root` at depth 0). The
+capacity command previously returned `success: true`, the configured limits,
+and `depth: null` — so `session/prompt.ts` set `capacityState = "available"`,
+`remainingDirectChildren = max`, and omitted depth/budget entirely.
+
+Now:
+
+- The Python `capacity` command returns **`record_found`** (`row is not None`)
+  truthfully, alongside `depth`/`remaining_depth` (still `None` when no record).
+- `session/prompt.ts` recognises the pending-root state: `record_found === false`
+  means the authority will create this session as a root at depth 0, so the
+  effective depth is 0 and the budget is `max_depth`. It supplies those with
+  `depthBasis = "root_effective"` (distinct from a persisted `"record"`).
+- If the authority returns a capacity object whose depth still cannot be
+  established (`depth === null` with `record_found` true), `depthBasis =
+  "unknown"` and the contract renders "Delegation depth: unknown … do not assume
+  a root" and the budget as unknown — never a silently omitted budget labelled
+  available.
+
+Contract (`renderRuntimeContext`): `depthBasis` labels the effective-root depth
+("Delegation depth: 0 (effective root — no collaboration record yet …)") and
+renders unknown depth when the authority depth cannot be established.
+
+### Tests
+
+- `delegation-capacity.test.ts`: replaced the empty-id "failure" test with a
+  **real bridge failure** for a valid bound session (nonexistent interpreter ->
+  `undefined`), and added **"a bound root session with no authority record yet
+  reports no record (record_found=false)"** (limits reported, depth null).
+- `prompt-layers-live.test.ts`: replaced the obsolete "delegation depth is walked
+  from the real session tree" test with an **authority-backed** one that
+  registers a root and a child through the real Python DelegationAuthority and
+  asserts the bridge reports depth 2 / remaining_depth 1, and the composed
+  prompt renders them.
+- `prompt-layers.test.ts`: added the effective-root rendering case and the
+  "depth unknown, not a root" case (16 tests in file).
+- Python capacity test asserts `record_found is True`.
+
+### Evidence
+
+- prompt-layers(16)+live(2): 18 pass; delegation-capacity: 3 pass; task hidden +
+  M4 integration: 2 pass; Python collaboration suites: 57 pass.
+- `milestone-4-evidence/corrective-tests.txt` refreshed with all of the above
+  (the obsolete session-tree test and its pass line are gone).
+
+Milestone 4 remains **awaiting independent re-review**; Milestone 5 not started.

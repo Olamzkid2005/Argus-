@@ -92,6 +92,9 @@ export interface DelegationCapacity {
   max_direct_children: number
   current_children: number
   remaining_direct_children: number
+  /** False when this bound session has no collaboration record yet (e.g. a root
+   *  coordinator before its first delegation, which creates the root record). */
+  record_found: boolean
   /** Persisted authority depth of this session's agent record (the value the
    *  authority uses for `child_depth = parent.depth + 1`); null if no record. */
   depth: number | null
@@ -133,6 +136,7 @@ export async function readDelegationCapacity(
       max_direct_children: maxChildren,
       current_children: current,
       remaining_direct_children: Math.max(0, maxChildren - current),
+      record_found: result.record_found === true,
       depth,
       remaining_depth: remainingDepth,
       config_source: String(result.config_source ?? ""),
