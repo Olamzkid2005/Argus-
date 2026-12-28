@@ -194,6 +194,8 @@ export interface SkillDiscoveryResult {
   considered: number
   /** Candidates excluded before scoring, with the reason (for example a missing prerequisite). */
   skipped: Array<{ id: string; reason: string }>
+  /** Relevant candidates excluded by a caller-supplied filter (for example role policy). */
+  excluded: Array<{ id: string; score: number; reason: string }>
 }
 
 export interface SkillValidationIssue {

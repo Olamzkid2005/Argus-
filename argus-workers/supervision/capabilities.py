@@ -112,6 +112,93 @@ def _domain_hints(domain: str) -> set[str]:
     }.get(str(domain or "").lower(), set())
 
 
+DEFAULT_SKILL_ROLE = "authority-coordinator"
+
+#: Role-to-skill-phase policy. Mirrors src/argus/skills/policy.ts. `None` means
+#: every library phase (the root coordinator). Roles absent from this map
+#: (code-refactor, build, plan, explore, general, ...) do not receive security
+#: library skills; they keep the filesystem skill mechanism only.
+ROLE_SKILL_PHASES: dict[str, tuple[str, ...] | None] = {
+    "authority-coordinator": None,
+    "recon": ("recon", "api_discovery", "auth_detection"),
+    "vuln-scan": ("vuln_scan", "ai_testing", "api_discovery", "auth_detection"),
+    "attacker": (
+        "vuln_scan",
+        "post_exploitation",
+        "exploit",
+        "ai_testing",
+        "api_discovery",
+        "auth_detection",
+    ),
+    "verifier": ("verification", "vuln_scan"),
+    "reporter": ("reporting",),
+}
+
+ROLE_PRIMARY_PHASE: dict[str, str] = {
+    "authority-coordinator": "recon",
+    "recon": "recon",
+    "vuln-scan": "vuln_scan",
+    "attacker": "vuln_scan",
+    "verifier": "verification",
+    "reporter": "reporting",
+}
+
+
+def normalize_skill_role(role: str | None) -> str:
+    return str(role or "").strip().lower() or DEFAULT_SKILL_ROLE
+
+
+def skill_policy_for_role(role: str | None) -> dict[str, Any]:
+    normalized = normalize_skill_role(role)
+    if normalized not in ROLE_SKILL_PHASES:
+        return {
+            "role": normalized,
+            "library": False,
+            "phases": [],
+            "preferred_phase": "",
+            "reason": (
+                f"role {normalized} does not receive Argus security library skills; "
+                "only filesystem skills are available"
+            ),
+        }
+    phases = ROLE_SKILL_PHASES[normalized]
+    return {
+        "role": normalized,
+        "library": True,
+        "phases": None if phases is None else list(phases),
+        "preferred_phase": ROLE_PRIMARY_PHASE.get(normalized, "recon"),
+        "reason": (
+            f"role {normalized} may use any Argus library skill phase"
+            if phases is None
+            else f"role {normalized} may use Argus library skills for phases: {', '.join(phases)}"
+        ),
+    }
+
+
+def role_allows_skill_record(role: str | None, record: dict[str, Any]) -> bool:
+    policy = skill_policy_for_role(role)
+    if not policy["library"]:
+        return False
+    phases = policy["phases"]
+    if phases is None:
+        return True
+    record_phases = [str(item) for item in record.get("phases") or [] if str(item).strip()]
+    return any(phase in phases for phase in record_phases)
+
+
+def role_skill_denied_reason(role: str | None, record: dict[str, Any]) -> str:
+    policy = skill_policy_for_role(role)
+    if not policy["library"]:
+        return str(policy["reason"])
+    allowed = policy["phases"] if policy["phases"] is not None else ["all"]
+    record_phases = [str(item) for item in record.get("phases") or [] if str(item).strip()]
+    return (
+        f"skill {record.get('id') or 'unknown'} declares phases "
+        f"[{', '.join(record_phases) or 'none'}], which are outside role "
+        f"{policy['role']} permitted skill phases [{', '.join(allowed)}]"
+    )
+
+
 def search_skills(
     query: str,
     *,
@@ -119,17 +206,61 @@ def search_skills(
     exclude_ids: set[str] | None = None,
     limit: int = 3,
     min_score: int = 3,
+    role: str = "",
 ) -> dict[str, Any]:
-    """Deterministically rank existing skill metadata against evidence context."""
+    """Deterministically rank existing skill metadata against evidence context.
+
+    When *role* is supplied the role skill policy gates selection. Roles that
+    do not use the security library get no skills; eligible roles only receive
+    skills whose declared phases intersect the role's phases. Relevant
+    candidates rejected by role policy are reported in ``excluded`` with the
+    reason so the caller can explain why no skill was selected.
+    """
     records = _skill_records()
     if not records:
-        return {"available": False, "reason": "skill library unavailable", "selected": [], "skipped": []}
+        return {
+            "available": False,
+            "reason": "skill library unavailable",
+            "selected": [],
+            "skipped": [],
+            "excluded": [],
+            "role": "",
+        }
+    policy = skill_policy_for_role(role) if str(role or "").strip() else None
+    base_response: dict[str, Any] = {
+        "available": True,
+        "library": str(library_root() or ""),
+        "library_version": str((load_skill_index() or {}).get("libraryVersion") or ""),
+        "query": query,
+        "domain": domain,
+        "role": policy["role"] if policy else "",
+    }
+    if policy is not None and not policy["library"]:
+        return {
+            **base_response,
+            "role_eligible": False,
+            "reason": policy["reason"],
+            "selected": [],
+            "skipped": [],
+            "excluded": [],
+            "considered": 0,
+        }
     tokens = _tokens(query) | _domain_hints(domain)
     if not tokens:
-        return {"available": False, "reason": "no skill selection context", "selected": [], "skipped": []}
+        return {
+            "available": False,
+            "reason": "no skill selection context",
+            "selected": [],
+            "skipped": [],
+            "excluded": [],
+            "role": policy["role"] if policy else "",
+            "role_eligible": True if policy else True,
+            "considered": 0,
+        }
     all_ids = {str(record.get("id") or "") for record in records}
     excluded = set(exclude_ids or set())
     selected: list[dict[str, Any]] = []
+    role_excluded: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     scored: list[tuple[int, dict[str, Any], list[str]]] = []
     for record in records:
@@ -169,6 +300,10 @@ def search_skills(
                 score += 1
         if score <= 0:
             continue
+        if policy is not None and policy["preferred_phase"]:
+            record_phases = {str(item) for item in record.get("phases") or []}
+            if policy["preferred_phase"] in record_phases:
+                score += 2
         tier_bonus = {"elite": 2, "strong": 1, "usable": 0}.get(str(record.get("tier") or ""), 0)
         score += tier_bonus
         scored.append((score, record, sorted(set(matched))))
@@ -181,6 +316,17 @@ def search_skills(
     )
     for score, record, matched in scored:
         if score < min_score:
+            continue
+        if policy is not None and not role_allows_skill_record(policy["role"], record):
+            if len(role_excluded) < 10:
+                role_excluded.append(
+                    {
+                        "id": str(record.get("id") or ""),
+                        "name": str(record.get("name") or ""),
+                        "score": score,
+                        "reason": role_skill_denied_reason(policy["role"], record),
+                    }
+                )
             continue
         selected.append(
             {
@@ -200,13 +346,11 @@ def search_skills(
         if len(selected) >= max(1, int(limit)):
             break
     return {
-        "available": True,
-        "library": str(library_root() or ""),
-        "library_version": str((load_skill_index() or {}).get("libraryVersion") or ""),
-        "query": query,
-        "domain": domain,
+        **base_response,
+        "role_eligible": True,
         "selected": selected,
         "skipped": skipped[:20],
+        "excluded": role_excluded,
         "considered": len(scored),
     }
 
@@ -527,6 +671,7 @@ def activate_skill(
     domain: str = "",
     objective_id: str = "",
     hypothesis_id: str = "",
+    role: str = "",
     permitted_tools: list[str] | None = None,
     availability_fn: Callable[[str], bool] | None = None,
     dedupe: bool = True,
@@ -536,11 +681,36 @@ def activate_skill(
 
     The receipt starts with ``executed=False``. It becomes executed only when
     the governed tool path records an actual execution of a mapped tool.
+    Role policy, when supplied, is enforced before any receipt or event is
+    written so an ineligible role cannot activate a library skill.
     """
     engagement_id = str(engagement_id or "").strip()
     skill_id = str(skill_id or "").strip()
     if not engagement_id or not skill_id:
         return {"loaded": False, "reason": "engagement_id and skill_id are required"}
+    role_value = str(role or "").strip()
+    policy = skill_policy_for_role(role_value) if role_value else None
+    if policy is not None and not policy["library"]:
+        return {
+            "loaded": False,
+            "role": policy["role"],
+            "role_eligible": False,
+            "skill_id": skill_id,
+            "skill_name": "",
+            "reason": policy["reason"],
+            "receipt_id": "",
+        }
+    record = _skill_by_id(skill_id)
+    if policy is not None and record is not None and not role_allows_skill_record(role_value, record):
+        return {
+            "loaded": False,
+            "role": policy["role"],
+            "role_eligible": True,
+            "skill_id": skill_id,
+            "skill_name": str(record.get("name") or skill_id),
+            "reason": role_skill_denied_reason(role_value, record),
+            "receipt_id": "",
+        }
     if dedupe:
         existing = find_loaded_skill_receipt(
             engagement_id, skill_id, task_id=task_id, phase=phase, domain=domain, db_path=db_path
@@ -548,7 +718,6 @@ def activate_skill(
         if existing:
             return {**existing, "reused": True}
 
-    record = _skill_by_id(skill_id)
     store = store_for(db_path, create=True)
     now = now_iso()
     receipt_id = new_id("skill")
@@ -561,7 +730,12 @@ def activate_skill(
                 task_id=task_id,
                 payload={"skill_id": skill_id, "reason": reason, "loaded": False},
             )
-        return {"loaded": False, "receipt_id": receipt_id, "reason": "skill not in library"}
+        return {
+            "loaded": False,
+            "receipt_id": receipt_id,
+            "reason": "skill not in library",
+            **({"role": policy["role"], "role_eligible": True} if policy is not None else {}),
+        }
 
     skill_name = str(record.get("name") or skill_id)
     requires_skills = list_of_strings(record.get("requiresSkills") or [])
@@ -655,6 +829,7 @@ def activate_skill(
             )
     return {
         **_skill_receipt(row),
+        **({"role": policy["role"], "role_eligible": True} if policy is not None else {}),
         "receipt_id": receipt_id,
         "skill_name": skill_name,
         "procedures": document.get("procedures") or [],
@@ -681,9 +856,39 @@ def select_skill_for_investigation(
     hypothesis_id: str = "",
     permitted_tools: list[str] | None = None,
     availability_fn: Callable[[str], bool] | None = None,
+    role: str = "",
     db_path: Any = None,
 ) -> dict[str, Any]:
-    """Select and activate an existing skill for the current context."""
+    """Select and activate an existing skill for the current context.
+
+    When *role* is supplied, role policy gates both selection (search_skills)
+    and the activation result. An ineligible role receives no skill and an
+    explicit reason instead of a generic empty result.
+    """
+    policy = skill_policy_for_role(role) if str(role or "").strip() else None
+    if policy is not None and not policy["library"]:
+        return {
+            "loaded": False,
+            "role": policy["role"],
+            "role_eligible": False,
+            "skill_id": "",
+            "skill_name": "",
+            "reason": policy["reason"],
+            "selection_reason": "",
+            "mapped_tools": [],
+            "missing_dependencies": [],
+            "procedures": [],
+            "instructions_excerpt": "",
+            "candidates_considered": [],
+            "excluded_candidates": [],
+            "search": {
+                "available": True,
+                "role": policy["role"],
+                "role_eligible": False,
+                "selected": [],
+                "excluded": [],
+            },
+        }
     evidence_text: list[str] = []
     for item in evidence or []:
         if isinstance(item, dict):
@@ -726,16 +931,33 @@ def select_skill_for_investigation(
             exclude = set()
         except Exception:
             exclude = set()
-    result = search_skills(query, domain=domain, exclude_ids=exclude, limit=8)
+    result = search_skills(query, domain=domain, exclude_ids=exclude, limit=8, role=policy["role"] if policy else "")
     candidates = result.get("selected") or []
     if not candidates and exclude:
-        result = search_skills(query, domain=domain, limit=8)
+        result = search_skills(query, domain=domain, limit=8, role=policy["role"] if policy else "")
         candidates = result.get("selected") or []
     if not candidates:
+        excluded_candidates = list(result.get("excluded") or [])[:10]
+        reason = "no applicable skill found"
+        if policy is not None:
+            if excluded_candidates:
+                reason = (
+                    f"no applicable skill allowed for role {policy['role']}; "
+                    f"{len(excluded_candidates)} relevant candidate(s) excluded by role policy"
+                )
+            elif not result.get("available"):
+                reason = f"no applicable skill found for role {policy['role']}: {result.get('reason') or 'unavailable'}"
+            else:
+                reason = f"no applicable skill found for role {policy['role']}"
         return {
             "loaded": False,
-            "reason": "no applicable skill found",
+            "role": policy["role"] if policy else "",
+            "role_eligible": True if policy else None,
+            "skill_id": "",
+            "skill_name": "",
+            "reason": reason,
             "search": result,
+            "excluded_candidates": excluded_candidates,
             "mapped_tools": [],
             "missing_dependencies": [],
         }
@@ -755,6 +977,7 @@ def select_skill_for_investigation(
         domain=domain,
         objective_id=objective_id,
         hypothesis_id=hypothesis_id,
+        role=policy["role"] if policy else "",
         permitted_tools=permitted_tools,
         availability_fn=availability_fn,
         db_path=db_path,
@@ -764,6 +987,9 @@ def select_skill_for_investigation(
         **activation,
         "selection_reason": chosen.get("reason", ""),
         "score": chosen.get("score", 0),
+        "role": policy["role"] if policy else "",
+        "role_eligible": True if policy else None,
+        "excluded_candidates": list(result.get("excluded") or [])[:10],
         "candidates_considered": ordered_candidates[:3],
         "search": {key: result.get(key) for key in ("available", "library", "library_version")},
     }
@@ -1062,6 +1288,7 @@ def discover_capabilities(
     availability_fn: Callable[[str], bool] | None = None,
     spec_block: dict[str, Any] | None = None,
     skills_block: dict[str, Any] | None = None,
+    role: str = "",
 ) -> dict[str, Any]:
     """Build the engagement capability map from existing stores and registries."""
     policy_meta: dict[str, Any] = {}
@@ -1095,6 +1322,7 @@ def discover_capabilities(
         ),
         domain=domain,
         limit=3,
+        role=role,
     )
     spec = spec_block if spec_block is not None else spec_recall_for_engagement(
         engagement_id,
@@ -1152,6 +1380,12 @@ def discover_capabilities(
         ][:30],
         "capabilities": catalog.get("capabilities", {}),
         "relevant_skills": skills.get("selected", []),
+        "skill_selection": {
+            "role": skills.get("role", ""),
+            "role_eligible": skills.get("role_eligible"),
+            "reason": skills.get("reason", ""),
+            "excluded": list(skills.get("excluded") or [])[:10],
+        },
         "spec_recall": spec,
         "policy": policy_meta,
         "authorization": {"grants_execution": False},

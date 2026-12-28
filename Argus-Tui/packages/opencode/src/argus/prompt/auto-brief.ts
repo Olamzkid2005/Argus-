@@ -14,13 +14,23 @@ import {
   loadBriefSkillGuidance,
   runIntelligenceBrief,
 } from "../../tool/argus-intelligence"
+import {
+  autoBriefCacheTtlMs,
+  readAutoBriefCache,
+  writeAutoBriefCache,
+} from "./auto-brief-cache"
 
-const CACHE_TTL_MS = 120_000
-let cache: { key: string; at: number; text: string } | undefined
+export interface AutoBriefSkills {
+  guidance?: string
+  refs?: Array<{ id: string; reason?: string }>
+  role?: string
+  reason?: string
+  not_selected?: Array<{ id: string; reason?: string }>
+}
 
 export function formatAutoBrief(
   brief: Record<string, unknown>,
-  skills?: { guidance?: string },
+  skills?: AutoBriefSkills,
 ): string | undefined {
   const lines: string[] = [
     "## Automatic pre-recon intelligence",
@@ -95,7 +105,8 @@ export function formatAutoBrief(
   const activation = (brief.activation ?? {}) as Record<string, unknown>
   if (activation.skill_id) {
     const skillRows = [
-      `- skill: ${String(activation.skill_id)}${activation.loaded ? " (loaded)" : " (not executed)"}`,
+      `- selected skill: ${String(activation.skill_id)}${activation.loaded ? " (activation receipt recorded; excerpt only)" : " (not loaded)"}`,
+      "- the short excerpt below is not the full skill; call the skill tool to load the complete document before applying it",
     ]
     const why = activation.selection_reason || activation.reason
     if (why) skillRows.push(`- why: ${String(why).slice(0, 300)}`)
@@ -136,7 +147,67 @@ export function formatAutoBrief(
   const guidance = typeof skills?.guidance === "string" ? skills.guidance.trim() : ""
   if (guidance) {
     lines.push("", "### Skill guidance", guidance.slice(0, 2200))
+  } else if (!activation.skill_id && skills?.reason) {
+    const skillRows = [
+      `- role: ${String(skills.role || "unknown")}; no library skill loaded: ${String(skills.reason).slice(0, 300)}`,
+    ]
+    for (const item of (skills.not_selected ?? []).slice(0, 3)) {
+      if (item && typeof item === "object" && item.id) {
+        skillRows.push(`- not selected: ${String(item.id)} (${String(item.reason || "role policy").slice(0, 200)})`)
+      }
+    }
+    lines.push("", "### Skill selection", ...skillRows)
   }
+  // Milestone 6: make the plan's inputs explicit instead of leaving the model
+  // (and the operator) to infer them from separate blocks.
+  const influenceRows: string[] = []
+  const specBlock = (brief.spec_recall ?? {}) as Record<string, unknown>
+  if (specBlock.available === true) {
+    const count = Number(specBlock.applicable_count ?? 0) || 0
+    const applicable = Array.isArray(specBlock.candidates)
+      ? specBlock.candidates.filter((item) => item && typeof item === "object" && (item as Record<string, unknown>).applicable)
+      : []
+    const ids = applicable
+      .slice(0, 3)
+      .map((item) => String((item as Record<string, unknown>).experience_id || ""))
+      .filter(Boolean)
+    if (count > 0 || ids.length > 0) {
+      influenceRows.push(
+        `- SPEC recall: ${count || ids.length} applicable experience(s) influenced suggested todos${ids.length ? ` (${ids.join(", ")})` : ""}`,
+      )
+    } else {
+      influenceRows.push("- SPEC recall: queried, no applicable experience matched")
+    }
+  } else if (specBlock.reason) {
+    influenceRows.push(`- SPEC recall: unavailable (${String(specBlock.reason).slice(0, 200)})`)
+  }
+  const intel = (brief.incremental_intelligence ?? {}) as Record<string, unknown>
+  if (intel && Object.keys(intel).length > 0) {
+    const available = intel.available === true && intel.authorized !== false
+    if (available) {
+      const recommendations = Array.isArray(intel.recommendations) ? intel.recommendations.length : 0
+      const avoid = Array.isArray(intel.avoid) ? intel.avoid.length : 0
+      influenceRows.push(
+        `- Incremental Intelligence: ${recommendations} recommendation(s)${avoid ? `, ${avoid} approach(es) to avoid` : ""} available for planning`,
+      )
+    } else {
+      influenceRows.push(
+        `- Incremental Intelligence: not used (${String(intel.reason || "unavailable or not authorized").slice(0, 200)})`,
+      )
+    }
+  }
+  if (skills?.refs && skills.refs.length > 0) {
+    const ids = skills.refs.slice(0, 2).map((ref) => ref.id)
+    influenceRows.push(`- Skills: ${ids.join(", ")} guided planning for role ${String(skills.role || "unknown")}`)
+  } else if (skills?.reason) {
+    influenceRows.push(`- Skills: none selected for role ${String(skills.role || "unknown")} (${String(skills.reason).slice(0, 200)})`)
+  }
+  if (activation.skill_id) {
+    influenceRows.push(
+      `- Selected skill: ${String(activation.skill_id)}${activation.loaded ? " (activation recorded; full content requires the skill tool)" : " (not loaded)"}${activation.role ? ` for role ${String(activation.role)}` : ""}`,
+    )
+  }
+  if (influenceRows.length) lines.push("", "### Plan influence", ...influenceRows)
   const hypotheses = Array.isArray(brief.hypotheses) ? brief.hypotheses : []
   const outstanding = hypotheses
     .filter((item) => item && typeof item === "object")
@@ -151,13 +222,19 @@ export function formatAutoBrief(
   return lines.join("\n")
 }
 
-export async function loadAutoArgusBrief(binding?: EngagementBinding): Promise<string | undefined> {
+export async function loadAutoArgusBrief(
+  binding?: EngagementBinding,
+  role?: string,
+): Promise<string | undefined> {
   if (process.env.ARGUS_MODE !== "1") return undefined
   if ((process.env.ARGUS_AUTO_BRIEF ?? "").trim() === "0") return undefined
   if (!binding?.engagementId) return undefined
   const context = { engagementId: binding.engagementId, target: binding.target }
-  const key = `${context.engagementId}|${context.target}`
-  if (cache && cache.key === key && Date.now() - cache.at < CACHE_TTL_MS) return cache.text
+  const effectiveRole = (role ?? "").trim() || "authority-coordinator"
+  const key = `${context.engagementId}|${context.target}|${effectiveRole}`
+  const ttl = autoBriefCacheTtlMs()
+  const cached = readAutoBriefCache(key, { ttlMs: ttl })
+  if (cached) return cached
   try {
     const workers = join(PROJECT_ROOT, "argus-workers")
     const env = buildIntelligenceEnv(process.env, workers)
@@ -169,13 +246,22 @@ export async function loadAutoArgusBrief(binding?: EngagementBinding): Promise<s
         target: context.target,
         objective,
         maxObjectives: 5,
+        role: effectiveRole,
       },
       { env, workers },
     )
     if (brief.available === false) return undefined
-    const skills = loadBriefSkillGuidance(context.target, objective)
+    const activation = brief.activation
+    const preferredSkillId =
+      activation && typeof activation === "object"
+        ? (() => {
+            const id = (activation as Record<string, unknown>).skill_id
+            return typeof id === "string" && id.trim() ? id.trim() : undefined
+          })()
+        : undefined
+    const skills = loadBriefSkillGuidance(context.target, objective, effectiveRole, preferredSkillId)
     const text = formatAutoBrief(brief as Record<string, unknown>, skills)
-    if (text) cache = { key, at: Date.now(), text }
+    if (text) writeAutoBriefCache(key, text)
     return text
   } catch {
     return undefined

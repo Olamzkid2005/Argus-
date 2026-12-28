@@ -29,4 +29,75 @@ describe("automatic pre-recon intelligence brief", () => {
   test("returns undefined when the brief has nothing to add", () => {
     expect(formatAutoBrief({ spec_recall: {}, ctf: { tracked: false }, hypotheses: [] })).toBeUndefined()
   })
+
+  test("shows plan influence and why a role received no library skill", () => {
+    const text = formatAutoBrief(
+      {
+        spec_recall: {
+          available: true,
+          applicable_count: 1,
+          candidates: [{ experience_id: "exp-6-3", applicable: true }],
+        },
+        incremental_intelligence: {
+          available: true,
+          authorized: true,
+          recommendations: [{ intelligence_id: "ii-1" }],
+          avoid: [],
+        },
+        ctf: { tracked: false },
+        hypotheses: [],
+      },
+      {
+        guidance: "",
+        refs: [],
+        role: "code-refactor",
+        reason: "role code-refactor does not receive Argus security library skills; only filesystem skills are available",
+        not_selected: [],
+      },
+    )
+    expect(text).toBeDefined()
+    expect(text).toContain("### Skill selection")
+    expect(text).toContain("role: code-refactor; no library skill loaded")
+    expect(text).toContain("### Plan influence")
+    expect(text).toContain("SPEC recall: 1 applicable experience(s) influenced suggested todos (exp-6-3)")
+    expect(text).toContain("Incremental Intelligence: 1 recommendation(s)")
+    expect(text).toContain("Skills: none selected for role code-refactor")
+  })
+
+  test("never presents a bounded activation excerpt as the complete loaded skill", () => {
+    const text = formatAutoBrief(
+      {
+        activation: {
+          skill_id: "ctf-demo--solve-challenge",
+          loaded: true,
+          role: "authority-coordinator",
+          selection_reason: "matches ctf objective",
+          instructions_excerpt: "short bounded excerpt",
+        },
+        spec_recall: {},
+        ctf: { tracked: false },
+        hypotheses: [],
+      },
+      { guidance: "", refs: [], role: "authority-coordinator", reason: "selected by the brief" },
+    )
+    expect(text).toBeDefined()
+    expect(text).toContain("selected skill: ctf-demo--solve-challenge (activation receipt recorded; excerpt only)")
+    expect(text).toContain("the short excerpt below is not the full skill; call the skill tool")
+    expect(text).toContain("Selected skill: ctf-demo--solve-challenge (activation recorded; full content requires the skill tool)")
+  })
+
+  test("shows excluded candidates when a relevant skill was blocked by role policy", () => {
+    const text = formatAutoBrief(
+      { spec_recall: {}, ctf: { tracked: false }, hypotheses: [] },
+      {
+        guidance: "",
+        refs: [],
+        role: "attacker",
+        reason: "no skill allowed for role attacker; 1 relevant candidate(s) excluded by role policy",
+        not_selected: [{ id: "reporting-demo--write-report", reason: "outside role attacker permitted skill phases" }],
+      },
+    )
+    expect(text).toBeDefined()
+    expect(text).toContain("not selected: reporting-demo--write-report")
+  })
 })

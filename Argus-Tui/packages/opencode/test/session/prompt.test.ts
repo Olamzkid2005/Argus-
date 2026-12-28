@@ -8,8 +8,9 @@ import { FetchHttpClient } from "effect/unstable/http"
 import { expect } from "bun:test"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
-import { existsSync, readFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
+import { Database as SqliteDatabase } from "bun:sqlite"
 import { fileURLToPath, pathToFileURL } from "url"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Agent as AgentSvc } from "../../src/agent/agent"
@@ -57,6 +58,12 @@ import { RepositoryCache } from "../../src/reference/repository-cache"
 import { TestInstance } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { reply, TestLLMServer } from "../lib/llm-server"
+import { makeFixtureLibrary } from "../argus/unit/skills/helpers"
+import { resolveTestPython } from "../argus/unit/helpers/argus-python"
+import { PROJECT_ROOT } from "../../src/argus/shared/path"
+import { clearAutoBriefCache } from "../../src/argus/prompt/auto-brief-cache"
+import { resetSessionBindingCache } from "../../src/argus/engagement/session-binding"
+import { readSkillActivations } from "../../src/argus/engagement/skill-activation"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 
@@ -2846,5 +2853,569 @@ it.instance("[M5] a repair-bound session's bash runs inside the OS sandbox with 
     // OS sandbox, and the target file does not exist.
     expect(outputs).not.toContain("repair-boundary")
     expect(fs.existsSync(outside)).toBe(false)
+  }),
+)
+
+// MILESTONE 6 — LIVE CHECK 6. Runs the real SessionPrompt/TUI backend path with
+// real session storage, real permission checks, real SkillTool/argus-intelligence
+// tools, real Python brief/workers and a real SQLite engagement/SPEC store. The
+// model turn itself is scripted at the provider boundary (TestLLMServer), the
+// same pattern used by LIVE CHECK 2/3 and the [M4] runtime tests.
+it.instance("[M6] LIVE CHECK 6 — seeded SPEC recall, skill discovery/activation, evidence-gated learning and subsequent recall", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const scratch = mkdtempSync(path.join(tmpdir(), "argus-m6-live-"))
+    const workers = path.join(PROJECT_ROOT, "argus-workers")
+    const dbPath = path.join(scratch, "engagement.db")
+    const target = "https://ctf.example.test"
+    const tenant = "00000000-0000-0000-0000-00000000d606"
+    const objective = "Solve the CTF challenge and capture the flag"
+    const CTF_ID = "ctf-demo--solve-challenge"
+    const SKILL_START = "FULL-M6-LIVE-SKILL-START-MARKER"
+    const SKILL_END = "FULL-M6-LIVE-SKILL-END-MARKER"
+    const library = makeFixtureLibrary([
+      {
+        id: CTF_ID,
+        name: "Solve CTF Challenge",
+        category: "ctf",
+        cluster: "ctf-demo",
+        tier: "elite",
+        score: 30,
+        keywords: ["ctf", "challenge", "flag", "web", "capture"],
+        phases: ["recon", "vuln_scan", "verification"],
+        body: `# Solve CTF Challenge\n\n${SKILL_START}: enumerate the challenge, inspect the source, verify the flag.\n\n${"Use a hypothesis-driven, evidence-backed probe against the authorized challenge.\n".repeat(140)}${SKILL_END}\n`,
+      },
+      {
+        id: "reporting-demo--write-report",
+        name: "Write Security Report",
+        category: "reporting",
+        cluster: "reporting-demo",
+        tier: "elite",
+        score: 20,
+        keywords: ["ctf", "challenge", "report"],
+        phases: ["reporting"],
+        body: "# Write Security Report\n\nWrite only verified findings.\n",
+      },
+    ])
+
+    const baseEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([, value]) => value !== undefined) as [string, string][],
+    )
+    const env: Record<string, string> = {
+      ...baseEnv,
+      ARGUS_MODE: "1",
+      ARGUS_LOCAL_MODE: "1",
+      ARGUS_RUN_DB: dbPath,
+      ARGUS_SPEC_DB: dbPath,
+      ARGUS_CONTINUITY_DB: path.join(scratch, "journal.db"),
+      ARGUS_COLLABORATION_DB: path.join(scratch, "collab.db"),
+      ARGUS_DATA_DIR: path.join(scratch, "data"),
+      ARGUS_SKILL_LIBRARY: library.root,
+      ARGUS_OBJECTIVE: objective,
+      ARGUS_AUTO_BRIEF: "1",
+      ARGUS_AUTO_BRIEF_CACHE_MS: "120000",
+      ARGUS_DELEGATION_CONFIG: path.join(scratch, "none.yaml"),
+      ARGUS_DELEGATION_MAX_DEPTH: "3",
+      ARGUS_DELEGATION_MAX_DIRECT_CHILDREN: "5",
+    }
+    env.ARGUS_PYTHON = resolveTestPython(env, workers)
+    const modified = [
+      "ARGUS_MODE",
+      "ARGUS_PYTHON",
+      "ARGUS_LOCAL_MODE",
+      "ARGUS_RUN_DB",
+      "ARGUS_SPEC_DB",
+      "ARGUS_CONTINUITY_DB",
+      "ARGUS_COLLABORATION_DB",
+      "ARGUS_DATA_DIR",
+      "ARGUS_SKILL_LIBRARY",
+      "ARGUS_OBJECTIVE",
+      "ARGUS_AUTO_BRIEF",
+      "ARGUS_AUTO_BRIEF_CACHE_MS",
+      "ARGUS_DELEGATION_CONFIG",
+      "ARGUS_DELEGATION_MAX_DEPTH",
+      "ARGUS_DELEGATION_MAX_DIRECT_CHILDREN",
+    ]
+    const previous = new Map(modified.map((key) => [key, process.env[key]]))
+    for (const key of modified) process.env[key] = env[key]
+    let db: SqliteDatabase | undefined
+    try {
+      clearAutoBriefCache()
+      resetSessionBindingCache()
+      const setupScript = `
+import json, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, ".")
+from tools import run_engagement, run_intel_brief
+from tools.verification.contracts import contracts
+db = Path(sys.argv[1])
+target = sys.argv[2]
+tenant = sys.argv[3]
+objective = sys.argv[4]
+eng = run_engagement.create_engagement(target, org_id=tenant, db_path=db)
+contract = contracts()[0]
+now = "2026-12-28T10:00:00+00:00"
+def add_finding(fid, type_, status, source, ev, endpoint):
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO findings (id, engagement_id, type, title, severity, confidence, endpoint, evidence, source_tool, status, verified, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (fid, eng, type_, "M6 live " + fid, "MEDIUM", 0.9, endpoint, json.dumps(ev), source, status, 1 if status in ("CONFIRMED", "VERIFIED") else 0, now, now),
+    )
+    conn.commit()
+    conn.close()
+def add_verification(vid, fid, proof_status, reproduced, supported, completed, ref, error):
+    artifacts = [{"path": ref, "type": "response"}] if proof_status == "reproduced" else []
+    ev = {
+        "proof_status": proof_status,
+        "contract_id": contract.contract_id,
+        "contract_version": contract.version,
+        "verifier_id": contract.verifier_id,
+        "verifier_version": contract.verifier_version,
+        "reproduced": bool(reproduced),
+        "real_http": True,
+        "artifacts": artifacts,
+    }
+    if error:
+        ev["error"] = error
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO verification_results (id, engagement_id, finding_id, target, contract_id, contract_version, verifier_id, verifier_version, proof_status, reproduced, supported, completed, evidence_refs, control_refs, artifacts, evidence, error, blocked_reason, scope_context, authorization_context, payload_digest, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (vid, eng, fid, target, contract.contract_id, contract.version, contract.verifier_id, contract.verifier_version, proof_status, reproduced, supported, completed, json.dumps([ref]), json.dumps([]), json.dumps(artifacts), json.dumps(ev), error, "", json.dumps({"engagement_id": eng}), json.dumps({"authorized": True}), "m6-live-" + vid, now),
+    )
+    conn.commit()
+    conn.close()
+seed_ref = "/tmp/argus-m6-live-seeded.json"
+add_finding("find-m6-live-seeded", "sql_injection", "CONFIRMED", "verification_agent", {"proof_status": "reproduced", "real_http": True, "proof_evidence_refs": [seed_ref]}, target + "/search")
+add_verification("vr-m6-live-seeded", "find-m6-live-seeded", "reproduced", 1, 1, 1, seed_ref, "")
+add_finding("find-m6-live-claim", "sql_injection", "CONFIRMED", "verification_agent", {"proof_status": "reproduced", "real_http": True, "proof_evidence_refs": ["/tmp/argus-m6-live-claim.json"]}, target + "/claim")
+brief = run_intel_brief.build_brief(eng, target=target, objective=objective, db_path=db, graph=None, max_objectives=2, role="authority-coordinator")
+conn = sqlite3.connect(str(db))
+rows = conn.execute("SELECT experience_id FROM spec_experiences WHERE org_id = ? AND record_kind = 'experience' ORDER BY experience_id", (tenant,)).fetchall()
+conn.close()
+print(json.dumps({"engagement_id": eng, "contract": contract.to_dict(), "learning": brief.get("spec_learning"), "activation": brief.get("activation"), "experience_ids": [row[0] for row in rows]}))
+`
+      const setupRun = Bun.spawnSync(
+        [env.ARGUS_PYTHON, "-c", setupScript, dbPath, target, tenant, objective],
+        { cwd: workers, env, stdout: "pipe", stderr: "pipe" },
+      )
+      if (setupRun.exitCode !== 0) {
+        throw new Error(`M6 live setup failed: ${Buffer.from(setupRun.stderr).toString("utf8")}`)
+      }
+      const setup = JSON.parse(Buffer.from(setupRun.stdout).toString("utf8").trim().split("\n").at(-1) ?? "{}")
+      const engagementId = String(setup.engagement_id || "")
+      const seededIds: string[] = Array.isArray(setup.experience_ids) ? setup.experience_ids.map(String) : []
+      expect(engagementId.length).toBeGreaterThan(10)
+      expect(seededIds).toHaveLength(1)
+      const contract = setup.contract as Record<string, string>
+
+      db = new SqliteDatabase(dbPath)
+      const now = "2026-12-28T10:00:00+00:00"
+      const insertFinding = (
+        id: string,
+        type: string,
+        endpoint: string,
+        sourceTool: string,
+        evidence: Record<string, unknown>,
+        status = "CONFIRMED",
+      ) => {
+        db!.run(
+          "INSERT INTO findings (id, engagement_id, type, title, severity, confidence, endpoint, evidence, source_tool, status, verified, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          [
+            id,
+            engagementId,
+            type,
+            `M6 live ${id}`,
+            "MEDIUM",
+            0.9,
+            endpoint,
+            JSON.stringify(evidence),
+            sourceTool,
+            status,
+            status === "CONFIRMED" || status === "VERIFIED" ? 1 : 0,
+            now,
+            now,
+          ],
+        )
+      }
+      const insertVerification = (
+        id: string,
+        findingId: string,
+        proofStatus: string,
+        reproduced: number,
+        supported: number,
+        completed: number,
+        evidenceRef: string,
+        error = "",
+      ) => {
+        const artifacts = proofStatus === "reproduced" ? [{ path: evidenceRef, type: "response" }] : []
+        const evidence: Record<string, unknown> = {
+          proof_status: proofStatus,
+          contract_id: contract.contract_id,
+          contract_version: contract.version,
+          verifier_id: contract.verifier_id,
+          verifier_version: contract.verifier_version,
+          reproduced: Boolean(reproduced),
+          real_http: true,
+          artifacts,
+        }
+        if (error) evidence.error = error
+        db!.run(
+          "INSERT INTO verification_results (id, engagement_id, finding_id, target, contract_id, contract_version, verifier_id, verifier_version, proof_status, reproduced, supported, completed, evidence_refs, control_refs, artifacts, evidence, error, blocked_reason, scope_context, authorization_context, payload_digest, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          [
+            id,
+            engagementId,
+            findingId,
+            target,
+            contract.contract_id,
+            contract.version,
+            contract.verifier_id,
+            contract.verifier_version,
+            proofStatus,
+            reproduced,
+            supported,
+            completed,
+            JSON.stringify([evidenceRef]),
+            JSON.stringify([]),
+            JSON.stringify(artifacts),
+            JSON.stringify(evidence),
+            error,
+            "",
+            JSON.stringify({ engagement_id: engagementId }),
+            JSON.stringify({ authorized: true }),
+            `m6-live-${id}`,
+            now,
+          ],
+        )
+      }
+
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const todo = yield* Todo.Service
+      const binding = {
+        "argus.engagement": {
+          engagementId,
+          target,
+          boundAt: Date.now(),
+          source: "freeform" as const,
+        },
+      }
+      const chat = yield* sessions.create({
+        title: "M6 LIVE CHECK 6 coordinator",
+        agent: "authority-coordinator",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        metadata: binding,
+      })
+
+      // Turn 1: automatic brief + explicit argus-intelligence + full skill load.
+      const hitsBefore1 = (yield* llm.hits).length
+      yield* llm.tool("argus-intelligence", {
+        objective,
+        ctf_objective: objective,
+        flag_format: "flag{...}",
+        flags_total: 1,
+      })
+      yield* llm.tool("skill", { name: CTF_ID })
+      yield* llm.text("The CTF skill is loaded and the investigation tasks are seeded.")
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "authority-coordinator",
+        noReply: true,
+        parts: [{ type: "text", text: "Solve this authorized CTF challenge and capture the flag." }],
+      })
+      const result1 = yield* prompt.loop({ sessionID: chat.id })
+      expect(result1.info.role).toBe("assistant")
+      const hits1 = yield* llm.hits
+      expect(hits1.length).toBeGreaterThanOrEqual(hitsBefore1 + 3)
+      const hit1Body = JSON.stringify(hits1[hitsBefore1]?.body ?? {})
+      // Discovered skill and seeded SPEC recall reached the model context.
+      expect(hit1Body).toContain("## Automatic pre-recon intelligence")
+      expect(hit1Body).toContain("SPEC recall")
+      expect(hit1Body).toContain(seededIds[0])
+      expect(hit1Body).toContain(CTF_ID)
+      expect(hit1Body).toContain(SKILL_START)
+      expect(hit1Body).toContain("the short excerpt below is not the full skill")
+      expect(hit1Body).toContain("### Plan influence")
+      // The automatic brief carried an excerpt only, never the full document.
+      expect(hit1Body).not.toContain(SKILL_END)
+
+      const msgs1 = yield* sessions.messages({ sessionID: chat.id })
+      const parts1 = msgs1.flatMap((m) => m.parts) as any[]
+      const intelPart1 = parts1.find(
+        (part) => part.type === "tool" && part.tool === "argus-intelligence" && part.state?.status === "completed",
+      )
+      expect(intelPart1, "argus-intelligence completed").toBeDefined()
+      const intel1 = JSON.parse(String(intelPart1.state.output))
+      expect(intel1.available).toBe(true)
+      expect(intel1.activation?.skill_id).toBe(CTF_ID)
+      expect(intel1.plan_influence?.skills?.role).toBe("authority-coordinator")
+      expect(intel1.plan_influence?.skills?.selected).toContain(CTF_ID)
+      expect(intel1.plan_influence?.skills?.used_in).toContain("skill_guidance")
+      expect(intel1.plan_influence?.spec_recall?.experience_ids).toContain(seededIds[0])
+      expect(intel1.plan_influence?.spec_recall?.used_in).toContain("suggested_todos")
+      const claimDecision = (intel1.spec_learning?.decisions ?? []).find(
+        (item: any) => item.finding_id === "find-m6-live-claim",
+      )
+      expect(claimDecision?.recorded).toBe(false)
+      expect(String(claimDecision?.reason)).toContain("no canonical verifier record; not learned")
+
+      const skillPart1 = parts1.find(
+        (part) => part.type === "tool" && part.tool === "skill" && part.state?.status === "completed",
+      )
+      expect(skillPart1, "skill completed").toBeDefined()
+      expect(String(skillPart1.state.output)).toContain(SKILL_START)
+      expect(String(skillPart1.state.output)).toContain(SKILL_END)
+      expect(String(skillPart1.state.output)).not.toContain("Activation warning")
+      const after1 = yield* sessions.get(chat.id)
+      const activations1 = readSkillActivations(after1.metadata)
+      expect(
+        activations1.some(
+          (item) =>
+            item.id === CTF_ID &&
+            item.source === "library" &&
+            item.role === "authority-coordinator" &&
+            item.sessionID === String(chat.id),
+        ),
+      ).toBe(true)
+      const receipts1 = db
+        .query("SELECT id, task_id, skill_id, loaded FROM skill_invocations WHERE engagement_id = ? AND task_id = ?")
+        .all(engagementId, String(chat.id)) as any[]
+      expect(receipts1.some((row) => row.skill_id === CTF_ID && row.loaded === 1)).toBe(true)
+      const todos1 = yield* todo.get(chat.id)
+      expect(todos1.some((item) => item.content.includes(CTF_ID))).toBe(true)
+      const rowsAfter1 = db
+        .query("SELECT experience_id, record_kind FROM spec_experiences WHERE org_id = ?")
+        .all(tenant) as any[]
+      expect(rowsAfter1.filter((row) => row.record_kind === "experience")).toHaveLength(1)
+      expect(rowsAfter1.filter((row) => row.record_kind === "diagnostic")).toHaveLength(0)
+
+      // Turn 2: add one verified outcome and one failed verification, then run
+      // the next decision cycle. The verified row is learned; the failed row is
+      // recorded as diagnostic history; both are recalled by the next brief.
+      const newRef = "/tmp/argus-m6-live-new.json"
+      insertFinding(
+        "find-m6-live-new",
+        "sql_injection",
+        `${target}/login`,
+        "finding_verifier",
+        { proof_status: "reproduced", real_http: true, proof_evidence_refs: [newRef] },
+      )
+      insertVerification("vr-m6-live-new", "find-m6-live-new", "reproduced", 1, 1, 1, newRef)
+      const negativeRef = "/tmp/argus-m6-live-negative.json"
+      insertFinding(
+        "find-m6-live-negative",
+        "command_injection",
+        `${target}/admin`,
+        "finding_verifier",
+        { error: "payload did not execute" },
+        "UNVERIFIED",
+      )
+      insertVerification(
+        "vr-m6-live-negative",
+        "find-m6-live-negative",
+        "not_reproduced",
+        0,
+        0,
+        1,
+        negativeRef,
+        "payload did not execute",
+      )
+
+      const hitsBefore2 = (yield* llm.hits).length
+      yield* llm.tool("argus-intelligence", { objective })
+      yield* llm.text("The new verified learning and failed approach are now in the plan context.")
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "authority-coordinator",
+        noReply: true,
+        parts: [{ type: "text", text: "Continue the CTF investigation with what was learned." }],
+      })
+      const result2 = yield* prompt.loop({ sessionID: chat.id })
+      expect(result2.info.role).toBe("assistant")
+      const hits2 = yield* llm.hits
+      expect(hits2.length).toBeGreaterThanOrEqual(hitsBefore2 + 2)
+
+      const specRows = db
+        .query("SELECT experience_id, record_kind, outcome, independently_verified, record FROM spec_experiences WHERE org_id = ?")
+        .all(tenant) as any[]
+      const verifiedRows = specRows.filter((row) => row.record_kind === "experience")
+      const newRows = verifiedRows.filter((row) => row.experience_id !== seededIds[0])
+      const diagnosticRows = specRows.filter((row) => row.record_kind === "diagnostic")
+      expect(verifiedRows).toHaveLength(2)
+      expect(newRows).toHaveLength(1)
+      const newExperienceId = String(newRows[0].experience_id)
+      expect(diagnosticRows).toHaveLength(1)
+      const diagnosticId = String(diagnosticRows[0].experience_id)
+      expect(diagnosticRows[0].outcome).toBe("unsuccessful")
+      expect(diagnosticRows[0].independently_verified).toBe(0)
+      const diagnosticRecord = JSON.parse(String(diagnosticRows[0].record))
+      expect(diagnosticRecord.record_kind).toBe("diagnostic")
+      expect(String(diagnosticRecord.actual_result)).toContain("verification outcome: failed")
+
+      const hit2Body = JSON.stringify(hits2[hitsBefore2]?.body ?? {})
+      expect(hit2Body).toContain("## Automatic pre-recon intelligence")
+      expect(hit2Body).toContain(seededIds[0])
+      expect(hit2Body).toContain("### Plan influence")
+
+      const msgs2 = yield* sessions.messages({ sessionID: chat.id })
+      const intelParts2 = msgs2
+        .flatMap((m) => m.parts)
+        .filter(
+          (part: any) =>
+            part.type === "tool" && part.tool === "argus-intelligence" && part.state?.status === "completed",
+        ) as any[]
+      expect(intelParts2.length).toBeGreaterThanOrEqual(2)
+      const intel2 = JSON.parse(String(intelParts2.at(-1)!.state.output))
+      const recalledIds: string[] = (intel2.spec_recall?.candidates ?? [])
+        .filter((item: any) => item.applicable)
+        .map((item: any) => String(item.experience_id || ""))
+      expect(recalledIds).toContain(seededIds[0])
+      expect(recalledIds).toContain(newExperienceId)
+      expect(recalledIds).not.toContain(diagnosticId)
+      expect(intel2.plan_influence?.spec_recall?.experience_ids).toContain(seededIds[0])
+      expect(intel2.plan_influence?.spec_recall?.experience_ids).toContain(newExperienceId)
+      expect(intel2.plan_influence?.spec_recall?.used_in).toContain("suggested_todos")
+      expect(intel2.plan_influence?.skills?.selected).toContain(CTF_ID)
+      const newDecision = (intel2.spec_learning?.decisions ?? []).find(
+        (item: any) => item.finding_id === "find-m6-live-new",
+      )
+      const negativeDecision = (intel2.spec_learning?.decisions ?? []).find(
+        (item: any) => item.finding_id === "find-m6-live-negative",
+      )
+      expect(newDecision?.recorded).toBe(true)
+      expect(negativeDecision?.recorded).toBe(true)
+      expect(negativeDecision?.relation).toBe("diagnostic")
+      expect(intel2.spec_learning?.verified_submissions ?? 0).toBeGreaterThanOrEqual(1)
+      expect(intel2.spec_learning?.diagnostic_submissions ?? 0).toBeGreaterThanOrEqual(1)
+
+      // The explicit brief cleared the automatic brief cache, so the next model
+      // decision receives the refreshed automatic brief with the new learning.
+      const hitsBefore3 = (yield* llm.hits).length
+      yield* llm.text("The refreshed brief now includes the new verified learning.")
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "authority-coordinator",
+        noReply: true,
+        parts: [{ type: "text", text: "What should we do next, given what was learned?" }],
+      })
+      const result3 = yield* prompt.loop({ sessionID: chat.id })
+      expect(result3.info.role).toBe("assistant")
+      const hit3Body = JSON.stringify((yield* llm.hits)[hitsBefore3]?.body ?? {})
+      expect(hit3Body).toContain("## Automatic pre-recon intelligence")
+      expect(hit3Body).toContain(seededIds[0])
+      expect(hit3Body).toContain(newExperienceId)
+      expect(hit3Body).toContain("### Plan influence")
+
+      // AC6.2: the attacker child receives the CTF skill; code-refactor does not.
+      const hitsBeforeAttacker = (yield* llm.hits).length
+      const attacker = yield* sessions.create({
+        title: "M6 LIVE CHECK attacker child",
+        parentID: chat.id,
+        agent: "attacker",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        metadata: {
+          "argus.engagement": { engagementId, target, boundAt: Date.now(), source: "inherit" as const },
+        },
+      })
+      yield* llm.tool("skill", { name: CTF_ID })
+      yield* llm.text("Attacker child loaded the CTF skill and is ready.")
+      yield* prompt.prompt({
+        sessionID: attacker.id,
+        agent: "attacker",
+        noReply: true,
+        parts: [{ type: "text", text: "Use the CTF skill to test the authorized login surface." }],
+      })
+      const attackerLoop = yield* prompt.loop({ sessionID: attacker.id })
+      expect(attackerLoop.info.role).toBe("assistant")
+      const attackerBody = JSON.stringify((yield* llm.hits)[hitsBeforeAttacker]?.body ?? {})
+      expect(attackerBody).toContain("## Your role: attacker")
+      expect(attackerBody).toContain("## Automatic pre-recon intelligence")
+      expect(attackerBody).toContain(CTF_ID)
+      expect(attackerBody).toContain(SKILL_START)
+      const attackerMsgs = yield* sessions.messages({ sessionID: attacker.id })
+      const attackerSkill = (attackerMsgs.flatMap((m) => m.parts) as any[]).find(
+        (part) => part.type === "tool" && part.tool === "skill" && part.state?.status === "completed",
+      )
+      expect(attackerSkill, "attacker skill completed").toBeDefined()
+      expect(String(attackerSkill.state.output)).toContain(SKILL_END)
+      const attackerAfter = yield* sessions.get(attacker.id)
+      expect(
+        readSkillActivations(attackerAfter.metadata).some(
+          (item) => item.id === CTF_ID && item.role === "attacker" && item.sessionID === String(attacker.id),
+        ),
+      ).toBe(true)
+
+      const hitsBeforeRefactor = (yield* llm.hits).length
+      const refactor = yield* sessions.create({
+        title: "M6 LIVE CHECK code-refactor child",
+        parentID: chat.id,
+        agent: "code-refactor",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        metadata: {
+          "argus.engagement": { engagementId, target, boundAt: Date.now(), source: "inherit" as const },
+        },
+      })
+      yield* llm.tool("skill", { name: CTF_ID })
+      yield* llm.text("Code Refactor child is ready.")
+      yield* prompt.prompt({
+        sessionID: refactor.id,
+        agent: "code-refactor",
+        noReply: true,
+        parts: [{ type: "text", text: "Fix the repository defect in the isolated repair worktree." }],
+      })
+      const refactorLoop = yield* prompt.loop({ sessionID: refactor.id })
+      expect(refactorLoop.info.role).toBe("assistant")
+      const refactorBody = JSON.stringify((yield* llm.hits)[hitsBeforeRefactor]?.body ?? {})
+      expect(refactorBody).toContain("## Your role: code-refactor")
+      expect(refactorBody).not.toContain(CTF_ID)
+      expect(refactorBody).not.toContain(SKILL_START)
+      expect(refactorBody).toContain("does not receive Argus security library skills")
+      const refactorMsgs = yield* sessions.messages({ sessionID: refactor.id })
+      const refactorSkill = (refactorMsgs.flatMap((m) => m.parts) as any[]).find(
+        (part) => part.type === "tool" && part.tool === "skill",
+      )
+      expect(refactorSkill, "code-refactor skill attempt recorded").toBeDefined()
+      expect(refactorSkill.state.status).toBe("error")
+      expect(String(refactorSkill.state.error)).toContain("not available to role code-refactor")
+      const refactorAfter = yield* sessions.get(refactor.id)
+      expect(readSkillActivations(refactorAfter.metadata)).toHaveLength(0)
+      const refactorReceipts = db
+        .query("SELECT id FROM skill_invocations WHERE engagement_id = ? AND task_id = ?")
+        .all(engagementId, String(refactor.id)) as any[]
+      expect(refactorReceipts).toHaveLength(0)
+
+      console.log(
+        "LIVE-CHECK-6 " +
+          JSON.stringify({
+            engagementId,
+            target,
+            seededExperienceIds: seededIds,
+            learnedExperienceId: newExperienceId,
+            diagnosticExperienceId: diagnosticId,
+            claimedFindingWithheld: true,
+            coordinatorSessionId: String(chat.id),
+            attackerSessionId: String(attacker.id),
+            codeRefactorSessionId: String(refactor.id),
+            activationReceipts: receipts1.map((row) => ({ id: row.id, skill_id: row.skill_id, loaded: row.loaded })),
+            specRows: specRows.map((row) => ({
+              experience_id: row.experience_id,
+              record_kind: row.record_kind,
+              outcome: row.outcome,
+              independently_verified: row.independently_verified,
+            })),
+          }),
+      )
+    } finally {
+      try {
+        db?.close()
+      } catch {}
+      library.cleanup()
+      rmSync(scratch, { recursive: true, force: true })
+      clearAutoBriefCache()
+      resetSessionBindingCache()
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
   }),
 )

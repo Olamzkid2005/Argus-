@@ -228,6 +228,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             str(payload.get("target") or ""),
             phase=str(payload.get("phase") or "recon"),
             domain=str(payload.get("domain") or ""),
+            role=str(payload.get("role") or ""),
             db_path=db_path,
         )
     if command == "skill-search":
@@ -235,6 +236,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             str(payload.get("query") or ""),
             domain=str(payload.get("domain") or ""),
             limit=int(payload.get("limit") or 3),
+            role=str(payload.get("role") or ""),
         )
     if command == "skill-activate":
         return capabilities.activate_skill(
@@ -246,6 +248,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             domain=str(payload.get("domain") or ""),
             objective_id=str(payload.get("objective_id") or ""),
             hypothesis_id=str(payload.get("hypothesis_id") or ""),
+            role=str(payload.get("role") or ""),
             permitted_tools=payload.get("permitted_tools"),
             dedupe=bool(payload.get("dedupe", True)),
             db_path=db_path,
@@ -265,6 +268,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             objective_id=str(payload.get("objective_id") or ""),
             hypothesis_id=str(payload.get("hypothesis_id") or ""),
             permitted_tools=payload.get("permitted_tools"),
+            role=str(payload.get("role") or ""),
             db_path=db_path,
         )
     if command == "skill-executed":

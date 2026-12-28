@@ -1499,9 +1499,9 @@ export const layer = Layer.effect(
                 return undefined
               }
             })()
-            const autoBrief = yield* Effect.promise(() => loadAutoArgusBrief(briefBinding)).pipe(
-              Effect.catch(() => Effect.succeed(undefined)),
-            )
+            const autoBrief = yield* Effect.promise(() =>
+              loadAutoArgusBrief(briefBinding, agent.name),
+            ).pipe(Effect.catch(() => Effect.succeed(undefined)))
             // Layered Argus operating contract (Milestone 4): Layer 1 core +
             // Layer 2 role contract (from effective permissions) + Layer 3
             // runtime context. Gated to Argus sessions so ordinary OpenCode
@@ -1512,11 +1512,17 @@ export const layer = Layer.effect(
                 ? yield* sessions.get(session.parentID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
                 : undefined
               // AC4.5: stamp the composition version on the session so an
-              // operator can tell which prompt build an execution used. Merged
-              // over the stored metadata so the engagement binding survives,
-              // and only written when it changes (one write per version).
-              const storedVersion = (session.metadata ?? {})[PROMPT_VERSION_KEY]
-              const storedFingerprint = (session.metadata ?? {})[PROMPT_FINGERPRINT_KEY]
+              // operator can tell which prompt build an execution used. Read
+              // the latest metadata at write time: tool calls earlier in the
+              // same turn (for example skill activation receipts) can add keys
+              // after the loop's opening session read, and a stale merge would
+              // erase them.
+              const latestSession = yield* sessions.get(sessionID).pipe(
+                Effect.catchCause(() => Effect.succeed(undefined)),
+              )
+              const latestMetadata = latestSession?.metadata ?? session.metadata ?? {}
+              const storedVersion = latestMetadata[PROMPT_VERSION_KEY]
+              const storedFingerprint = latestMetadata[PROMPT_FINGERPRINT_KEY]
               // The effective ruleset the runtime actually enforces (agent
               // role rules plus session/parent restrictions). The role contract
               // is derived from THIS, not from the role alone.
@@ -1594,7 +1600,7 @@ export const layer = Layer.effect(
                 yield* sessions.setMetadata({
                   sessionID,
                   metadata: {
-                    ...(session.metadata ?? {}),
+                    ...latestMetadata,
                     [PROMPT_VERSION_KEY]: ARGUS_PROMPT_VERSION,
                     [PROMPT_FINGERPRINT_KEY]: fingerprint,
                   },

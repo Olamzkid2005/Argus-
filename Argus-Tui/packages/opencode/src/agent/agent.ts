@@ -309,6 +309,7 @@ export const layer = Layer.effect(
               "argus-capabilities": "allow",
               "argus-collaboration": "allow",
               "argus-intelligence": "allow",
+              skill: "allow",
             }),
             user,
           ),
