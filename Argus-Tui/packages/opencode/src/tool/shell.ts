@@ -568,8 +568,8 @@ export const ShellTool = Tool.define(
         // process environment.
         profile =
           mode === "verify"
-            ? verifySandboxProfile({ tempDir, env: sandboxEnv })
-            : repairSandboxProfile(worktree, { tempDir, env: sandboxEnv })
+            ? verifySandboxProfile({ tempDir, worktree, env: sandboxEnv, repo: repair.repo })
+            : repairSandboxProfile(worktree, { tempDir, env: sandboxEnv, repo: repair.repo })
       }
       const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, sandboxEnv, profile))
 

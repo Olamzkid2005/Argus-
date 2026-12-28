@@ -182,7 +182,7 @@ describe("milestone 5 — sandbox profile confines writes (finding 1)", () => {
 
       const tmp = path.join(roots, ".tmp-repair-git")
       mkdirSync(tmp, { recursive: true })
-      const profile = repairSandboxProfile(workspace.worktree, { tempDir: tmp })
+      const profile = repairSandboxProfile(workspace.worktree, { tempDir: tmp, repo })
 
       // A local repair commit inside the clone works (its .git is in the worktree).
       writeFileSync(path.join(workspace.worktree, "app.ts"), "export const a = 2\n")
@@ -193,6 +193,19 @@ describe("milestone 5 — sandbox profile confines writes (finding 1)", () => {
       )
       expect(commit.ok).toBe(true)
       const candidate = commit.out.trim().split("\n").at(-1)!
+      // Base objects come from the read-only shared object store via alternates.
+      const baseView = runSandboxed(profile, `git show ${baseSha}:app.ts`, {
+        cwd: workspace.worktree,
+        env: { TMPDIR: tmp },
+      })
+      expect(baseView.ok, baseView.out).toBe(true)
+      expect(baseView.out).toContain("export const a = 1")
+      const repairDiff = runSandboxed(profile, `git diff ${baseSha}..HEAD -- app.ts`, {
+        cwd: workspace.worktree,
+        env: { TMPDIR: tmp },
+      })
+      expect(repairDiff.ok, repairDiff.out).toBe(true)
+      expect(repairDiff.out).toContain("export const a = 2")
 
       const origConfigBefore = readFileSync(path.join(repo, ".git", "config"), "utf-8")
       const origMainBefore = execFileSync("git", ["rev-parse", "main"], { cwd: repo, encoding: "utf-8" }).trim()
@@ -282,7 +295,7 @@ describe("milestone 5 — verifier sandbox is read-only (finding 2)", () => {
       })
       const tmp = path.join(roots, ".tmp-repair-verify-verify")
       mkdirSync(tmp, { recursive: true })
-      const profile = verifySandboxProfile({ tempDir: tmp })
+      const profile = verifySandboxProfile({ tempDir: tmp, worktree: verifyDir, repo })
       const cloneConfig = path.join(workspace.worktree, ".git", "config")
       const cloneHead = execFileSync("git", ["rev-parse", "HEAD"], {
         cwd: workspace.worktree,
@@ -338,6 +351,63 @@ describe("milestone 5 — verifier sandbox is read-only (finding 2)", () => {
     }
   })
 
+  test("a verifier shell can inspect git history on the detached checkout but cannot read the protected original worktree", async () => {
+    if (!supported) {
+      expect(supported).toBe(false)
+      return
+    }
+    const { dir, repo, baseSha } = gitRepo()
+    try {
+      const roots = path.join(dir, "worktrees")
+      const created = await createRepairWorkspace({
+        repairId: "repair-verify-git",
+        repo,
+        protectedRoot: repo,
+        baseSha,
+        root: roots,
+      })
+      if ("error" in created) throw new Error(created.error)
+      const workspace = created.workspace
+      writeFileSync(path.join(workspace.worktree, "app.ts"), "export const a = 2\n")
+      execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"], { cwd: workspace.worktree })
+      execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "fix"], {
+        cwd: workspace.worktree,
+      })
+      const candidate = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace.worktree, encoding: "utf-8" }).trim()
+      const verifyDir = path.join(roots, "repair-verify-git-checkout")
+      execFileSync("git", ["worktree", "add", "-q", "--detach", verifyDir, candidate], {
+        cwd: workspace.worktree,
+      })
+      const tmp = path.join(roots, ".tmp-repair-verify-git-verify")
+      mkdirSync(tmp, { recursive: true })
+      const env = repairShellEnv({ ...process.env, TMPDIR: tmp }, { TMPDIR: tmp })
+      env.GIT_OPTIONAL_LOCKS = "0"
+      const profile = verifySandboxProfile({ tempDir: tmp, worktree: verifyDir, repo, env })
+      const run = (command: string) => runSandboxed(profile, command, { cwd: verifyDir, env })
+
+      const status = run("git status --porcelain")
+      expect(status.ok, status.out).toBe(true)
+      const log = run("git log --oneline -1")
+      expect(log.ok, log.out).toBe(true)
+      expect(log.out).toContain(candidate.slice(0, 7))
+      const showBase = run(`git show ${baseSha}:app.ts`)
+      expect(showBase.ok, showBase.out).toBe(true)
+      expect(showBase.out).toContain("export const a = 1")
+      const diff = run(`git diff ${baseSha}..HEAD -- app.ts`)
+      expect(diff.ok, diff.out).toBe(true)
+      expect(diff.out).toContain("export const a = 2")
+
+      // The protected original working tree is outside the assigned workspace:
+      // it is neither readable nor writable by the verifier shell.
+      const protectedRead = run(`cat ${JSON.stringify(path.join(repo, "app.ts"))}`)
+      expect(protectedRead.ok).toBe(false)
+      expect(protectedRead.out).not.toContain("export const a = 1")
+      expect(run("echo x > app.ts").ok).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("the verifier profile differs from the repair profile and does not allow the clone or checkout", async () => {
     const { dir, repo, baseSha } = gitRepo()
     try {
@@ -351,14 +421,23 @@ describe("milestone 5 — verifier sandbox is read-only (finding 2)", () => {
       })
       if ("error" in created) throw new Error(created.error)
       const tmp = path.join(roots, ".tmp-repair-diff-verify")
+      const verifyDir = path.join(roots, "repair-diff-checkout")
       mkdirSync(tmp, { recursive: true })
-      const verifyProfile = verifySandboxProfile({ tempDir: tmp })
+      mkdirSync(verifyDir, { recursive: true })
+      const verifyProfile = verifySandboxProfile({ tempDir: tmp, worktree: verifyDir, repo })
       const repairProfile = repairSandboxProfile(created.workspace.worktree, {
         tempDir: path.join(roots, ".tmp-repair-diff"),
+        repo,
       })
       expect(verifyProfile).not.toBe(repairProfile)
-      // The verify profile does not whitelist the repair clone (its .git).
-      expect(verifyProfile).not.toContain(created.workspace.worktree)
+      // The verifier may read its own candidate checkout, but not the repair
+      // clone's working tree, and it can write only its private temp dir.
+      expect(verifyProfile).toContain(`(allow file-read* (subpath "${realpathSync(verifyDir)}"))`)
+      expect(verifyProfile).not.toContain(`(allow file-read* (subpath "${created.workspace.worktree}"))`)
+      const verifyWrites = [...verifyProfile.matchAll(/\(allow file-write\* \(subpath "([^"]+)"\)\)/g)].map(
+        (match) => match[1],
+      )
+      expect(verifyWrites).toEqual([realpathSync(tmp)])
       expect(verifyProfile).toContain('(deny file-write*)')
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -602,6 +681,56 @@ describe("milestone 5 — review round 2: native scanners and shell environment"
     }
   })
 
+  test("repair and verifier shells cannot read an outside secret through inline interpreter code", () => {
+    if (!shellSandboxAvailable()) return
+    const base = mkdtempSync(path.join(tmpdir(), "argus-m5-read-"))
+    try {
+      const wt = path.join(base, "wt")
+      const tmp = path.join(base, "tmp")
+      const outside = path.join(base, "outside")
+      mkdirSync(wt)
+      mkdirSync(tmp)
+      mkdirSync(outside)
+      const insidePath = path.join(wt, "inside.txt")
+      const secretPath = path.join(outside, "private-notes.txt")
+      const secret = "OUTSIDE-FAKE-SECRET-NOT-A-CREDENTIAL-PATH-4c1e"
+      writeFileSync(insidePath, "inside-ok\n")
+      writeFileSync(secretPath, `${secret}\n`)
+      const env = repairShellEnv({ ...process.env, TMPDIR: tmp }, { TMPDIR: tmp })
+      const profiles: Array<[string, string]> = [
+        ["repair", repairSandboxProfile(wt, { tempDir: tmp, env })],
+        ["verify", verifySandboxProfile({ tempDir: tmp, worktree: wt, env })],
+      ]
+      for (const [mode, profile] of profiles) {
+        const inside = runSandboxed(profile, `cat ${JSON.stringify(insidePath)}`, { cwd: wt, env })
+        expect(inside.ok, `${mode} shell must still read its workspace`).toBe(true)
+        expect(inside.out).toContain("inside-ok")
+
+        const pyInside = runSandboxed(
+          profile,
+          `python3 -c 'print(open(${JSON.stringify(insidePath)}).read())'`,
+          { cwd: wt, env },
+        )
+        expect(pyInside.ok, `${mode} inline python must still read its workspace`).toBe(true)
+        expect(pyInside.out).toContain("inside-ok")
+
+        const pyOutside = runSandboxed(
+          profile,
+          `python3 -c 'print(open(${JSON.stringify(secretPath)}).read())'`,
+          { cwd: wt, env },
+        )
+        expect(pyOutside.ok, `${mode} inline python must be denied reading an outside secret`).toBe(false)
+        expect(pyOutside.out).not.toContain(secret)
+
+        const catOutside = runSandboxed(profile, `cat ${JSON.stringify(secretPath)}`, { cwd: wt, env })
+        expect(catOutside.ok, `${mode} cat must be denied reading an outside secret`).toBe(false)
+        expect(catOutside.out).not.toContain(secret)
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
   test("credential-bearing paths are not readable by a repair shell (ssh, aws, gh, opencode auth)", () => {
     if (!shellSandboxAvailable()) return
     const profile = repairSandboxProfile("/tmp/argus-m5-cred-wt", { tempDir: "/tmp/argus-m5-cred-tmp" })
@@ -658,7 +787,7 @@ describe("milestone 5 — review round 2: native scanners and shell environment"
       const realHome = realpathSync(home)
       const profiles = [
         repairSandboxProfile(wt, { tempDir: tmp, env }),
-        verifySandboxProfile({ tempDir: tmp, env }),
+        verifySandboxProfile({ tempDir: tmp, worktree: wt, env }),
       ]
       for (const profile of profiles) {
         // ...and the deny rules are derived from that same effective environment.

@@ -22,7 +22,16 @@
  * sandbox is available the shell is refused rather than run unconfined.
  */
 import { spawnSync } from "node:child_process"
-import { lstatSync, readlinkSync, realpathSync } from "node:fs"
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  constants as fsConstants,
+} from "node:fs"
 import path from "node:path"
 import type { SessionID } from "../../session/schema"
 import { Effect } from "effect"
@@ -183,16 +192,7 @@ export function checkRepairPath(binding: RepairBinding, target: string): RepairV
   }
 }
 
-/**
- * Check a native filesystem read tool (`read`, `grep`, `glob`, `list`) against
- * the assigned workspace. Read tools are not used by the Bash sandbox, so the
- * boundary must confine them separately: repair reads stay within the repair
- * clone and verifier reads within the detached candidate checkout. Symlinks are
- * resolved before containment, so a link inside the workspace cannot read an
- * outside credential file.
- */
-export function checkRepairReadPath(binding: RepairBinding, target: string): RepairViolation | undefined {
-  const resolved = resolveReal(target)
+function checkResolvedReadPath(binding: RepairBinding, resolved: string): RepairViolation | undefined {
   if (binding.protectedRoot && isInsideRoot(resolved, binding.protectedRoot)) {
     return {
       code: "protected_tree",
@@ -207,6 +207,113 @@ export function checkRepairReadPath(binding: RepairBinding, target: string): Rep
     }
   }
   return undefined
+}
+
+/**
+ * Check a native filesystem read tool (`read`, `grep`, `glob`, `list`) against
+ * the assigned workspace. Read tools are not used by the Bash sandbox, so the
+ * boundary must confine them separately: repair reads stay within the repair
+ * clone and verifier reads within the detached candidate checkout. Symlinks are
+ * resolved before containment, so a link inside the workspace cannot read an
+ * outside credential file.
+ */
+export function checkRepairReadPath(binding: RepairBinding, target: string): RepairViolation | undefined {
+  return checkResolvedReadPath(binding, resolveReal(target))
+}
+
+export class RepairBoundaryError extends Error {
+  readonly code: RepairViolation["code"]
+  constructor(code: RepairViolation["code"], message: string) {
+    super(`[repair-boundary:${code}] ${message}`)
+    this.name = "RepairBoundaryError"
+    this.code = code
+  }
+}
+
+export interface ConfinedReadHandle {
+  fd: number
+  /** Canonical target path that was validated and pinned by the open. */
+  path: string
+  size: number
+}
+
+export interface OpenRepairReadOptions {
+  /**
+   * Called after containment validation and before the OS open. Tests use this
+   * to swap a symlink deterministically between validation and access.
+   */
+  onValidated?: (resolved: string) => void
+}
+
+/**
+ * Validate and open a native-read target without a time-of-check/time-of-use
+ * symlink gap: resolve the target, pin its inode by opening with O_NOFOLLOW,
+ * then verify the open descriptor still matches the validated file and that the
+ * path still resolves inside the workspace. All content reads must use the
+ * returned descriptor, never the pathname again.
+ */
+export function openRepairReadFile(
+  binding: RepairBinding,
+  target: string,
+  opts?: OpenRepairReadOptions,
+): ConfinedReadHandle {
+  const requested = path.isAbsolute(target) ? target : path.join(binding.worktree, target)
+  const resolved = resolveReal(requested)
+  const violation = checkResolvedReadPath(binding, resolved)
+  if (violation) throw new RepairBoundaryError(violation.code, violation.message)
+
+  let before
+  try {
+    before = lstatSync(resolved, { bigint: true })
+  } catch {
+    throw new RepairBoundaryError("path_outside_worktree", `native read target is unavailable: ${resolved}`)
+  }
+  if (!before.isFile()) {
+    throw new RepairBoundaryError("path_outside_worktree", `native read target is not a regular file: ${resolved}`)
+  }
+
+  // Everything through `before` is the validation step. The callback runs here
+  // so a regression test can change the link before the kernel open below.
+  opts?.onValidated?.(resolved)
+
+  let fd: number
+  try {
+    fd = openSync(resolved, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+  } catch {
+    throw new RepairBoundaryError(
+      "path_outside_worktree",
+      `native read target could not be opened without following a symlink: ${resolved}`,
+    )
+  }
+
+  try {
+    const opened = fstatSync(fd, { bigint: true })
+    const afterResolved = resolveReal(requested)
+    const afterViolation = checkResolvedReadPath(binding, afterResolved)
+    if (afterViolation) throw new RepairBoundaryError(afterViolation.code, afterViolation.message)
+    if (afterResolved !== resolved) {
+      throw new RepairBoundaryError("path_outside_worktree", `native read target changed during open: ${resolved}`)
+    }
+    let after
+    try {
+      after = lstatSync(resolved, { bigint: true })
+    } catch {
+      throw new RepairBoundaryError("path_outside_worktree", `native read target changed during open: ${resolved}`)
+    }
+    if (
+      !opened.isFile() ||
+      opened.dev !== before.dev ||
+      opened.ino !== before.ino ||
+      after.dev !== opened.dev ||
+      after.ino !== opened.ino
+    ) {
+      throw new RepairBoundaryError("path_outside_worktree", `native read target changed during open: ${resolved}`)
+    }
+    return { fd, path: resolved, size: Number(opened.size) }
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
 }
 
 function readToolTarget(tool: string, args: Record<string, unknown>): string | undefined {
@@ -608,31 +715,163 @@ export function shellSandboxAvailable(): boolean {
 }
 
 /**
- * Build the sandbox-exec profile for a sandboxed shell.
- *
- * - Repair mode: writes are allowed only inside the isolated repair worktree
- *   (which holds its own `.git`, because the workspace is a separate clone) and
- *   a dedicated per-repair temp directory. The original repository's `.git` is
- *   never writable.
- * - Verify mode: only the dedicated temp directory is writable; the detached
- *   candidate checkout and every git metadata directory are read-only.
- *
- * Network is denied in both modes so an integrating/publishing command cannot
- * leave the machine even if the command-string check were evaded. A symlinked
- * path inside the worktree is resolved by the OS sandbox, so a link pointing
- * outside is not writable.
+ * System locations needed to start shells, interpreters and build tools.
+ * Reads outside the assigned workspace and these explicit roots are denied by
+ * the OS sandbox (default deny), not by lexical inspection of command strings.
  */
-export function repairSandboxProfile(
-  worktree: string,
-  opts?: { tempDir?: string; env?: NodeJS.ProcessEnv },
-): string {
-  const roots: string[] = [resolveReal(worktree)]
-  if (opts?.tempDir) roots.push(resolveReal(opts.tempDir))
-  return sandboxProfile(roots, opts?.env ?? repairShellEnv(process.env))
+const SYSTEM_READ_ROOTS = [
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/System",
+  "/Library",
+  "/etc",
+  "/private/etc",
+  "/private/var/db",
+  "/dev",
+  "/opt/homebrew",
+  "/opt/local",
+]
+
+/** Per-user runtime and dependency-cache directories (read-only). */
+const RUNTIME_HOME_DIRS = [".bun", ".nvm", ".npm", ".cache", ".local/share/uv", ".config/git"]
+
+function addReadRoot(roots: Set<string>, value: string | undefined): void {
+  if (!value) return
+  const trimmed = value.trim()
+  if (!trimmed) return
+  const resolved = resolveReal(trimmed)
+  if (!resolved || resolved === path.parse(resolved).root) return
+  roots.add(resolved)
 }
 
-export function verifySandboxProfile(opts: { tempDir: string; env?: NodeJS.ProcessEnv }): string {
-  return sandboxProfile([resolveReal(opts.tempDir)], opts.env ?? repairShellEnv(process.env))
+/** Explicitly permitted system, runtime and dependency-cache read roots. */
+function runtimeReadRoots(env: NodeJS.ProcessEnv): string[] {
+  const roots = new Set<string>()
+  for (const root of SYSTEM_READ_ROOTS) addReadRoot(roots, root)
+  const homes = new Set<string>()
+  for (const key of ["HOME", "USERPROFILE"] as const) {
+    const raw = env[key]?.trim()
+    if (!raw) continue
+    const home = resolveReal(raw)
+    if (!home) continue
+    homes.add(home)
+    for (const rel of RUNTIME_HOME_DIRS) addReadRoot(roots, path.join(home, rel))
+    addReadRoot(roots, path.join(home, ".gitconfig"))
+  }
+  for (const key of ["BUN_INSTALL", "BUN_INSTALL_CACHE_DIR", "XDG_CACHE_HOME"] as const) {
+    addReadRoot(roots, env[key])
+  }
+  const pathValue = env.PATH ?? env.Path ?? ""
+  for (const entry of pathValue.split(path.delimiter)) {
+    const trimmed = entry.trim()
+    if (!trimmed) continue
+    const realEntry = resolveReal(trimmed)
+    addReadRoot(roots, realEntry)
+    const base = path.basename(realEntry)
+    if (base === "bin" || base === "sbin") {
+      const parent = resolveReal(path.dirname(realEntry))
+      if (parent !== path.parse(parent).root && !homes.has(parent)) addReadRoot(roots, parent)
+    }
+  }
+  return [...roots]
+}
+
+function addGitMetadataReadRoots(roots: Set<string>, worktree: string, repo?: string): void {
+  const wt = resolveReal(worktree)
+  const repairRoot = path.dirname(wt)
+  const repairRootIsSafe = repairRoot !== path.parse(repairRoot).root
+  try {
+    const dotGit = path.join(wt, ".git")
+    const st = lstatSync(dotGit)
+    let gitDir: string | undefined
+    if (st.isDirectory()) {
+      gitDir = dotGit
+    } else if (st.isFile()) {
+      const content = readFileSync(dotGit, "utf-8")
+      const match = content.match(/^gitdir:\s*(.+?)\s*$/m)
+      if (match?.[1]) gitDir = resolveReal(path.resolve(wt, match[1]))
+    }
+    if (gitDir) {
+      let commonDir = gitDir
+      try {
+        const rel = readFileSync(path.join(gitDir, "commondir"), "utf-8").trim()
+        if (rel) commonDir = resolveReal(path.resolve(gitDir, rel))
+      } catch {
+        // A normal clone has no commondir file; gitDir is the common dir.
+      }
+      const gitDirInside = isInsideRoot(gitDir, wt) || (repairRootIsSafe && isInsideRoot(gitDir, repairRoot))
+      const commonInside =
+        isInsideRoot(commonDir, wt) || (repairRootIsSafe && isInsideRoot(commonDir, repairRoot))
+      // Only accept git metadata that belongs to this clone/worktree layout.
+      if (path.basename(commonDir) === ".git" && gitDirInside && commonInside) {
+        addReadRoot(roots, gitDir)
+        addReadRoot(roots, commonDir)
+      }
+    }
+  } catch {
+    // No git metadata in this workspace; nothing extra to read.
+  }
+  if (repo) {
+    const objects = path.join(resolveReal(repo), ".git", "objects")
+    try {
+      if (lstatSync(objects).isDirectory()) addReadRoot(roots, objects)
+    } catch {
+      // No shared object store; nothing to add.
+    }
+  }
+}
+
+export function repairSandboxProfile(
+  worktree: string,
+  opts?: { tempDir?: string; env?: NodeJS.ProcessEnv; repo?: string },
+): string {
+  const env = opts?.env ?? repairShellEnv(process.env)
+  const readable = new Set<string>(runtimeReadRoots(env))
+  const worktreeReal = resolveReal(worktree)
+  addReadRoot(readable, worktreeReal)
+  if (opts?.tempDir) addReadRoot(readable, opts.tempDir)
+  addGitMetadataReadRoots(readable, worktree, opts?.repo)
+  const writable: string[] = [worktreeReal]
+  if (opts?.tempDir) writable.push(resolveReal(opts.tempDir))
+  return sandboxProfile({ readableRoots: [...readable], writableRoots: writable, env })
+}
+
+/**
+ * Build the sandbox-exec profile for a sandboxed shell.
+ *
+ * - Repair mode: reads are confined to the isolated repair worktree (plus the
+ *   private temp dir, explicit system/runtime read roots and read-only git
+ *   metadata/object stores); writes are allowed only inside the repair worktree
+ *   (which holds its own `.git`, because the workspace is a separate clone) and
+ *   the dedicated per-repair temp directory. The original repository is never
+ *   writable.
+ * - Verify mode: reads are confined to the detached candidate checkout (plus
+ *   the private temp dir, explicit system/runtime read roots and read-only git
+ *   metadata/object stores); only the dedicated temp directory is writable.
+ *
+ * The sandbox is default-deny and network is denied in both modes, so an
+ * integrating/publishing command or inline interpreter code cannot leave the
+ * machine or read an arbitrary outside file even if the command-string check
+ * were evaded. A symlinked path is resolved by the OS sandbox at access time,
+ * so a link pointing outside is neither readable nor writable.
+ */
+export function verifySandboxProfile(opts: {
+  tempDir: string
+  worktree: string
+  env?: NodeJS.ProcessEnv
+  repo?: string
+}): string {
+  const env = opts.env ?? repairShellEnv(process.env)
+  const readable = new Set<string>(runtimeReadRoots(env))
+  addReadRoot(readable, opts.worktree)
+  addReadRoot(readable, opts.tempDir)
+  addGitMetadataReadRoots(readable, opts.worktree, opts.repo)
+  return sandboxProfile({
+    readableRoots: [...readable],
+    writableRoots: [resolveReal(opts.tempDir)],
+    env,
+  })
 }
 
 /**
@@ -741,23 +980,40 @@ function sensitiveReadDenies(env: NodeJS.ProcessEnv): string[] {
   return [...paths].map((value) => `(deny file-read* (subpath "${esc(value)}"))`)
 }
 
-function sandboxProfile(writableRoots: string[], env: NodeJS.ProcessEnv): string {
+function sandboxProfile(opts: {
+  readableRoots: string[]
+  writableRoots: string[]
+  env: NodeJS.ProcessEnv
+}): string {
   const esc = (value: string) => value.replace(/"/g, '\\"')
-  const allowed = [...new Set(writableRoots)].map(
-    (root) => `(allow file-write* (subpath "${esc(root)}"))`,
+  const readable = [...new Set(opts.readableRoots)].filter(
+    (root) => root && root !== path.parse(root).root,
+  )
+  const writable = [...new Set(opts.writableRoots)].filter(
+    (root) => root && root !== path.parse(root).root,
   )
   return [
     "(version 1)",
-    "(allow default)",
+    // Default deny: reads outside the explicit roots below fail at the OS level,
+    // including paths hidden inside inline interpreter code (python3 -c, node -e).
+    "(deny default)",
+    "(allow process*)",
+    "(allow sysctl-read)",
+    "(allow mach-lookup)",
+    "(allow ipc-posix-shm)",
+    "(allow file-read-metadata)",
+    '(allow file-read* (literal "/"))',
+    ...readable.map((root) => `(allow file-read* (subpath "${esc(root)}"))`),
     "(deny network*)",
     "(deny file-write*)",
-    // Re-allow nothing but the writable roots after the deny above.
-    ...sensitiveReadDenies(env),
-    ...allowed,
+    ...writable.map((root) => `(allow file-write* (subpath "${esc(root)}"))`),
     '(allow file-write* (literal "/dev/null"))',
     '(allow file-write* (literal "/dev/stdout"))',
     '(allow file-write* (literal "/dev/stderr"))',
     '(allow file-write* (literal "/dev/dtracehelper"))',
+    '(allow file-write* (literal "/dev/tty"))',
+    // Credential deny rules come last so they override any broader read root.
+    ...sensitiveReadDenies(opts.env),
   ].join(" ")
 }
 

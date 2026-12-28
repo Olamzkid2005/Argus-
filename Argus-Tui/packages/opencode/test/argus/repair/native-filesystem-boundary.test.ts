@@ -8,7 +8,18 @@
  * outside credential file.
  */
 import { afterEach, describe, expect } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { Cause, Effect, Exit, Layer } from "effect"
@@ -27,6 +38,7 @@ import { RepositoryCache } from "@/reference/repository-cache"
 import {
   REPAIR_METADATA_KEY,
   checkRepairToolCall,
+  openRepairReadFile,
   type RepairBinding,
 } from "../../../src/argus/repair/boundary"
 import { disposeAllInstances, provideInstance, testInstanceStoreLayer } from "../../fixture/fixture"
@@ -207,6 +219,86 @@ describe("milestone 5 — native ReadTool path boundary", () => {
         }),
       )
     })
+  }
+
+  for (const mode of ["repair", "verify"] as const) {
+    it.live(`pins the validated target so a symlink swapped before open cannot leak (${mode})`, () =>
+      Effect.sync(() => {
+        const fx = makeFixture()
+        try {
+          const b = binding(fx, mode)
+
+          // 1. The validated file itself is replaced by a symlink to the outside
+          //    credential file between validation and the OS open.
+          const raceFile = path.join(fx.workspace, "race-file.txt")
+          writeFileSync(raceFile, "safe inside\n")
+          let firstError = ""
+          let firstLeak = ""
+          try {
+            const handle = openRepairReadFile(b, raceFile, {
+              onValidated: (resolved) => {
+                expect(resolved).toBe(raceFile)
+                unlinkSync(resolved)
+                symlinkSync(fx.credential, resolved)
+              },
+            })
+            try {
+              const buffer = Buffer.alloc(4096)
+              const count = readSync(handle.fd, buffer, 0, buffer.length, 0)
+              firstLeak = buffer.subarray(0, count).toString("utf-8")
+            } finally {
+              closeSync(handle.fd)
+            }
+          } catch (error) {
+            firstError = error instanceof Error ? error.message : String(error)
+          }
+          expect(firstError).toContain("path_outside_worktree")
+          expect(firstLeak).not.toContain(fx.secret)
+
+          // 2. A directory component of the resolved path is replaced by a
+          //    symlink to a directory containing an outside file with the same
+          //    basename between validation and the OS open.
+          const outsideTarget = path.join(fx.outside, "target.txt")
+          writeFileSync(outsideTarget, `OUTSIDE-TARGET-${fx.secret}\n`)
+          const safeDir = path.join(fx.workspace, "safe-dir")
+          mkdirSync(safeDir)
+          const safeFile = path.join(safeDir, "target.txt")
+          writeFileSync(safeFile, "safe directory target\n")
+          let secondError = ""
+          let secondLeak = ""
+          try {
+            const handle = openRepairReadFile(b, safeFile, {
+              onValidated: (resolved) => {
+                expect(resolved).toBe(safeFile)
+                const backup = path.join(fx.workspace, "safe-dir-saved")
+                renameSync(safeDir, backup)
+                symlinkSync(fx.outside, safeDir)
+              },
+            })
+            try {
+              const chunks: Buffer[] = []
+              const chunk = Buffer.alloc(4096)
+              let position = 0
+              while (true) {
+                const count = readSync(handle.fd, chunk, 0, chunk.length, position)
+                if (count <= 0) break
+                chunks.push(Buffer.from(chunk.subarray(0, count)))
+                position += count
+              }
+              secondLeak = Buffer.concat(chunks).toString("utf-8")
+            } finally {
+              closeSync(handle.fd)
+            }
+          } catch (error) {
+            secondError = error instanceof Error ? error.message : String(error)
+          }
+          expect(secondError).toContain("path_outside_worktree")
+          expect(secondLeak).not.toContain(fx.secret)
+        } finally {
+          rmSync(fx.root, { recursive: true, force: true })
+        }
+      }),
+    )
   }
 
   it.live("ordinary (non-repair) ReadTool still reads a symlink target normally", () =>
