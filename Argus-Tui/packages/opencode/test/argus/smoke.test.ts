@@ -24,11 +24,15 @@ afterAll(async () => {
 
 const ARGUS_ENTRY = path.resolve(import.meta.dirname, "../../src/argus/index.ts")
 
-async function runArgus(args: string[], cwd?: string): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+async function runArgus(
+  args: string[],
+  cwd?: string,
+  envOverrides?: Record<string, string>,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const proc = Bun.spawn(["bun", "run", ARGUS_ENTRY, ...args], {
     stdio: ["ignore", "pipe", "pipe"],
     ...(cwd ? { cwd } : {}),
-    env: { ...process.env, ARGUS_MODE: "0", CI: "true", HOME: tmpDirPath },
+    env: { ...process.env, ARGUS_MODE: "0", CI: "true", HOME: tmpDirPath, ...envOverrides },
   })
   const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()])
   const exitCode = await proc.exited
@@ -80,9 +84,13 @@ describe("CLI entry point", () => {
     const dir = mkdtempSync(joinPath.join(os.tmpdir(), "argus-smoke-scope-"))
     writeFileSync(joinPath.join(dir, "argus.config.yaml"), "security:\n  scope:\n    mode: warn\n", "utf-8")
     try {
+      // The target must pass the pre-run allowlist check so the autonomous-mode
+      // scope guard is the check that refuses the run. The project-root
+      // validator reads the repo allowlist, so override scope explicitly.
       const { exitCode, stderr } = await runArgus(
         ["assess", "http://127.0.0.1:9", "--autonomous", "--deterministic"],
         dir,
+        { ARGUS_SCOPE_MODE: "warn", ARGUS_ALLOWED_TARGETS: "127.0.0.1" },
       )
       expect(exitCode).toBe(1)
       expect(stderr).toContain("must be explicitly set to 'allowlist'")
