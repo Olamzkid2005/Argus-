@@ -1,0 +1,26 @@
+[22:42:17.594] INFO (#68): creating instance {
+  directory: "/private/var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-nu6t123q9kg",
+}
+INFO  2026-12-26T21:42:17 +238ms service=project directory=/private/var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-nu6t123q9kg fromDirectory
+INFO  2026-12-26T21:42:17 +47ms service=config path=/Users/mac/.config/opencode/config.json loading
+INFO  2026-12-26T21:42:17 +1ms service=config path=/Users/mac/.config/opencode/opencode.json loading
+INFO  2026-12-26T21:42:17 +9ms service=config path=/Users/mac/.config/opencode/opencode.jsonc loading
+INFO  2026-12-26T21:42:17 +8ms service=config path=/Users/mac/.config/opencode/opencode.jsonc servers=["browse"] flattened mcp.servers into the mcp map
+INFO  2026-12-26T21:42:17 +113ms service=config path=/Users/mac/.opencode/opencode.json loading
+INFO  2026-12-26T21:42:17 +0ms service=config path=/Users/mac/.opencode/opencode.jsonc loading
+REGISTERED-SECURITY-AGENTS: attacker[mode=all,native=true], code-refactor[mode=all,native=true], recon[mode=all,native=true], reporter[mode=all,native=true], verifier[mode=all,native=true], vuln-scan[mode=all,native=true]
+CATALOGUE recon: {"registered":107,"counts":{"executable":32,"requires_approval":0,"restricted":0,"denied":72,"temporarily_unavailable":0,"unavailable":0,"disabled":3,"not_registered":0},"sample":["nmap=executable","httpx=executable","katana=executable","whatweb=executable","bash=denied(Permission denied for role 'recon': bash resolves to deny via rule *(*)=deny.)","sqlmap=denied(Permission denied for role 'recon': sqlmap resolves to deny via rule *(*)=deny.)","edit=denied(Permission denied for role 'recon': edit resolves to deny via rule *(*)=deny.)","argus-capabilities=executable"]}
+CATALOGUE vuln-scan: {"registered":107,"counts":{"executable":96,"requires_approval":0,"restricted":0,"denied":8,"temporarily_unavailable":0,"unavailable":0,"disabled":3,"not_registered":0},"sample":["nuclei=executable","nmap=executable","semgrep=executable","bash=executable","edit=denied(Permission denied for role 'vuln-scan': edit resolves to deny via rule *(*)=deny.)","argus-capabilities=executable"]}
+CATALOGUE attacker: {"registered":107,"counts":{"executable":104,"requires_approval":0,"restricted":0,"denied":0,"temporarily_unavailable":0,"unavailable":0,"disabled":3,"not_registered":0},"sample":["hydra=executable","sqlmap=executable","nmap=executable","bash=executable","edit=executable","argus-capabilities=executable"]}
+CATALOGUE code-refactor: {"registered":107,"counts":{"executable":24,"requires_approval":0,"restricted":0,"denied":80,"temporarily_unavailable":0,"unavailable":0,"disabled":3,"not_registered":0},"sample":["semgrep=executable","gitleaks=executable","edit=executable","bash=executable","read=executable","sqlmap=denied(Permission denied for role 'code-refactor': sqlmap resolves to deny via rule *(*)=deny.)","argus-capabilities=executable"]}
+CATALOGUE verifier: {"registered":107,"counts":{"executable":55,"requires_approval":0,"restricted":0,"denied":49,"temporarily_unavailable":0,"unavailable":0,"disabled":3,"not_registered":0},"sample":["nuclei=executable","finding-verifier=executable","bash=executable","edit=denied(Permission denied for role 'verifier': edit resolves to deny via rule *(*)=deny.)","sqlmap=denied(Permission denied for role 'verifier': sqlmap resolves to deny via rule *(*)=deny.)","argus-capabilities=executable"]}
+CATALOGUE reporter: {"registered":107,"counts":{"executable":12,"requires_approval":0,"restricted":3,"denied":89,"temporarily_unavailable":0,"unavailable":0,"disabled":3,"not_registered":0},"sample":["executive-report-generator=executable","coverage-report=executable","edit=restricted(Restricted for role 'reporter': edit resolves to deny at whole-tool scope but allows only patterns: **/evidence/**, **/reports/**.)","bash=denied(Permission denied for role 'reporter': bash resolves to deny via rule *(*)=deny.)","nmap=denied(Permission denied for role 'reporter': nmap resolves to deny via rule *(*)=deny.)","argus-capabilities=executable"]}
+CAPS-TOOL recon summary: {"asked":[{"permission":"argus-capabilities","patterns":["*"],"verdict":"allow"}],"authorization":{"grants_execution":false},"source":"runtime","counts":{"executable":32,"requires_approval":0,"restricted":0,"denied":72,"temporarily_unavailable":0,"unavailable":0,"disabled":3,"not_registered":0},"executableHasNmap":true,"deniedHasBash":true}
+CAPS-TOOL recon unknown: {"found":false,"state":"not_registered","registered":false,"executable":false,"suggestions":[]}
+WRAPPER recon nmap (authorized): {"asks":[{"permission":"nmap","patterns":["*"],"verdict":"allow"}],"reachedEngagementResolution":true,"metadataSuccess":false}
+WRAPPER recon sqlmap (unauthorized): {"failure":true,"asks":[{"permission":"sqlmap","patterns":["*"],"verdict":"deny"}]}
+WRAPPER attacker sqlmap (authorized): {"asks":[{"permission":"sqlmap","patterns":["*"],"verdict":"allow"}],"reachedEngagementResolution":true,"metadataSuccess":false}
+[22:42:18.569] INFO (#2): disposing all instances
+[22:42:18.570] INFO (#2): disposing instance {
+  directory: "/private/var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-nu6t123q9kg",
+}

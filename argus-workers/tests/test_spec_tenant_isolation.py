@@ -2,7 +2,8 @@
 
 Two tenants (A and B) with real engagement records in the local store. Every
 cross-tenant attempt must fail safely, without exposing any of A's experience
-content. Same-tenant reuse across A's own engagements must keep working.
+content. Same-tenant recall also stays inside the current engagement: reuse
+across engagements belongs to Incremental Intelligence.
 
 The tenant is never passed as a trusted value by these tests: recall resolves
 it from the engagement record, and the learning paths take it from
@@ -180,18 +181,27 @@ def test_4_tenant_b_cannot_submit_against_tenant_a_engagement(
     a_service.stop()
 
 
-def test_5_tenant_a_reuses_its_own_experience_across_engagements(
+def test_5_tenant_a_does_not_recall_another_engagements_experience(
     store, engagements, a_experience
 ):
     service = SpecService(store)
-    result = service.recall_for_objective(
+    own = service.recall_for_objective(
+        "escalate through a writable service configuration",
+        category="privilege-escalation",
+        environment=EnvironmentProfile(platform="linux"),
+        engagement_id=engagements["a1"],
+    )
+    assert own.applicable
+    assert own.applicable[0].record.experience_id == a_experience
+    other = service.recall_for_objective(
         "escalate through a writable service configuration",
         category="privilege-escalation",
         environment=EnvironmentProfile(platform="linux"),
         engagement_id=engagements["a2"],
     )
-    assert result.applicable
-    assert result.applicable[0].record.experience_id == a_experience
+    assert not other.applicable
+    assert other.matches == []
+    assert other.packet == ""
     service.stop()
 
 
@@ -251,19 +261,19 @@ def test_submission_for_an_unresolvable_engagement_is_refused(store, contract):
     service.stop()
 
 
-def test_unresolvable_evidence_owner_is_refused(store, engagements, contract):
-    """A different evidence engagement must resolve; unknown is not permission."""
-    submission = _verified(engagements["a1"], contract, action="ghost-evidence")
-    # The row and the submission agree on a ghost engagement: the only thing
-    # that can decide ownership is the resolver, and it cannot.
-    submission.evidence_engagement_id = "ENG-ghost-evidence"
-    support.RECORDS[submission.verification_result_id]["engagement_id"] = (
-        submission.evidence_engagement_id
-    )
+def test_evidence_from_another_engagement_is_refused(store, engagements, contract):
+    """A verification from another engagement cannot become this engagement's experience."""
+    submission = _verified(engagements["a1"], contract, action="cross-proof")
+    # The proof is valid and belongs to the same tenant, but it was recorded
+    # in engagement a1 while the submission asks engagement a2 to learn it.
+    submission.engagement_id = engagements["a2"]
+    submission.evidence_engagement_id = engagements["a1"]
     service = SpecService(store)
     decision = service.learn_now(tenant_id=TENANT_A, submission=submission)
-    assert not (decision.record and decision.record.is_reusable)
-    assert "could not be resolved" in decision.reason
+    assert not decision.recorded
+    assert decision.record is None
+    assert "differs" in decision.reason
+    assert store.query(TENANT_A, source_engagement_id=engagements["a2"]) == []
     service.stop()
 
 

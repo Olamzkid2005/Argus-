@@ -1,0 +1,95 @@
+$ bun typecheck
+$ tsgo --noEmit
+typecheck_exit=0
+
+$ ARGUS_PYTHON=... bun test --timeout 30000 test/agent/plan-mode-subagent-bypass.test.ts test/tool/task-hierarchy.test.ts test/tool/task-delegation-note.test.ts
+bun test v1.3.14 (0d9b296a)
+
+test/agent/plan-mode-subagent-bypass.test.ts:
+(pass) [#26514] subagent spawned from plan mode inherits read-only restriction (edit denied) [823.46ms]
+(pass) [#26514] explore subagent launched from plan mode also stays read-only [427.70ms]
+(pass) [#26514] custom user subagent launched from plan mode bypasses Plan Mode read-only [192.30ms]
+(pass) [#26700] controller self-restrictions do not erase executor permissions [114.59ms]
+(pass) subagent inherits parent session deny rules as hard runtime ceilings [83.23ms]
+(pass) R20. subagent inherits the parent session's explicit bash:ask approval requirement [151.32ms]
+(pass) R20. a parent pattern-scoped ask rule survives with its pattern intact [604.80ms]
+(pass) AC2.8/AC2.2. an attacker child has the delegation grant and cannot widen past a parent deny [576.58ms]
+(pass) AC2.3/AC2.8. a recon child keeps its role deny: no delegation and no active scanners [3927.76ms]
+(pass) F1. parent agent deny and ask rules survive into the child ruleset [97.73ms]
+(pass) F1. a restricted coordinator's wildcard deny is not erased by the general child's built-in defaults [90.08ms]
+(pass) F1. a parent pattern-scoped bash deny survives even when the explore child's role allows bash [71.35ms]
+(pass) F1/#26700. a controller's self-restriction does not erase a real child role's declared grants [89.29ms]
+(pass) F1. one named role grant does not remove a parent's wildcard deny (limited executor with defaults) [81.15ms]
+(pass) F1. a pattern-scoped child grant does not survive a parent wildcard deny as a full tool [87.08ms]
+(pass) F1-A. a pattern-scoped child grant does not exempt a parent whole-tool bash deny [88.72ms]
+(pass) F1-B. a built-in role's allow overridden by a configured deny is not restated as a grant [108.49ms]
+(pass) F1-B. overlapping role patterns keep the later narrower deny after restatement [97.00ms]
+(pass) F1-B. overlapping role patterns keep a later narrower ask after restatement [109.75ms]
+(pass) F1-B. a wildcard permission-name deny still bounds a restated bash allow [112.74ms]
+(pass) F1-B. a wildcard permission-name ask still bounds a restated bash allow [91.59ms]
+(pass) F1-B. overlapping wildcard permission names keep the later narrower deny and ask under a parent wildcard deny [81.95ms]
+
+test/tool/task-delegation-note.test.ts:
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a role that explicitly denies task is not told it may delegate [0.19ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a role that grants task may delegate [0.05ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a per-prompt task:false toggle still wins over a role grant [0.05ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > derived parent denies still win over a role grant [0.04ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a pure wildcard grant with no restrictions collapses to * [0.08ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard allow plus a named denial is never unrestricted [0.07ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard grant does not collapse to * when a named denial exists [0.06ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a named allow overridden by a derived parent-session denial is removed [0.08ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > ask is not translated into allow [0.06ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > scoped allows are listed and pattern-scoped allows are not widened [0.14ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a role with no allow rules yields no grant (never a wildcard) [0.04ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard allow overridden by a later wildcard deny is not unrestricted [0.05ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > edit-family tools resolve through the edit permission [0.10ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a pattern-scoped role grant cannot survive a parent wildcard deny as a full tool [0.08ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a parent whole-tool bash denial keeps a pattern-scoped child grant scoped [0.07ms]
+
+test/tool/task-hierarchy.test.ts:
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) tool.task hierarchy and delegation rights > AC2.1/AC2.2 — the coordinator registers two children before they run and an attacker child can create a grandchild [14479.63ms]
+(pass) tool.task hierarchy and delegation rights > AC2.3 — a role without a delegation grant is told so and its child cannot delegate [3056.76ms]
+(pass) tool.task hierarchy and delegation rights > AC2.7 — exceeding the delegation depth refuses the grandchild and leaves no orphan session [3695.49ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1/F3 — a restricted coordinator's general child keeps the coordinator's denials and its grandchild does not widen [11074.71ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1-B — wildcard permission-name deny through the real TaskTool keeps the narrower deny [8096.00ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1-B — wildcard permission-name ask through the real TaskTool keeps the narrower ask [6021.41ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1-B — overlapping wildcard permission names through the real TaskTool keep the later narrower deny and ask [12256.04ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1-B — multiple overlapping wildcard permission names keep global rule precedence through the real TaskTool [6125.27ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1-B — overlapping role patterns through the real TaskTool keep the later narrower deny [4018.20ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1/F3 — a custom child with one named grant under a wildcard-denying coordinator keeps only that grant and its grandchild cannot widen it [13835.48ms]
+(pass) tool.task best-effort visibility > AC2.5/supervision visibility — a failing supervision store is logged and does not fail the child [5141.14ms]
+(pass) tool.task best-effort visibility > F4. a resolved collaboration success=false is reported, not silently swallowed [6484.44ms]
+
+ 49 pass
+ 0 fail
+ 322 expect() calls
+Ran 49 tests across 3 files. [106.98s]
+test_exit=0

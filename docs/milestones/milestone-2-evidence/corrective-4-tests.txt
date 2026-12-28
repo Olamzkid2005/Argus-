@@ -1,0 +1,234 @@
+# Milestone 2 corrective round 4 (F1-A, F1-B) - test evidence, 2026-12-26T20:12:01Z
+
+## bun typecheck (packages/opencode)
+$ tsgo --noEmit
+(exit 0)
+
+## bun test task-hierarchy + delegation-note + plan-mode
+bun test v1.3.14 (0d9b296a)
+
+test/agent/plan-mode-subagent-bypass.test.ts:
+(pass) [#26514] subagent spawned from plan mode inherits read-only restriction (edit denied) [849.84ms]
+(pass) [#26514] explore subagent launched from plan mode also stays read-only [147.81ms]
+(pass) [#26514] custom user subagent launched from plan mode bypasses Plan Mode read-only [93.89ms]
+(pass) [#26700] controller self-restrictions do not erase executor permissions [52.20ms]
+(pass) subagent inherits parent session deny rules as hard runtime ceilings [52.18ms]
+(pass) R20. subagent inherits the parent session's explicit bash:ask approval requirement [76.16ms]
+(pass) R20. a parent pattern-scoped ask rule survives with its pattern intact [79.96ms]
+(pass) AC2.8/AC2.2. an attacker child has the delegation grant and cannot widen past a parent deny [83.93ms]
+(pass) AC2.3/AC2.8. a recon child keeps its role deny: no delegation and no active scanners [74.67ms]
+(pass) F1. parent agent deny and ask rules survive into the child ruleset [73.03ms]
+(pass) F1. a restricted coordinator's wildcard deny is not erased by the general child's built-in defaults [84.80ms]
+(pass) F1. a parent pattern-scoped bash deny survives even when the explore child's role allows bash [94.15ms]
+(pass) F1/#26700. a controller's self-restriction does not erase a real child role's declared grants [377.99ms]
+(pass) F1. one named role grant does not remove a parent's wildcard deny (limited executor with defaults) [72.82ms]
+(pass) F1. a pattern-scoped child grant does not survive a parent wildcard deny as a full tool [67.57ms]
+(pass) F1-A. a pattern-scoped child grant does not exempt a parent whole-tool bash deny [76.04ms]
+(pass) F1-B. a built-in role's allow overridden by a configured deny is not restated as a grant [78.53ms]
+
+test/tool/task-delegation-note.test.ts:
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a role that explicitly denies task is not told it may delegate [0.16ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a role that grants task may delegate [0.05ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a per-prompt task:false toggle still wins over a role grant [0.04ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > derived parent denies still win over a role grant [0.04ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a pure wildcard grant with no restrictions collapses to * [0.06ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard allow plus a named denial is never unrestricted [0.09ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard grant does not collapse to * when a named denial exists [0.07ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a named allow overridden by a derived parent-session denial is removed [0.07ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > ask is not translated into allow [0.07ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > scoped allows are listed and pattern-scoped allows are not widened [0.08ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a role with no allow rules yields no grant (never a wildcard) [0.05ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a wildcard allow overridden by a later wildcard deny is not unrestricted [0.07ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > edit-family tools resolve through the edit permission [0.11ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a pattern-scoped role grant cannot survive a parent wildcard deny as a full tool [0.09ms]
+(pass) F3 effectiveToolAuthorization resolves each tool against the full ruleset > a parent whole-tool bash denial keeps a pattern-scoped child grant scoped [0.09ms]
+
+test/tool/task-hierarchy.test.ts:
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) tool.task hierarchy and delegation rights > AC2.1/AC2.2 — the coordinator registers two children before they run and an attacker child can create a grandchild [11127.90ms]
+(pass) tool.task hierarchy and delegation rights > AC2.3 — a role without a delegation grant is told so and its child cannot delegate [3356.12ms]
+(pass) tool.task hierarchy and delegation rights > AC2.7 — exceeding the delegation depth refuses the grandchild and leaves no orphan session [6814.90ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1/F3 — a restricted coordinator's general child keeps the coordinator's denials and its grandchild does not widen [10161.06ms]
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+/Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+  warnings.warn(
+(pass) F1/F3 restricted coordinator hierarchy > F1/F3 — a custom child with one named grant under a wildcard-denying coordinator keeps only that grant and its grandchild cannot widen it [9726.81ms]
+(pass) tool.task best-effort visibility > AC2.5/supervision visibility — a failing supervision store is logged and does not fail the child [6968.82ms]
+(pass) tool.task best-effort visibility > F4. a resolved collaboration success=false is reported, not silently swallowed [6795.65ms]
+
+ 39 pass
+ 0 fail
+ 187 expect() calls
+Ran 39 tests across 3 files. [61.61s]
+(exit 0)
+
+## bun test regression batch + doctor
+bun test v1.3.14 (0d9b296a)
+
+test/agent/plugin-agent-regression.test.ts:
+(pass) plugin-registered agents appear in Agent.list [536.41ms]
+
+test/agent/agent.test.ts:
+(pass) returns default native agents when no config [804.15ms]
+(pass) registers the Argus security subagents [4911.27ms]
+(pass) security subagents keep least privilege [1677.26ms]
+(pass) build agent has correct default properties [96.73ms]
+(pass) plan agent denies edits except .opencode/plans/* [82.93ms]
+(pass) explore agent denies edit and write [98.45ms]
+(pass) explore agent asks for external directories and allows whitelisted external paths [86.14ms]
+(pass) reference config does not create subagents [85.30ms]
+(pass) general agent denies todo tools [98.57ms]
+(pass) compaction agent denies all permissions [71.53ms]
+(pass) custom agent from config creates new agent [102.99ms]
+(pass) custom agent config overrides native agent properties [84.05ms]
+(pass) agent disable removes agent from list [90.24ms]
+(pass) agent permission config merges with defaults [88.56ms]
+(pass) global permission config applies to all agents [99.12ms]
+(pass) agent steps/maxSteps config sets steps property [86.07ms]
+(pass) agent mode can be overridden [82.51ms]
+(pass) agent name can be overridden [88.45ms]
+(pass) agent prompt can be set from config [191.12ms]
+(pass) unknown agent properties are placed into options [85.49ms]
+(pass) agent options merge correctly [86.06ms]
+(pass) multiple custom agents can be defined [89.51ms]
+(pass) Agent.list keeps the default agent first and sorts the rest by name [82.38ms]
+(pass) Agent.get returns undefined for non-existent agent [84.28ms]
+(pass) default permission includes doom_loop and external_directory as ask [79.35ms]
+(pass) webfetch is allowed by default [69.71ms]
+(pass) legacy tools config converts to permissions [97.82ms]
+(pass) legacy tools config maps write/edit/patch to edit permission [82.88ms]
+(pass) Truncate.GLOB is allowed even when user denies external_directory globally [173.09ms]
+(pass) global tmp directory children are allowed for external_directory [86.02ms]
+(pass) Truncate.GLOB is allowed even when user denies external_directory per-agent [87.58ms]
+(pass) explicit Truncate.GLOB deny is respected [82.56ms]
+(pass) skill directories are allowed for external_directory [7115.75ms]
+(pass) defaultAgent returns build when no default_agent config [242.48ms]
+(pass) defaultInfo returns resolved build agent when no default_agent config [182.36ms]
+(pass) defaultAgent respects default_agent config set to plan [821.37ms]
+(pass) defaultAgent respects default_agent config set to custom agent with mode all [3750.40ms]
+(pass) defaultAgent throws when default_agent points to subagent [169.09ms]
+(pass) defaultAgent throws when default_agent points to hidden agent [139.46ms]
+(pass) defaultAgent throws when default_agent points to non-existent agent [111.70ms]
+(pass) defaultAgent returns plan when build is disabled and default_agent not set [90.76ms]
+(pass) defaultAgent throws when all primary agents are disabled [108.78ms]
+
+test/tool/task-engagement-binding.test.ts:
+(pass) milestone 1 corrective — task engagement identity > 1. an ordinary unbound session can still spawn a general-purpose subagent [507.09ms]
+(pass) milestone 1 corrective — task engagement identity > 2. a valid-looking but nonexistent engagement id cannot spawn a security child [730.48ms]
+(pass) milestone 1 corrective — task engagement identity > 3. malformed engagement metadata cannot silently fall back to unbound [437.36ms]
+(pass) milestone 1 corrective — task engagement identity > 4. a store lookup failure does not let a security child run untracked [460.49ms]
+(pass) milestone 1 corrective — task engagement identity > 5. a TaskTool-spawned child persists the validated engagement binding [3615.07ms]
+(pass) milestone 1 corrective — task engagement identity > 6. a grandchild created through TaskTool retains the binding [9255.38ms]
+(pass) milestone 1 corrective — task engagement identity > 7. an unbound session cannot supervise another engagement's task [6488.79ms]
+(pass) milestone 1 corrective — task engagement identity > 8. a session cannot supervise a task belonging to an unrelated parent [6271.65ms]
+(pass) milestone 1 corrective — task engagement identity > R15.1 an unrelated unbound session cannot retrieve a completed task's result [2819.83ms]
+(pass) milestone 1 corrective — task engagement identity > R15.2 an unrelated session cannot wait on another session's running task [5946.13ms]
+(pass) milestone 1 corrective — task engagement identity > R15.3 a different parent in the same engagement cannot retrieve or extend the task [2753.40ms]
+(pass) milestone 1 corrective — task engagement identity > R21. an owned task with malformed engagement metadata is refused, not treated as unbound [6396.69ms]
+
+test/tool/task-supervision.test.ts:
+(pass) tool.task supervision actions > lists, inspects, redirects, checkpoints and terminates a child through the Python store [8732.76ms]
+(pass) tool.task supervision actions > replaces a child with a handover, inherited authorization and limits, and blocks duplicates [14444.65ms]
+(pass) tool.task supervision actions > normal task run records supervision start and final progress snapshot [10251.66ms]
+(pass) tool.task supervision actions > records a failed native task on the collaboration agent record [3731.24ms]
+(pass) tool.task supervision actions > enforces delegation depth for task creation without leaving an orphan session [4921.24ms]
+(pass) tool.task supervision actions > blocks replacement at the child limit without killing the old task or leaving an orphan session [6714.02ms]
+(pass) tool.task supervision actions > argus-collaboration waits on and cancels native task jobs [10844.22ms]
+(pass) tool.task supervision actions > supervision actions resolve the engagement from the session's own binding [1628.77ms]
+
+test/tool/task.test.ts:
+(pass) tool.task > description sorts subagents by name and is stable across calls [222.58ms]
+(pass) tool.task > description hides denied subagents for the caller [203.45ms]
+(pass) tool.task > execute resumes an existing task session from task_id [216.49ms]
+(pass) tool.task > execute asks by default and skips checks when bypassed [228.95ms]
+(pass) tool.task > execute cancels child session when abort signal fires [210.52ms]
+(pass) tool.task > execute creates a child when task_id does not exist [207.58ms]
+(pass) tool.task > execute shapes child permissions for task, todowrite, and primary tools [231.09ms]
+(pass) tool.task > rejects background execution when the experiment is disabled [181.98ms]
+(pass) tool.task > execute launches background tasks without waiting for completion [222.88ms]
+(pass) tool.task > background task completion waits for running updates [360.16ms]
+(pass) tool.task > background tasks complete through the background job service [202.83ms]
+(pass) tool.task > logs a terminal outcome for a background subagent [240.31ms]
+(pass) tool.task > logs a failed outcome when the background subagent fails [236.86ms]
+(pass) tool.task > does not log a start event when required prompt ops are missing [297.89ms]
+(pass) tool.task > background task completion does not wait for the parent async prompt [178.36ms]
+(pass) tool.task > removing the parent session cancels running background tasks [207.25ms]
+(pass) tool.task > removing the child task session cancels its running background task [256.36ms]
+(pass) tool.task > cancelling the parent run cancels running background tasks [218.21ms]
+(pass) tool.task > foreground timeout detaches, injects, and allows result retrieval without duplicate work [244.91ms]
+(pass) tool.task > child failure is distinguishable from a parent wait timeout [206.01ms]
+(pass) tool.task > cancelling a parent run recursively cancels descendant background tasks [174.31ms]
+
+test/argus/unit/argus-collaboration-sharing.test.ts:
+(pass) argus-collaboration engagement-scoped sharing > AC2.4 — a child's discovery is readable by a sibling and the coordinator, but not across engagements [7102.39ms]
+
+test/argus/unit/argus-collaboration.test.ts:
+(pass) argus-collaboration tool call mapping > maps every coordination action to the Python tool and arguments [0.52ms]
+(pass) argus-collaboration tool call mapping > rejects unsupported actions instead of silently succeeding [0.18ms]
+(pass) argus-collaboration helper runner > passes engagement, sessions and JSON arguments and parses the outcome [465.46ms]
+(pass) argus-collaboration helper runner > rejects non-JSON helper output [159.58ms]
+(pass) argus-collaboration guidance and permissions > is advertised in ARGUS_MODE free-form guidance only [0.11ms]
+(pass) argus-collaboration guidance and permissions > all security roles permit the coordination surface [0.10ms]
+
+test/argus/unit/commands/doctor.test.ts:
+(pass) parseSemver > parses standard semver 1.2.3 [24.34ms]
+(pass) parseSemver > parses two-part version 1.0 [0.17ms]
+(pass) parseSemver > parses single number 3 [0.24ms]
+(pass) parseSemver > handles v prefix (v8.56.0) [0.14ms]
+(pass) parseSemver > handles empty string [0.28ms]
+(pass) parseSemver > handles non-numeric parts [0.23ms]
+(pass) parseSemver > handles longer versions like 1.2.3.4 [0.17ms]
+(pass) compareVersions > returns 0 for equal versions [0.25ms]
+(pass) compareVersions > returns 0 for nuclei 3.0.0 [0.13ms]
+(pass) compareVersions > returns negative when a < b on major [0.19ms]
+(pass) compareVersions > returns positive when a > b on major [0.18ms]
+(pass) compareVersions > returns negative when a < b on minor [0.11ms]
+(pass) compareVersions > returns negative when a < b on patch [0.10ms]
+(pass) compareVersions > compares versions of different lengths (1.0 vs 1.0.0) [0.10ms]
+(pass) compareVersions > shorter version with higher major beats longer (2.0 > 1.9.9) [0.10ms]
+(pass) compareVersions > detects nuclei v2.9.3 < required 3.0.0 [0.10ms]
+(pass) compareVersions > detects nuclei v3.1.0 >= required 3.0.0 [0.10ms]
+(pass) compareVersions > handles v prefix in version output (eslint v8.56.0) [0.10ms]
+(pass) loadToolVersionChecks > populates nuclei version check with min_version 3.0.0 [87.73ms]
+(pass) loadToolVersionChecks > populates nmap version check with min_version 1.0.0 [32.54ms]
+(pass) loadToolVersionChecks > populates all 43 external tools with version checks [27.29ms]
+(pass) loadToolVersionChecks > skips agent-internal tools (no version_cmd) [26.44ms]
+(pass) loadToolVersionChecks > fallbacks to PROJECT_ROOT path when no argument given [27.38ms]
+(pass) securityAgentsCheck > names all five roles with the surface derived from their ruleset [0.99ms]
+(pass) securityAgentsCheck > derives the surface from the rules, so permission drift is visible [0.19ms]
+
+ 116 pass
+ 0 fail
+ 445 expect() calls
+Ran 116 tests across 8 files. [146.75s]
+(exit 0)
+
+## pytest collaboration corrective + runtime (worktree argus-workers)
+........................................................................ [ 87%]
+..........                                                               [100%]
+=============================== warnings summary ===============================
+../../../argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113
+  /Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
+    warnings.warn(
+
+tests/test_collaboration_corrective.py::TestToolAuthorization::test_empty_parent_grant_fails_closed
+  <frozen importlib._bootstrap>:488: DeprecationWarning: Type google._upb._message.MessageMapContainer uses PyType_Spec with a metaclass that has custom tp_new. This is deprecated and will no longer be allowed in Python 3.14.
+
+tests/test_collaboration_corrective.py::TestToolAuthorization::test_empty_parent_grant_fails_closed
+  <frozen importlib._bootstrap>:488: DeprecationWarning: Type google._upb._message.ScalarMapContainer uses PyType_Spec with a metaclass that has custom tp_new. This is deprecated and will no longer be allowed in Python 3.14.
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+82 passed, 3 warnings in 35.62s
+(exit 0)

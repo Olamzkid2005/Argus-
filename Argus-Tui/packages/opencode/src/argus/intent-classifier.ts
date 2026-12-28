@@ -220,7 +220,7 @@ const LLM_PASSTHROUGH = [
  * Extract a valid URL from text.
  * Uses new URL() for validation after normalization.
  */
-function extractUrl(text: string): string | null {
+export function extractUrl(text: string): string | null {
   // First try to find a full URL with scheme
   const urlWithScheme = text.match(/https?:\/\/[^\s,;)]+/i)
   if (urlWithScheme) {

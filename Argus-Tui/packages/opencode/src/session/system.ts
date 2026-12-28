@@ -67,13 +67,21 @@ export const layer = Layer.effect(
 
         const list = yield* skill.available(agent)
 
-        return [
+        const lines = [
           "Skills provide specialized instructions and workflows for specific tasks.",
           "Use the skill tool to load a skill when a task matches its description.",
+        ]
+        if (process.env.ARGUS_MODE === "1") {
+          lines.push(
+            "In Argus security sessions the skill tool also loads a role-permitted Argus Skill Intelligence library skill by id or name (for example a CTF skill suggested by the automatic brief or argus-intelligence). An explicit load returns the full document and records activation; a skill outside your role's phases is refused.",
+          )
+        }
+        lines.push(
           // the agents seem to ingest the information about skills a bit better if we present a more verbose
           // version of them here and a less verbose version in tool description, rather than vice versa.
           Skill.fmt(list, { verbose: true }),
-        ].join("\n")
+        )
+        return lines.join("\n")
       }),
     })
   }),

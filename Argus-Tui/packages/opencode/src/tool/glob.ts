@@ -5,6 +5,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Ripgrep } from "@opencode-ai/core/filesystem/ripgrep"
 import { assertExternalDirectoryEffect } from "./external-directory"
+import type { RepairBinding } from "@/argus/repair/boundary"
 import DESCRIPTION from "./glob.txt"
 import * as Tool from "./tool"
 import { Reference } from "@/reference/reference"
@@ -41,6 +42,21 @@ export const GlobTool = Tool.define(
 
           let search = params.path ?? ins.directory
           search = path.isAbsolute(search) ? search : path.resolve(ins.directory, search)
+          const repairBinding = ctx.extra?.["repairBinding"] as RepairBinding | undefined
+          let readPathAllowed: ((target: string) => boolean) | undefined
+          if (repairBinding) {
+            const boundary = yield* Effect.promise(() => import("@/argus/repair/boundary"))
+            const violation = boundary.checkRepairToolCall(
+              { [boundary.REPAIR_METADATA_KEY]: repairBinding },
+              "glob",
+              { path: search },
+            )
+            if (violation) {
+              return yield* Effect.fail(new Error(`[repair-boundary:${violation.code}] ${violation.message}`))
+            }
+            search = boundary.resolveReal(search)
+            readPathAllowed = (target) => !boundary.checkRepairReadPath(repairBinding, target)
+          }
           yield* reference.ensure(search)
           const info = yield* fs.stat(search).pipe(Effect.catch(() => Effect.succeed(undefined)))
           if (info?.type === "File") {
@@ -66,6 +82,8 @@ export const GlobTool = Tool.define(
                 return { path: full, mtime }
               }),
             ),
+            // Drop entries whose real target leaves the workspace after a race.
+            Stream.filter((file) => !readPathAllowed || readPathAllowed(file.path)),
             Stream.take(limit + 1),
             Stream.runCollect,
             Effect.map((chunk) => [...chunk]),

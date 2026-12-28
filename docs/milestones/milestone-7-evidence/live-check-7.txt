@@ -1,0 +1,12 @@
+$ bun test --timeout 240000 test/session/prompt.test.ts -t "M7"
+bun test v1.3.14 (0d9b296a)
+
+test/session/prompt.test.ts:
+LIVE-CHECK-7 {"chatSessionId":"ses_d41969330ffeX3sU2mdUi5DVbG","freeflowSessionId":"ses_d41968a64ffe1NDdb9Uq6dPSx1","engagementId":"922bee8c-54c2-4b22-9cfb-ef7212f43592","target":"https://m7-live.example.test","seededTodos":6,"durableTasks":6,"discoveryId":"disc-3e20221811474abbaf6b7ed759217f41","followUpTodos":7,"followUpTasks":7}
+(pass) [M7] LIVE CHECK 7 — adaptive free-flow bind, brief, durable tasks and subagent discovery [25462.28ms]
+
+ 1 pass
+ 65 filtered out
+ 0 fail
+ 33 expect() calls
+Ran 1 test across 1 file. [28.56s]

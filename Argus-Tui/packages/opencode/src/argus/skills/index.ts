@@ -54,6 +54,14 @@ export { describeSource, attributionLines, referenceMatches } from "./provenance
 export { checkIndexCompatibility, checkFormatCompatibility } from "./compatibility"
 export { normaliseText, tokenize } from "./text"
 export { sanitizeSkillExcerpt, renderPlanningSkillGuidance } from "./sanitize"
+export {
+  DEFAULT_SKILL_ROLE,
+  normalizeSkillRole,
+  skillPolicyForRole,
+  roleAllowsSkillRecord,
+  roleSkillDeniedReason,
+} from "./policy"
+export type { RoleSkillPolicy } from "./policy"
 
 import { SkillRegistry } from "./registry"
 import { SkillDiscovery } from "./discovery"
@@ -69,7 +77,7 @@ import type { SkillDiscoveryContext, SkillDiscoveryResult, SkillReference } from
  */
 export function discoverSkills(context: SkillDiscoveryContext): SkillDiscoveryResult {
   const registry = SkillRegistry.tryLoad()
-  if (!registry) return { libraryVersion: "", selected: [], considered: 0, skipped: [] }
+  if (!registry) return { libraryVersion: "", selected: [], considered: 0, skipped: [], excluded: [] }
   return new SkillDiscovery(registry).discover(context)
 }
 

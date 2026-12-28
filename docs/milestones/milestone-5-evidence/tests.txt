@@ -1,0 +1,246 @@
+Milestone 5 — deterministic suites after repair remediation (commit 81324636)
+Captured on darwin (sandbox-exec available). Complete command output below; every command exited 0.
+LIVE CHECK 5 is gated and is captured separately in docs/milestones/milestone-5-evidence/live-check-5.txt (run 8).
+
+=== bun run typecheck ===
+$ tsgo --noEmit
+exit code: 0
+
+=== bun test --timeout 120000 test/argus/repair ===
+bun test v1.3.14 (0d9b296a)
+
+test/argus/repair/boundary-hardened.test.ts:
+(pass) milestone 5 — hardened shell path checks (finding 3) > a relative cd escape is refused [2.77ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > git -C pointing outside the worktree is refused [0.55ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > absolute paths through command wrappers are refused [2.19ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > shell redirections to a path outside the worktree are refused [1.22ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > no /tmp or /etc exemption: a write outside the worktree is always refused [1.09ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > a symlink inside the worktree pointing outside is refused [77.49ms]
+(pass) milestone 5 — hardened shell path checks (finding 3) > a repair session cannot delegate to a child session [0.07ms]
+(pass) milestone 5 — verifier context is read-only (finding 6) > the verifier context refuses all file mutations and delegation [0.16ms]
+(pass) milestone 5 — verifier context is read-only (finding 6) > the verifier context allows read-only commands and refuses mutating ones [2.69ms]
+(pass) milestone 5 — verifier context is read-only (finding 6) > the verifier context allows benign read-only probes and version checks [5.01ms]
+(pass) milestone 5 — unknown tools are denied in repair and verifier modes (review round 2) > an unknown registry tool is refused in a repair session, not passed through [0.11ms]
+(pass) milestone 5 — unknown tools are denied in repair and verifier modes (review round 2) > an unknown MCP tool is refused in a repair session, not passed through [0.07ms]
+(pass) milestone 5 — unknown tools are denied in repair and verifier modes (review round 2) > an unknown tool is refused in the verifier context too [0.08ms]
+(pass) milestone 5 — unknown tools are denied in repair and verifier modes (review round 2) > an allowed read-only tool in the verifier context is still permitted [0.09ms]
+(pass) milestone 5 — unknown tools are denied in repair and verifier modes (review round 2) > a registry scanner is allowed in repair mode but refused in verifier mode [0.08ms]
+
+test/argus/repair/autonomous.test.ts:
+[Argus] WARNING: storage.encryption.enabled is true but no master key could be loaded (keychain service "argus-test-32312", account "master-key").
+         Encryption at rest is OFF for this run; engagement databases will be written in plaintext.
+         Run `argus encryption init` to create a master key.
+(pass) milestone 5 — autonomous repair from the failure-reporting path (finding 9) > off by default: a genuine defect does not start a repair [1175.18ms]
+(pass) milestone 5 — autonomous repair from the failure-reporting path (finding 9) > when enabled, the failure path starts the isolated repair in the background without blocking or throwing [7701.52ms]
+(pass) milestone 5 — autonomous repair from the failure-reporting path (finding 9) > a security-assessment outcome never starts a repair even when enabled [1393.79ms]
+(pass) milestone 5 — autonomous repair from the failure-reporting path (finding 9) > reportFromFailure redacts secrets in the failure message [0.25ms]
+(pass) milestone 5 — session lookup fails closed (finding 2) > an unavailable session record is refused, not treated as an ordinary unbound session [0.84ms]
+
+test/argus/repair/sandbox-and-runner.test.ts:
+(pass) milestone 5 — sandbox profile confines writes (finding 1) > the repair profile allows writes only inside the isolated worktree and temp dir — never the original repo .git [230.43ms]
+(pass) milestone 5 — sandbox profile confines writes (finding 1) > with a sandbox available, a write inside the worktree succeeds and every escape is refused [2766.17ms]
+(pass) milestone 5 — sandbox profile confines writes (finding 1) > a repair process cannot change the original repository's git metadata (refs, config, hooks) [7466.75ms]
+(pass) milestone 5 — verifier sandbox is read-only (finding 2) > a verifier shell can write its temp dir but cannot modify tracked or untracked candidate files [6006.15ms]
+(pass) milestone 5 — verifier sandbox is read-only (finding 2) > the verifier profile differs from the repair profile and does not allow the clone or checkout [2015.96ms]
+(pass) milestone 5 — production runner registration (finding 2) > installProductionRepairRunner registers a real runner (not a mock) and can be observed [0.33ms]
+(pass) milestone 5 — mandatory verifier identity (finding 3) > a missing checkedCommit fails verification (never treated as verified) [3599.60ms]
+(pass) milestone 5 — mandatory verifier identity (finding 3) > a mismatched checkedCommit fails verification [3470.86ms]
+(pass) milestone 5 — mandatory verifier identity (finding 3) > a correct checkedCommit passes and the verifier gets a detached checkout of the candidate [5798.08ms]
+
+test/argus/repair/live-check-5.test.ts:
+(skip) LIVE CHECK 5 — a reported defect starts the isolated repair while a concurrent investigation progresses
+(skip) LIVE CHECK 5 (negative) — an ordinary security outcome never starts a repair
+
+test/argus/repair/runtime-gate.test.ts:
+(pass) milestone 5 — repair boundary via the real Session service > a repair-bound session is refused an integrating git command and an out-of-tree write [276.39ms]
+(pass) milestone 5 — repair boundary via the real Session service > an ordinary session (no repair binding) is not gated [148.37ms]
+
+test/argus/repair/boundary.test.ts:
+(pass) milestone 5 — repair boundary paths > a mutation inside the repair worktree is allowed [0.87ms]
+(pass) milestone 5 — repair boundary paths > a mutation outside the repair worktree is refused before it runs [0.87ms]
+(pass) milestone 5 — repair boundary paths > a mutation in the protected original investigation tree is refused [0.79ms]
+(pass) milestone 5 — repair boundary paths > integrating git operations are refused in a repair session [1.99ms]
+(pass) milestone 5 — repair boundary paths > a bash command referencing a path outside the worktree is refused [0.77ms]
+(pass) milestone 5 — repair boundary paths > an ordinary session (no repair binding) is unaffected [0.54ms]
+(pass) milestone 5 — repair boundary paths > a malformed repair binding fails closed [0.33ms]
+(pass) milestone 5 — repair boundary paths > an apply_patch touching a file outside the worktree is refused [1.03ms]
+(pass) milestone 5 — clone isolation is enforced against a real git repo > a repair clone on its own branch cannot modify the original tree or refs via git [3792.79ms]
+
+test/argus/repair/verdict-parser.test.ts:
+(pass) milestone 5 — verdict parser > an exact standalone verdict token parses [0.72ms]
+(pass) milestone 5 — verdict parser > an explicit Verdict declaration wins [0.22ms]
+(pass) milestone 5 — verdict parser > an explanatory verdict prose line does not block an exact standalone token [0.11ms]
+(pass) milestone 5 — verdict parser > NOT VERIFIED and UNVERIFIED never produce VERIFIED [0.07ms]
+(pass) milestone 5 — verdict parser > a verdict token embedded in prose is not accepted as VERIFIED [0.12ms]
+(pass) milestone 5 — verdict parser > ambiguous output (multiple verdict tokens) is INSUFFICIENT_EVIDENCE, never VERIFIED [0.20ms]
+(pass) milestone 5 — verdict parser > missing or empty output is INSUFFICIENT_EVIDENCE [0.10ms]
+(pass) milestone 5 — verdict parser > a failed tool execution never produces VERIFIED [0.07ms]
+
+test/argus/repair/workflow.test.ts:
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > a genuine Argus defect is eligible for repair [0.28ms]
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > a bare TypeError with no Argus provenance stays unresolved (not auto-repaired) [0.14ms]
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > an ordinary security result is NOT eligible (AC5.8) [0.10ms]
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > an environment/dependency failure is not eligible [0.06ms]
+(pass) milestone 5 — failure classification (AC5.1, AC5.8) > an ambiguous failure is unresolved and not eligible (no speculative repair) [0.10ms]
+(pass) milestone 5 — isolated repair workspace (AC5.3) > creates a dedicated worktree and branch from the base commit and binds the session metadata [2600.61ms]
+(pass) milestone 5 — Code Refactor handover validation (AC5.4) > a well-formed handover validates [0.15ms]
+(pass) milestone 5 — Code Refactor handover validation (AC5.4) > a handover naming a different branch or worktree is rejected [0.08ms]
+(pass) milestone 5 — Code Refactor handover validation (AC5.4) > a handover without a commit SHA or root cause is rejected [0.05ms]
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > VERIFIED and VERIFIED_WITH_LIMITATIONS await user approval, never auto-merge [0.05ms]
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > REJECTED retries while bounded, then abandons [0.04ms]
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > INSUFFICIENT_EVIDENCE is never treated as VERIFIED [0.04ms]
+(pass) milestone 5 — verdict and bounded retry (AC5.5, AC5.6) > the integration handover is explicitly unmerged and awaiting the user [0.11ms]
+
+test/argus/repair/orchestrate.test.ts:
+(pass) milestone 5 — orchestration > a genuine Argus defect runs the full isolated repair workflow and ends awaiting the user [5176.03ms]
+(pass) milestone 5 — orchestration > AC5.8 — an ordinary security-assessment outcome never starts a repair [998.17ms]
+(pass) milestone 5 — orchestration > AC5.6 — a rejected repair is retried while bounded, then abandoned; no integration handover [9045.34ms]
+(pass) milestone 5 — orchestration > AC5.6 — retries stop at the configured limit and abandon, never looping forever [13851.12ms]
+(pass) milestone 5 — orchestration > a failed Code Refactor turn fails the attempt and never verifies [1846.65ms]
+(pass) milestone 5 — orchestration > a failed Verifier turn fails the attempt and never becomes verified [3917.83ms]
+(pass) milestone 5 — orchestration > a verifier that modifies a tracked candidate file cannot produce a verified result [4886.58ms]
+(pass) milestone 5 — orchestration > a verifier that creates an untracked candidate file cannot produce a verified result [5254.37ms]
+(pass) milestone 5 — orchestration > a handover that does not name the isolated worktree is rejected before verification [2756.34ms]
+(pass) milestone 5 — repair prompts > the repair prompt carries the worktree, branch, base commit and the failure [0.15ms]
+(pass) milestone 5 — repair prompts > the verification prompt names the candidate commit, the diff files and the verdict set [0.14ms]
+
+2 tests skipped:
+(skip) LIVE CHECK 5 — a reported defect starts the isolated repair while a concurrent investigation progresses
+(skip) LIVE CHECK 5 (negative) — an ordinary security outcome never starts a repair
+
+ 72 pass
+ 2 skip
+ 0 fail
+ 316 expect() calls
+Ran 74 tests across 9 files. [101.22s]
+exit code: 0
+
+=== bun test --timeout 120000 test/argus/self-maintenance ===
+bun test v1.3.14 (0d9b296a)
+
+test/argus/self-maintenance/dispatch.test.ts:
+(pass) automatic dispatch (SM-02, SM-03) > a genuine defect is dispatched automatically without operator prompting, asynchronously [1666.57ms]
+(pass) automatic dispatch (SM-02, SM-03) > repeated identical failures are deduplicated while a repair is active [1674.76ms]
+(pass) automatic dispatch (SM-02, SM-03) > concurrency limits queue a second distinct defect and the engagement loop is never awaited [2415.02ms]
+(pass) automatic dispatch (SM-02, SM-03) > two synchronous distinct observations dispatch only one and queue the other [2397.01ms]
+(pass) automatic dispatch (SM-02, SM-03) > verified repairs record verification evidence and await authorized integration [1851.60ms]
+(pass) automatic dispatch (SM-02, SM-03) > failed repairs retry within the attempt budget then enter cooldown and suppress duplicates [2681.06ms]
+(pass) automatic dispatch (SM-02, SM-03) > dispatch backpressure cancels beyond the pending limit instead of growing unboundedly [2908.06ms]
+(pass) additional safeguards > a recurring UNCONFIRMED defect is suppressed by cooldown instead of respawning fixers [1910.87ms]
+(pass) additional safeguards > rejected and escalated repairs enter cooldown and suppress a second identical observation [2764.18ms]
+(pass) additional safeguards > shutdown immediately after observe cancels before the scheduled microtask runs [950.32ms]
+(pass) additional safeguards > a disabled coordinator never touches persistence [0.56ms]
+(pass) additional safeguards > ARGUS_SELF_REPAIR_WORKER disables a coordinator constructed without explicit enabled [0.18ms]
+(pass) additional safeguards > a worker claiming verified without valid verification evidence is treated as failed [1601.41ms]
+(pass) additional safeguards > repair notifications are delivered non-blockingly as a TUI toast event [0.85ms]
+[Argus] WARNING: storage.encryption.enabled is true but no master key could be loaded (keychain service "argus-test-33066", account "master-key").
+         Encryption at rest is OFF for this run; engagement databases will be written in plaintext.
+         Run `argus encryption init` to create a master key.
+(pass) repair record persistence (SM-15) > repair records and lifecycle events round-trip through the root argus.db store [183.29ms]
+
+test/argus/self-maintenance/tui-responsiveness.test.ts:
+[unknown-token] [Keymap] Unknown token "leader" in key sequence "<leader>m"; binding was skipped until the token is registered
+(pass) TUI protection (SM-04, SM-05, SM-06) > the TUI stays responsive and keeps accepting input while a real out-of-process fixer runs [7684.02ms]
+[unknown-token] [Keymap] Unknown token "leader" in key sequence "<leader>m"; binding was skipped until the token is registered
+(pass) TUI protection (SM-04, SM-05, SM-06) > fixer exception, timeout and failed repair do not crash the TUI or erase engagement state [3351.56ms]
+
+test/argus/self-maintenance/failure-modes.test.ts:
+(pass) failure of the repair system itself (SM-06, SM-17) > a fixer process killed mid-run is contained and reported as a failed repair [3127.31ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > a fixer that never finishes is cancelled by the timeout without blocking anything [1895.40ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > an invalid patch path is rejected before anything is written outside the worktree [2379.96ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > git worktree creation failure is reported as a failed repair, never thrown [1616.69ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > a missing/invalid trusted source escalates instead of guessing [976.59ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > persistence failure does not destabilize the coordinator or the caller [1575.47ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > a burst of identical failures dispatches exactly one fixer and counts occurrences [1712.77ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > shutdown cancels in-flight repairs and refuses new dispatch [1631.76ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > a worker without a usable strategy degrades safely to unconfirmed [2323.63ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > source resolution does not trust process.cwd() [2845.60ms]
+(pass) failure of the repair system itself (SM-06, SM-17) > a timed-out worker leaves no worktree directory or repair branch behind [10357.30ms]
+
+test/argus/self-maintenance/authority-escalation.test.ts:
+(pass) authority escalation (SM-12, SM-13) > a high-risk protected defect is escalated with a structured finding and no source modification [3784.14ms]
+(pass) authority escalation (SM-12, SM-13) > a strategy that declares the change unsafe escalates without writing code [2434.93ms]
+(pass) authority escalation (SM-12, SM-13) > escalation falls back to the durable repair record when the audit log is unavailable [0.49ms]
+
+test/argus/self-maintenance/fixer-isolation.test.ts:
+(pass) repair isolation (SM-07, SM-08) > fixer repairs in an isolated worktree and branch, leaving the original tree and branch untouched [5067.42ms]
+(pass) repair correctness (SM-09, SM-10, SM-11, SM-17) > an incorrect patch is rejected by verification and never committed [2917.26ms]
+(pass) repair correctness (SM-09, SM-10, SM-11, SM-17) > a regression test that already passes on the base tree is rejected (defect not reproduced) [2498.89ms]
+(pass) repair correctness (SM-09, SM-10, SM-11, SM-17) > an existing behaviour check that fails rejects the repair [2413.01ms]
+(pass) repair correctness (SM-09, SM-10, SM-11, SM-17) > a patch that weakens an existing test file is escalated, not applied [2225.96ms]
+(pass) repair correctness (SM-09, SM-10, SM-11, SM-17) > fixer dies with the real correction absent when a strategy throws [2361.86ms]
+(pass) risk classification and escalation (SM-12) > protected market paths are classified high risk before any edit [0.67ms]
+(pass) risk classification and escalation (SM-12) > argus-workers control plane, governance and learning modules are high risk [0.83ms]
+(pass) risk classification and escalation (SM-12) > patch safety gates: overlap, non-test location, unreferenced test command, missing existing checks [5982.13ms]
+(pass) risk classification and escalation (SM-12) > verification commands that modify undeclared files are rejected [3082.27ms]
+(pass) risk classification and escalation (SM-12) > inline evaluation and shell verification commands are escalated before any edit [4452.65ms]
+(pass) risk classification and escalation (SM-12) > a symlink in the base tree cannot redirect a correction outside the worktree [2698.43ms]
+(pass) risk classification and escalation (SM-12) > git hooks are isolated and cannot modify the original source tree or commit extra files [4001.79ms]
+(pass) risk classification and escalation (SM-12) > a regression test in a brand-new directory is tracked and committed [3928.97ms]
+(pass) risk classification and escalation (SM-12) > an out-of-process fixer stops before modifying a protected file and returns a structured finding [2714.90ms]
+(pass) out-of-process worker (SM-03, SM-06) > the fixer worker runs as a separate process and returns a verified result [3565.62ms]
+(pass) out-of-process worker (SM-03, SM-06) > coordinator + out-of-process dispatcher complete a real verified repair [5193.76ms]
+(pass) out-of-process worker (SM-03, SM-06) > an out-of-process fixer crash is retried and leaves no repair branch or worktree behind [3429.03ms]
+
+test/argus/self-maintenance/knowledge.test.ts:
+(pass) knowledge reuse governance (SM-16, SM-17) > only a verified repair produces a lesson [0.75ms]
+(pass) knowledge reuse governance (SM-16, SM-17) > verified lesson is recorded through the existing SPEC CLI boundary with redacted content [0.93ms]
+(pass) knowledge reuse governance (SM-16, SM-17) > cross-engagement eligibility follows the existing Incremental Intelligence governance and never bypasses accumulation [0.39ms]
+(pass) knowledge reuse governance (SM-16, SM-17) > knowledge recording degrades safely on failures and configuration [0.70ms]
+(pass) knowledge reuse governance (SM-16, SM-17) > the coordinator records knowledge only after a verified repair [1707.55ms]
+
+test/argus/self-maintenance/classification.test.ts:
+(pass) failure classification (SM-01 exclusions) > genuine internal runtime defect is detected [0.25ms]
+(pass) failure classification (SM-01 exclusions) > external target failures are not treated as Argus defects [0.18ms]
+(pass) failure classification (SM-01 exclusions) > expected permission and engagement policy denials are excluded [0.12ms]
+(pass) failure classification (SM-01 exclusions) > network, config, environment, third-party and transient failures are excluded [0.16ms]
+(pass) failure classification (SM-01 exclusions) > Argus-origin non-defect errors are excluded (permission rejection, abort, input errors, plain errors) [0.30ms]
+(pass) failure classification (SM-01 exclusions) > failures with only third-party stack frames are not Argus defects [0.17ms]
+(pass) redaction > secrets in messages are removed and evidence values are redacted [0.36ms]
+(pass) redaction > cookie headers, session identifiers, signatures, provider tokens and SSH blobs are redacted [0.36ms]
+(pass) redaction > captureError tolerates hostile thrown values without throwing [0.22ms]
+(pass) fingerprinting > same defect at different line numbers has the same fingerprint [0.15ms]
+(pass) fingerprinting > different error messages produce different fingerprints while line numbers are ignored [0.26ms]
+(pass) fingerprinting > different components or error types do not collide [0.16ms]
+(pass) failure reporting cannot crash the parent execution > observer contains hostile failures and returns ignored [0.36ms]
+(pass) failure reporting cannot crash the parent execution > reportInternalFailure never throws even with invalid input [0.35ms]
+(pass) failure reporting cannot crash the parent execution > failures originating in the self-maintenance system are excluded (no recursion) [0.19ms]
+
+ 69 pass
+ 0 fail
+ 487 expect() calls
+Ran 69 tests across 7 files. [135.62s]
+exit code: 0
+
+=== bun test --timeout 120000 test/tool/task.test.ts ===
+bun test v1.3.14 (0d9b296a)
+
+test/tool/task.test.ts:
+(pass) tool.task > description sorts subagents by name and is stable across calls [1724.95ms]
+(pass) tool.task > description hides denied subagents for the caller [12340.12ms]
+(pass) tool.task > execute resumes an existing task session from task_id [359.23ms]
+(pass) tool.task > execute asks by default and skips checks when bypassed [236.75ms]
+(pass) tool.task > execute cancels child session when abort signal fires [230.37ms]
+(pass) tool.task > execute creates a child when task_id does not exist [213.94ms]
+(pass) tool.task > execute shapes child permissions for task, todowrite, and primary tools [252.67ms]
+(pass) tool.task > rejects background execution when the experiment is disabled [199.16ms]
+(pass) tool.task > execute launches background tasks without waiting for completion [204.15ms]
+(pass) tool.task > background task completion waits for running updates [214.87ms]
+(pass) tool.task > background tasks complete through the background job service [199.01ms]
+(pass) tool.task > logs a terminal outcome for a background subagent [328.58ms]
+(pass) tool.task > logs a failed outcome when the background subagent fails [243.80ms]
+(pass) tool.task > does not log a start event when required prompt ops are missing [190.02ms]
+(pass) tool.task > background task completion does not wait for the parent async prompt [199.93ms]
+(pass) tool.task > removing the parent session cancels running background tasks [223.16ms]
+(pass) tool.task > removing the child task session cancels its running background task [209.98ms]
+(pass) tool.task > cancelling the parent run cancels running background tasks [220.29ms]
+(pass) tool.task > foreground timeout detaches, injects, and allows result retrieval without duplicate work [216.62ms]
+(pass) tool.task > child failure is distinguishable from a parent wait timeout [200.75ms]
+(pass) tool.task > cancelling a parent run recursively cancels descendant background tasks [186.00ms]
+(pass) tool.task > rejects a hidden system agent as a subagent type [225.33ms]
+
+ 22 pass
+ 0 fail
+ 80 expect() calls
+Ran 22 tests across 1 file. [21.27s]
+exit code: 0

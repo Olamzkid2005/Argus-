@@ -18,13 +18,22 @@ import * as Tool from "./tool"
 import { isSensitiveEnvName, redactSensitiveEnvValues } from "./argus-tools"
 import { PROJECT_ROOT } from "../argus/shared/path"
 import {
-  currentRunContext,
-  engagementForRun,
-  resetRunEngagement,
-} from "../argus/engagement/run-context"
+  ensureSessionBinding,
+  resolveSessionBinding,
+  targetMismatchError,
+  validateEngagementId,
+  type SessionBindingStore,
+} from "../argus/engagement/session-binding"
+import { Session } from "@/session/session"
 import { Todo } from "../session/todo"
-import { loadSkillGuidanceForPlanning } from "../argus/skills/planner-bridge"
+import {
+  loadSkillGuidanceForPlanning,
+  type BriefLoadedSkill,
+  type BriefSelectedSkill,
+} from "../argus/skills/planner-bridge"
+import { skillPolicyForRole } from "../argus/skills/policy"
 import type { SkillReference } from "../argus/skills/types"
+import { clearAutoBriefCache } from "../argus/prompt/auto-brief-cache"
 
 const DESCRIPTION = `Inspect the current Argus engagement intelligence before or between assessment steps.
 Returns a bounded JSON brief with:
@@ -39,6 +48,16 @@ engagement's persisted verified findings into SPEC automatically and returns
 spec_learning; still persist a confirmed finding (verification_agent +
 submit_deterministic_outcome) so it has a canonical verification record to
 learn from.
+
+Skill guidance is role-specific: each role receives only library skills for
+its permitted phases (Code Refactor and generic coding roles receive no
+security library skills). The skills block lists selected/loaded document hashes
+and any relevant candidates excluded by role policy with the reason. When a
+skill is selected, call the skill tool with its id or name to load the full
+document; reference guidance in the brief is bounded and not the full skill.
+
+plan_influence states which SPEC recall, Incremental Intelligence and skill
+selection informed the suggested plan.
 
 For a CTF, pass ctf_objective and flags_total on first use, then pass
 flag_updates to record each flag separately (flag_id, status, value or
@@ -213,6 +232,8 @@ export function runIntelligenceBrief(
     target: string
     objective: string
     maxObjectives: number
+    role?: string
+    sessionId?: string
     ctfObjective?: string
     flagFormat?: string
     flagsTotal?: number
@@ -234,6 +255,8 @@ export function runIntelligenceBrief(
     "--max-objectives",
     String(args.maxObjectives),
   ]
+  if (args.role && args.role.trim()) argv.push("--role", args.role.trim())
+  if (args.sessionId && args.sessionId.trim()) argv.push("--session-id", args.sessionId.trim())
   if (args.ctfObjective) argv.push("--ctf-objective", args.ctfObjective)
   if (args.flagFormat) argv.push("--flag-format", args.flagFormat)
   if (typeof args.flagsTotal === "number" && Number.isFinite(args.flagsTotal)) {
@@ -287,20 +310,49 @@ export interface BriefSkills {
   refs: SkillReference[]
   problems: string[]
   reason?: string
+  role?: string
+  role_eligible?: boolean
+  selected?: BriefSelectedSkill[]
+  loaded?: BriefLoadedSkill[]
+  not_selected?: Array<{ id: string; score?: number; reason: string }>
 }
 
 /**
- * Automatically select bounded methodology guidance for the brief. A broken or
- * missing library yields an empty result; the brief still returns.
+ * Automatically select role-appropriate bounded methodology guidance for the
+ * brief. A broken or missing library yields an empty result; the brief still
+ * returns. Generic roles and Code Refactor receive no security library skills.
  */
 export function loadBriefSkillGuidance(
   target: string,
   objective: string,
+  role?: string,
+  preferredSkillId?: string,
 ): BriefSkills {
+  const effectiveRole = (role ?? "").trim() || "authority-coordinator"
+  const policy = skillPolicyForRole(effectiveRole)
+  if (!policy.library) {
+    return {
+      available: true,
+      guidance: "",
+      refs: [],
+      problems: [],
+      role: policy.role,
+      role_eligible: false,
+      selected: [],
+      loaded: [],
+      not_selected: [],
+      reason: policy.reason,
+    }
+  }
   const observations = objective.trim() ? [objective.trim()] : []
   try {
     const result = loadSkillGuidanceForPlanning(
-      { target, phase: "recon", observations },
+      {
+        target,
+        observations,
+        role: policy.role,
+        preferredSkillIds: preferredSkillId ? [preferredSkillId] : undefined,
+      },
       { maxSkills: 2, maxChars: 6000 },
     )
     return {
@@ -308,6 +360,18 @@ export function loadBriefSkillGuidance(
       guidance: result.guidance,
       refs: result.refs,
       problems: result.problems,
+      role: policy.role,
+      role_eligible: true,
+      selected: result.selected,
+      loaded: result.loaded,
+      not_selected: result.excluded,
+      reason:
+        result.refs.length > 0
+          ? `selected ${result.refs.length} role-appropriate skill(s) for ${policy.role}`
+          : result.reason ??
+            (result.excluded.length > 0
+              ? `relevant skill(s) excluded by role policy for ${policy.role}`
+              : `no relevant skill matched for role ${policy.role}`),
     }
   } catch (error) {
     return {
@@ -315,6 +379,11 @@ export function loadBriefSkillGuidance(
       guidance: "",
       refs: [],
       problems: [error instanceof Error ? error.message : String(error)],
+      role: policy.role,
+      role_eligible: true,
+      selected: [],
+      loaded: [],
+      not_selected: [],
       reason: "skill guidance unavailable",
     }
   }
@@ -493,10 +562,11 @@ function unavailable(reason: string, engagementID = "", target = ""): IntelBrief
   return { available: false, reason, engagement_id: engagementID, target }
 }
 
-export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, Todo.Service>(
+export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, Todo.Service | Session.Service>(
   "argus-intelligence",
   Effect.gen(function* () {
     const todo = yield* Todo.Service
+    const sessions = yield* Session.Service
 
     return {
       description: DESCRIPTION,
@@ -512,25 +582,44 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
 
           const explicitTarget =
             typeof params.target === "string" ? params.target.trim() : ""
-          const context = currentRunContext()
-          const scope = resolveIntelligenceScope(explicitTarget, context)
-          const target = scope.target
-          let engagementId = scope.engagementId
-          if (scope.reopen) {
-            const targetChanged = Boolean(
-              explicitTarget && context?.target && explicitTarget !== context.target,
+          // Engagement identity comes from this session's own validated
+          // binding (Session.metadata), never from the process-global run
+          // context, the environment or the on-disk pointer. An unbound
+          // session with an explicit target opens and binds one; a target
+          // that differs from the bound target is refused.
+          const bindingStore = sessions as unknown as SessionBindingStore
+          const resolved = yield* resolveSessionBinding(bindingStore, ctx.sessionID).pipe(
+            Effect.map((value) => ({ ok: true as const, value })),
+            Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+          )
+          const refused = (reason: string) => ({
+            title: "Argus intelligence refused",
+            output: JSON.stringify(unavailable(reason, "", explicitTarget)),
+            metadata: {
+              engagementID: "",
+              target: explicitTarget,
+              available: false,
+              suggestedTodos: 0,
+              todosAdded: 0,
+              synced: false,
+            },
+          })
+          if (!resolved.ok) return refused(resolved.error.message)
+          let binding = resolved.value
+          if (!binding && explicitTarget) {
+            const ensured = yield* ensureSessionBinding(bindingStore, ctx.sessionID, explicitTarget).pipe(
+              Effect.map((value) => ({ ok: true as const, value })),
+              Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
             )
-            if (targetChanged) resetRunEngagement()
-            const opened = engagementForRun(target)
-            if (opened) {
-              // resetRunEngagement cleared the prior run binding, so a new
-              // engagement is opened unless ARGUS_ENGAGEMENT_ID pins one —
-              // and an operator pin always wins, even for another target.
-              engagementId = opened
-            } else if (targetChanged) {
-              engagementId = ""
-            }
+            if (!ensured.ok) return refused(ensured.error.message)
+            binding = ensured.value
           }
+          if (binding && explicitTarget) {
+            const mismatch = targetMismatchError(binding, explicitTarget, "argus-intelligence")
+            if (mismatch) return refused(mismatch)
+          }
+          const engagementId = binding ? validateEngagementId(binding.engagementId, "engagementId") : ""
+          const target = binding ? binding.target.trim() : explicitTarget
 
           const objective = typeof params.objective === "string" ? params.objective.trim() : ""
           const maxObjectives = resolveMaxObjectives(params.max_objectives)
@@ -561,6 +650,8 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
                   target,
                   objective,
                   maxObjectives,
+                  role: ctx.agent,
+                  sessionId: String(ctx.sessionID),
                   ctfObjective: ctfObjective || undefined,
                   flagFormat: flagFormat || undefined,
                   flagsTotal,
@@ -576,27 +667,68 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
             }
           }
 
-          const skills = brief.available === false
-            ? { available: false, guidance: "", refs: [], problems: [] }
+          const skills: BriefSkills = brief.available === false
+            ? {
+                available: false,
+                guidance: "",
+                refs: [],
+                problems: [],
+                role: ctx.agent,
+                role_eligible: skillPolicyForRole(ctx.agent).library,
+                selected: [],
+                loaded: [],
+                not_selected: [],
+                reason: "intelligence brief unavailable",
+              }
             : loadBriefSkillGuidance(
                 target,
                 objective || (typeof brief.focus === "string" ? brief.focus : ""),
+                ctx.agent,
+                (() => {
+                  const activation = brief.activation
+                  if (!activation || typeof activation !== "object") return undefined
+                  const id = (activation as Record<string, unknown>).skill_id
+                  return typeof id === "string" && id.trim() ? id.trim() : undefined
+                })(),
               )
           const baseSuggested = Array.isArray(brief.suggested_todos)
             ? brief.suggested_todos
             : []
           const skillTodos = skills.refs.slice(0, 2).map((ref) => ({
-            content: `Review skill ${ref.id}: ${ref.reason}`.slice(0, 180),
+            content:
+              `Load skill ${ref.id} with the skill tool, then apply it: ${ref.reason}`.slice(0, 180),
             status: "pending",
             priority: "high",
           }))
+          const priorInfluence =
+            brief.plan_influence && typeof brief.plan_influence === "object"
+              ? (brief.plan_influence as Record<string, unknown>)
+              : {}
+          const planInfluence = {
+            ...priorInfluence,
+            role: ctx.agent,
+            skills: {
+              role: skills.role ?? ctx.agent,
+              role_eligible: skills.role_eligible ?? false,
+              selected: skills.refs.map((ref) => ref.id),
+              loaded: skills.loaded ?? [],
+              not_selected: skills.not_selected ?? [],
+              reason: skills.reason ?? "",
+              used_in: skills.refs.length > 0 ? ["skill_guidance", "suggested_todos"] : [],
+            },
+          }
           const briefWithKnowledge: IntelBrief = {
             ...brief,
             skills,
+            plan_influence: planInfluence,
             ...(skillTodos.length > 0
               ? { suggested_todos: [...baseSuggested, ...skillTodos].slice(0, 25) }
               : {}),
           }
+          // This call may have learned new verified outcomes and recalled new
+          // SPEC knowledge. Drop the automatic brief cache so the next prompt
+          // turn sees the fresh state (AC6.6).
+          if (brief.available !== false) clearAutoBriefCache()
           const suggested = Array.isArray(briefWithKnowledge.suggested_todos)
             ? briefWithKnowledge.suggested_todos
             : []

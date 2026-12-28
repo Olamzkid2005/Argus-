@@ -285,6 +285,19 @@ class ExperienceRecord:
     def is_diagnostic(self) -> bool:
         return self.record_kind == RECORD_KIND_DIAGNOSTIC
 
+    def has_consistent_provenance(self) -> bool:
+        """Whether the source and evidence engagements agree.
+
+        A record whose source engagement differs from its evidence engagement
+        claims proof from another engagement. New writes refuse that shape; this
+        check also hides any legacy or manually altered row at read boundaries.
+        An empty evidence engagement is allowed for pre-existing rows that
+        predate the field.
+        """
+        source = str(self.source_engagement_id or "").strip()
+        evidence = str(self.evidence_engagement_id or "").strip()
+        return not (source and evidence and source != evidence)
+
     @property
     def is_reusable(self) -> bool:
         """Whether the record is structurally a verified baseline.

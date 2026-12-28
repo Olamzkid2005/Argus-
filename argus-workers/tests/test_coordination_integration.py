@@ -118,7 +118,7 @@ def _finding_count(db_path: str, engagement_id: str) -> int:
         conn.close()
 
 
-def test_spec_recall_is_tenant_scoped_and_cross_engagement_within_tenant(
+def test_spec_recall_is_tenant_and_engagement_scoped(
     harness, spec, contract
 ):
     record = helper.learn_verified(
@@ -170,8 +170,8 @@ def test_spec_recall_is_tenant_scoped_and_cross_engagement_within_tenant(
         available_tools=["httpx", "hydra"],
     )
     assert same_recall["enabled"] is True
-    assert same_recall["count"] == 1
-    assert same_recall["experiences"][0]["experience_id"] == record.experience_id
+    assert same_recall["count"] == 0
+    assert same_recall["experiences"] == []
 
     isolated = adapter.recall_spec(
         other_tenant_ctx,

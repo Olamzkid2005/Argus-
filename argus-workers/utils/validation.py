@@ -77,6 +77,51 @@ def is_uuid(value: object) -> bool:
     return True
 
 
+#: Supported Argus engagement-id formats. The Python server mints UUIDs; the
+#: TypeScript TUI mints ``ENG-<base36>-<base36>`` local ids. Both name a real
+#: engagement record, so local persistence and structured logging must accept
+#: both instead of silently discarding the ENG-* form.
+_ENGAGEMENT_ID_UUID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_ENGAGEMENT_ID_LOCAL = re.compile(r"^ENG-[a-z0-9]+-[a-z0-9]+$", re.IGNORECASE)
+
+
+def is_supported_engagement_id(value: object) -> bool:
+    """Whether ``value`` is a supported Argus engagement id (UUID or ``ENG-*``).
+
+    This is the format gate for local persistence, structured logging and
+    policy keying. It is deliberately *not* a replacement for
+    :func:`validate_uuid` at PostgreSQL boundaries: Postgres ``uuid`` columns
+    still require a UUID, so call sites bound for Postgres keep using
+    ``validate_uuid`` (or :func:`is_uuid`).
+    """
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return bool(_ENGAGEMENT_ID_UUID.match(text) or _ENGAGEMENT_ID_LOCAL.match(text))
+
+
+def validate_engagement_id(value: str, field_name: str = "engagement_id") -> str:
+    """Validate and canonicalize a supported engagement id.
+
+    UUIDs are returned in canonical lower-case form; ``ENG-*`` ids are returned
+    unchanged (their case is significant only to the minter). Raises
+    ``ValueError`` for anything else so a bad id fails visibly.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {field_name}: expected a string")
+    text = value.strip()
+    if _ENGAGEMENT_ID_UUID.match(text):
+        return str(uuid.UUID(text))
+    if _ENGAGEMENT_ID_LOCAL.match(text):
+        return text
+    raise ValueError(
+        f"Invalid {field_name}: '{value}' is not a UUID or ENG-<id>-<seq> engagement id"
+    )
+
+
 def is_private_ip(ip: str) -> bool:
     """
     Check if an IP address is private, loopback, link-local, or otherwise

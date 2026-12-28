@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 #: experience, never time.
 DEFAULT_QUEUE_SIZE = 32
 
+#: Page size for the full-catalogue provenance audit.
+_AUDIT_PAGE_SIZE = 1000
+
 
 @dataclass
 class LearningJob:
@@ -130,10 +133,12 @@ class SpecService:
     ) -> RecallResult:
         """Recall and rank verified experience for one objective.
 
-        ``engagement_id`` establishes the tenant boundary and reads the
-        engagement's already-resolved policy (prohibited method categories).
-        It is never used to authorize anything: the execution gate stays
-        authoritative.
+        ``engagement_id`` is the boundary: recall reads only experiences
+        learned in that engagement (and operator intents recorded there), not
+        the tenant's whole catalogue. Cross-engagement reuse belongs to
+        Incremental Intelligence. The engagement also supplies its
+        already-resolved policy (prohibited method categories). It is never
+        used to authorize anything: the execution gate stays authoritative.
 
         An engagement whose tenant cannot be resolved gets no recall at all
         (fail closed) rather than a global read.
@@ -175,12 +180,20 @@ class SpecService:
                 category=query.category,
                 record_kind=RECORD_KIND_EXPERIENCE,
                 states=("verified", "revalidated", "stale"),
+                source_engagement_id=engagement_id,
                 limit=100,
             )
         except Exception as exc:  # noqa: BLE001 - recall must never break a run
             result.reason = f"SPEC is unavailable: {exc}"
             logger.warning("SPEC recall unavailable: %s", exc)
             return result
+        # Defensive read guard: a legacy or manually altered row whose evidence
+        # engagement differs from its source engagement is never recalled.
+        candidates = [
+            record
+            for record in candidates
+            if record.has_consistent_provenance()
+        ]
 
         matches = rank_experiences(candidates, query)
         result.matches = matches
@@ -196,7 +209,10 @@ class SpecService:
             from spec.intent import match_intents
 
             result.intents = match_intents(
-                tenant_id, query.objective, store=self.store
+                tenant_id,
+                query.objective,
+                engagement_id=engagement_id,
+                store=self.store,
             )
         except Exception as exc:  # noqa: BLE001 - recall must never break a run
             logger.debug("SPEC intent recall unavailable: %s", exc)
@@ -455,6 +471,34 @@ class SpecService:
 
     def get_experience(self, tenant_id: str, experience_id: str) -> Any:
         return self.store.get(tenant_id, experience_id)
+
+    def audit_provenance(self, tenant_id: str) -> list[Any]:
+        """Return stored rows whose source and evidence engagements disagree.
+
+        Reads ignore such rows at recall and lineage boundaries. This audit
+        lets an operator find them in an existing database and quarantine or
+        remove them manually. It pages through the whole catalogue so no
+        mismatch is hidden behind a row limit.
+        """
+        if not tenant_id:
+            return []
+        mismatched: list[Any] = []
+        offset = 0
+        while True:
+            page = self.store.list_all(
+                tenant_id, limit=_AUDIT_PAGE_SIZE, offset=offset
+            )
+            if not page:
+                break
+            mismatched.extend(
+                record
+                for record in page
+                if not record.has_consistent_provenance()
+            )
+            if len(page) < _AUDIT_PAGE_SIZE:
+                break
+            offset += len(page)
+        return mismatched
 
     def stats(self, tenant_id: str) -> dict:
         """Aggregate view of one tenant's catalogue."""

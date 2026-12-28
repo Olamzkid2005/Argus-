@@ -23,6 +23,15 @@ export interface FixtureSkill {
   cluster?: string
   licence?: string
   extraFiles?: Record<string, string>
+  description?: string
+  keywords?: string[]
+  phases?: string[]
+  triggers?: string[]
+  technologies?: string[]
+  concepts?: string[]
+  relatedCapabilities?: string[]
+  tier?: "elite" | "strong" | "usable"
+  score?: number
 }
 
 export interface FixtureLibrary {
@@ -55,15 +64,15 @@ export function makeFixtureLibrary(skills: FixtureSkill[]): FixtureLibrary {
       name: skill.name,
       category: skill.category ?? "web-exploit",
       cluster: skill.cluster ?? "test-cluster",
-      description: `${skill.name} test skill`,
-      triggers: [],
-      keywords: [skill.name.toLowerCase()],
-      technologies: [],
-      concepts: [],
-      phases: ["vuln_scan"],
-      relatedCapabilities: [],
-      tier: "strong",
-      score: 20,
+      description: skill.description ?? `${skill.name} test skill`,
+      triggers: skill.triggers ?? [],
+      keywords: skill.keywords ?? [skill.name.toLowerCase()],
+      technologies: skill.technologies ?? [],
+      concepts: skill.concepts ?? [],
+      phases: skill.phases ?? ["vuln_scan"],
+      relatedCapabilities: skill.relatedCapabilities ?? [],
+      tier: skill.tier ?? "strong",
+      score: skill.score ?? 20,
       entry: "SKILL.md",
       files: fileRefs,
       contentHash: fileRefs[0].sha256,

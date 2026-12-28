@@ -1,0 +1,45 @@
+# HISTORICAL BASELINE — superseded by corrective-tests.txt
+#
+# This log records an EARLIER run of the Milestone 4 tests. It still contains
+# the obsolete "delegation depth is walked from the real session tree" test,
+# which has been REPLACED by the authority-backed depth test in
+# corrective-tests.txt. Do not read this file as the current test run.
+#
+# Current evidence: docs/milestones/milestone-4-evidence/corrective-tests.txt
+
+(pass) LIVE CHECK 4 — role operating contracts and enforcement > every major role: prompt agrees with the runtime evaluator, and enforcement matches [813.70ms]
+(pass) LIVE CHECK 4 — role operating contracts and enforcement > delegation depth is walked from the real session tree, not supplied [189.47ms]
+
+test/argus/unit/prompt-layers.test.ts:
+(pass) milestone 4 — layered agent instructions > AC4.6 core instructions appear once per composition [76.84ms]
+(pass) milestone 4 — layered agent instructions > delegation predicate follows findLast precedence, not any-non-deny [374.59ms]
+(pass) milestone 4 — layered agent instructions > delegation predicate reads the effective ruleset, so a session deny wins over a role allow [73.72ms]
+(pass) milestone 4 — layered agent instructions > an approval-required permission is not described as unconditional [74.40ms]
+(pass) milestone 4 — layered agent instructions > a role with a wildcard deny is told collaboration/intelligence are unavailable [157.36ms]
+(pass) milestone 4 — layered agent instructions > effectiveSurface counts match the evaluator over the registry [77.44ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries depth, budget, permitted and denied tools [82.22ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 an ordinary unbound session is told it has no engagement [552.05ms]
+(pass) milestone 4 — layered agent instructions > AC4.5 the prompt fingerprint changes when the role prompt or composed text changes [120.29ms]
+(pass) milestone 4 — layered agent instructions > a scoped delegation grant naming a nonexistent subagent is not reported as a delegation right [94.75ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries remaining direct-child capacity [48.87ms]
+(pass) milestone 4 — layered agent instructions > hidden agents are not callable subagents on either the prompt or the runtime side [80.99ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 unknown capacity is rendered as unknown, not as available [60.39ms]
+
+ 15 pass
+ 0 fail
+ 115 expect() calls
+Ran 15 tests across 2 files. [5.44s]
+---
+test/session/prompt.test.ts:
+(pass) [M4] the assembled ARGUS_MODE system prompt carries the runtime contract [1623.89ms]
+
+ 2 pass
+ 78 filtered out
+ 0 fail
+ 11 expect() calls
+Ran 2 tests across 2 files. [5.70s]
+---
+ 29 pass
+ 0 fail
+ 336 expect() calls
+Ran 29 tests across 2 files. [10.90s]

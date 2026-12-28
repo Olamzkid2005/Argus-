@@ -1,0 +1,37 @@
+# Milestone 2 corrective (F1-F5) - test evidence, 2026-12-26T18:27:40Z
+
+## bun typecheck (packages/opencode)
+$ tsgo --noEmit
+(exit 0)
+
+## bun test task-hierarchy + delegation-note + plan-mode
+(pass) [#26514] subagent spawned from plan mode inherits read-only restriction (edit denied) [772.01ms]
+(pass) [#26514] explore subagent launched from plan mode also stays read-only [141.21ms]
+(pass) [#26514] custom user subagent launched from plan mode bypasses Plan Mode read-only [428.23ms]
+(pass) [#26700] controller self-restrictions do not erase executor permissions [64.72ms]
+(pass) subagent inherits parent session deny rules as hard runtime ceilings [103.70ms]
+(pass) R20. subagent inherits the parent session's explicit bash:ask approval requirement [125.55ms]
+(pass) R20. a parent pattern-scoped ask rule survives with its pattern intact [694.05ms]
+(pass) AC2.8/AC2.2. an attacker child has the delegation grant and cannot widen past a parent deny [448.63ms]
+(pass) AC2.3/AC2.8. a recon child keeps its role deny: no delegation and no active scanners [152.37ms]
+(pass) F1. parent agent deny and ask rules survive into the child ruleset [106.25ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a role that explicitly denies task is not told it may delegate [0.16ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a role that grants task may delegate [0.04ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > a per-prompt task:false toggle still wins over a role grant [0.05ms]
+(pass) F5 effectiveCanDelegate uses the full effective ruleset > derived parent denies still win over a role grant [0.04ms]
+(pass) F3 effectiveToolAuthorization reflects the effective ruleset > an unrestricted role grant collapses to * [0.11ms]
+(pass) F3 effectiveToolAuthorization reflects the effective ruleset > scoped allows are listed and pattern-scoped allows are not widened [0.11ms]
+(pass) F3 effectiveToolAuthorization reflects the effective ruleset > a role with no allow rules yields no grant (never a wildcard) [0.04ms]
+(pass) F3 effectiveToolAuthorization reflects the effective ruleset > a wildcard allow overridden by a later wildcard deny is not unrestricted [0.06ms]
+(pass) tool.task hierarchy and delegation rights > AC2.1/AC2.2 — the coordinator registers two children before they run and an attacker child can create a grandchild [15764.32ms]
+(pass) tool.task hierarchy and delegation rights > AC2.3 — a role without a delegation grant is told so and its child cannot delegate [6454.14ms]
+(pass) tool.task hierarchy and delegation rights > AC2.7 — exceeding the delegation depth refuses the grandchild and leaves no orphan session [6063.82ms]
+(pass) tool.task best-effort visibility > AC2.5/supervision visibility — a failing supervision store is logged and does not fail the child [4421.64ms]
+(pass) tool.task best-effort visibility > F4. a resolved collaboration success=false is reported, not silently swallowed [4884.46ms]
+ 23 pass
+ 0 fail
+
+## pytest test_autonomous_supervision.py (worktree argus-workers)
+=========================== short test summary info ============================
+SKIPPED [1] tests/test_autonomous_supervision.py:1210: no reachable PostgreSQL with the continuity journal and pgserver is not installed; set ARGUS_TEST_DATABASE_URL or pip install pgserver
+25 passed, 1 skipped, 3 warnings in 20.34s

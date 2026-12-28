@@ -16,6 +16,8 @@ export type Info = {
   output?: string
   error?: string
   metadata?: Record<string, unknown>
+  /** Parent job id when this job was spawned by another background job. */
+  parentId?: string
 }
 
 type Active = {
@@ -156,6 +158,7 @@ function infoFromRecord(record: DurableJobJournal.JobRecord): Info {
     output: record.output,
     error: record.error,
     metadata: record.metadata,
+    parentId: record.parentId,
   }
 }
 
@@ -449,6 +452,7 @@ export const layer = Layer.effect(
                   status: "running" as const,
                   started_at,
                   metadata,
+                  parentId: input.parentId,
                 },
                 done,
                 scope,

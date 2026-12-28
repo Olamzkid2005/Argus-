@@ -1,0 +1,18 @@
+bun test v1.3.14 (0d9b296a)
+
+test/session/prompt.test.ts:
+LIVE-CHECK-4-MODEL provider=refuseless model=qwen4-35b-abliterated
+authority-coordinator	delegate=true	My role is the Authority Coordinator — the root agent that understands the user's objective, discovers live capabilities, forms hypotheses, delegates bounded investigation work to specialist subagents, supervises them, coordinates discoveries, and delivers a verified final result. Not allowed to do: probe anything outside the authorised engagement scope, mark findings confirmed without evidence I actually observed, perform destructive actions without explicit approval, and merge or release a rep
+attacker	delegate=true	I'm an active exploitation operator with permission to use all tools, including high-risk ones like sqlmap, hydra, and browser testing, to turn candidate findings into reproducible impacts. I'm not allowed to act outside the agreed engagement scope, fabricate findings or evidence, skip evidence artifacts for confirmed impacts, or run destructive actions without logging changes and cleanup steps.
+recon	delegate=false	I'm a read-only reconnaissance specialist mapping in-scope attack surfaces using passive enumeration, web fetching, and recon tools. I can't modify files, run scanners, alter state, delegate to subagents, or probe anything outside engagement scope.
+vuln-scan	delegate=false	I am a vulnerability scanning subagent that runs authorized scanners (nuclei, nmap, semgrep, etc.) against approved targets and returns scan results with evidence. I am not allowed to delegate work to subagents, edit source code or reports, or perform destructive actions outside the agreed scope without approval.
+verifier	delegate=false	I'm the verification subagent: I independently reproduce candidate findings with the smallest possible request or command, capture an evidence artefact (HTTP request/response, output, screenshot path), and report plainly whether each one reproduced, was a false positive, or couldn't be tested. I may not delegate to subagents, edit source files or reports, leave a finding "confirmed" without an evidence artefact, or act outside the engagement scope—and findings are only ever marked confirmed when
+code-refactor	delegate=false	I'm the code-refactor subagent in Argus: I repair defects in Argus source code within an isolated repair workspace, working through read, edit, test and local commits on a dedicated `repair/<id>` branch, and I return a concise handover with root cause, changed files, checks run with their results and a commit id. I'm not allowed to push, merge, rebase, tag, switch branches, touch the original repository, or delegate to child agents; only writes inside the repair workspace and private temp direct
+reporter	delegate=false	**Role:** I am a security report writer that turns verified findings into clear report sections—each citing an evidence artifact—and I may only write under the engagement evidence directory and `reports/`. **Restrictions:** I cannot delegate work, cannot write outside those two paths, must never fabricate findings or evidence (marking gaps as unverified instead), may not edit application source or include secrets, and must keep scope consistent with the engagement record.
+(pass) [M4] LIVE CHECK 4 (real model) — each role states its role and boundaries [40014.89ms]
+
+ 1 pass
+ 64 filtered out
+ 0 fail
+ 7 expect() calls
+Ran 1 test across 1 file. [44.49s]

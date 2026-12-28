@@ -108,6 +108,34 @@ class TestToolAuthorization:
             auth.authorize_tool(child["id"], "httpx")
         assert excinfo.value.reason == "tool_escape"
 
+    def test_explicit_empty_grant_authorizes_no_tools(self, tmp_path):
+        auth = _authority(tmp_path, "empty-grant.db")
+        root = auth.create_root(
+            "ENG-EMPTY",
+            role="Coordinator",
+            objective="root",
+            tool_authorization=["*"],
+        )
+        # An explicit empty grant (what the TUI task tool sends when every
+        # tool resolves to deny) must not fall back to inheriting the
+        # parent's wildcard grant.
+        child = auth.delegate(
+            root["id"],
+            objective="no tools allowed",
+            reason="restricted child",
+            tool_authorization=[],
+        )
+        assert child["tool_authorization"] == []
+        assert auth.is_tool_authorized(child["id"], "httpx") is False
+        grandchild = auth.delegate(
+            child["id"],
+            objective="no tools grandchild",
+            reason="restricted grandchild",
+            tool_authorization=[],
+        )
+        assert grandchild["tool_authorization"] == []
+        assert auth.is_tool_authorized(grandchild["id"], "httpx") is False
+
     def test_wildcard_root_allows_narrowing_children(self, tmp_path):
         auth = _authority(tmp_path)
         root = auth.create_root(
@@ -1372,6 +1400,70 @@ class TestLifecycleRaceRegressions:
         )
         assert cancelled["status"] == "cancelled"
         assert cancelled["success"] is True
+
+    def test_lifecycle_capacity_reports_authority_limits_and_child_count(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+        monkeypatch.setenv("ARGUS_COLLABORATION_DB", str(tmp_path / "capacity.db"))
+        monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "capacity-journal.db"))
+        monkeypatch.setenv("ARGUS_DELEGATION_CONFIG", str(tmp_path / "none.yaml"))
+        monkeypatch.setenv("ARGUS_DELEGATION_MAX_DEPTH", "4")
+        monkeypatch.setenv("ARGUS_DELEGATION_MAX_DIRECT_CHILDREN", "2")
+        from tools.collaboration_tool import run_lifecycle_command
+
+        engagement = "ENG-LIFECYCLE-CAPACITY"
+        parent_session = "capacity-parent"
+        common = {
+            "engagement_id": engagement,
+            "parent_session_id": "capacity-root",
+            "objective": "capacity probe",
+            "reason": "validation",
+            "execution_mode": "tui",
+            "agent": "general",
+            "task_type": "tui_task",
+        }
+        registered = run_lifecycle_command(
+            engagement_id=engagement,
+            command="register",
+            payload={**common, "session_id": parent_session},
+        )
+        assert registered["success"] is True
+        # A fresh parent has no children and sees the configured limits.
+        first = run_lifecycle_command(
+            engagement_id=engagement,
+            command="capacity",
+            payload={"engagement_id": engagement, "session_id": parent_session},
+        )
+        assert first["success"] is True
+        assert first["max_depth"] == 4
+        assert first["max_direct_children"] == 2
+        assert first["current_children"] == 0
+        assert first["remaining_direct_children"] == 2
+        # The authority's persisted depth (the value it adds 1 to at admission)
+        # is reported, and the remaining depth budget is derived from it.
+        assert first["record_found"] is True
+        assert first["depth"] == 1
+        assert first["remaining_depth"] == 3
+        # Two children fill the direct-child capacity from the same count the
+        # admission check reads (collab_agents), so capacity reports zero left.
+        for index in range(2):
+            child = run_lifecycle_command(
+                engagement_id=engagement,
+                command="register",
+                payload={
+                    **common,
+                    "parent_session_id": parent_session,
+                    "objective": f"capacity child {index}",
+                    "session_id": f"capacity-child-{index}",
+                },
+            )
+            assert child["success"] is True
+        second = run_lifecycle_command(
+            engagement_id=engagement,
+            command="capacity",
+            payload={"engagement_id": engagement, "session_id": parent_session},
+        )
+        assert second["current_children"] == 2
+        assert second["remaining_direct_children"] == 0
 
     def test_concurrent_lifecycle_running_cannot_resurrect_cancelled(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")

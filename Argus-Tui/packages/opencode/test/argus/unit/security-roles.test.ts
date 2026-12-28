@@ -44,7 +44,7 @@ describe("security role tool policy", () => {
     // it never appears in REGISTRY_TOOL_SPECS. Assert it directly in each
     // role's permission map: vuln-scan and verifier run commands; recon and
     // reporter must not.
-    for (const role of ["vuln-scan", "verifier"]) {
+    for (const role of ["vuln-scan", "verifier", "code-refactor"]) {
       expect(allowList(role), `${role} must allow bash`).toContain("bash")
     }
     for (const role of ["recon", "reporter"]) {
@@ -88,6 +88,7 @@ describe("security role tool policy", () => {
     // Builtins and inline-only tools are covered by the attacker's `*` wildcard
     // rather than named explicitly, so restrict the check to registry tools.
     const nonRegistry = new Set([
+      "argus-capabilities",
       "argus-collaboration",
       "argus-intelligence",
       "bash",
@@ -101,6 +102,28 @@ describe("security role tool policy", () => {
     for (const tool of allowList("vuln-scan")) {
       if (nonRegistry.has(tool)) continue
       expect(attacker.has(tool), `attacker must allow ${tool}`).toBe(true)
+    }
+  })
+
+  test("recon can call nmap; reporter can produce reports; every role can inspect capabilities", () => {
+    expect(allowList("recon")).toContain("nmap")
+    expect(allowList("recon")).not.toContain("sqlmap")
+    for (const tool of [
+      "coverage-report",
+      "engagement-analytics-engine",
+      "evidence-intelligence-engine",
+      "executive-report-generator",
+      "workflow-intelligence-engine",
+    ]) {
+      expect(allowList("reporter"), `reporter must allow ${tool}`).toContain(tool)
+    }
+    const refactor = allowList("code-refactor")
+    for (const kept of ["edit", "bash", "read", "semgrep", "gitleaks", "gosec"]) {
+      expect(refactor, `code-refactor must allow ${kept}`).toContain(kept)
+    }
+    expect(refactor).not.toContain("sqlmap")
+    for (const role of SECURITY_ROLES) {
+      expect(allowList(role.name), `${role.name} must allow argus-capabilities`).toContain("argus-capabilities")
     }
   })
 

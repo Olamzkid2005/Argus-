@@ -92,6 +92,40 @@ describe("ToolHealthMonitor", () => {
     })
   })
 
+  describe("isHealthyReadOnly", () => {
+    test("reports an available probe without reserving it", () => {
+      const short = new ToolHealthMonitor({ maxConsecutiveFailures: 2, cooldownMs: 10 })
+      short.recordFailure("x", "e1")
+      short.recordFailure("x", "e2")
+      const record = short.getToolStatus("x")!
+      record.circuitOpenedAt = Date.now() - 100
+
+      // Status inspection reports the probe as available, repeatedly, and
+      // never transitions the circuit to half-open.
+      expect(short.isHealthyReadOnly("x")).toBe(true)
+      expect(short.isHealthyReadOnly("x")).toBe(true)
+      expect(record.halfOpen).toBe(false)
+
+      // The real invocation preflight reserves the single probe...
+      expect(short.isHealthy("x")).toBe(true)
+      expect(record.halfOpen).toBe(true)
+      // ...so status inspection now reports unavailable and a second
+      // invocation is refused until the probe completes.
+      expect(short.isHealthyReadOnly("x")).toBe(false)
+      expect(short.isHealthy("x")).toBe(false)
+
+      short.recordSuccess("x", 5)
+      expect(short.isHealthyReadOnly("x")).toBe(true)
+      expect(record.circuitOpen).toBe(false)
+    })
+
+    test("reports an open circuit with unexpired cooldown as unhealthy", () => {
+      for (let i = 0; i < 5; i++) monitor.recordFailure("nuclei", `err ${i}`)
+      expect(monitor.isHealthyReadOnly("nuclei")).toBe(false)
+      expect(monitor.getToolStatus("nuclei")!.halfOpen).toBe(false)
+    })
+  })
+
   describe("getStatus", () => {
     test("returns all records", () => {
       monitor.recordSuccess("nuclei", 100)

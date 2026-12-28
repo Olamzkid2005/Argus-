@@ -1,0 +1,11 @@
+bun test v1.3.14 (0d9b296a)
+
+test/session/prompt.test.ts:
+LIVE-CHECK-6-REAL-MODEL {"provider":"refuseless","model":"qwen4-35b-abliterated","engagementId":"2ac7c066-cf94-4321-81ce-82a9484b8894","seededExperienceIds":["e2cb7cfc-41a9-40ce-9387-de979c7c092c"],"learnedExperienceId":"7fc7fa6a-c9a8-43ab-a9a3-3573527685d8","diagnosticExperienceId":"912bd1ae-a15c-41af-ae51-a9e2f0f5320d","coordinatorSessionId":"ses_d42b46fc6ffeM8CejWmlkG9uu4","attackerSessionId":"ses_d42b2f3f4ffeD595VLTOP5UVBC","codeRefactorSessionId":"ses_d42b2be3cffe93My9VqLwy3NyV","capturedRequestCount":10,"activationReceipts":[{"id":"skill-13bea3cd-edaa-4e64-b9d9-86154359cb23","skill_id":"ctf-demo--solve-challenge","loaded":1}],"specRows":[{"experience_id":"e2cb7cfc-41a9-40ce-9387-de979c7c092c","record_kind":"experience","outcome":"verified","independently_verified":1},{"experience_id":"7fc7fa6a-c9a8-43ab-a9a3-3573527685d8","record_kind":"experience","outcome":"verified","independently_verified":1},{"experience_id":"912bd1ae-a15c-41af-ae51-a9e2f0f5320d","record_kind":"diagnostic","outcome":"unsuccessful","independently_verified":0}]}
+(pass) [M6] LIVE CHECK 6 (real model) — real inference through seeded SPEC recall, skill activation, evidence-gated learning and role gating [130277.81ms]
+
+ 1 pass
+ 64 filtered out
+ 0 fail
+ 65 expect() calls
+Ran 1 test across 1 file. [134.68s]

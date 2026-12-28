@@ -546,11 +546,19 @@ def _validate_spec_provenance(
     if _parse_instant(verified_at) is None:
         return "the SPEC record has no valid verification timestamp"
 
+    source_engagement = str(record.source_engagement_id or "").strip()
     evidence_engagement = str(
         record.evidence_engagement_id or record.source_engagement_id or ""
     ).strip()
+    if not source_engagement:
+        return "the SPEC record names no source engagement"
     if not evidence_engagement:
         return "the SPEC record names no evidence engagement"
+    if evidence_engagement != source_engagement:
+        return (
+            "the SPEC record's evidence engagement differs from its source "
+            "engagement"
+        )
     try:
         from spec.tenancy import resolve_engagement_tenant
 
@@ -1165,6 +1173,7 @@ class IncrementalIntelligenceService:
                             limit=page_size,
                             after_created_at=cursor[0] if cursor is not None else None,
                             after_experience_id=cursor[1] if cursor is not None else "",
+                            include_inconsistent=True,
                         )
                     except NotImplementedError:
                         supports_keyset = False
@@ -1181,6 +1190,7 @@ class IncrementalIntelligenceService:
                         record_kind=record_kind,
                         source_engagement_id=engagement_id,
                         limit=page_size,
+                        include_inconsistent=True,
                     )
                     next_cursor = None
                 if not batch:
@@ -1834,6 +1844,13 @@ class IncrementalIntelligenceService:
             if record.tenant_id and record.tenant_id != boundary.tenant_id:
                 result.errors.append(
                     f"experience {record.experience_id}: tenant mismatch; refused"
+                )
+                result.skipped += 1
+                continue
+            if not record.has_consistent_provenance():
+                result.errors.append(
+                    f"experience {record.experience_id}: the SPEC record's "
+                    "evidence engagement differs from its source engagement"
                 )
                 result.skipped += 1
                 continue

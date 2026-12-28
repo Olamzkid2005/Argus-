@@ -934,4 +934,76 @@ describe("session HttpApi", () => {
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )
+
+  it.instance(
+    "binds and preserves an engagement through session.update",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const session = yield* createSession({ title: "assess-bind" })
+
+        const { registerRunEngagement } = yield* Effect.promise(
+          () => import("../../src/argus/engagement/run-context"),
+        )
+        const { mkdtempSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+        const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+        const scratch = mkdtempSync(path.join(tmpdir(), "argus-http-bind-"))
+        const previous = process.env.ARGUS_SPEC_DB
+        process.env.ARGUS_SPEC_DB = path.join(scratch, "assessments.db")
+
+        try {
+          const first = "ENG-httpbind-1"
+          const registered = registerRunEngagement(first, "https://first.example")
+          expect(registered.ok).toBe(true)
+
+          const bound = yield* requestJson<Session.Info>(pathFor(SessionPaths.update, { sessionID: session.id }), {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({
+              metadata: {
+                "argus.engagement": {
+                  engagementId: first,
+                  target: "https://first.example",
+                  boundAt: Date.now(),
+                  source: "assess",
+                },
+              },
+            }),
+          })
+          expect((bound.metadata as Record<string, any>)?.["argus.engagement"]?.engagementId).toBe(first)
+
+          // A second binding to a different engagement must be refused, and the
+          // existing one must survive.
+          const second = "ENG-httpbind-2"
+          const registeredSecond = registerRunEngagement(second, "https://second.example")
+          expect(registeredSecond.ok).toBe(true)
+
+          const refused = yield* request(pathFor(SessionPaths.update, { sessionID: session.id }), {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({
+              metadata: {
+                "argus.engagement": {
+                  engagementId: second,
+                  target: "https://second.example",
+                  boundAt: Date.now(),
+                  source: "assess",
+                },
+              },
+            }),
+          })
+          expect(refused.status).toBe(400)
+
+          const after = yield* Session.use.get(session.id)
+          expect((after.metadata as Record<string, any>)?.["argus.engagement"]?.engagementId).toBe(first)
+        } finally {
+          if (previous === undefined) delete process.env.ARGUS_SPEC_DB
+          else process.env.ARGUS_SPEC_DB = previous
+          rmSync(scratch, { recursive: true, force: true })
+        }
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
 })

@@ -105,7 +105,13 @@ export class SkillDiscovery {
    * Returns at most `maxSkills` selections above `minScore`. An empty result is
    * a normal outcome: Argus proceeds without a skill, using its own reasoning.
    */
-  discover(context: SkillDiscoveryContext): SkillDiscoveryResult {
+  discover(
+    context: SkillDiscoveryContext,
+    filter?: {
+      allow?: (record: SkillRecord) => boolean
+      deniedReason?: (record: SkillRecord) => string
+    },
+  ): SkillDiscoveryResult {
     const maxSkills = clampInt(context.maxSkills ?? this.options.maxSkills ?? DEFAULT_MAX_SKILLS, 1, 10)
     const minScore = this.options.minScore ?? DEFAULT_MIN_SCORE
     const normalised = this.normaliseContext(context)
@@ -113,6 +119,7 @@ export class SkillDiscovery {
 
     const candidates: SkillCandidate[] = []
     const skipped: Array<{ id: string; reason: string }> = []
+    const excluded: Array<{ id: string; score: number; reason: string }> = []
     for (const record of this.registry.list()) {
       const missing = (record.requiresSkills ?? []).filter(
         (dependency) => !this.registry.hasSkill(dependency),
@@ -125,7 +132,18 @@ export class SkillDiscovery {
         continue
       }
       const candidate = this.score(record, normalised, used)
-      if (candidate && candidate.score > 0) candidates.push(candidate)
+      if (!candidate || candidate.score <= 0) continue
+      if (filter?.allow && !filter.allow(record)) {
+        if (candidate.score >= minScore) {
+          excluded.push({
+            id: record.id,
+            score: candidate.score,
+            reason: filter.deniedReason?.(record) ?? `skill ${record.id} is not available to this role`,
+          })
+        }
+        continue
+      }
+      candidates.push(candidate)
     }
 
     candidates.sort((a, b) => {
@@ -135,6 +153,7 @@ export class SkillDiscovery {
       if (tierRank !== 0) return tierRank
       return a.record.id.localeCompare(b.record.id)
     })
+    excluded.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.id.localeCompare(b.id)))
 
     const selected: SkillSelection[] = []
     const seenClusters = new Set<string>()
@@ -157,6 +176,7 @@ export class SkillDiscovery {
       selected,
       considered: candidates.length,
       skipped,
+      excluded: excluded.slice(0, 10),
     }
   }
 

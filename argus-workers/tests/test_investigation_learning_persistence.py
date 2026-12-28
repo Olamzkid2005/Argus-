@@ -5,8 +5,9 @@ This drives the production runtime against a real SQLite SPEC store and a real
 the canonical verifier authority: the same row checks run, and the same
 reproduced/authorized/real-HTTP requirements must pass.
 
-The last step starts another engagement and recalls the stored procedure. That
-proves the experience became reusable, not only that a writer was called.
+The last step recalls the stored procedure in its own engagement and confirms
+another engagement in the same tenant cannot recall it. SPEC stays
+engagement-scoped; cross-engagement reuse belongs to Incremental Intelligence.
 """
 
 from __future__ import annotations
@@ -231,12 +232,26 @@ def test_verified_adaptive_outcome_is_persisted_and_recalled(db_path):
             category=record.category,
             environment=record.environment,
             available_tools=list(record.tool_sequence),
-            engagement_id=second_engagement,
+            engagement_id=first_engagement,
         )
         assert any(
             match.record.experience_id == record.experience_id
-            for match in recalled.matches
+            for match in recalled.applicable
         ), recalled.reason
+        # Same tenant, different engagement: SPEC does not carry the procedure
+        # across engagements.
+        other_engagement = service.recall_for_objective(
+            record.objective,
+            category=record.category,
+            environment=record.environment,
+            available_tools=list(record.tool_sequence),
+            engagement_id=second_engagement,
+        )
+        assert all(
+            match.record.experience_id != record.experience_id
+            for match in other_engagement.matches
+        )
+        assert not other_engagement.applicable
 
         # A second component (for example ReAct or deterministic MCP execution)
         # may observe the same persisted verification with a different action

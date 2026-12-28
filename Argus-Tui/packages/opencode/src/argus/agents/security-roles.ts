@@ -22,7 +22,7 @@ export type PermissionAction = "allow" | "ask" | "deny"
 export type PermissionRule = PermissionAction | Record<string, PermissionAction>
 
 export interface SecurityRole {
-  readonly name: "recon" | "vuln-scan" | "attacker" | "verifier" | "reporter"
+  readonly name: "recon" | "vuln-scan" | "attacker" | "verifier" | "reporter" | "code-refactor"
   /** `all` so the role is selectable with Tab and callable as a subagent. */
   readonly mode: "all"
   /** Description shown in the agent picker; also states the tool policy. */
@@ -112,11 +112,45 @@ function verifierToolAllow(): Record<string, PermissionRule> {
  * Read-only, low-risk recon-phase tools: the recon role maps the surface
  * with these instead of composing raw bash. Active scanners, port scans and
  * anything above low risk stay out — recon observes, it does not probe.
+ * nmap is explicitly granted for recon (programme Milestone 3 example): it
+ * is a medium-risk active port scanner, so the risk filter excludes it by
+ * default and the named allow below is what makes it reachable.
  */
 function reconToolAllow(): Record<string, PermissionRule> {
   const allow: Record<string, PermissionRule> = {}
   for (const spec of REGISTRY_TOOL_SPECS) {
     if (spec.phases.includes("recon") && spec.risk === "low") allow[spec.id] = "allow"
+  }
+  allow.nmap = "allow"
+  return allow
+}
+
+/** Report-production engine tools (report phase, classified risk). */
+const REPORT_PHASES: ReadonlySet<string> = new Set(["report"])
+
+function reportToolAllow(): Record<string, PermissionRule> {
+  const allow: Record<string, PermissionRule> = {}
+  for (const spec of REGISTRY_TOOL_SPECS) {
+    if (spec.risk === "unclassified") continue
+    if (spec.phases.some((p) => REPORT_PHASES.has(p))) allow[spec.id] = "allow"
+  }
+  return allow
+}
+
+/**
+ * Repository scan and static-analysis tools for the code-refactor role:
+ * classified registry tools whose phases are repo_scan or source_analysis
+ * (semgrep, bandit, gitleaks, eslint, ...). Derived from the registry so a
+ * newly classified static-analysis tool reaches the role automatically, and
+ * unclassified tools never do.
+ */
+const REPOSCAN_PHASES: ReadonlySet<string> = new Set(["repo_scan", "source_analysis"])
+
+function repoScanToolAllow(): Record<string, PermissionRule> {
+  const allow: Record<string, PermissionRule> = {}
+  for (const spec of REGISTRY_TOOL_SPECS) {
+    if (spec.risk === "unclassified") continue
+    if (spec.phases.some((p) => REPOSCAN_PHASES.has(p))) allow[spec.id] = "allow"
   }
   return allow
 }
@@ -126,11 +160,13 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
     name: "recon",
     mode: "all",
     description:
-      "Read-only reconnaissance subagent. Maps the in-scope attack surface with grep/glob/read, in-scope page fetches, and the passive recon tools (httpx, katana, whatweb, ...). Runs no state-modifying bash and never edits files.",
+      "Read-only reconnaissance subagent. Maps the in-scope attack surface with grep/glob/read, in-scope page fetches, and the recon tools (nmap, httpx, katana, whatweb, ...). Runs no state-modifying bash and never edits files.",
     permission: {
       "*": "deny",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      skill: "allow",
       grep: "allow",
       glob: "allow",
       list: "allow",
@@ -147,8 +183,10 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Vulnerability scanning subagent. Calls the native scanner tools (nuclei, nmap, semgrep, ...) like any other tool, or drives scanner CLIs over bash, and reads their output. Bash is auto-allowed by design (plan Q-1); stay strictly inside the engagement scope and log every command.",
     permission: {
       "*": "deny",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      skill: "allow",
       // Bash is allowed without an interactive approval for every command
       // pattern (plan Q-1). The native shell does not independently apply the
       // worker's target-scope validator to arbitrary command strings, so scope
@@ -176,8 +214,17 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       // against any future rule-ordering change. argus-intelligence is a
       // native tool outside the registry, so it is listed explicitly.
       "*": "allow",
+      // Delegation is an explicit grant in this harness, not something the
+      // wildcard implies: `deriveSubagentSessionPermission` and the task tool's
+      // tool toggles both look for a literal `task` rule. Without this line an
+      // attacker child received `task: deny` and could not create a grandchild
+      // (programme milestone 2, AC2.2). Roles that keep `*: deny` (recon,
+      // verifier, reporter) still cannot delegate.
+      task: "allow",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      skill: "allow",
       ...classifiedToolAllow(),
     },
   },
@@ -188,8 +235,10 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Finding verification subagent. Calls the native scanner and verification tools (or re-runs the minimal request or command) behind a candidate finding and reports whether it reproduces. Never marks a finding confirmed without an attached evidence artifact.",
     permission: {
       "*": "deny",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      skill: "allow",
       // Same qualification as vuln-scan: the shell is not a scope validator.
       // Re-running a command is gated by the engagement prompt, not by the
       // worker's target-scope enforcement.
@@ -210,8 +259,10 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Report-writing subagent. Turns verified findings into report sections. Writes only under the engagement evidence directory and reports/; every claim must cite an evidence file.",
     permission: {
       "*": "deny",
+      "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      skill: "allow",
       read: "allow",
       grep: "allow",
       glob: "allow",
@@ -221,6 +272,27 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
         "**/evidence/**": "allow",
         "**/reports/**": "allow",
       },
+      ...reportToolAllow(),
+    },
+  },
+  {
+    name: "code-refactor",
+    mode: "all",
+    description:
+      "Code editing subagent for Argus defects. For autonomous repairs the runtime creates an isolated git clone on a dedicated repair/<id> branch and confines bash in an OS sandbox (writes only inside the repair workspace plus a private temp dir; no network; an existing repository's refs/config/hooks are not writable). Allowed: read, edit, test and a local commit on the repair branch. Prohibited and refused: push, merge, rebase, tag, branch switching, touching the original repository, and delegating to child agents.",
+    permission: {
+      "*": "deny",
+      "argus-capabilities": "allow",
+      "argus-collaboration": "allow",
+      "argus-intelligence": "allow",
+      skill: "allow",
+      bash: "allow",
+      read: "allow",
+      glob: "allow",
+      grep: "allow",
+      list: "allow",
+      edit: "allow",
+      ...repoScanToolAllow(),
     },
   },
 ]

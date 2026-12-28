@@ -1,0 +1,7 @@
+bun test v1.3.14 (0d9b296a)
+
+test/argus/repair/live-check-5.test.ts:
+[Argus] WARNING: storage.encryption.enabled is true but no master key could be loaded (keychain service "argus-test-17574", account "master-key").
+         Encryption at rest is OFF for this run; engagement databases will be written in plaintext.
+         Run `argus encryption init` to create a master key.
+LIVE5-TURN {"phase":"repair","status":"started"}

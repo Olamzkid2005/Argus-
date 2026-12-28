@@ -7,6 +7,7 @@
  */
 
 import { getRepairCoordinator, shutdownRepairCoordinator, type ObserveResult } from "./coordinator"
+import { maybeStartAutonomousRepair } from "../repair/autonomous"
 import type { RawFailure } from "./types"
 
 export { RepairCoordinator, getRepairCoordinator, resetRepairCoordinator, shutdownRepairCoordinator, OutOfProcessFixerDispatcher } from "./coordinator"
@@ -33,7 +34,16 @@ export * from "./types"
  */
 export function reportInternalFailure(raw: RawFailure): ObserveResult {
   try {
-    return getRepairCoordinator().observe(raw)
+    const observed = getRepairCoordinator().observe(raw)
+    // Milestone 5: if a genuine Argus defect is observed and autonomous repair is
+    // enabled, start the isolated repair workflow in the background. Fire-and-
+    // forget: it never blocks, throws into, or cancels the caller's execution.
+    try {
+      maybeStartAutonomousRepair(raw, observed)
+    } catch {
+      // best-effort; autonomous repair off or unavailable must not affect reporting
+    }
+    return observed
   } catch {
     return { repairId: null, ignored: true, reason: "observer-error" }
   }

@@ -159,6 +159,31 @@ export class ToolHealthMonitor {
     return true
   }
 
+  /**
+   * Read-only health status. Returns whether an invocation would currently be
+   * allowed WITHOUT reserving the single half-open probe.
+   *
+   * `isHealthy()` mutates state when an open circuit's cooldown has expired
+   * (it transitions to half-open and reserves the probe for the caller).
+   * Status-only readers such as the capability catalogue must use this method
+   * so they never consume the probe before the real invocation preflight.
+   */
+  isHealthyReadOnly(tool: string): boolean {
+    const r = this.records.get(tool)
+    if (!r) return true
+    if (!r.circuitOpen) return true
+    if (r.halfOpen) {
+      // A probe is already in flight (or timed out and will re-open on the
+      // next preflight); either way no probe is available right now.
+      return false
+    }
+    const activeCooldownElapsed = r.activeDurationMsSinceOpen >= this.config.cooldownMs
+    const wallCooldownElapsed = Date.now() - (r.circuitOpenedAt ?? 0) >= this.config.cooldownMs
+    // Cooldown elapsed and no probe reserved yet: an invocation WOULD be
+    // allowed to acquire the probe. Report healthy without mutating state.
+    return wallCooldownElapsed || activeCooldownElapsed
+  }
+
   getStatus(): ToolHealthRecord[] {
     return [...this.records.values()]
   }

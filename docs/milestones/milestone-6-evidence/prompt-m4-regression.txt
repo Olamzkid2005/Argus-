@@ -1,0 +1,13 @@
+bun test v1.3.14 (0d9b296a)
+
+test/session/prompt.test.ts:
+(pass) [M4] the assembled ARGUS_MODE system prompt carries the runtime contract [1877.92ms]
+(pass) [M4] a bound session before its first delegation gets the effective root depth and budget [5050.21ms]
+(pass) [M4] every major role reaches the pipeline with its contract and a permission-consistent tool manifest (mock provider) [3441.51ms]
+(skip) [M4] LIVE CHECK 4 (real model) — each role states its role and boundaries
+
+ 3 pass
+ 1 skip
+ 0 fail
+ 48 expect() calls
+Ran 4 tests across 1 file. [13.57s]

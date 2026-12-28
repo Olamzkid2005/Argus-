@@ -1,0 +1,125 @@
+$ bun run typecheck
+
+$ bun test --timeout 120000 test/argus/unit/freeflow.test.ts test/argus/unit/auto-brief.test.ts test/argus/unit/auto-brief-cache.test.ts test/argus/unit/commands/assess.test.ts
+bun test v1.3.14 (0d9b296a)
+
+test/argus/unit/auto-brief-cache.test.ts:
+(pass) automatic brief cache > reads a fresh entry and honours the TTL override [0.37ms]
+(pass) automatic brief cache > clear drops every cached brief so learning is visible on the next turn [0.05ms]
+
+test/argus/unit/freeflow.test.ts:
+(pass) Milestone 7 free-flow intent classification > ordinary conversation stays chat [0.71ms]
+(pass) Milestone 7 free-flow intent classification > cybersecurity questions stay chat [0.07ms]
+(pass) Milestone 7 free-flow intent classification > slash commands are not auto-bound [0.08ms]
+(pass) Milestone 7 free-flow intent classification > free-flow security request with a target activates the engagement [0.75ms]
+(pass) Milestone 7 free-flow intent classification > authorized security request without a URL is recognized but has no target [0.10ms]
+
+test/argus/unit/auto-brief.test.ts:
+(pass) automatic pre-recon intelligence brief > formats SPEC recall, CTF flag format and skill guidance [6.06ms]
+(pass) automatic pre-recon intelligence brief > returns undefined when the brief has nothing to add [0.08ms]
+(pass) automatic pre-recon intelligence brief > shows plan influence and why a role received no library skill [0.24ms]
+(pass) automatic pre-recon intelligence brief > never presents a bounded activation excerpt as the complete loaded skill [0.12ms]
+(pass) automatic pre-recon intelligence brief > shows excluded candidates when a relevant skill was blocked by role policy [0.09ms]
+
+test/argus/unit/commands/assess.test.ts:
+[Argus] WARNING: storage.encryption.enabled is true but no master key could be loaded (keychain service "argus-test-43043", account "master-key").
+         Encryption at rest is OFF for this run; engagement databases will be written in plaintext.
+         Run `argus encryption init` to create a master key.
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > delegates to WorkflowRunner.run with target [180.12ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > passes useLLM option to WorkflowRunner [10.28ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > passes workersPath option to WorkflowRunner [8.94ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > passes cacheMode option to WorkflowRunner [7.89ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > does NOT print the markdown report to stdout when writeReport is false [8.06ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > prints the markdown report to stdout by default when findings exist [7.70ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > writes the report artifact for every run, even with zero findings [7.16ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > writes the report artifact in TUI mode too [6.43ms]
+
+⚠ Could not write the report artifact: read-only filesystem
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > a failed artifact write does not fail the assessment [7.15ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+# Report content
+(pass) assessCommand > writes markdown report by default when findings exist [7.74ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > calls onProgress callback for string events [6.71ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-42/audit-bundle.json
+(pass) assessCommand > returns the WorkflowRunResult [6.75ms]
+(pass) assessCommand > rejects an empty target before launching the runner [0.29ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > passes verbose option to WorkflowRunner [6.83ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > passes multiple combined options simultaneously [6.67ms]
+(pass) assessCommand > default onProgress is a function that writes to stderr without crashing [7.40ms]
+(pass) assessCommand > forwards errors from WorkflowRunner [0.19ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > passes credsPath option to WorkflowRunner [5.93ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > passes features option to WorkflowRunner [6.53ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > does NOT print a markdown report when no findings exist (artifact is still written) [6.19ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > calls onProgress for ProgressEvent objects [6.49ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > sets default onProgress when not provided [6.21ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > returns empty findings summary for empty results [7.52ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+(pass) assessCommand > passes cacheMode 'normal' explicitly [16.24ms]
+
+✓ Report written: /tmp/argus/engagements/eng-1/report.md
+✓ Audit bundle written: /var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/T/opencode-test-data-43043/argus-data/engagements/eng-1/audit-bundle.json
+# Report content
+(pass) assessCommand > forwards WorkflowRunResult with toolsExecuted set [5.81ms]
+
+ 37 pass
+ 0 fail
+ 86 expect() calls
+Ran 37 tests across 4 files. [3.92s]

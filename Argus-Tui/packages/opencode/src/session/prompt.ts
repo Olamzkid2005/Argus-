@@ -7,6 +7,7 @@ import { MessageV2 } from "./message-v2"
 import { Log } from "@opencode-ai/core/util/log"
 import { SessionRevert } from "./revert"
 import { Session } from "./session"
+import { isCallableSubagent } from "../agent/agent"
 import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
 
@@ -33,6 +34,7 @@ import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
+import { buildCapabilityCatalogue, renderCapabilityContext } from "@/argus/capabilities/catalog"
 import { SessionStatus } from "./status"
 import { LLM } from "./llm"
 import { Shell } from "@/shell/shell"
@@ -60,7 +62,33 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { argusFreeformPrompt } from "@/argus/prompt/freeform"
-import { loadAutoArgusBrief } from "@/argus/prompt/auto-brief"
+import { enforceRepairBoundary } from "@/argus/repair/boundary"
+import { SETTINGS, resolveSetting } from "@/argus/config/settings"
+import { readDelegationCapacity } from "@/argus/engagement/collaboration-lifecycle"
+import {
+  ARGUS_PROMPT_VERSION,
+  PROMPT_FINGERPRINT_KEY,
+  PROMPT_VERSION_KEY,
+  composeArgusInstructions,
+  effectiveSurface,
+  promptFingerprint,
+} from "@/argus/prompt/contract"
+import { loadAutoArgusBriefWithData } from "@/argus/prompt/auto-brief"
+import {
+  ensureSessionBinding,
+  readEngagementBinding,
+  targetsMatch,
+  type EngagementBinding,
+  type SessionBindingStore,
+} from "@/argus/engagement/session-binding"
+import {
+  bindingFailureNotice,
+  classifyFreeflowIntent,
+  extractFreeflowTarget,
+  missingTargetNotice,
+} from "@/argus/investigation/freeflow"
+import { syncSuggestedTodos } from "@/tool/argus-intelligence"
+import { Todo } from "./todo"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
@@ -353,6 +381,14 @@ export const layer = Layer.effect(
         subagent_type: task.agent,
         command: task.command,
       }
+      // The subtask path calls taskTool.execute directly (not through
+      // SessionTools), so the repair boundary must gate it here too.
+      yield* enforceRepairBoundary(
+        { get: (id) => sessions.get(id) as any },
+        sessionID,
+        TaskTool.id,
+        taskArgs as Record<string, unknown>,
+      ).pipe(Effect.orDie)
       yield* plugin.trigger(
         "tool.execute.before",
         { tool: TaskTool.id, sessionID, callID: part.id },
@@ -1223,13 +1259,37 @@ export const layer = Layer.effect(
       const message = yield* createUserMessage(input)
       yield* sessions.touch(input.sessionID)
 
-      const permissions: PermissionV1.Rule[] = []
+      // Tool toggles are a per-prompt NARROWING, never a replacement for the
+      // session's existing ruleset. The old code overwrote `session.permission`
+      // with only the toggles, which silently discarded inherited parent-session
+      // denials (a child spawned with a restricted parent could regain those
+      // tools simply because the prompt passed `tools: {...}`).
+      //
+      // Effective rules = the session's existing ruleset, then the toggles
+      // appended so a later rule can only make the set stricter: an enabled
+      // tool never re-grants what an inherited rule denies. `Permission.evaluate`
+      // resolves with `findLast`, so later rules win; a toggle that would allow
+      // is therefore only recorded as allow when the existing ruleset does not
+      // already deny it.
+      const existing = session.permission ?? []
+      const merged: PermissionV1.Rule[] = [...existing]
       for (const [t, enabled] of Object.entries(input.tools ?? {})) {
-        permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
+        if (enabled) {
+          // A toggle may only make the ruleset looser where it was already an
+          // unconditional allow. An existing deny OR an existing "ask" (an
+          // explicit approval requirement) is preserved: appending a later
+          // allow rule would otherwise silently drop the approval step, since
+          // the evaluator resolves with findLast.
+          const verdict = Permission.evaluate(t, "*", existing)
+          if (verdict.action !== "allow") continue
+          merged.push({ permission: t, action: "allow", pattern: "*" })
+        } else {
+          merged.push({ permission: t, action: "deny", pattern: "*" })
+        }
       }
-      if (permissions.length > 0) {
-        session.permission = permissions
-        yield* sessions.setPermission({ sessionID: session.id, permission: permissions })
+      if (merged.length !== existing.length) {
+        session.permission = merged
+        yield* sessions.setPermission({ sessionID: session.id, permission: merged })
       }
 
       if (input.noReply === true) return message
@@ -1250,9 +1310,13 @@ export const layer = Layer.effect(
         const slog = elog.with({ sessionID })
         let structured: unknown
         let step = 0
-        const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+        let session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         while (true) {
+          // Refresh session metadata on every step so an engagement bound in
+          // this turn (or a new follow-up message) is visible to tools and the
+          // prompt layers.
+          session = yield* sessions.get(sessionID).pipe(Effect.catchCause(() => Effect.succeed(session)))
           yield* status.set(sessionID, { type: "busy" })
           yield* slog.info("loop", { step })
 
@@ -1386,12 +1450,93 @@ export const layer = Layer.effect(
 
           const outcome: "break" | "continue" = yield* Effect.gen(function* () {
             const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
+            const lastUserText =
+              lastUserMsg?.parts
+                .filter((p) => p.type === "text" && !p.synthetic && !p.ignored)
+                .map((p) => (p.type === "text" ? p.text : ""))
+                .join("\n")
+                .trim() ?? ""
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
             const promptOps = yield* ops()
 
+            // Free-flow classification (Milestone 7): an ordinary conversation
+            // keeps the normal prompt. Authorized security work in Argus mode
+            // opens/binds an engagement in this session and activates the
+            // existing intelligence, SPEC, skill and TODO flow. Slash commands
+            // are handled by their dedicated paths and are never auto-bound.
+            // This runs before tool resolution so tools in this same turn see
+            // the new engagement in their context.
+            let briefBinding: EngagementBinding | undefined
+            let bindingError: string | undefined
+            try {
+              briefBinding = readEngagementBinding(session.metadata)
+            } catch (error) {
+              bindingError = error instanceof Error ? error.message : String(error)
+            }
+            let freeflowNotice: string | undefined
+            let sessionForTools = session
+            if (bindingError) {
+              // A present but malformed binding must not silently behave like an
+              // ordinary unbound session (Milestone 1). Surface the failure and
+              // never auto-bind over it.
+              freeflowNotice = bindingFailureNotice(bindingError)
+            } else if (process.env.ARGUS_MODE === "1") {
+              const intent = classifyFreeflowIntent(lastUserText)
+              if (intent.kind === "security") {
+                if (briefBinding) {
+                  // A follow-up that explicitly names a different target must not
+                  // be attributed to this session's engagement (AC1.8, AC7.7).
+                  if (intent.target && !targetsMatch(briefBinding.target, intent.target)) {
+                    freeflowNotice = bindingFailureNotice(
+                      `this session is bound to engagement ${briefBinding.engagementId} for target ` +
+                        `'${briefBinding.target}'; refusing to attribute target '${intent.target}' to it. ` +
+                        "Open a new session for a different target.",
+                    )
+                  }
+                } else {
+                  let target = intent.target
+                  if (!target) {
+                    // The user may refer to a target named earlier in this same
+                    // session ("investigate this authorized web application").
+                    for (const message of [...msgs].reverse().slice(0, 10)) {
+                      for (const part of message.parts) {
+                        if (part.type !== "text" || part.synthetic || part.ignored) continue
+                        const found = extractFreeflowTarget(part.text)
+                        if (found) {
+                          target = found
+                          break
+                        }
+                      }
+                      if (target) break
+                    }
+                  }
+                  if (target) {
+                    const ensured = yield* ensureSessionBinding(
+                      sessions as unknown as SessionBindingStore,
+                      sessionID,
+                      target,
+                    ).pipe(
+                      Effect.map((value) => ({ ok: true as const, value })),
+                      Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+                    )
+                    if (ensured.ok) {
+                      briefBinding = ensured.value
+                      sessionForTools = yield* sessions.get(sessionID).pipe(
+                        Effect.catchCause(() => Effect.succeed(session)),
+                      )
+                    } else {
+                      freeflowNotice = bindingFailureNotice(ensured.error.message)
+                    }
+                  } else {
+                    freeflowNotice = missingTargetNotice(intent.reason)
+                  }
+                }
+              }
+            }
+
             const tools = yield* SessionTools.resolve({
               agent,
-              session,
+              session: sessionForTools,
               model,
               processor: handle,
               bypassAgentCheck,
@@ -1443,15 +1588,173 @@ export const layer = Layer.effect(
               instruction.system().pipe(Effect.orDie),
               MessageV2.toModelMessagesEffect(msgs, model),
             ])
-            const argus = argusFreeformPrompt()
-            const autoBrief = yield* Effect.promise(() => loadAutoArgusBrief()).pipe(
-              Effect.catch(() => Effect.succeed(undefined)),
-            )
+            const securityActive = Boolean(briefBinding)
+            const argus = securityActive ? argusFreeformPrompt() : undefined
+            // The pre-recon brief belongs to the engagement this session is
+            // bound to (Session.metadata), never a process-global pointer.
+            const initialUserText =
+              msgs
+                .find((m) => m.info.role === "user")
+                ?.parts.filter((p) => p.type === "text" && !p.synthetic && !p.ignored)
+                .map((p) => (p.type === "text" ? p.text : ""))
+                .join("\n")
+                .trim() ?? ""
+            const briefObjective = (process.env.ARGUS_OBJECTIVE ?? "").trim() || initialUserText || lastUserText
+            // A generic "continue" keeps the cached brief; a user message with
+            // concrete new evidence, a target/path, or a plan change refreshes
+            // it during the ongoing investigation (AC7.7).
+            const userChangesPlan =
+              /(?:\b(?:found|discovered|observed|evidence|finding|focus|pivot|prioriti[sz]e|scope|stop|cancel|wait|also|instead|actually|check|test|try|scan|enumerate|probe|investigate)\b|https?:\/\/|www\.|[\\/][A-Za-z0-9_.-]{2,})/i.test(
+                lastUserText,
+              )
+            const autoBriefResult = yield* Effect.promise(() =>
+              loadAutoArgusBriefWithData(briefBinding, agent.name, {
+                sessionID: String(sessionID),
+                objective: briefObjective,
+                userMessage: userChangesPlan ? lastUserText : "",
+              }),
+            ).pipe(Effect.catch(() => Effect.succeed({} as Awaited<ReturnType<typeof loadAutoArgusBriefWithData>>)))
+            const autoBrief = autoBriefResult.text
+            if (autoBriefResult.brief) {
+              const todoService = Option.getOrUndefined(yield* Effect.serviceOption(Todo.Service))
+              if (todoService) {
+                yield* syncSuggestedTodos(todoService, sessionID, autoBriefResult.brief, true).pipe(
+                  Effect.catch(() => Effect.succeed({ added: 0, updated: 0, total: 0 })),
+                )
+              }
+            }
+            // Layered Argus operating contract (Milestone 4): Layer 1 core +
+            // Layer 2 role contract (from effective permissions) + Layer 3
+            // runtime context. Gated to Argus sessions so ordinary OpenCode
+            // chats keep their original prompt.
+            let argusContract: string | undefined
+            if (process.env.ARGUS_MODE === "1") {
+              const parentInfo = session.parentID
+                ? yield* sessions.get(session.parentID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+                : undefined
+              // AC4.5: stamp the composition version on the session so an
+              // operator can tell which prompt build an execution used. Read
+              // the latest metadata at write time: tool calls earlier in the
+              // same turn (for example skill activation receipts) can add keys
+              // after the loop's opening session read, and a stale merge would
+              // erase them.
+              const latestSession = yield* sessions.get(sessionID).pipe(
+                Effect.catchCause(() => Effect.succeed(undefined)),
+              )
+              const latestMetadata = latestSession?.metadata ?? session.metadata ?? {}
+              const storedVersion = latestMetadata[PROMPT_VERSION_KEY]
+              const storedFingerprint = latestMetadata[PROMPT_FINGERPRINT_KEY]
+              // The effective ruleset the runtime actually enforces (agent
+              // role rules plus session/parent restrictions). The role contract
+              // is derived from THIS, not from the role alone.
+              const effectiveRules = Permission.merge(agent.permission, session.permission ?? [])
+              const surface = effectiveSurface(effectiveRules, Object.keys(tools))
+              // Delegation depth and capacity come from the SAME persisted
+              // authority record the admission check uses (DelegationAuthority's
+              // own config resolution, collab_agents child count and the
+              // persisted `depth` it adds 1 to), never from a separate session-
+              // tree walk or the TUI setting resolver — those can undercount.
+              // This is only meaningful for a bound engagement: without one,
+              // TaskTool skips registration and its authority limits are not
+              // consulted at all. The three cases are kept distinct.
+              const capacity = briefBinding
+                ? yield* Effect.promise(() =>
+                    readDelegationCapacity(briefBinding.engagementId, String(sessionID)),
+                  )
+                : undefined
+              const capacityState: "available" | "unavailable" | "not_applicable" = !briefBinding
+                ? "not_applicable"
+                : capacity
+                  ? "available"
+                  : "unavailable"
+              // A bound session can reach its FIRST prompt before its collaboration
+              // record exists (the authority creates a root at depth 0 on the
+              // first delegation via root_for_session). In that state the
+              // effective depth is 0 and the budget is max_depth — so we report
+              // it, marked as the effective root, rather than omitting depth
+              // while calling capacity "available".
+              const pendingRoot = capacity !== undefined && !capacity.record_found
+              const depth = capacity
+                ? (capacity.depth ?? (pendingRoot ? 0 : undefined))
+                : undefined
+              const remainingDelegation = capacity
+                ? (capacity.remaining_depth ?? (pendingRoot ? capacity.max_depth : undefined))
+                : undefined
+              const depthBasis: "record" | "root_effective" | "unknown" | undefined = !capacity
+                ? capacityState === "unavailable"
+                  ? "unknown"
+                  : undefined
+                : pendingRoot
+                  ? "root_effective"
+                  : depth !== undefined
+                    ? "record"
+                    : "unknown"
+              // Real callable subagent names, so a pattern-scoped delegation
+              // grant only counts when it names a subagent that actually exists.
+              const subagentNames = (yield* agents.list())
+                .filter((a) => isCallableSubagent(a))
+                .map((a) => a.name)
+              argusContract = composeArgusInstructions({
+                role: agent,
+                rules: effectiveRules,
+                subagentNames,
+                runtime: {
+                  sessionID: String(sessionID),
+                  role: agent.name,
+                  engagementID: briefBinding?.engagementId,
+                  target: briefBinding?.target,
+                  parentSessionID: session.parentID ? String(session.parentID) : undefined,
+                  parentAgent: parentInfo?.agent,
+                  depth,
+                  remainingDelegation,
+                  remainingDirectChildren: capacity?.remaining_direct_children,
+                  capacityState,
+                  depthBasis,
+                  permittedTools: surface.permitted,
+                  deniedTools: surface.denied,
+                },
+              })
+              // Stamp version + content fingerprint of the actual composed prompt
+              // so a role-prompt or override change is distinguishable (AC4.5).
+              const fingerprint = promptFingerprint(agent.prompt ?? "", argusContract)
+              if (storedVersion !== ARGUS_PROMPT_VERSION || storedFingerprint !== fingerprint) {
+                yield* sessions.setMetadata({
+                  sessionID,
+                  metadata: {
+                    ...latestMetadata,
+                    [PROMPT_VERSION_KEY]: ARGUS_PROMPT_VERSION,
+                    [PROMPT_FINGERPRINT_KEY]: fingerprint,
+                  },
+                })
+              }
+            }
+            // Runtime capability surface (Milestone 3): derived live from the
+            // registry, this agent's effective permissions and local probes,
+            // only in Argus sessions so ordinary OpenCode chats are unchanged.
+            let capabilityContext: string | undefined
+            if (process.env.ARGUS_MODE === "1") {
+              const mcpToolIDs = Object.keys(yield* mcp.tools())
+              const registeredTools = [...(yield* registry.ids()), ...mcpToolIDs]
+              const enabledToolIDs = Object.keys(tools).filter((id) => id !== "StructuredOutput")
+              const effectivePermission = Permission.merge(agent.permission, session.permission ?? [])
+              capabilityContext = renderCapabilityContext(
+                buildCapabilityCatalogue({
+                  role: agent.name,
+                  rules: effectivePermission,
+                  registeredTools,
+                  enabledTools: enabledToolIDs,
+                  mcpTools: mcpToolIDs,
+                }),
+              )
+            }
             const system = [
               ...env,
               ...instructions,
+              ...(argusContract ? [argusContract] : []),
               ...(argus ? [argus] : []),
               ...(autoBrief ? [autoBrief] : []),
+              ...(freeflowNotice ? [freeflowNotice] : []),
+              ...(capabilityContext ? [capabilityContext] : []),
               ...(skills ? [skills] : []),
             ]
             const format = lastUser.format ?? { type: "text" as const }

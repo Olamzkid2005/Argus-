@@ -46,6 +46,12 @@ export declare class ToolHealthMonitor {
     /** Max time (ms) to stay half-open before reverting to open if no probe completes. */
     private static readonly HALF_OPEN_TIMEOUT_MS;
     isHealthy(tool: string): boolean;
+    /**
+     * Read-only health status: reports whether an invocation would currently be
+     * allowed without reserving the single half-open probe. Status-only readers
+     * (such as the capability catalogue) must use this instead of isHealthy().
+     */
+    isHealthyReadOnly(tool: string): boolean;
     getStatus(): ToolHealthRecord[];
     getToolStatus(tool: string): ToolHealthRecord | undefined;
     getUnhealthyTools(): string[];

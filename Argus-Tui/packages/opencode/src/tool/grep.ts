@@ -5,6 +5,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Ripgrep } from "@opencode-ai/core/filesystem/ripgrep"
 import { assertExternalDirectoryEffect } from "./external-directory"
+import type { RepairBinding } from "@/argus/repair/boundary"
 import DESCRIPTION from "./grep.txt"
 import * as Tool from "./tool"
 import { Reference } from "@/reference/reference"
@@ -57,6 +58,20 @@ export const GrepTool = Tool.define(
           const requested = path.isAbsolute(params.path ?? ins.directory)
             ? (params.path ?? ins.directory)
             : path.join(ins.directory, params.path ?? ".")
+          const repairBinding = ctx.extra?.["repairBinding"] as RepairBinding | undefined
+          let readPathAllowed: ((target: string) => boolean) | undefined
+          if (repairBinding) {
+            const boundary = yield* Effect.promise(() => import("@/argus/repair/boundary"))
+            const violation = boundary.checkRepairToolCall(
+              { [boundary.REPAIR_METADATA_KEY]: repairBinding },
+              "grep",
+              { path: requested },
+            )
+            if (violation) {
+              return yield* Effect.fail(new Error(`[repair-boundary:${violation.code}] ${violation.message}`))
+            }
+            readPathAllowed = (target) => !boundary.checkRepairReadPath(repairBinding, target)
+          }
           yield* reference.ensure(requested)
           const requestedInfo = yield* fs.stat(requested).pipe(Effect.catch(() => Effect.succeed(undefined)))
           yield* assertExternalDirectoryEffect(ctx, requested, {
@@ -65,6 +80,11 @@ export const GrepTool = Tool.define(
           })
 
           const search = FSUtil.resolve(requested)
+          if (readPathAllowed && !readPathAllowed(search)) {
+            return yield* Effect.fail(
+              new Error(`[repair-boundary:path_outside_worktree] grep path changed outside the workspace: ${search}`),
+            )
+          }
           const info = yield* fs.stat(search).pipe(Effect.catch(() => Effect.succeed(undefined)))
           const cwd = info?.type === "Directory" ? search : path.dirname(search)
           const file = info?.type === "Directory" ? undefined : [path.relative(cwd, search)]
@@ -78,11 +98,15 @@ export const GrepTool = Tool.define(
           })
           if (result.items.length === 0) return empty
 
-          const rows = result.items.map((item) => ({
-            path: FSUtil.resolve(path.isAbsolute(item.path.text) ? item.path.text : path.join(cwd, item.path.text)),
-            line: item.line_number,
-            text: item.lines.text,
-          }))
+          const rows = result.items
+            .map((item) => ({
+              path: FSUtil.resolve(path.isAbsolute(item.path.text) ? item.path.text : path.join(cwd, item.path.text)),
+              line: item.line_number,
+              text: item.lines.text,
+            }))
+            // A file link swapped while ripgrep ran must not leak matches whose
+            // real target is now outside the assigned workspace.
+            .filter((row) => !readPathAllowed || readPathAllowed(row.path))
           const times = new Map(
             (yield* Effect.forEach(
               [...new Set(rows.map((row) => row.path))],

@@ -1,8 +1,10 @@
 import { Effect, Option, Schema, Scope, Stream } from "effect"
+import { closeSync, readSync } from "node:fs"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 import * as path from "path"
 import * as Tool from "./tool"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import type { RepairBinding } from "@/argus/repair/boundary"
 import { LSP } from "@/lsp/lsp"
 import DESCRIPTION from "./read.txt"
 import { InstanceState } from "@/effect/instance-state"
@@ -106,6 +108,35 @@ export const ReadTool = Tool.define(
       )
     })
 
+    // Repair/verifier reads use one validated, pinned descriptor for every read
+    // (sample, full binary/image, and line streaming) so a symlink swapped
+    // after validation cannot redirect any of them to an outside file.
+    const readFdSample = (fd: number, fileSize: number, sampleSize: number) => {
+      const length = Math.min(sampleSize, fileSize)
+      if (length <= 0) return new Uint8Array()
+      const buffer = Buffer.alloc(length)
+      let read = 0
+      while (read < length) {
+        const count = readSync(fd, buffer, read, length - read, read)
+        if (count <= 0) break
+        read += count
+      }
+      return new Uint8Array(buffer.buffer, buffer.byteOffset, read)
+    }
+
+    const readFdAll = (fd: number) => {
+      const chunks: Buffer[] = []
+      const chunk = Buffer.alloc(64 * 1024)
+      let position = 0
+      while (true) {
+        const count = readSync(fd, chunk, 0, chunk.length, position)
+        if (count <= 0) break
+        chunks.push(Buffer.from(chunk.subarray(0, count)))
+        position += count
+      }
+      return new Uint8Array(Buffer.concat(chunks))
+    }
+
     const lines = Effect.fn("ReadTool.lines")(function* (filepath: string, opts: { limit: number; offset: number }) {
       const start = opts.offset - 1
       const raw: string[] = []
@@ -147,6 +178,61 @@ export const ReadTool = Tool.define(
         ),
         Effect.catchTag("ReadStop", () => Effect.void),
       )
+
+      return { raw, count: flags.count, cut: flags.cut, more: flags.more, offset: opts.offset }
+    })
+
+    const linesFromFd = Effect.fn("ReadTool.linesFromFd")(function* (fd: number, opts: { limit: number; offset: number }) {
+      const start = opts.offset - 1
+      const raw: string[] = []
+      const flags = { bytes: 0, count: 0, cut: false, more: false, done: false }
+      const decoder = new TextDecoder("utf-8")
+
+      const pushLine = (text: string) => {
+        flags.count += 1
+        if (flags.count <= start) return
+        if (raw.length >= opts.limit) {
+          flags.more = true
+          return
+        }
+        const line = text.length > MAX_LINE_LENGTH ? text.substring(0, MAX_LINE_LENGTH) + MAX_LINE_SUFFIX : text
+        const size = Buffer.byteLength(line, "utf-8") + (raw.length > 0 ? 1 : 0)
+        if (flags.bytes + size <= MAX_BYTES) {
+          raw.push(line)
+          flags.bytes += size
+          return
+        }
+        flags.cut = true
+        flags.more = true
+        flags.done = true
+      }
+
+      yield* Effect.sync(() => {
+        const buffer = Buffer.alloc(64 * 1024)
+        let carry = ""
+        let position = 0
+        while (!flags.done) {
+          const count = readSync(fd, buffer, 0, buffer.length, position)
+          if (count <= 0) break
+          position += count
+          carry += decoder.decode(buffer.subarray(0, count), { stream: true })
+          let newline = carry.indexOf("\n")
+          while (!flags.done && newline !== -1) {
+            let line = carry.slice(0, newline)
+            if (line.endsWith("\r")) line = line.slice(0, -1)
+            carry = carry.slice(newline + 1)
+            pushLine(line)
+            newline = carry.indexOf("\n")
+          }
+        }
+        if (!flags.done) {
+          carry += decoder.decode()
+          if (carry.length > 0) {
+            if (carry.endsWith("\r")) carry = carry.slice(0, -1)
+            pushLine(carry)
+          }
+        }
+      })
 
       return { raw, count: flags.count, cut: flags.cut, more: flags.more, offset: opts.offset }
     })
@@ -210,6 +296,23 @@ export const ReadTool = Tool.define(
       if (process.platform === "win32") {
         filepath = FSUtil.normalizePath(filepath)
       }
+      // Native filesystem tools run in the Argus process, not inside the Bash
+      // OS sandbox. In a repair/verifier session, confine reads to the assigned
+      // workspace before any stat/read, with symlinks resolved.
+      const repairBinding = ctx.extra?.["repairBinding"] as RepairBinding | undefined
+      const repairBoundary = repairBinding
+        ? yield* Effect.promise(() => import("@/argus/repair/boundary"))
+        : undefined
+      if (repairBinding && repairBoundary) {
+        const violation = repairBoundary.checkRepairToolCall(
+          { [repairBoundary.REPAIR_METADATA_KEY]: repairBinding },
+          "read",
+          { filePath: filepath },
+        )
+        if (violation) {
+          return yield* Effect.fail(new Error(`[repair-boundary:${violation.code}] ${violation.message}`))
+        }
+      }
       yield* reference.ensure(filepath)
       const title = path.relative(instance.worktree, filepath)
 
@@ -236,6 +339,18 @@ export const ReadTool = Tool.define(
 
       if (stat.type === "Directory") {
         const items = yield* list(filepath)
+        if (repairBinding && repairBoundary) {
+          // Re-check after listing so a directory link swapped during the read
+          // cannot return entries from outside the workspace.
+          const violation = repairBoundary.checkRepairToolCall(
+            { [repairBoundary.REPAIR_METADATA_KEY]: repairBinding },
+            "read",
+            { filePath: filepath },
+          )
+          if (violation) {
+            return yield* Effect.fail(new Error(`[repair-boundary:${violation.code}] ${violation.message}`))
+          }
+        }
         const limit = params.limit ?? DEFAULT_READ_LIMIT
         const offset = params.offset || 1
         const start = offset - 1
@@ -262,74 +377,99 @@ export const ReadTool = Tool.define(
         }
       }
 
-      const loaded = yield* instruction.resolve(ctx.messages, filepath, ctx.messageID)
-      const sample = yield* readSample(filepath, Number(stat.size), SAMPLE_BYTES)
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          // For repair/verifier sessions, validate and pin the target with one
+          // O_NOFOLLOW open (re-checking identity against the pre-open file) and
+          // read all content from that descriptor. Swapping a symlink after the
+          // validation check cannot redirect the read outside the workspace.
+          const handle =
+            repairBinding && repairBoundary
+              ? yield* Effect.acquireRelease(
+                  Effect.try({
+                    try: () => repairBoundary.openRepairReadFile(repairBinding, filepath),
+                    catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+                  }),
+                  (opened) => Effect.sync(() => closeSync(opened.fd)),
+                )
+              : undefined
+          const readPath = handle?.path ?? filepath
+          const size = handle ? handle.size : Number(stat.size)
+          const loaded = yield* instruction.resolve(ctx.messages, readPath, ctx.messageID)
+          const sample = handle
+            ? yield* Effect.sync(() => readFdSample(handle.fd, size, SAMPLE_BYTES))
+            : yield* readSample(filepath, size, SAMPLE_BYTES)
 
-      const mime = sniffAttachmentMime(sample, FSUtil.mimeType(filepath))
-      const isImage = SUPPORTED_IMAGE_MIMES.has(mime)
+          const mime = sniffAttachmentMime(sample, FSUtil.mimeType(readPath))
+          const isImage = SUPPORTED_IMAGE_MIMES.has(mime)
 
-      if (isImage || isPdfAttachment(mime)) {
-        const bytes = yield* fs.readFile(filepath)
-        const msg = isPdfAttachment(mime) ? "PDF read successfully" : "Image read successfully"
-        return {
-          title,
-          output: msg,
-          metadata: {
-            preview: msg,
-            truncated: false,
-            loaded: loaded.map((item) => item.filepath),
-          },
-          attachments: [
-            {
-              type: "file" as const,
-              mime,
-              url: `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
+          if (isImage || isPdfAttachment(mime)) {
+            const bytes = handle ? yield* Effect.sync(() => readFdAll(handle.fd)) : yield* fs.readFile(filepath)
+            const msg = isPdfAttachment(mime) ? "PDF read successfully" : "Image read successfully"
+            return {
+              title,
+              output: msg,
+              metadata: {
+                preview: msg,
+                truncated: false,
+                loaded: loaded.map((item) => item.filepath),
+              },
+              attachments: [
+                {
+                  type: "file" as const,
+                  mime,
+                  url: `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
+                },
+              ],
+            }
+          }
+
+          if (isBinaryFile(readPath, sample)) {
+            return yield* Effect.fail(new Error(`Cannot read binary file: ${readPath}`))
+          }
+
+          const file = handle
+            ? yield* linesFromFd(handle.fd, { limit: params.limit ?? DEFAULT_READ_LIMIT, offset: params.offset || 1 })
+            : yield* lines(filepath, { limit: params.limit ?? DEFAULT_READ_LIMIT, offset: params.offset || 1 })
+          if (file.count < file.offset && !(file.count === 0 && file.offset === 1)) {
+            return yield* Effect.fail(
+              new Error(`Offset ${file.offset} is out of range for this file (${file.count} lines)`),
+            )
+          }
+
+          let output = [`<path>${filepath}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
+          output += file.raw.map((line, i) => `${i + file.offset}: ${line}`).join("\n")
+
+          const last = file.offset + file.raw.length - 1
+          const next = last + 1
+          const truncated = file.more || file.cut
+          if (file.cut) {
+            output += `\n\n(Output capped at ${MAX_BYTES_LABEL}. Showing lines ${file.offset}-${last}. Use offset=${next} to continue.)`
+          } else if (file.more) {
+            output += `\n\n(Showing lines ${file.offset}-${last} of ${file.count}. Use offset=${next} to continue.)`
+          } else {
+            output += `\n\n(End of file - total ${file.count} lines)`
+          }
+          output += "\n</content>"
+
+          // LSP warm-up uses the pathname again; skip it for pinned repair reads.
+          if (!handle) yield* warm(filepath)
+
+          if (loaded.length > 0) {
+            output += `\n\n<system-reminder>\n${loaded.map((item) => item.content).join("\n\n")}\n</system-reminder>`
+          }
+
+          return {
+            title,
+            output,
+            metadata: {
+              preview: file.raw.slice(0, 20).join("\n"),
+              truncated,
+              loaded: loaded.map((item) => item.filepath),
             },
-          ],
-        }
-      }
-
-      if (isBinaryFile(filepath, sample)) {
-        return yield* Effect.fail(new Error(`Cannot read binary file: ${filepath}`))
-      }
-
-      const file = yield* lines(filepath, { limit: params.limit ?? DEFAULT_READ_LIMIT, offset: params.offset || 1 })
-      if (file.count < file.offset && !(file.count === 0 && file.offset === 1)) {
-        return yield* Effect.fail(
-          new Error(`Offset ${file.offset} is out of range for this file (${file.count} lines)`),
-        )
-      }
-
-      let output = [`<path>${filepath}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
-      output += file.raw.map((line, i) => `${i + file.offset}: ${line}`).join("\n")
-
-      const last = file.offset + file.raw.length - 1
-      const next = last + 1
-      const truncated = file.more || file.cut
-      if (file.cut) {
-        output += `\n\n(Output capped at ${MAX_BYTES_LABEL}. Showing lines ${file.offset}-${last}. Use offset=${next} to continue.)`
-      } else if (file.more) {
-        output += `\n\n(Showing lines ${file.offset}-${last} of ${file.count}. Use offset=${next} to continue.)`
-      } else {
-        output += `\n\n(End of file - total ${file.count} lines)`
-      }
-      output += "\n</content>"
-
-      yield* warm(filepath)
-
-      if (loaded.length > 0) {
-        output += `\n\n<system-reminder>\n${loaded.map((item) => item.content).join("\n\n")}\n</system-reminder>`
-      }
-
-      return {
-        title,
-        output,
-        metadata: {
-          preview: file.raw.slice(0, 20).join("\n"),
-          truncated,
-          loaded: loaded.map((item) => item.filepath),
-        },
-      }
+          }
+        }),
+      )
     })
 
     return {

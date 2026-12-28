@@ -1252,3 +1252,39 @@ def test_postgres_migration_creates_supervision_tables_and_is_idempotent(pg_dsn)
     second_run = run_migrations(pg_dsn)
     assert "066_autonomous_investigation_supervision.sql" not in second_run
     assert "065_shared_state_coordination.sql" not in second_run
+
+
+def test_m2_list_is_scoped_to_the_callers_descendant_tree(env):
+    """Milestone 2 AC2.5: a sibling branch is never visible to a child.
+
+    `list` must not return the whole engagement. The coordinator sees every
+    descendant, a child sees only its own subtree, and an unrelated branch
+    stays hidden.
+    """
+    subagents.start_subagent(
+        env.eng, "task-coord", agent="general", objective="Coordinate", db_path=env.db, now_ts=at(0)
+    )
+    subagents.start_subagent(
+        env.eng, "task-a", parent_agent_id="task-coord", agent="general",
+        objective="Branch A", db_path=env.db, now_ts=at(1),
+    )
+    subagents.start_subagent(
+        env.eng, "task-b", parent_agent_id="task-coord", agent="general",
+        objective="Branch B", db_path=env.db, now_ts=at(2),
+    )
+    subagents.start_subagent(
+        env.eng, "task-a1", parent_agent_id="task-a", agent="general",
+        objective="Branch A grandchild", db_path=env.db, now_ts=at(3),
+    )
+
+    def ids(**kwargs):
+        return [row["task_id"] for row in subagents.list_subagents(env.eng, db_path=env.db, **kwargs)]
+
+    # Coordinator: all descendants, not itself.
+    assert ids(descendant_of="task-coord") == ["task-a", "task-b", "task-a1"]
+    # Branch A child: only its own grandchild, never sibling branch B.
+    assert ids(descendant_of="task-a") == ["task-a1"]
+    # Branch B leaf: nothing below it.
+    assert ids(descendant_of="task-b") == []
+    # Unscoped listing is unchanged (no caller supplied).
+    assert ids() == ["task-coord", "task-a", "task-b", "task-a1"]

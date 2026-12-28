@@ -1121,4 +1121,34 @@ describe("tool.task", () => {
       expect((yield* jobs.get(grandchild.id))?.status).toBe("cancelled")
     }),
   )
+
+
+  it.instance("rejects a hidden system agent as a subagent type", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      // `title` is a hidden system helper; the prompt lists callable subagents
+      // by the same isCallableSubagent rule, so admission must reject it too.
+      const exit = yield* def
+        .execute(
+          { description: "hidden", prompt: "work", subagent_type: "title" },
+          {
+            sessionID: chat.id,
+            messageID: assistant.id,
+            agent: "build",
+            abort: new AbortController().signal,
+            extra: { promptOps: stubOps(), bypassAgentCheck: true },
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          },
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(String(exit.cause)).toContain("is not a callable subagent")
+      expect(yield* sessions.children(chat.id)).toHaveLength(0)
+    }),
+  )
 })

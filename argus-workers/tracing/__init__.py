@@ -19,7 +19,7 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExport
 
 from exceptions import TracingError as TracingError
 from tool_core._compat import utc
-from utils.validation import validate_uuid
+from utils.validation import validate_engagement_id
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +169,7 @@ class StructuredLogger:
         engagement_id = log_entry.get("engagement_id")
         if engagement_id:
             try:
-                engagement_id = validate_uuid(engagement_id, "engagement_id")
+                engagement_id = validate_engagement_id(engagement_id, "engagement_id")
             except ValueError:
                 logger.error(
                     "Failed to store log: invalid engagement_id UUID: '%s'",

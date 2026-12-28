@@ -292,7 +292,29 @@ const ask = Effect.fn("ShellTool.ask")(function* (ctx: Tool.Context, scan: Scan)
   })
 })
 
-function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv) {
+/**
+ * Wrap a command in the OS sandbox when a repair binding is present
+ * (Milestone 5). Returns the same ChildProcess.make spec shape. On a platform
+ * without a supported sandbox the caller refuses to run (see run()).
+ */
+function confined(
+  shell: string,
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  profile: string,
+) {
+  // macOS: sandbox-exec -p <profile> <shell> -c <command>
+  return ChildProcess.make("sandbox-exec", ["-p", profile, shell, "-c", command], {
+    cwd,
+    env,
+    stdin: "ignore",
+    detached: false,
+  })
+}
+
+function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv, profile?: string) {
+  if (profile) return confined(shell, command, cwd, env, profile)
   if (process.platform === "win32" && Shell.ps(shell)) {
     return ChildProcess.make(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
       cwd,
@@ -485,7 +507,72 @@ export const ShellTool = Tool.define(
       const code: number | null = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
-          const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
+          // Repair-session shell confinement (Milestone 5): a repair-bound session
+      // runs bash inside the OS sandbox. Repair mode confines writes to its
+      // isolated clone; verify mode is strictly read-only (only a private temp
+      // dir is writable). No supported sandbox -> refuse rather than run
+      // unconfined.
+      const repair = (
+        ctx.extra as
+          | {
+              repairBinding?: {
+                worktree?: string
+                repo?: string
+                repairId?: string
+                branch?: string
+                protectedRoot?: string
+                mode?: "repair" | "verify"
+              }
+            }
+          | undefined
+      )?.repairBinding
+      let profile: string | undefined
+      let sandboxEnv: NodeJS.ProcessEnv = input.env
+      if (repair) {
+        const { shellSandboxAvailable, repairSandboxProfile, verifySandboxProfile, repairShellEnv, repairTempDir } =
+          yield* Effect.promise(() => import("@/argus/repair/boundary"))
+        if (!shellSandboxAvailable()) {
+          return yield* Effect.fail(
+            new Error(
+              "repair session requires an OS shell sandbox, which is unavailable on this platform; refusing unconfined bash",
+            ),
+          )
+        }
+        const worktree = repair.worktree ?? input.cwd
+        // Dedicated per-repair temp dir, derived by the same helper the path
+        // boundary uses (never the system temp root, so the sandbox cannot be
+        // used to touch arbitrary temp files).
+        const mode = repair.mode === "verify" ? "verify" : "repair"
+        const tempDir = repairTempDir({
+          repairId: repair.repairId ?? "repair",
+          worktree,
+          branch: repair.branch ?? "",
+          repo: repair.repo ?? worktree,
+          protectedRoot: repair.protectedRoot,
+          mode,
+        })
+        try {
+          ;(yield* Effect.promise(() => import("node:fs"))).mkdirSync(tempDir, { recursive: true })
+        } catch {
+          // best effort; a missing temp dir simply stays read-only
+        }
+        // Point tools at the writable temp dir and hand the child a minimal,
+        // explicit environment: the host process environment (provider keys,
+        // cloud credentials, GitHub/SSH tokens) is NOT inherited, so `env` cannot
+        // print a credential into the agent conversation. For a read-only
+        // verifier, also stop git from opportunistically refreshing the index
+        // (which would need a write to the candidate checkout's metadata).
+        sandboxEnv = repairShellEnv(input.env, { TMPDIR: tempDir })
+        if (mode === "verify") sandboxEnv.GIT_OPTIONAL_LOCKS = "0"
+        // Derive the sandbox read-deny rules from the same effective sanitized
+        // environment (custom HOME/XDG directories included), not from the host
+        // process environment.
+        profile =
+          mode === "verify"
+            ? verifySandboxProfile({ tempDir, worktree, env: sandboxEnv, repo: repair.repo })
+            : repairSandboxProfile(worktree, { tempDir, env: sandboxEnv, repo: repair.repo })
+      }
+      const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, sandboxEnv, profile))
 
           yield* Effect.forkScoped(
             Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {

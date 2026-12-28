@@ -24,8 +24,16 @@ import {
   buildIntelligenceEnv,
   resolveIntelligencePython,
 } from "./argus-intelligence"
-import { currentRunContext, engagementForRun } from "../argus/engagement/run-context"
 import { callCollaborationLifecycle } from "../argus/engagement/collaboration-lifecycle"
+import {
+  ensureSessionBinding,
+  readEngagementBinding,
+  resolveSessionBinding,
+  targetMismatchError,
+  validateEngagementId,
+  type EngagementBinding,
+  type SessionBindingStore,
+} from "../argus/engagement/session-binding"
 import { Session } from "@/session/session"
 import { SessionID } from "@/session/schema"
 import { BackgroundJob } from "@/background/job"
@@ -330,22 +338,56 @@ export const ArgusCollaborationTool = Tool.define<
             }
           }
 
-          const context = currentRunContext()
-          const target = (params.target ?? context?.target ?? "").trim()
-          const extraEngagement =
-            typeof ctx.extra?.engagementId === "string" ? ctx.extra.engagementId.trim() : ""
-          let engagementId = (
-            [
-              params.engagement_id,
-              context?.engagementId,
-              extraEngagement,
-              process.env.ARGUS_ENGAGEMENT_ID,
-            ].find((value) => typeof value === "string" && value.trim() !== "") ?? ""
-          ).trim()
-          if (!engagementId && target) {
-            const opened = engagementForRun(target)
-            if (opened) engagementId = opened
+          // Engagement identity comes from this session's own validated binding
+          // (Session.metadata). Never the process-global run context, the
+          // environment, or the on-disk pointer: they are shared across
+          // sessions and survive restarts. A model-supplied engagement_id may
+          // only confirm the bound id, never substitute another engagement.
+          const bindingStore = sessions as unknown as SessionBindingStore
+          const requestedTarget = (params.target ?? "").trim()
+          const requestedEngagement =
+            typeof params.engagement_id === "string" ? params.engagement_id.trim() : ""
+          const refused = (error: string) => ({
+            title: "Argus collaboration refused",
+            output: JSON.stringify({ success: false, tool: "argus-collaboration", error }),
+            metadata: {
+              tool: "argus-collaboration",
+              engagementID: "",
+              sessionID: ctx.sessionID,
+              success: false,
+              findings: 0,
+            },
+          })
+          const resolved = yield* resolveSessionBinding(bindingStore, ctx.sessionID).pipe(
+            Effect.map((value) => ({ ok: true as const, value })),
+            Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+          )
+          if (!resolved.ok) return refused(resolved.error.message)
+          let binding: EngagementBinding | undefined = resolved.value
+          if (!binding && requestedTarget) {
+            const ensured = yield* ensureSessionBinding(bindingStore, ctx.sessionID, requestedTarget).pipe(
+              Effect.map((value) => ({ ok: true as const, value })),
+              Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+            )
+            if (!ensured.ok) return refused(ensured.error.message)
+            binding = ensured.value
           }
+          if (!binding) {
+            return refused(
+              "this session is not bound to a security engagement; start an assessment with /assess or pass a target",
+            )
+          }
+          if (requestedEngagement && requestedEngagement !== binding.engagementId) {
+            return refused(
+              `engagement_id '${requestedEngagement}' does not match engagement ${binding.engagementId} bound to this session`,
+            )
+          }
+          if (requestedTarget) {
+            const mismatch = targetMismatchError(binding, requestedTarget, "argus-collaboration")
+            if (mismatch) return refused(mismatch)
+          }
+          const engagementId = validateEngagementId(binding.engagementId, "engagementId")
+          const target = binding.target.trim()
 
           const info = yield* sessions
             .get(ctx.sessionID)

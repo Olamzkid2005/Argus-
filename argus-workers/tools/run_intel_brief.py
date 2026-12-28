@@ -1322,6 +1322,7 @@ def _suggested_todos(
     stagnation: dict[str, Any] | None = None,
     supervision: dict[str, Any] | None = None,
     offensive: dict[str, Any] | None = None,
+    discoveries: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1409,6 +1410,29 @@ def _suggested_todos(
         replan = supervision.get("replan") or {}
         strategy = supervision.get("strategy") or {}
         active = strategy.get("active") or {}
+        evaluation = supervision.get("evaluation") or {}
+        failed_tools = [str(item) for item in evaluation.get("failed_tools") or [] if str(item).strip()]
+        if failed_tools:
+            add(
+                "Tool failure fallback: "
+                + ", ".join(failed_tools[:4])
+                + " unavailable or failing — choose an available alternative instead of repeating the same call",
+                "high",
+            )
+        for alternative in replan.get("alternatives") or []:
+            if not isinstance(alternative, dict) or not alternative.get("viable"):
+                continue
+            name = str(alternative.get("name") or alternative.get("strategy_key") or "").strip()
+            if not name:
+                continue
+            alt_tools = [str(tool) for tool in alternative.get("tools") or [] if str(tool).strip()]
+            suffix = f" using {', '.join(alt_tools[:3])}" if alt_tools else ""
+            add(f"Alternative strategy: {name}{suffix}", "high")
+        for item in replan.get("todos") or []:
+            if isinstance(item, dict):
+                add(item.get("content"), item.get("priority") or "high", item.get("status") or "pending")
+            elif isinstance(item, str):
+                add(item, "high")
         selected = (
             replan.get("selected_strategy")
             or active.get("strategy")
@@ -1437,7 +1461,7 @@ def _suggested_todos(
         activation = supervision.get("activation") or {}
         if activation.get("loaded") and activation.get("skill_id"):
             add(
-                f"Apply loaded skill {activation['skill_id']}: "
+                f"Apply loaded skill {activation['skill_id']} after loading its full document with the skill tool: "
                 f"{activation.get('selection_reason') or activation.get('reason') or 'selected for this context'}",
                 "high",
             )
@@ -1475,6 +1499,23 @@ def _suggested_todos(
                 f"{objectives_block.get('total')}); prepare the report from verified evidence",
                 "medium",
             )
+
+    for discovery in discoveries or []:
+        if not isinstance(discovery, dict):
+            continue
+        statement = str(
+            discovery.get("summary")
+            or discovery.get("statement")
+            or discovery.get("title")
+            or discovery.get("content")
+            or ""
+        ).strip()
+        if not statement:
+            continue
+        discovery_id = str(discovery.get("id") or discovery.get("discovery_id") or "").strip()
+        discovery_type = str(discovery.get("discovery_type") or discovery.get("type") or "finding").strip()
+        prefix = f"Review shared discovery {discovery_id} ({discovery_type}): " if discovery_id else f"Review shared discovery ({discovery_type}): "
+        add(prefix + statement, "high")
 
     for hypothesis in hypotheses:
         if not isinstance(hypothesis, dict):
@@ -1591,8 +1632,20 @@ def _summarize_activation(skill: dict[str, Any] | None) -> dict[str, Any]:
         for item in (skill.get("candidates_considered") or [])[:3]
         if isinstance(item, dict)
     ]
+    excluded_candidates = [
+        {
+            "id": item.get("id"),
+            "reason": str(item.get("reason") or "")[:300],
+            "score": item.get("score"),
+        }
+        for item in (skill.get("excluded_candidates") or skill.get("excluded") or [])[:10]
+        if isinstance(item, dict)
+    ]
+    role_eligible = skill.get("role_eligible")
     return {
         "loaded": bool(skill.get("loaded")),
+        "role": str(skill.get("role") or ""),
+        "role_eligible": None if role_eligible is None else bool(role_eligible),
         "skill_id": str(skill.get("skill_id") or ""),
         "skill_name": str(skill.get("skill_name") or ""),
         "reason": str(skill.get("reason") or "")[:500],
@@ -1605,6 +1658,7 @@ def _summarize_activation(skill: dict[str, Any] | None) -> dict[str, Any]:
         "procedures": list(skill.get("procedures") or [])[:6],
         "instructions_excerpt": str(skill.get("instructions_excerpt") or "")[:1200],
         "candidates_considered": candidates,
+        "excluded_candidates": excluded_candidates,
         "phase": str(skill.get("phase") or ""),
         "domain": str(skill.get("domain") or ""),
     }
@@ -1657,6 +1711,48 @@ def _summarize_replan(result: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _sanitize_replan_skill_for_role(
+    replan_block: dict[str, Any],
+    *,
+    role: str,
+    skill_policy: dict[str, Any],
+) -> dict[str, Any]:
+    """Remove replan skill guidance for roles without library skill access.
+
+    Defense in depth: the replan call is already role-gated, and this ensures a
+    brief for an ineligible role (for example code-refactor) never retains
+    selected skill data, procedures or an instructions excerpt.
+    """
+    if not replan_block or skill_policy.get("library"):
+        return replan_block
+    cleaned = dict(replan_block)
+    cleaned["activation"] = _summarize_activation(
+        {
+            "loaded": False,
+            "role": role,
+            "role_eligible": False,
+            "skill_id": "",
+            "reason": str(skill_policy.get("reason") or ""),
+        }
+    )
+    for key in ("selected_strategy", "failed_strategy"):
+        item = cleaned.get(key)
+        if not isinstance(item, dict):
+            continue
+        cleaned[key] = {
+            field: value
+            for field, value in item.items()
+            if field
+            not in {
+                "skill_id",
+                "skill_name",
+                "skill_loaded",
+                "skill_missing_dependencies",
+            }
+        }
+    return cleaned
+
+
 def _supervision_block(
     engagement_id: str,
     *,
@@ -1668,8 +1764,16 @@ def _supervision_block(
     findings: list[dict[str, Any]],
     spec_recall: dict[str, Any],
     db_path: Path | None,
+    role: str = "",
 ) -> dict[str, Any]:
-    """Run objective, stagnation, replan and capability activation on the brief."""
+    """Run objective, stagnation, replan and capability activation on the brief.
+
+    Skill activation is role-aware: the coordinator (and other eligible roles)
+    select skills within their policy phases; roles without security library
+    access (for example code-refactor) get no library skill and an explicit
+    role-policy reason. The coordinator still reuses a replan's skill; other
+    roles never blindly inherit it.
+    """
     block: dict[str, Any] = {
         "available": False,
         "reason": "",
@@ -1717,14 +1821,44 @@ def _supervision_block(
         target_value = str(goal.get("target") or target or "")
         replan_block: dict[str, Any] = {}
         replan_result: dict[str, Any] = {}
-        if evaluation.get("detected"):
+        role_value = cap_service.normalize_skill_role(role) if str(role or "").strip() else "authority-coordinator"
+        skill_policy = cap_service.skill_policy_for_role(role_value)
+        failed_tools = [
+            str(item).strip()
+            for item in evaluation.get("failed_tools") or []
+            if str(item).strip()
+        ]
+        force_failure_replan = False
+        if failed_tools and not evaluation.get("detected"):
+            # A single unavailable/failing tool should change the plan, but the
+            # same failure must not force a new replan on every brief.
+            latest = prog_service.list_replan_decisions(
+                engagement_id, limit=1, db_path=db_path
+            )
+            latest_failed = set()
+            if latest:
+                failed_strategy = latest[0].get("failed_strategy") or {}
+                if isinstance(failed_strategy, dict):
+                    latest_failed = {
+                        str(item).strip()
+                        for item in failed_strategy.get("failed_tools") or []
+                        if str(item).strip()
+                    }
+            force_failure_replan = bool(set(failed_tools) - latest_failed)
+        if evaluation.get("detected") or force_failure_replan:
             replan_result = prog_service.replan_investigation(
                 engagement_id,
                 objective=goal_objective,
                 target=target_value,
+                role=role_value,
+                force=force_failure_replan and not evaluation.get("detected"),
                 db_path=db_path,
             )
-            replan_block = _summarize_replan(replan_result)
+            replan_block = _sanitize_replan_skill_for_role(
+                _summarize_replan(replan_result),
+                role=role_value,
+                skill_policy=skill_policy,
+            )
         strategy_status = prog_service.get_strategy_status(engagement_id, db_path=db_path)
         domain = prog_service._infer_domain(
             " ".join(
@@ -1745,8 +1879,12 @@ def _supervision_block(
             )
         )
         permitted, policy_meta = cap_service.permitted_tools_for_engagement(engagement_id)
-        if replan_block.get("replanned"):
-            skill_result = replan_result.get("skill") or {}
+        preferred_phase = str(skill_policy.get("preferred_phase") or "recon")
+        reuse_replan_skill = role_value == "authority-coordinator" and bool(skill_policy.get("library"))
+        if reuse_replan_skill and replan_block.get("replanned"):
+            skill_result = dict(replan_result.get("skill") or {})
+            if skill_result:
+                skill_result = {**skill_result, "role": role_value, "role_eligible": True}
         else:
             evidence_context = [
                 {
@@ -1762,11 +1900,12 @@ def _supervision_block(
                 engagement_id,
                 goal_objective or domain,
                 target_value,
-                phase="recon",
+                phase=preferred_phase,
                 domain=domain,
                 evidence=evidence_context,
                 hypotheses=[item for item in hypotheses[:8] if isinstance(item, dict)],
                 permitted_tools=permitted,
+                role=role_value,
                 db_path=db_path,
             )
         activation = _summarize_activation(skill_result)
@@ -1774,11 +1913,12 @@ def _supervision_block(
             engagement_id,
             goal_objective or domain,
             target_value,
-            phase="recon",
+            phase=preferred_phase,
             domain=domain,
             db_path=db_path,
             permitted_tools=permitted,
             spec_block=spec_recall,
+            role=role_value,
         )
         policy_denied = capabilities_map.get("policy_denied_tools") or []
         block.update(
@@ -1810,6 +1950,9 @@ def _supervision_block(
                     "policy_denied_tools": policy_denied[:10],
                     "capabilities": capabilities_map.get("capabilities") or {},
                     "relevant_skills": capabilities_map.get("relevant_skills") or [],
+                    "skill_selection": capabilities_map.get("skill_selection") or {},
+                    "role": role_value,
+                    "skill_policy": skill_policy,
                     "spec_recall_summary": {
                         "available": bool((spec_recall or {}).get("available")),
                         "applicable_count": int((spec_recall or {}).get("applicable_count") or 0),
@@ -1953,6 +2096,71 @@ def _offensive_investigation_block(
                 pass
 
 
+def _collaboration_discoveries_block(
+    engagement_id: str,
+    *,
+    db_path: Path | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Read engagement-scoped shared discoveries for coordinator planning."""
+    try:
+        from agent.collaboration.store import CollaborationStore
+    except Exception as exc:  # noqa: BLE001 - brief must survive
+        return {
+            "available": False,
+            "reason": f"collaboration store unavailable: {exc}"[:200],
+            "discoveries": [],
+            "count": 0,
+            "authorization": {"grants_execution": False},
+        }
+    db = os.getenv("ARGUS_COLLABORATION_DB") or None
+    try:
+        # Resolve the same default store path the collaboration tool uses (env
+        # override or ~/.argus/collaboration.db). The brief's assessments
+        # db_path is not a collaboration store and must not fork discoveries.
+        store = CollaborationStore(db)
+        rows = store.query_discoveries(
+            engagement_id, include_superseded=False, limit=limit
+        )
+        discoveries = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            discoveries.append(
+                {
+                    "id": str(row.get("id") or row.get("discovery_id") or ""),
+                    "discovery_type": str(row.get("discovery_type") or "finding"),
+                    "summary": str(
+                        row.get("summary")
+                        or row.get("statement")
+                        or row.get("title")
+                        or row.get("content")
+                        or ""
+                    )[:500],
+                    "status": str(row.get("status") or ""),
+                    "confidence": row.get("confidence"),
+                    "agent_id": str(row.get("agent_id") or row.get("agent_session_id") or ""),
+                    "evidence_refs": list(row.get("evidence_refs") or [])[:5],
+                    "created_at": str(row.get("created_at") or ""),
+                }
+            )
+        return {
+            "available": True,
+            "reason": "",
+            "count": len(discoveries),
+            "discoveries": discoveries,
+            "authorization": {"grants_execution": False},
+        }
+    except Exception as exc:  # noqa: BLE001 - brief must survive
+        return {
+            "available": False,
+            "reason": str(exc)[:200],
+            "discoveries": [],
+            "count": 0,
+            "authorization": {"grants_execution": False},
+        }
+
+
 def _coordination_block(
     engagement_id: str,
     *,
@@ -1986,6 +2194,119 @@ def _coordination_block(
         }
 
 
+def _plan_influence_block(
+    *,
+    role: str,
+    spec_recall: dict[str, Any],
+    spec_learning: dict[str, Any],
+    incremental: dict[str, Any],
+    supervision: dict[str, Any],
+    suggested: list[dict[str, Any]],
+    planner_todos: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """State which SPEC, Incremental Intelligence and skill inputs shaped the plan.
+
+    Informational only: every entry keeps ``grants_execution: False`` and never
+    turns recalled knowledge or skill text into authorization.
+    """
+    recall_candidates = [
+        item
+        for item in (spec_recall.get("candidates") or [])
+        if isinstance(item, dict) and item.get("applicable")
+    ]
+    recall_ids = [
+        str(item.get("experience_id") or "")
+        for item in recall_candidates
+        if item.get("experience_id")
+    ][:5]
+    spec_used: list[str] = []
+    if recall_candidates:
+        spec_used.append("suggested_todos")
+        if any(
+            "SPEC experience" in str(todo.get("content") or "")
+            for todo in suggested
+            if isinstance(todo, dict)
+        ):
+            spec_used.append("suggested_todos.spec_experience")
+    learning_decisions = [
+        item for item in (spec_learning.get("decisions") or []) if isinstance(item, dict)
+    ]
+    learning_used = []
+    if int(spec_learning.get("verified_submissions") or 0) > 0 or any(
+        decision.get("recorded") is True and decision.get("relation") != "diagnostic"
+        for decision in learning_decisions
+    ):
+        learning_used = ["spec_learning", "spec_recall"]
+    elif int(spec_learning.get("diagnostic_submissions") or 0) > 0:
+        learning_used = ["spec_learning.diagnostic"]
+
+    intel_available = bool(incremental.get("available")) and incremental.get("authorized") is not False
+    recommended = list(incremental.get("recommendations") or [])
+    avoid = list(incremental.get("avoid") or [])
+    intel_ids: list[str] = []
+    for item in recommended[:5]:
+        if not isinstance(item, dict):
+            continue
+        ident = item.get("intelligence_id") or item.get("id")
+        if not ident and isinstance(item.get("record"), dict):
+            ident = item["record"].get("intelligence_id") or item["record"].get("id")
+        if ident:
+            intel_ids.append(str(ident))
+    intel_used = ["planning_context"] if intel_available and (recommended or avoid) else []
+
+    activation = supervision.get("activation") or {}
+    activation = activation if isinstance(activation, dict) else {}
+    skill_id = str(activation.get("skill_id") or "")
+    skill_loaded = bool(activation.get("loaded"))
+    skills_used: list[str] = []
+    if skill_id:
+        skills_used.append("skill_activation")
+        if skill_loaded:
+            skills_used.append("suggested_todos")
+
+    return {
+        "role": role,
+        "spec_recall": {
+            "available": bool(spec_recall.get("available")),
+            "reason": str(spec_recall.get("reason") or "")[:300],
+            "applicable_count": int(spec_recall.get("applicable_count") or len(recall_candidates)),
+            "experience_ids": recall_ids,
+            "used_in": spec_used,
+        },
+        "spec_learning": {
+            "available": bool(spec_learning.get("available")),
+            "reason": str(spec_learning.get("reason") or "")[:300],
+            "accepted": int(spec_learning.get("accepted") or 0),
+            "verified_submissions": int(spec_learning.get("verified_submissions") or 0),
+            "diagnostic_submissions": int(spec_learning.get("diagnostic_submissions") or 0),
+            "queued": int(spec_learning.get("queued") or 0),
+            "skipped": int(spec_learning.get("skipped") or 0),
+            "used_in": learning_used,
+        },
+        "incremental_intelligence": {
+            "available": bool(incremental.get("available")),
+            "authorized": incremental.get("authorized"),
+            "reason": str(incremental.get("reason") or "")[:300],
+            "recommended_count": len(recommended),
+            "avoid_count": len(avoid),
+            "intelligence_ids": intel_ids,
+            "used_in": intel_used,
+        },
+        "skills": {
+            "role": str(activation.get("role") or role),
+            "role_eligible": activation.get("role_eligible"),
+            "selected": [skill_id] if skill_id else [],
+            "loaded": skill_loaded,
+            "excluded": list(activation.get("excluded_candidates") or []),
+            "reason": str(activation.get("reason") or "")[:300],
+            "used_in": skills_used,
+        },
+        "planner_todos_count": len(planner_todos),
+        "suggested_todos_count": len(suggested),
+        "authorization": {"grants_execution": False},
+    }
+
+
 def build_brief(
     engagement_id: str,
     *,
@@ -1999,8 +2320,12 @@ def build_brief(
     flags_total: int | None = None,
     flag_updates: object = None,
     flag_format: str = "",
+    role: str = "authority-coordinator",
+    session_id: str = "",
+    persist_tasks: bool = True,
 ) -> dict[str, Any]:
     """Build the bounded planning brief for one engagement."""
+    role_value = str(role or "").strip().lower() or "authority-coordinator"
     engagement_id = str(engagement_id or "").strip()
     if not engagement_id:
         return {
@@ -2242,6 +2567,7 @@ def build_brief(
         findings=findings,
         spec_recall=spec_recall_block,
         db_path=explicit_db_path,
+        role=role_value,
     )
     # Supervision may have created a fresh replan decision in this brief; learn
     # it immediately instead of waiting for the next one.
@@ -2266,6 +2592,9 @@ def build_brief(
         target=target_value,
         db_path=explicit_db_path,
     )
+    collaboration_discoveries = _collaboration_discoveries_block(
+        engagement_id, db_path=explicit_db_path
+    )
 
     planner_todos = _planner_todos(runtime, engagement_id)
     suggested = _suggested_todos(
@@ -2277,7 +2606,59 @@ def build_brief(
         stagnation=stagnation_block,
         supervision=supervision_block,
         offensive=offensive_block,
+        discoveries=collaboration_discoveries.get("discoveries") or [],
     )
+    plan_influence = _plan_influence_block(
+        role=role_value,
+        spec_recall=spec_recall_block,
+        spec_learning=spec_learning_block,
+        incremental=incremental_intelligence_block,
+        supervision=supervision_block,
+        suggested=suggested,
+        planner_todos=planner_todos,
+    )
+    plan_influence["collaboration_discoveries"] = {
+        "available": bool(collaboration_discoveries.get("available")),
+        "count": int(collaboration_discoveries.get("count") or 0),
+        "used_in": (
+            ["suggested_todos"]
+            if collaboration_discoveries.get("discoveries")
+            else []
+        ),
+    }
+    freeflow_task_block: dict[str, Any] = {
+        "persisted": False,
+        "reason": "task persistence disabled",
+        "tasks": [],
+        "counts": {},
+    }
+    if persist_tasks:
+        try:
+            from supervision import freeflow_tasks as task_service
+
+            synced = task_service.sync_tasks(
+                engagement_id,
+                suggested,
+                session_id=str(session_id or ""),
+                source="brief",
+                db_path=explicit_db_path,
+            )
+            freeflow_task_block = {
+                "persisted": True,
+                "reason": "",
+                "added": int(synced.get("added") or 0),
+                "updated": int(synced.get("updated") or 0),
+                "count": int(synced.get("count") or 0),
+                "counts": task_service.counts(synced.get("tasks") or []),
+                "tasks": synced.get("tasks") or [],
+            }
+        except Exception as exc:  # noqa: BLE001 - brief must survive
+            freeflow_task_block = {
+                "persisted": False,
+                "reason": str(exc)[:200],
+                "tasks": [],
+                "counts": {},
+            }
 
     graph_block: dict[str, Any] = {
         "available": graph_available,
@@ -2329,6 +2710,7 @@ def build_brief(
         "available": True,
         "engagement_id": engagement_id,
         "target": target_value,
+        "role": role_value,
         "focus": str(objective or "").strip(),
         "spec": spec_block,
         "graph": graph_block,
@@ -2351,8 +2733,11 @@ def build_brief(
             "reason": supervision_block.get("reason", ""),
         },
         "coordination": coordination_block,
+        "collaboration_discoveries": collaboration_discoveries,
+        "freeflow_tasks": freeflow_task_block,
         "planner_todos": planner_todos[:10],
         "suggested_todos": suggested,
+        "plan_influence": plan_influence,
         "local_findings_count": len(findings),
         "local_hypotheses_count": len(local_hypotheses),
         "guidance": (
@@ -2382,6 +2767,9 @@ def main() -> int:
     parser.add_argument("--flags-total", type=int, default=None)
     parser.add_argument("--flag-updates", default="")
     parser.add_argument("--flag-format", default="")
+    parser.add_argument("--role", default="authority-coordinator")
+    parser.add_argument("--session-id", default="")
+    parser.add_argument("--no-persist-tasks", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
@@ -2405,6 +2793,9 @@ def main() -> int:
         flags_total=args.flags_total,
         flag_updates=flag_updates,
         flag_format=args.flag_format,
+        role=args.role,
+        session_id=args.session_id,
+        persist_tasks=not args.no_persist_tasks,
     )
     print(json.dumps(brief, indent=2, sort_keys=True, default=str))
     return 0 if brief.get("available") else 1

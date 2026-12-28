@@ -18,6 +18,8 @@ import PROMPT_VULN_SCAN from "./prompt/vuln-scan.txt"
 import PROMPT_ATTACKER from "./prompt/attacker.txt"
 import PROMPT_VERIFIER from "./prompt/verifier.txt"
 import PROMPT_REPORTER from "./prompt/reporter.txt"
+import PROMPT_CODE_REFACTOR from "./prompt/code-refactor.txt"
+import PROMPT_AUTHORITY_COORDINATOR from "./prompt/authority-coordinator.txt"
 import { SECURITY_ROLES } from "@/argus/agents/security-roles"
 import { Permission } from "@/permission"
 import { mergeDeep, pipe, sortBy, values } from "remeda"
@@ -55,6 +57,19 @@ export const Info = Schema.Struct({
 }).annotate({ identifier: "Agent" })
 export type Info = DeepMutable<Schema.Schema.Type<typeof Info>>
 
+/**
+ * Whether an agent entry is a callable subagent (Milestone 4, AC4.3).
+ *
+ * The single eligibility rule shared by the prompt's callable-subagent list and
+ * the task tool's admission check: a hidden agent (title, summary, compaction,
+ * ...) is a system helper, never a spawnable subagent. Both sides read this one
+ * predicate so the prompt cannot advertise or deny delegation the runtime does
+ * not match.
+ */
+export function isCallableSubagent(agent: Pick<Info, "hidden">): boolean {
+  return !agent.hidden
+}
+
 const GeneratedAgent = Schema.Struct({
   identifier: Schema.String,
   whenToUse: Schema.String,
@@ -82,6 +97,22 @@ export interface Interface {
 type State = Omit<Interface, "generate">
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Agent") {}
+
+/**
+ * Role-declared permission rules for each built agent: the rules its own role
+ * declares (security role, built-in role, or configured agent permission),
+ * with the shared built-in `defaults` and the global `user` policy removed.
+ *
+ * `deriveSubagentSessionPermission` reads this so a controller's
+ * self-restriction is only lifted for tools the child's ROLE actually
+ * declares, not for the default `"*": "allow"` and `read: "allow"` rules
+ * every agent inherits. (#26700)
+ */
+const declaredRoleRules = new WeakMap<Info, PermissionV1.Ruleset>()
+
+export function declaredRolePermission(agent: Info): PermissionV1.Ruleset | undefined {
+  return declaredRoleRules.get(agent)
+}
 
 export const use = serviceUse(Service)
 
@@ -261,6 +292,30 @@ export const layer = Layer.effect(
           attacker: PROMPT_ATTACKER,
           verifier: PROMPT_VERIFIER,
           reporter: PROMPT_REPORTER,
+          "code-refactor": PROMPT_CODE_REFACTOR,
+        }
+        // Authority Coordinator — the root agent of an engagement. Source
+        // controlled here; a user-level agent .md of the same name still
+        // overrides it through the cfg.agent merge below.
+        agents["authority-coordinator"] = {
+          name: "authority-coordinator",
+          description:
+            "Root coordination agent for an Argus engagement. Understands the objective, discovers capabilities and knowledge, plans and delegates investigation work, supervises descendants, coordinates discoveries, classifies failures and delivers the verified final result.",
+          prompt: PROMPT_AUTHORITY_COORDINATOR,
+          permission: Permission.merge(
+            defaults,
+            Permission.fromConfig({
+              task: "allow",
+              "argus-capabilities": "allow",
+              "argus-collaboration": "allow",
+              "argus-intelligence": "allow",
+              skill: "allow",
+            }),
+            user,
+          ),
+          options: {},
+          mode: "all",
+          native: true,
         }
         for (const role of SECURITY_ROLES) {
           agents[role.name] = {
@@ -322,6 +377,20 @@ export const layer = Layer.effect(
           agents[name].permission = Permission.merge(
             agents[name].permission,
             Permission.fromConfig({ external_directory: { [Truncate.GLOB]: "allow" } }),
+          )
+        }
+
+        // Record what each agent's own role declared, excluding the shared
+        // built-in defaults and the global user policy. Every agent is built
+        // as `merge(defaults, ...role..., ...user...)` (or, for a configured
+        // agent, `merge(merge(defaults, user), configured)`), so the defaults
+        // are the exact leading slice and user rules keep their identity
+        // through the flat merge.
+        const userRules = new Set(user)
+        for (const info of Object.values(agents)) {
+          declaredRoleRules.set(
+            info,
+            info.permission.slice(defaults.length).filter((rule) => !userRules.has(rule)),
           )
         }
 

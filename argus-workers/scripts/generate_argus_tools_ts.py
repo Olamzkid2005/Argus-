@@ -197,8 +197,20 @@ def _emit_tool(tool) -> str:
         f"      execute: (params: Schema.Schema.Type<typeof {var}Parameters>, ctx: Tool.Context) =>"
     )
     lines.append("        Effect.gen(function* () {")
+    # Runtime permission enforcement: generated registry tools must go through
+    # the same session permission check (role/session rules, ask/deny) as any
+    # built-in tool before they resolve scope or spawn anything.
+    lines.append(
+        f"          yield* ctx.ask({{ permission: {var}Spec.id, patterns: [\"*\"], always: [\"*\"], metadata: {{}} }})"
+    )
+    lines.append(
+        f"          const resolved = yield* resolveRegistryToolEngagement(ctx.sessionID, {var}Spec, params as Record<string, unknown>)"
+    )
+    lines.append("          if (!resolved.ok) {")
+    lines.append("            return formatRegistryResult(" + f"{var}Spec.id" + ", { success: false, data: \"\", error: resolved.error, durationMs: 0 })")
+    lines.append("          }")
     lines.append("          const result = yield* Effect.promise(() =>")
-    lines.append(f"            runRegistryInvocationAsync({var}Spec, params as Record<string, unknown>),")
+    lines.append(f"            runRegistryInvocationAsync({var}Spec, params as Record<string, unknown>, resolved.binding),")
     lines.append("          )")
     lines.append(f"          return formatRegistryResult({var}Spec.id, result)")
     lines.append("        }).pipe(Effect.orDie),")
@@ -271,6 +283,7 @@ def generate(output_path: str) -> str:
         "import {",
         "  describeRegistryTool,",
         "  formatRegistryResult,",
+        "  resolveRegistryToolEngagement,",
         "  runRegistryInvocationAsync,",
         '} from "./argus-tools"',
         'import {',

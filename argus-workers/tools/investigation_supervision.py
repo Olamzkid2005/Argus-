@@ -14,7 +14,7 @@ _WORKERS_DIR = str(Path(__file__).resolve().parent.parent)
 if _WORKERS_DIR not in sys.path:
     sys.path.insert(0, _WORKERS_DIR)
 
-from supervision import capabilities, objectives, progress  # noqa: E402
+from supervision import capabilities, freeflow_tasks, objectives, progress  # noqa: E402
 
 
 def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -102,6 +102,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             max_total=payload.get("max_total"),
             stagnation_seconds=payload.get("stagnation_seconds"),
             permitted_tools=payload.get("permitted_tools"),
+            role=str(payload.get("role") or ""),
             db_path=db_path,
         )
     if command == "replan-outcome":
@@ -228,6 +229,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             str(payload.get("target") or ""),
             phase=str(payload.get("phase") or "recon"),
             domain=str(payload.get("domain") or ""),
+            role=str(payload.get("role") or ""),
             db_path=db_path,
         )
     if command == "skill-search":
@@ -235,6 +237,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             str(payload.get("query") or ""),
             domain=str(payload.get("domain") or ""),
             limit=int(payload.get("limit") or 3),
+            role=str(payload.get("role") or ""),
         )
     if command == "skill-activate":
         return capabilities.activate_skill(
@@ -246,6 +249,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             domain=str(payload.get("domain") or ""),
             objective_id=str(payload.get("objective_id") or ""),
             hypothesis_id=str(payload.get("hypothesis_id") or ""),
+            role=str(payload.get("role") or ""),
             permitted_tools=payload.get("permitted_tools"),
             dedupe=bool(payload.get("dedupe", True)),
             db_path=db_path,
@@ -265,6 +269,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             objective_id=str(payload.get("objective_id") or ""),
             hypothesis_id=str(payload.get("hypothesis_id") or ""),
             permitted_tools=payload.get("permitted_tools"),
+            role=str(payload.get("role") or ""),
             db_path=db_path,
         )
     if command == "skill-executed":
@@ -305,6 +310,28 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {"tool_invocations": capabilities.list_tool_invocations(engagement_id, db_path=db_path)}
     if command == "negative-results":
         return {"negative_results": objectives.list_negative_results(engagement_id, db_path=db_path)}
+    if command == "freeflow-task-sync":
+        return freeflow_tasks.sync_tasks(
+            engagement_id,
+            payload.get("items") or payload.get("todos") or [],
+            session_id=str(payload.get("session_id") or ""),
+            source=str(payload.get("source") or "todo"),
+            db_path=db_path,
+            replace=bool(payload.get("replace", False)),
+            agent_id=str(payload.get("agent_id") or ""),
+        )
+    if command == "freeflow-task-list":
+        tasks = freeflow_tasks.list_tasks(
+            engagement_id,
+            session_id=str(payload.get("session_id") or ""),
+            db_path=db_path,
+            include_cancelled=bool(payload.get("include_cancelled", False)),
+        )
+        return {
+            "engagement_id": engagement_id,
+            "counts": freeflow_tasks.counts(tasks),
+            "tasks": tasks,
+        }
     raise ValueError(f"unknown investigation supervision command: {command}")
 
 

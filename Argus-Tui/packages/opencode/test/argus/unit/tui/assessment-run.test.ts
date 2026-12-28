@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { WorkflowRunOptions, WorkflowRunResult } from "../../../../src/argus/workflow-runner"
 import { isAssessmentRunning, requestAssessmentStop, runTuiAssessment } from "../../../../src/argus/tui/assessment-run"
 import { getScanState, resetScan } from "../../../../src/argus/tui/scan-store"
@@ -237,6 +240,67 @@ describe("runTuiAssessment", () => {
     await runTuiAssessment({ target: "https://stop.example" }, { runner, navigate: false })
     expect(observed).toBe(true)
     expect(isAssessmentRunning("https://stop.example")).toBe(false)
+  })
+
+  test("/assess awaits the session-binding callback before the run proceeds", async () => {
+    // Isolate: registerRunEngagement writes to the Python store, so point it at
+    // a throwaway db rather than the operator's real one.
+    const scratch = mkdtempSync(join(tmpdir(), "argus-assess-bind-"))
+    const savedSpecDb = process.env.ARGUS_SPEC_DB
+    process.env.ARGUS_SPEC_DB = join(scratch, "assessments.db")
+    let bound = false
+    const runner = {
+      async run(options: WorkflowRunOptions) {
+        await options.onEngagement?.({ id: "ENG-21", target: options.target, created: true })
+        // The callback was awaited before the runner got past the boundary.
+        expect(bound).toBe(true)
+        return result({ engagementId: "ENG-21" })
+      },
+    }
+    await runTuiAssessment(
+      { target: "https://bind.example" },
+      {
+        runner,
+        navigate: false,
+        onEngagement: async () => {
+          await new Promise((r) => setTimeout(r, 25))
+          bound = true
+        },
+      },
+    )
+    if (savedSpecDb === undefined) delete process.env.ARGUS_SPEC_DB
+    else process.env.ARGUS_SPEC_DB = savedSpecDb
+    rmSync(scratch, { recursive: true, force: true })
+  })
+
+  test("/assess propagates a binding persistence failure instead of continuing", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "argus-assess-bindfail-"))
+    const savedSpecDb = process.env.ARGUS_SPEC_DB
+    process.env.ARGUS_SPEC_DB = join(scratch, "assessments.db")
+    let ranAfterBind = false
+    const runner = {
+      async run(options: WorkflowRunOptions) {
+        await options.onEngagement?.({ id: "ENG-22", target: options.target, created: true })
+        ranAfterBind = true
+        return result({ engagementId: "ENG-22" })
+      },
+    }
+    await expect(
+      runTuiAssessment(
+        { target: "https://bindfail.example" },
+        {
+          runner,
+          navigate: false,
+          onEngagement: async () => {
+            throw new Error("session update failed: 400")
+          },
+        },
+      ),
+    ).rejects.toThrow(/session update failed/)
+    expect(ranAfterBind).toBe(false)
+    if (savedSpecDb === undefined) delete process.env.ARGUS_SPEC_DB
+    else process.env.ARGUS_SPEC_DB = savedSpecDb
+    rmSync(scratch, { recursive: true, force: true })
   })
 
   test("assessment modules never reference the coding agent", async () => {

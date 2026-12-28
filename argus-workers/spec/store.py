@@ -202,12 +202,18 @@ class SpecStore:
         raise NotImplementedError
 
     def find_by_verification_result(
-        self, tenant_id: str, verification_result_id: str
+        self,
+        tenant_id: str,
+        verification_result_id: str,
+        *,
+        engagement_id: str = "",
     ) -> Any:
         """Find the verified row that cited a persisted verification result.
 
         Used to recognise pre-existing rows whose ``submission_key`` predates
         the verification-result identity and to backfill that key on touch.
+        The lookup is scoped to the submitting engagement so one engagement's
+        proof is never returned as another engagement's learned row.
         """
         raise NotImplementedError
 
@@ -224,6 +230,7 @@ class SpecStore:
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> list[Any]:
         raise NotImplementedError
 
@@ -240,6 +247,7 @@ class SpecStore:
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> tuple[list[Any], tuple[Any, str] | None]:
         """Return one keyset page and the cursor for the next page."""
         raise NotImplementedError
@@ -447,6 +455,8 @@ class _SQLiteSpecStore(SpecStore):
                     "ON CONFLICT(experience_id) DO UPDATE SET "
                     "record=excluded.record, updated_at=excluded.updated_at, "
                     "state=excluded.state, outcome=excluded.outcome, "
+                    "source_engagement_id=excluded.source_engagement_id, "
+                    "evidence_engagement_id=excluded.evidence_engagement_id, "
                     "submission_key=excluded.submission_key, "
                     "independently_verified=excluded.independently_verified, "
                     "verified_environment_count=excluded.verified_environment_count, "
@@ -673,15 +683,22 @@ class _SQLiteSpecStore(SpecStore):
         return _record_from_row(rows[0]) if rows else None
 
     def find_by_verification_result(
-        self, tenant_id: str, verification_result_id: str
+        self,
+        tenant_id: str,
+        verification_result_id: str,
+        *,
+        engagement_id: str = "",
     ) -> Any:
-        if not verification_result_id or not tenant_id:
+        engagement_id = str(engagement_id or "").strip()
+        if not verification_result_id or not tenant_id or not engagement_id:
             return None
         rows = self._execute(
             f"SELECT experience_id, record FROM {TABLE} "
             "WHERE org_id = ? AND json_extract(record, '$.verification_result_id') = ? "
+            "AND json_extract(record, '$.source_engagement_id') = ? "
+            "AND COALESCE(json_extract(record, '$.evidence_engagement_id'), '') IN ('', ?) "
             "LIMIT 1",
-            (tenant_id, verification_result_id),
+            (tenant_id, verification_result_id, engagement_id, engagement_id),
         )
         return _record_from_row(rows[0]) if rows else None
 
@@ -698,6 +715,7 @@ class _SQLiteSpecStore(SpecStore):
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> list[Any]:
         records, _cursor = self.query_page(
             tenant_id,
@@ -710,6 +728,7 @@ class _SQLiteSpecStore(SpecStore):
             limit=limit,
             after_created_at=after_created_at,
             after_experience_id=after_experience_id,
+            include_inconsistent=include_inconsistent,
         )
         return records
 
@@ -726,6 +745,7 @@ class _SQLiteSpecStore(SpecStore):
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> tuple[list[Any], tuple[Any, str] | None]:
         if not tenant_id:
             return [], None
@@ -747,10 +767,24 @@ class _SQLiteSpecStore(SpecStore):
             clauses.append("procedure_digest = ?")
             params.append(procedure_digest)
         if source_engagement_id:
+            # Exact source engagement boundary. SPEC experiences and intents
+            # belong to the engagement that learned them; cross-engagement
+            # reuse belongs to Incremental Intelligence. The evidence
+            # engagement must be empty (legacy rows) or equal the source
+            # engagement, so a mismatched row never consumes a query slot.
+            # Read provenance from the JSON document, the same values that
+            # ExperienceRecord.has_consistent_provenance() checks. Projected
+            # columns can be stale on rows written by older releases.
             clauses.append(
-                "(source_engagement_id = ? OR evidence_engagement_id = ?)"
+                "TRIM(COALESCE(json_extract(record, '$.source_engagement_id'), '')) = ?"
             )
-            params.extend([source_engagement_id, source_engagement_id])
+            params.append(source_engagement_id)
+            if not include_inconsistent:
+                clauses.append(
+                    "TRIM(COALESCE(json_extract(record, '$.evidence_engagement_id'), '')) "
+                    "IN ('', ?)"
+                )
+                params.append(source_engagement_id)
         if after_created_at is not None and after_experience_id:
             clauses.append(
                 "(created_at < ? OR (created_at = ? AND experience_id > ?))"
@@ -826,6 +860,8 @@ class _PostgresSpecStore(SpecStore):
                 "ON CONFLICT (experience_id) DO UPDATE SET "
                 "record=EXCLUDED.record, updated_at=EXCLUDED.updated_at, "
                 "state=EXCLUDED.state, outcome=EXCLUDED.outcome, "
+                "source_engagement_id=EXCLUDED.source_engagement_id, "
+                "evidence_engagement_id=EXCLUDED.evidence_engagement_id, "
                 "submission_key=EXCLUDED.submission_key, "
                 "independently_verified=EXCLUDED.independently_verified, "
                 "verified_environment_count=EXCLUDED.verified_environment_count, "
@@ -987,16 +1023,23 @@ class _PostgresSpecStore(SpecStore):
         return _record_from_row(row) if row else None
 
     def find_by_verification_result(
-        self, tenant_id: str, verification_result_id: str
+        self,
+        tenant_id: str,
+        verification_result_id: str,
+        *,
+        engagement_id: str = "",
     ) -> Any:
-        if not verification_result_id or not tenant_id:
+        engagement_id = str(engagement_id or "").strip()
+        if not verification_result_id or not tenant_id or not engagement_id:
             return None
         with self._cursor() as cursor:
             cursor.execute(
                 f"SELECT experience_id, record FROM {TABLE} "
                 "WHERE org_id = %s AND record->>'verification_result_id' = %s "
+                "AND record->>'source_engagement_id' = %s "
+                "AND COALESCE(record->>'evidence_engagement_id', '') IN ('', %s) "
                 "LIMIT 1",
-                (tenant_id, verification_result_id),
+                (tenant_id, verification_result_id, engagement_id, engagement_id),
             )
             row = cursor.fetchone()
         return _record_from_row(row) if row else None
@@ -1014,6 +1057,7 @@ class _PostgresSpecStore(SpecStore):
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> list[Any]:
         records, _cursor = self.query_page(
             tenant_id,
@@ -1026,6 +1070,7 @@ class _PostgresSpecStore(SpecStore):
             limit=limit,
             after_created_at=after_created_at,
             after_experience_id=after_experience_id,
+            include_inconsistent=include_inconsistent,
         )
         return records
 
@@ -1042,6 +1087,7 @@ class _PostgresSpecStore(SpecStore):
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> tuple[list[Any], tuple[Any, str] | None]:
         if not tenant_id:
             return [], None
@@ -1063,10 +1109,24 @@ class _PostgresSpecStore(SpecStore):
             clauses.append("procedure_digest = %s")
             params.append(procedure_digest)
         if source_engagement_id:
+            # Exact source engagement boundary. SPEC experiences and intents
+            # belong to the engagement that learned them; cross-engagement
+            # reuse belongs to Incremental Intelligence. The evidence
+            # engagement must be empty (legacy rows) or equal the source
+            # engagement, so a mismatched row never consumes a query slot.
+            # Read provenance from the JSON document, the same values that
+            # ExperienceRecord.has_consistent_provenance() checks. Projected
+            # columns can be stale on rows written by older releases.
             clauses.append(
-                "(source_engagement_id = %s OR evidence_engagement_id = %s)"
+                "BTRIM(COALESCE(record->>'source_engagement_id', '')) = %s"
             )
-            params.extend([source_engagement_id, source_engagement_id])
+            params.append(source_engagement_id)
+            if not include_inconsistent:
+                clauses.append(
+                    "BTRIM(COALESCE(record->>'evidence_engagement_id', '')) "
+                    "IN ('', %s)"
+                )
+                params.append(source_engagement_id)
         if after_created_at is not None and after_experience_id:
             clauses.append(
                 "(created_at < %s OR (created_at = %s AND experience_id > %s))"
@@ -1165,10 +1225,14 @@ class TenantRoutingSpecStore(SpecStore):
         return self._for(tenant_id).find_by_submission(tenant_id, submission_key)
 
     def find_by_verification_result(
-        self, tenant_id: str, verification_result_id: str
+        self,
+        tenant_id: str,
+        verification_result_id: str,
+        *,
+        engagement_id: str = "",
     ) -> Any:
         return self._for(tenant_id).find_by_verification_result(
-            tenant_id, verification_result_id
+            tenant_id, verification_result_id, engagement_id=engagement_id
         )
 
     def query(self, tenant_id: str, **kwargs: Any) -> list[Any]:

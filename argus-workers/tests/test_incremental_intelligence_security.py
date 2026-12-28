@@ -807,6 +807,145 @@ def test_tampered_mixed_project_provenance_record_is_rejected(
     assert alpha_ref not in result_beta.packet and eng_alpha not in result_beta.packet
 
 
+def test_spec_record_with_mismatched_source_and_evidence_engagement_is_rejected(
+    db_path, spec_store, spec, contract, intelligence
+):
+    """Incremental Intelligence refuses a SPEC row whose proof names another engagement."""
+    eng_a = _eng(db_path)
+    eng_b = _eng(db_path)
+    learned = helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="mismatch-proof",
+        evidence_refs=[f"evidence/{eng_a}/proof.json"],
+    )
+    record = spec_store.query(TENANT_A, source_engagement_id=eng_a)[0]
+    assert record.experience_id == learned.experience_id
+    # Same tenant, different engagement: the stored provenance is inconsistent.
+    record.evidence_engagement_id = eng_b
+    spec_store.update(record)
+
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 0
+    assert acc.records == []
+    assert acc.skipped == 1
+    assert any(
+        "evidence engagement differs" in error for error in acc.errors
+    ), acc.errors
+
+
+def test_diagnostic_spec_record_with_mismatched_evidence_is_skipped(
+    db_path, spec_store, spec, contract, intelligence
+):
+    """A diagnostic record cannot enter intelligence with inconsistent provenance."""
+    from spec.learner import OutcomeSubmission
+
+    eng_a = _eng(db_path)
+    eng_b = _eng(db_path)
+    submission = OutcomeSubmission(
+        engagement_id=eng_a,
+        action_id="mismatch-diagnostic",
+        category=CATEGORY,
+        objective=OBJECTIVE,
+        tool="hydra",
+        tool_sequence=["hydra"],
+        environment=helper.default_environment(),
+        error="the login endpoint rejected every candidate credential (http 401)",
+        actual_result="no valid credential found",
+        failed=True,
+    )
+    support.persist(submission)
+    decision = spec.learn_now(tenant_id=TENANT_A, submission=submission)
+    assert decision.record is not None
+    assert decision.record.record_kind == "diagnostic"
+    record = spec_store.get(TENANT_A, decision.record.experience_id)
+    assert record is not None
+    record.evidence_engagement_id = eng_b
+    spec_store.update(record)
+
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 0
+    assert acc.records == []
+    assert acc.skipped == 1
+    assert any("evidence engagement differs" in error for error in acc.errors), acc.errors
+    heads, _ = intelligence.store.query_heads_reporting(TENANT_A)
+    assert heads == []
+
+
+def _assert_mismatched_state_record_is_skipped(
+    *, spec_store, spec, contract, intelligence, db_path, state: str
+) -> None:
+    eng_a = _eng(db_path)
+    eng_b = _eng(db_path)
+    learned = helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id=f"mismatch-{state}",
+        evidence_refs=[f"evidence/{eng_a}/proof.json"],
+    )
+    # Accumulate normally first so the mismatch would otherwise mutate a head.
+    first = intelligence.accumulate_for_engagement(eng_a)
+    assert first.created == 1
+    head_id = first.records[0]["intelligence_id"]
+    head_before = intelligence.store.get_head(TENANT_A, head_id)
+    assert head_before is not None
+    assert head_before.state == STATE_CURRENT
+
+    record = spec_store.get(TENANT_A, learned.experience_id)
+    assert record is not None
+    record.state = state
+    record.evidence_engagement_id = eng_b
+    spec_store.update(record)
+
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 0
+    assert acc.updated == 0
+    assert acc.conflicted == 0
+    assert acc.records == []
+    assert acc.skipped == 1
+    assert any("evidence engagement differs" in error for error in acc.errors), acc.errors
+    head_after = intelligence.store.get_head(TENANT_A, head_id)
+    assert head_after is not None
+    assert head_after.state == STATE_CURRENT
+    assert head_after.version == head_before.version
+    assert head_after.source_engagement_id == eng_a
+    assert head_after.evidence_engagement_id == eng_a
+    heads, _ = intelligence.store.query_heads_reporting(TENANT_A)
+    assert [head.intelligence_id for head in heads] == [head_id]
+
+
+def test_stale_spec_record_with_mismatched_evidence_is_skipped(
+    db_path, spec_store, spec, contract, intelligence
+):
+    """A stale verified record with mismatched provenance is refused."""
+    _assert_mismatched_state_record_is_skipped(
+        spec_store=spec_store,
+        spec=spec,
+        contract=contract,
+        intelligence=intelligence,
+        db_path=db_path,
+        state="stale",
+    )
+
+
+def test_invalidated_spec_record_with_mismatched_evidence_is_skipped(
+    db_path, spec_store, spec, contract, intelligence
+):
+    """An invalidated verified record with mismatched provenance is refused."""
+    _assert_mismatched_state_record_is_skipped(
+        spec_store=spec_store,
+        spec=spec,
+        contract=contract,
+        intelligence=intelligence,
+        db_path=db_path,
+        state="invalidated",
+    )
+
+
 def test_read_access_does_not_allow_mutation_or_supersession(
     db_path, spec, contract, intelligence
 ):

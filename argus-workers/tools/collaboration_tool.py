@@ -131,7 +131,7 @@ def resolve_handle(
             task_type=task_type or "specialist",
             reason=reason or "TUI delegated session",
             execution_mode=execution_mode or "conversation",
-            tool_authorization=tool_authorization or None,
+            tool_authorization=tool_authorization,
             dedupe_key=f"tui-session:{sid}",
             reuse_dedupe=True,
             agent_id=chosen_id,
@@ -192,6 +192,44 @@ def run_lifecycle_command(
     try:
         runtime = CollaborativeRuntime()
         authority = runtime.authority
+        if command == "capacity":
+            # Read-only: the effective delegation limits from the authority's own
+            # configuration resolution and the current direct-child count from
+            # the same persisted table the admission check counts. The prompt
+            # must not compute capacity from a different source (session rows or
+            # TUI settings) than enforcement uses.
+            config = authority.limits()
+            row = _session_agent(authority, engagement, session_id)
+            count = 0
+            if row is not None:
+                with authority.store.transaction() as conn:
+                    count = authority.store.count_children(conn, row["id"])
+            # The persisted depth the authority itself uses for its
+            # `child_depth = parent["depth"] + 1` check. The prompt must derive
+            # the remaining delegation budget from THIS, not from a separate
+            # walk of the OpenCode session tree that can undercount.
+            depth = int(row.get("depth") or 0) if row is not None else None
+            return {
+                "success": True,
+                "command": command,
+                "max_depth": config.max_depth,
+                "max_direct_children": config.max_direct_children,
+                "config_source": config.source,
+                "current_children": count,
+                "remaining_direct_children": max(0, config.max_direct_children - count),
+                # False when this bound session has NO collaboration record yet —
+                # e.g. a root coordinator reaching its first prompt before its
+                # first delegation creates the root record. The caller must decide
+                # the effective depth from that state (the authority creates such
+                # a root at depth 0) rather than treating it as "available, depth
+                # omitted".
+                "record_found": row is not None,
+                "depth": depth,
+                "remaining_depth": (
+                    max(0, config.max_depth - depth) if depth is not None else None
+                ),
+                "agent_id": row["id"] if row is not None else "",
+            }
         row = _session_agent(authority, engagement, session_id)
         if command == "register":
             if row is not None:

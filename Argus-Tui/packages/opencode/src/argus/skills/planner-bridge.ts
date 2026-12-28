@@ -15,9 +15,10 @@
 
 import { SkillDiscovery } from "./discovery"
 import { SkillLoader } from "./loader"
+import { skillPolicyForRole, roleAllowsSkillRecord, roleSkillDeniedReason } from "./policy"
 import { SkillRegistry } from "./registry"
 import { renderPlanningSkillGuidance } from "./sanitize"
-import type { SkillDiscoveryContext, SkillReference } from "./types"
+import type { SkillDiscoveryContext, SkillRecord, SkillReference, SkillSelection } from "./types"
 
 /** Set to `1`/`true`/`off` to disable skill discovery entirely. */
 export const SKILLS_DISABLED_ENV = "ARGUS_SKILLS_DISABLED"
@@ -80,6 +81,28 @@ export interface SkillSelectionRequest {
   observations?: readonly string[]
   usedSkillIds?: readonly string[]
   maxSkills?: number
+  /** Optional agent role; when set, selection is gated by the role skill policy. */
+  role?: string
+  /**
+   * Explicit skill ids chosen by the engagement intelligence brief. When a
+   * valid, role-allowed id is present it is loaded directly instead of running
+   * a second independent discovery pass, so the brief and the planning
+   * guidance agree on one selected skill.
+   */
+  preferredSkillIds?: readonly string[]
+}
+
+function roleFilter(role?: string):
+  | {
+      allow: (record: SkillRecord) => boolean
+      deniedReason: (record: SkillRecord) => string
+    }
+  | undefined {
+  if (role === undefined || role.trim() === "") return undefined
+  return {
+    allow: (record) => roleAllowsSkillRecord(role, record),
+    deniedReason: (record) => roleSkillDeniedReason(role, record),
+  }
 }
 
 /**
@@ -94,12 +117,20 @@ export function selectSkillsForPhase(request: SkillSelectionRequest): SkillRefer
   if (maxSkills <= 0) return []
 
   try {
+    if (request.role !== undefined && request.role.trim() !== "") {
+      const policy = skillPolicyForRole(request.role)
+      if (!policy.library) return []
+    }
     const registry = SkillRegistry.tryLoad()
     if (!registry) return []
+    const rolePolicy = request.role ? skillPolicyForRole(request.role) : undefined
     const context: SkillDiscoveryContext = {
       target: request.target,
       targetType: request.targetType,
-      phase: request.phase ?? (request.capabilities ? phaseForCapabilities(request.capabilities) : undefined),
+      phase:
+        request.phase ??
+        rolePolicy?.preferredPhase ??
+        (request.capabilities ? phaseForCapabilities(request.capabilities) : undefined),
       capabilities: request.capabilities ? [...request.capabilities] : undefined,
       techStack: request.techStack ? [...request.techStack] : undefined,
       findings: request.findings ? request.findings.map((f) => ({ ...f })) : undefined,
@@ -108,7 +139,7 @@ export function selectSkillsForPhase(request: SkillSelectionRequest): SkillRefer
       usedSkillIds: request.usedSkillIds ? [...request.usedSkillIds] : undefined,
       maxSkills,
     }
-    const result = new SkillDiscovery(registry).discover(context)
+    const result = new SkillDiscovery(registry).discover(context, roleFilter(request.role))
     return result.selected.map((selection) => ({
       id: selection.record.id,
       libraryVersion: registry.libraryVersion,
@@ -126,12 +157,42 @@ export function selectSkillsForPhase(request: SkillSelectionRequest): SkillRefer
   }
 }
 
+export interface BriefSelectedSkill {
+  id: string
+  name: string
+  category: string
+  reason: string
+  score: number
+  phases: string[]
+}
+
+export interface BriefLoadedSkill {
+  id: string
+  name: string
+  contentHash: string
+  truncated: boolean
+  bytes: number
+  chars: number
+}
+
 export interface PlanningSkillGuidance {
   /** Framed, sanitised reference text for a planning prompt; "" when none. */
   guidance: string
   /** References for the skills actually included. */
   refs: SkillReference[]
   problems: string[]
+  /** Selection metadata for the brief / activation record. */
+  selected: BriefSelectedSkill[]
+  /** Full-document hashes and sizes for the bounded guidance delivered. */
+  loaded: BriefLoadedSkill[]
+  /** Relevant candidates excluded by role policy, with the reason. */
+  excluded: Array<{ id: string; score: number; reason: string }>
+  role?: string
+  reason?: string
+}
+
+function emptyGuidance(role?: string, reason?: string): PlanningSkillGuidance {
+  return { guidance: "", refs: [], problems: [], selected: [], loaded: [], excluded: [], role, reason }
 }
 
 /**
@@ -148,14 +209,19 @@ export function loadSkillGuidanceForPlanning(
   request: SkillSelectionRequest,
   options: { maxSkills?: number; maxChars?: number } = {},
 ): PlanningSkillGuidance {
-  if (!skillsEnabled()) return { guidance: "", refs: [], problems: [] }
+  if (!skillsEnabled()) return emptyGuidance(request.role, "skill discovery disabled")
+  const policy = request.role ? skillPolicyForRole(request.role) : undefined
+  if (policy && !policy.library) return emptyGuidance(policy.role, policy.reason)
   try {
     const registry = SkillRegistry.tryLoad()
-    if (!registry) return { guidance: "", refs: [], problems: [] }
+    if (!registry) return emptyGuidance(policy?.role, "skill library unavailable")
     const context: SkillDiscoveryContext = {
       target: request.target,
       targetType: request.targetType,
-      phase: request.phase ?? (request.capabilities ? phaseForCapabilities(request.capabilities) : undefined),
+      phase:
+        request.phase ??
+        policy?.preferredPhase ??
+        (request.capabilities ? phaseForCapabilities(request.capabilities) : undefined),
       capabilities: request.capabilities ? [...request.capabilities] : undefined,
       techStack: request.techStack ? [...request.techStack] : undefined,
       findings: request.findings ? request.findings.map((f) => ({ ...f })) : undefined,
@@ -164,8 +230,51 @@ export function loadSkillGuidanceForPlanning(
       usedSkillIds: request.usedSkillIds ? [...request.usedSkillIds] : undefined,
       maxSkills: options.maxSkills ?? Math.min(2, maxSkillsPerPhase()),
     }
-    const selected = new SkillDiscovery(registry).discover(context).selected
-    if (selected.length === 0) return { guidance: "", refs: [], problems: [] }
+    const maxSkills = options.maxSkills ?? Math.min(2, maxSkillsPerPhase())
+    let selected: SkillSelection[] | undefined
+    let excluded: Array<{ id: string; score: number; reason: string }> = []
+    const preferredIds = (request.preferredSkillIds ?? []).map((id) => id.trim()).filter(Boolean)
+    if (preferredIds.length > 0) {
+      const explicitSelected: SkillSelection[] = []
+      const explicitExcluded: Array<{ id: string; score: number; reason: string }> = []
+      for (const id of preferredIds) {
+        const record = registry.get(id)
+        if (!record) continue
+        if (request.role && !roleAllowsSkillRecord(request.role, record)) {
+          explicitExcluded.push({ id: record.id, score: 0, reason: roleSkillDeniedReason(request.role, record) })
+          continue
+        }
+        explicitSelected.push({
+          record,
+          score: 0,
+          reason: "selected by the engagement intelligence brief",
+          signals: [],
+        })
+      }
+      if (explicitSelected.length > 0) {
+        selected = explicitSelected.slice(0, maxSkills)
+        excluded = explicitExcluded
+      } else if (explicitExcluded.length > 0) {
+        const reason = policy
+          ? `no skill allowed for role ${policy.role}; ${explicitExcluded.length} relevant candidate(s) excluded by role policy`
+          : "no preferred skill matched"
+        return { ...emptyGuidance(policy?.role, reason), excluded: explicitExcluded }
+      }
+    }
+    if (!selected) {
+      const discovery = new SkillDiscovery(registry).discover(context, roleFilter(request.role))
+      selected = discovery.selected
+      excluded = discovery.excluded
+    }
+    if (selected.length === 0) {
+      const reason =
+        policy && excluded.length > 0
+          ? `no skill allowed for role ${policy.role}; ${excluded.length} relevant candidate(s) excluded by role policy`
+          : policy
+            ? `no relevant skill matched for role ${policy.role}`
+            : "no relevant skill matched"
+      return { ...emptyGuidance(policy?.role, reason), excluded }
+    }
 
     const loader = new SkillLoader(registry, { maxBytesPerSkill: 6000 })
     const loaded: Array<{
@@ -174,8 +283,10 @@ export function loadSkillGuidanceForPlanning(
       reason: string
       body: string
       truncated: boolean
+      bytes: number
       source: { repository: string; licence: string }
     }> = []
+    const loadedMeta: BriefLoadedSkill[] = []
     const refs: SkillReference[] = []
     const problems: string[] = []
     for (const selection of selected) {
@@ -195,7 +306,16 @@ export function loadSkillGuidanceForPlanning(
           reason: skill.ref.reason,
           body: skill.body,
           truncated: skill.truncated,
+          bytes: skill.bytes,
           source: { repository: skill.source.repository, licence: skill.source.licence },
+        })
+        loadedMeta.push({
+          id: skill.ref.id,
+          name: skill.name,
+          contentHash: skill.ref.contentHash,
+          truncated: skill.truncated,
+          bytes: skill.bytes,
+          chars: skill.body.length,
         })
         refs.push(skill.ref)
       } catch (error) {
@@ -203,13 +323,35 @@ export function loadSkillGuidanceForPlanning(
       }
     }
     const guidance = renderPlanningSkillGuidance(loaded, options.maxChars ?? 12_000)
-    return { guidance, refs, problems }
+    const selectedMeta: BriefSelectedSkill[] = selected.map((selection) => ({
+      id: selection.record.id,
+      name: selection.record.name,
+      category: selection.record.category,
+      reason: selection.reason,
+      score: selection.score,
+      phases: [...selection.record.phases],
+    }))
+    return {
+      guidance,
+      refs,
+      problems,
+      selected: selectedMeta,
+      loaded: loadedMeta,
+      excluded,
+      role: policy?.role,
+      reason:
+        refs.length > 0
+          ? `selected ${refs.length} skill(s) for role ${policy?.role ?? "planner"}`
+          : problems.length > 0
+            ? "selected skill could not be loaded"
+            : "no skill guidance delivered",
+    }
   } catch (error) {
     if (!warnedOnce) {
       warnedOnce = true
       process.stderr.write(`[argus] Planning skill guidance unavailable: ${(error as Error).message}\n`)
     }
-    return { guidance: "", refs: [], problems: [] }
+    return emptyGuidance(policy?.role, `skill guidance unavailable: ${(error as Error).message}`)
   }
 }
 

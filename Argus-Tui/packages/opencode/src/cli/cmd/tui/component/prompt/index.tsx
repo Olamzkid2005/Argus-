@@ -1316,13 +1316,47 @@ export function Prompt(props: PromptProps) {
               void (async () => {
                 try {
                   const { runTuiAssessment } = await import("@/argus/tui/assessment-run")
-                  await runTuiAssessment({
-                    target: parsed.target,
-                    mode: cmdName === "recon" ? "recon" : "assess",
-                    cacheMode: parsed.cacheMode,
-                    verbose: parsed.verbose,
-                    model: `${selectedModel.providerID}/${selectedModel.modelID}`,
-                  })
+                  const { ENGAGEMENT_METADATA_KEY } = await import("@/argus/engagement/session-binding")
+                  const bindSession = async (engagementId: string, target: string) => {
+                    if (!sessionID) throw new Error("no originating session to bind the engagement to")
+                    // The server's session.update routes the binding through the
+                    // session-binding authority: it validates the engagement
+                    // against the store and refuses to replace a different
+                    // existing engagement. A non-2xx result throws here.
+                    const res = await sdk.client.session.update({
+                      sessionID,
+                      metadata: {
+                        [ENGAGEMENT_METADATA_KEY]: {
+                          engagementId,
+                          target,
+                          boundAt: Date.now(),
+                          source: "assess",
+                        },
+                      },
+                    })
+                    if (res.error) {
+                      throw new Error(
+                        `could not bind engagement ${engagementId} to this session: ${JSON.stringify(res.error)}`,
+                      )
+                    }
+                  }
+                  // Awaited inside runAssessment: the assessment does not proceed
+                  // past the engagement boundary until the session is really
+                  // bound, and a binding failure aborts it with the error below.
+                  await runTuiAssessment(
+                    {
+                      target: parsed.target,
+                      mode: cmdName === "recon" ? "recon" : "assess",
+                      cacheMode: parsed.cacheMode,
+                      verbose: parsed.verbose,
+                      model: `${selectedModel.providerID}/${selectedModel.modelID}`,
+                    },
+                    {
+                      onEngagement: async (engagement) => {
+                        await bindSession(engagement.id, engagement.target)
+                      },
+                    },
+                  )
                 } catch (err) {
                   toast.show({
                     variant: "error",
