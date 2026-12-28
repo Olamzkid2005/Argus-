@@ -89,18 +89,100 @@ authorization tests).
 execution and egress decision; keep "activity" separate from "material
 progress" and "verified outcome".
 
-## 4. Items not traced to a code defect in this pass (open)
+## 4. Investigation graph sync retries after the attempt ceiling
 
-- **Investigation graph:** the dual asset/investigation graph was not
-  reconciled in this pass. No claim is made that it is fixed.
-- **Verification / CTF ledger:** `submit_deterministic_outcome` and
-  `spec/verification_authority.validate_record` were read briefly; the
-  flag-captured-but-outcome-blocked disconnect was not reproduced in a test
-  fixture. Open.
-- **SPEC / Incremental Intelligence:** no change made. Existing modules were
-  not modified.
-- **Hypothesis management:** existing dedupe and stagnation logic depends on
-  activity rows; it becomes effective only after workstream 3 emits events for
-  all execution paths.
-- **Subagent governance and completion reporting:** not modified in this
-  pass.
+**Affected component:** `argus-workers/investigation_intelligence/offensive_engine.py`
+(`process_due_graph_sync`).
+
+**Root cause (severity: medium):** a worker that claimed a graph-sync row and
+then crashed leaves a `processing` row whose lease expires. When it is claimed
+again at the attempt ceiling, `process_due_graph_sync` compared
+`attempts > graph_sync_max_attempts`, but the claim already incremented
+`attempts`. An entity at exactly the ceiling got one extra attempt (or was
+marked synced when its record was gone) instead of being closed as terminal.
+
+**Evidence:** `claim_due_graph_sync` increments `attempts` in the claiming
+UPDATE; the recovery guard used strict `>` while `_sync_entity` used `>=`.
+
+**Required correction:** treat `attempts >= graph_sync_max_attempts` on lease
+recovery as terminal.
+
+## 5. Changed flag proof did not update a verified CTF objective
+
+**Affected component:** `argus-workers/supervision/objectives.py`
+(`seed_ctf_objectives`).
+
+**Root cause (severity: high):** a flag objective was only re-evaluated when it
+was not already `verified`. If the CTF ledger capture was corrected (value or
+evidence reference changed), the verified objective kept the old value; the
+objective audit then reported a ledger/objective mismatch and blocked
+completion even though the ledger held valid proof.
+
+**Required correction:** re-verify a verified flag objective when the ledger
+proof differs from the stored value or evidence reference.
+
+## 6. Local SPEC recall could fall through to the default store
+
+**Affected component:** `argus-workers/tools/run_intel_brief.py`
+(`_spec_recall_block`).
+
+**Root cause (severity: medium):** in local SQLite mode, an engagement with a
+blank `org_id` gave no tenant and no local service, and the code then built the
+default `SpecService()` (PostgreSQL/global configuration) instead of refusing
+recall. A local engagement without an owning tenant must fail closed.
+
+**Required correction:** return an explicit unavailable result when the local
+engagement has no owning tenant.
+
+## 7. Duplicate hypothesis drafts dropped supporting evidence
+
+**Affected component:** `argus-workers/investigation_intelligence/offensive_hypotheses.py`
+(`_dedupe_drafts`).
+
+**Root cause (severity: medium):** drafts with the same security question,
+target and family were deduplicated by discarding later drafts. The second
+draft's observations, evidence references and criteria were lost, so a
+hypothesis could not accumulate support or refutation from multiple
+observations.
+
+**Required correction:** merge the duplicate's observations, evidence,
+criteria, uncertainty and confidence into the first draft.
+
+## 8. Subagent result retrieval required fields for starting a new task
+
+**Affected component:** `Argus-Tui/packages/opencode/src/tool/task.ts`.
+
+**Root cause (severity: medium):** the schema documents `task_id` + `retrieve:
+true` as reading a durable result without sending another prompt. The execute
+path checked `description`, `prompt` and `subagent_type` before handling
+retrieve and failed with `description, prompt and subagent_type are required
+when action is not set`. The December 28 transcript shows this exact failure
+when the model tried to retrieve running subagent results.
+
+**Required correction:** treat `retrieve=true` with a `task_id` as a read-only
+retrieval: do not require new-task fields, do not ask for start permission, and
+fail clearly when no durable record exists.
+
+## 9. Blocked finalization kept a stale completion timestamp
+
+**Affected component:** `argus-workers/supervision/objectives.py`
+(`finalize_engagement`).
+
+**Root cause (severity: medium):** when a previously completed engagement
+failed the objective audit, finalization changed the status back to
+`in_progress` but did not clear `completed_at`. Reports and queries could still
+show the engagement as having completed.
+
+**Required correction:** clear `completed_at` whenever completion is withdrawn.
+
+## 10. TUI auto-brief never showed outstanding hypotheses
+
+**Affected component:** `Argus-Tui/packages/opencode/src/argus/prompt/auto-brief.ts`.
+
+**Root cause (severity: low):** the brief returns hypotheses under
+`graph.hypotheses`, while the formatter read only top-level `brief.hypotheses`.
+The "Outstanding hypotheses" section was never rendered, so the native agent
+did not see persisted hypotheses in its automatic brief.
+
+**Required correction:** fall back to `graph.hypotheses` when no top-level list
+is present.

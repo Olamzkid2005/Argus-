@@ -31,10 +31,24 @@
 - TypeScript typecheck (`tsc`) was not run for the same reason: modules
   imported by the modified files (`yaml`, `effect`, etc.) are not installed
   in the worktree.
-- Full Python pytest suites were not run. Only static inspection of the Python
-  files was done; no Python files were changed.
+- Python verification DID run with the existing virtualenv at
+  `/Users/mac/Documents/Argus-/argus-workers/.venv/bin/pytest` from the
+  worktree:
+  - `tests/test_runtime_integrity_governance.py`: **5 passed** (WS4 graph sync
+    terminal bound, WS5 stale verified flag objective, WS6 local SPEC recall
+    without tenant, WS7 duplicate hypothesis merge, WS9 stale `completed_at`).
+  - `tests/test_ctf_ledger.py tests/test_spec_cross_engagement.py
+    tests/test_spec_identity.py tests/test_investigation_objectives.py`:
+    **41 passed, 1 skipped** (the skip is the existing PostgreSQL-DSN test).
+  - `tests/test_offensive_investigation_strategy_engine.py -k "f16 or f20 or
+    f21"`: **6 passed, 35 deselected**.
+  - `tests/test_ctf_ledger.py tests/test_hypothesis_engine.py`: **23 passed**.
+- TypeScript syntax/transpile check passed for the modified files with
+  `bun build --no-bundle --outfile /tmp/...` (`task.ts`, `auto-brief.ts`,
+  `task.test.ts`).
 - PostgreSQL integration tests and migration tests: no schema changes and no
-  local PostgreSQL test database was used.
+  local PostgreSQL test database was used; the existing PostgreSQL-DSN test
+  was skipped as before.
 
 ## Skips / failures
 - No test was skipped or weakened.
@@ -51,4 +65,6 @@
   network commands will be refused until an allowlist is configured in the
   environment or config.
 - Shell HTTP redirects are not revalidated per hop.
-- Workstreams 4-9 remain open as listed in the remediation report.
+- The TUI bun test runner could not be executed here (missing dependencies),
+  so the new `task.test.ts` case is added but not run by `bun test` in this
+  environment. It was transpile-checked only.

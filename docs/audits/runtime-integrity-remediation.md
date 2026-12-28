@@ -51,6 +51,46 @@ Worktree: `.worktrees/fix-runtime-integrity-investigation-governance`
 - `runRegistryInvocation` and `runRegistryInvocationAsync` now record activity
   after every invocation (including refusals/failures).
 
+### Workstream 4 — Investigation graph sync reconciliation
+- `argus-workers/investigation_intelligence/offensive_engine.py`:
+  `process_due_graph_sync` now treats `attempts >= graph_sync_max_attempts` on
+  lease recovery as terminal, so a crashed worker at the attempt ceiling cannot
+  get an extra retry or be marked synced.
+
+### Workstream 5 — Verification / evidence / CTF lifecycle
+- `argus-workers/supervision/objectives.py` (`seed_ctf_objectives`):
+  a verified flag objective is re-verified when the CTF ledger value or
+  evidence reference changes, removing the stale-proof mismatch that blocked
+  completion.
+
+### Workstream 6 — SPEC / Incremental Intelligence
+- `argus-workers/tools/run_intel_brief.py` (`_spec_recall_block`): in local
+  SQLite mode, an engagement with no owning tenant returns an explicit
+  unavailable SPEC recall instead of falling through to the default
+  `SpecService()` (production/global store).
+
+### Workstream 7 — Hypothesis management
+- `argus-workers/investigation_intelligence/offensive_hypotheses.py`
+  (`_dedupe_drafts`): duplicate drafts for the same question, target and family
+  now merge their observations, evidence references, criteria, uncertainty and
+  confidence instead of dropping the later evidence.
+
+### Workstream 8 — Subagent governance
+- `Argus-Tui/packages/opencode/src/tool/task.ts`: `retrieve=true` with a
+  `task_id` is a read-only retrieval. It no longer requires `description`,
+  `prompt` or `subagent_type`, does not ask for start permission, and fails
+  with a clear message when no durable record exists.
+- New test case in `Argus-Tui/packages/opencode/test/tool/task.test.ts`
+  retrieves a completed task with `task_id` + `retrieve` only.
+
+### Workstream 9 — Completion / reporting integrity
+- `argus-workers/supervision/objectives.py` (`finalize_engagement`): a blocked
+  re-finalization clears `completed_at` along with resetting the status, so no
+  surface reports a withdrawn completion as completed.
+- `Argus-Tui/packages/opencode/src/argus/prompt/auto-brief.ts`: the automatic
+  brief now reads outstanding hypotheses from `graph.hypotheses` when no
+  top-level list is present.
+
 ## Migrations
 None. No persistent schema changes.
 
@@ -72,13 +112,13 @@ None. No persistent schema changes.
   interception in the shell tool). Registry/Python HTTP paths keep their
   existing redirect handling.
 
-## Remaining limitations / not implemented in this pass
-- Investigation graph reconciliation (workstream 4) not changed.
-- Verification/evidence/CTF lifecycle (workstream 5) not changed.
-- SPEC/Incremental Intelligence (workstream 6) not changed.
-- Hypothesis management (workstream 7) not changed; depends on telemetry.
-- Subagent governance (workstream 8) not changed.
-- Completion/reporting integrity (workstream 9) not changed.
+## Remaining limitations
+- The fixes above address the concrete defects traced in this pass. The
+  investigation graph still does not receive native TUI findings/evidence
+  directly; it reconciles the Python engine's persisted observations,
+  hypotheses and objectives. Native findings reach reports and the TUI store.
+- The hypothesis merge fix applies to observation-derived hypotheses; the
+  legacy findings-based generator keeps its existing grouping behaviour.
 - Browser/Playwright shell-level egress is covered only where the browser scan
   goes through existing gated paths; browser traffic itself was not changed.
 - Python engagement-policy `deny_all` legacy allow semantics were not changed,

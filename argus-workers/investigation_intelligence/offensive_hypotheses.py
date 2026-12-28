@@ -274,17 +274,39 @@ def deterministic_hypotheses(
 
 def _dedupe_drafts(drafts: Iterable[HypothesisDraft]) -> list[HypothesisDraft]:
     result: list[HypothesisDraft] = []
-    seen: set[tuple[str, str, tuple[str, ...]]] = set()
+    by_key: dict[tuple[str, str, tuple[str, ...]], HypothesisDraft] = {}
     for draft in drafts:
         key = (
             _normalize_text(draft.security_question),
             draft.family,
             tuple(sorted(_normalize_text(item) for item in draft.target_entities)),
         )
-        if key in seen:
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = draft
+            result.append(draft)
             continue
-        seen.add(key)
-        result.append(draft)
+        # New evidence for the same investigation merges into the existing
+        # hypothesis; dropping it would hide observations that support or
+        # refute the same question.
+        existing.source_observation_ids = tuple(
+            _unique([*existing.source_observation_ids, *draft.source_observation_ids])
+        )
+        existing.supporting_evidence_refs = tuple(
+            _unique([*existing.supporting_evidence_refs, *draft.supporting_evidence_refs])
+        )
+        existing.supporting_criteria = tuple(
+            _unique([*existing.supporting_criteria, *draft.supporting_criteria])
+        )
+        existing.disconfirming_criteria = tuple(
+            _unique([*existing.disconfirming_criteria, *draft.disconfirming_criteria])
+        )
+        existing.reason_refs = tuple(
+            _unique([*existing.reason_refs, *draft.reason_refs])
+        )
+        existing.confidence = max(existing.confidence, draft.confidence)
+        if not existing.uncertainty and draft.uncertainty:
+            existing.uncertainty = draft.uncertainty
     return result
 
 
