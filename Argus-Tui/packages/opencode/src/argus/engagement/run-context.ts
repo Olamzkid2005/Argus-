@@ -35,6 +35,60 @@ export interface RunContext {
 
 let current: RunContext | null = null
 
+/**
+ * Canonical host of a run target, used to bind an engagement to one host.
+ *
+ * The December 28 run opened its engagement for one lab host, then continued
+ * against a second lab host after a restart and kept the old engagement id
+ * (and its authorization) without a scope rebind. Comparing hosts here is the
+ * boundary: a different hostname is a different engagement, never an inherited
+ * authorization.
+ */
+export function targetHost(target: unknown): string {
+  const raw = String(target ?? "").trim().toLowerCase()
+  if (!raw) return ""
+  let authority = raw
+  const scheme = raw.indexOf("://")
+  if (scheme !== -1) authority = raw.slice(scheme + 3)
+  authority = authority.split(/[/?#]/)[0]
+  if (authority.includes("@")) authority = authority.slice(authority.lastIndexOf("@") + 1)
+  if (authority.startsWith("[")) {
+    const end = authority.indexOf("]")
+    return (end === -1 ? authority : authority.slice(0, end + 1)).replace(/[\[\]]/g, "")
+  }
+  // Bare IPv6 literals carry no port separator.
+  if ((authority.match(/:/g) ?? []).length > 1) return authority
+  return authority.split(":")[0]
+}
+
+/**
+ * Whether the existing run engagement may serve a new target.
+ *
+ * True only for the same canonical host (a different path/URL on that host is
+ * the same engagement), or for a local artifact path that does not name a
+ * network target at all. Any other host is a different engagement.
+ */
+export function canReuseEngagement(currentTarget: string, nextTarget: string): boolean {
+  if (looksLikeLocalPath(nextTarget)) return true
+  return targetHost(currentTarget) === targetHost(nextTarget)
+}
+
+/** Whether a target names a local artifact path rather than a network host. */
+function looksLikeLocalPath(target: string): boolean {
+  const text = String(target ?? "").trim()
+  if (!text) return false
+  // A URL always names a network host, not a local artifact.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) return false
+  if (text.startsWith("/") || text.startsWith("./") || text.startsWith("../") || text.startsWith(".\\")) return true
+  if (/^[a-zA-Z]:[\\/]/.test(text)) return true
+  // A host:port, an IPv6 literal, "localhost" or a dotted authority is a
+  // network target, not a bare filename or a relative path.
+  const first = text.split(/[\\/]/)[0]
+  if (first.includes(":") || first.includes(".") || /^localhost$/i.test(first)) return false
+  if (/[\\/]/.test(text)) return true
+  return !text.includes(":") && !text.includes(".")
+}
+
 function workersDir(): string {
   return join(PROJECT_ROOT, "argus-workers")
 }
@@ -185,8 +239,19 @@ export function engagementForRun(target: unknown): string | undefined {
   if (typeof target !== "string" || target.trim().length === 0) return undefined
   const explicit = (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
   if (explicit) return explicit
-  if (current) return current.engagementId
   const wanted = target.trim()
+  if (current) {
+    // Same engagement only for the same host. A different host (or a lab
+    // restart that changed the hostname) must not inherit this engagement's
+    // authorization; it needs an explicit new binding.
+    if (canReuseEngagement(current.target, wanted)) return current.engagementId
+    console.warn(
+      `[engagement] refusing to reuse engagement ${current.engagementId} ` +
+        `(opened for ${current.target}) for a different target ${wanted}. ` +
+        "Start a new assessment or set ARGUS_ENGAGEMENT_ID to bind it explicitly.",
+    )
+    return undefined
+  }
   const created = createRunEngagement(wanted)
   if (!created) return undefined
   current = { target: created.target, engagementId: created.engagementId }

@@ -3102,7 +3102,7 @@ class CoordinationStore:
                     "UPDATE coord_landed SET result_validated = ?, result_status = ?, "
                     "validation_errors = ? WHERE submission_id = ?",
                     (
-                        1 if contract_check.get("valid") else 0,
+                        bool(contract_check.get("valid")),
                         str(contract_check.get("result_status") or ""),
                         dumps(list(contract_check.get("errors") or [])),
                         submission_id,

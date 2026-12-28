@@ -121,6 +121,10 @@ argus.db
 # Engagement run artifacts (may contain live target data)
 evidence/ENG-*/
 live-testing/ENG-*/
+conversation-logs/
+evidence/vulnbank-sqli/
+reports/engagement-log-export-*.md
+reports/ferrymoor-32aa-*.md
 
 # Local coverage-expansion benchmark run data (never committed)
 argus-workers/.tmp/

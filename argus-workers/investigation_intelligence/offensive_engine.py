@@ -605,7 +605,7 @@ class OffensiveInvestigationEngine:
             attempts = int(row.get("attempts") or 0)
             if not entity_type or not entity_id or not lease_owner:
                 continue
-            if attempts > self.graph_sync_max_attempts:
+            if attempts >= self.graph_sync_max_attempts:
                 try:
                     self.repo.mark_graph_sync_failed(
                         self.engagement_id,

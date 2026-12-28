@@ -1038,6 +1038,20 @@ describe("tool.task", () => {
       expect(retrieved.output).toContain("HS256 key confusion")
       // The durable result is returned; the child prompt is never launched twice.
       expect(childPrompts).toBe(1)
+
+      // retrieve=true with task_id alone is enough: no new prompt, description
+      // or subagent_type is required to read a durable result.
+      const bareRetrieve = yield* def.execute(
+        {
+          task_id: taskId,
+          retrieve: true,
+        },
+        context,
+      )
+      expect(bareRetrieve.metadata.state).toBe("completed")
+      expect(bareRetrieve.output).toContain(`<task id="${taskId}" state="completed">`)
+      expect(bareRetrieve.output).toContain("HS256 key confusion")
+      expect(childPrompts).toBe(1)
     }),
   )
 

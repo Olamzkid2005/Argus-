@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { CredentialStore } from "../../../src/argus/engagement/credentials"
+
+process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK = "1"
 import { EncryptionManager } from "../../../src/argus/storage/encryption"
 import { StoragePaths } from "../../../src/argus/storage/paths"
 
@@ -19,6 +21,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
+  delete process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK
   rmSync(tmpDir, { recursive: true, force: true })
 })
 

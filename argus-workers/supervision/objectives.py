@@ -1092,7 +1092,18 @@ def seed_ctf_objectives(engagement_id: str, *, db_path: Any = None) -> list[dict
             and bool(str(flag.get("value") or "").strip())
             and bool(str(flag.get("evidence_ref") or "").strip())
         )
-        if existing["status"] != "verified":
+        stored_value = str(existing.get("flag_value") or "").strip()
+        stored_refs = list_of_strings(existing.get("evidence_refs"))
+        ledger_ref = str(flag.get("evidence_ref") or "").strip()
+        stale_verified = (
+            existing["status"] == "verified"
+            and captured
+            and (
+                stored_value != str(flag.get("value") or "").strip()
+                or ledger_ref not in stored_refs
+            )
+        )
+        if existing["status"] != "verified" or stale_verified:
             if captured:
                 value = str(flag.get("value") or "").strip()
                 ref = str(flag.get("evidence_ref") or "").strip()
@@ -1109,13 +1120,18 @@ def seed_ctf_objectives(engagement_id: str, *, db_path: Any = None) -> list[dict
                         db_path=db_path,
                     )
                 except ObjectiveError as exc:
-                    existing = update_objective_status(
-                        engagement_id,
-                        oid,
-                        "blocked",
-                        reason=f"captured proof rejected: {exc}",
-                        db_path=db_path,
-                    )
+                    if existing["status"] == "verified":
+                        # Verified is terminal; a stale capture with invalid proof
+                        # is reported by objective_audit and blocks completion.
+                        pass
+                    else:
+                        existing = update_objective_status(
+                            engagement_id,
+                            oid,
+                            "blocked",
+                            reason=f"captured proof rejected: {exc}",
+                            db_path=db_path,
+                        )
             else:
                 ledger_status = str(flag.get("status") or "not_started")
                 target = {
@@ -1467,7 +1483,7 @@ def finalize_engagement(engagement_id: str, *, db_path: Any = None) -> dict[str,
         row = db.one("SELECT status FROM engagements WHERE id = ?", (engagement_id,))
         if row is not None and str(row.get("status") or "").lower() == "completed":
             db.execute(
-                "UPDATE engagements SET status = ?, updated_at = ? WHERE id = ?",
+                "UPDATE engagements SET status = ?, completed_at = NULL, updated_at = ? WHERE id = ?",
                 ("in_progress", now, engagement_id),
             )
         event = emit_event(

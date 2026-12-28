@@ -636,6 +636,20 @@ export class WorkflowRunner {
 
     const runner = new VerificationRunner()
     const evidenceCollector = new EvidenceCollector(StoragePaths.evidenceDir, ConfigLoader.loadEvidenceConfig())
+    // Evidence is protected whenever its engagement database is protected.
+    // Without this wiring verification artifacts for an encrypted engagement
+    // were still written to disk in plaintext.
+    {
+      const evidenceStore = this.deps?.store ?? new EngagementStore()
+      try {
+        const evidenceEng = evidenceStore.getEngagement(engagementId)
+        if (evidenceEng && evidenceEng.storageVersion >= 3) {
+          evidenceCollector.setEncryption(engagementId)
+        }
+      } finally {
+        if (!this.deps?.store) (evidenceStore as EngagementStore).close?.()
+      }
+    }
     // Verification reuses the run's authenticated browser. The engine is
     // authorized by the engagement's resolved scope and, where the platform
     // supports it, confined by the attested egress boundary; both layers get
@@ -1559,7 +1573,9 @@ export class WorkflowRunner {
     try {
       const { sweepEngagementsDir } = await import("./storage/encrypted-db")
       const { StoragePaths } = await import("./storage/paths")
-      const swept = sweepEngagementsDir(StoragePaths.engagementsDir)
+      // Startup runs before any session for this process; every scratch copy
+      // left here belongs to a terminated process and must not persist.
+      const swept = sweepEngagementsDir(StoragePaths.engagementsDir, 0)
       if (swept.length > 0) {
         emit(`✓ Removed ${swept.length} leftover plaintext engagement file(s) from previous sessions`)
       }

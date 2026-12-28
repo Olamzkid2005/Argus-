@@ -3,11 +3,16 @@ import { mkdtempSync, rmSync, existsSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { EngagementStore } from "../../../src/argus/engagement/store"
+
+// These tests exercise plaintext store mechanics; opt out explicitly now that
+// a missing master key fails closed for protected writes.
+process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK = "1"
 import type { FindingAnalysis } from "../../../src/argus/shared/types"
 
 let dbDir: string
 
 afterAll(() => {
+  delete process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK
   if (dbDir && existsSync(dbDir)) {
     try { rmSync(dbDir, { recursive: true, force: true, maxRetries: 3 }) } catch {}
   }

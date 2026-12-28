@@ -15,6 +15,8 @@ import { mkdtempSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { EngagementStore } from "../../../../src/argus/engagement/store"
+
+process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK = "1"
 import { buildCheckpoint } from "../../../../src/argus/engagement/checkpoint"
 import { scopeEntriesFor } from "../../../../src/argus/browser/scope-guard"
 
@@ -26,6 +28,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
+  delete process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK
   try { rmSync(dbDir, { recursive: true, force: true }) } catch { /* best-effort */ }
 })
 

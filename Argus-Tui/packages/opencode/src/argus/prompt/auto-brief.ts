@@ -238,7 +238,12 @@ export function formatAutoBrief(
     )
   }
   if (influenceRows.length) lines.push("", "### Plan influence", ...influenceRows)
-  const hypotheses = Array.isArray(brief.hypotheses) ? brief.hypotheses : []
+  const graphBlock = (brief.graph ?? {}) as Record<string, unknown>
+  const hypotheses = Array.isArray(brief.hypotheses)
+    ? brief.hypotheses
+    : Array.isArray(graphBlock.hypotheses)
+      ? graphBlock.hypotheses
+      : []
   const outstanding = hypotheses
     .filter((item) => item && typeof item === "object")
     .slice(0, 4)

@@ -20,6 +20,7 @@ import {
   recordShellRateOutcome,
 } from "@/argus/rate-budget"
 import { ShellID } from "./shell/id"
+import { enforceShellEgress } from "@/argus/security/shell-egress-runtime"
 
 import * as Truncate from "./truncate"
 import { Plugin } from "@/plugin"
@@ -713,6 +714,13 @@ export const ShellTool = Tool.define(
               }
               const timeout = params.timeout ?? defaultTimeoutMs
               const ps = Shell.ps(shell)
+              // Universal egress gate: shell is not an authorization bypass.
+              // Every network-capable command must name in-scope destinations;
+              // local computation and file operations continue to run.
+              const egress = enforceShellEgress(params.command, cwd)
+              if (!egress.allowed) {
+                throw new Error(egress.reason)
+              }
               yield* Effect.scoped(
                 Effect.gen(function* () {
                   const tree = yield* Effect.acquireRelease(parse(params.command, ps), (tree) =>

@@ -90,6 +90,12 @@ export async function verifyCommand(
   // The collector reads the operator's validated evidence settings, so
   // capture_har / capture_threshold / retention apply to verification too.
   const evidenceCollector = options?.collectorOverride ?? new EvidenceCollector(evidenceBaseDir, ConfigLoader.loadEvidenceConfig())
+  // An encrypted engagement's verification evidence must also be encrypted at
+  // rest. The collector's encryption context is per-engagement, so wire it from
+  // the engagement's storage version before any artifact is written.
+  if (eng && eng.storageVersion >= 3 && typeof evidenceCollector.setEncryption === "function") {
+    evidenceCollector.setEncryption(engagementId)
+  }
   const confidenceEngine = options?.confidenceOverride ?? new ConfidenceEngine()
   const runner = options?.runnerOverride ?? new VerificationRunner()
 

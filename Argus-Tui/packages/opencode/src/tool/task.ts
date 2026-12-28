@@ -1155,22 +1155,27 @@ export const TaskTool = Tool.define(
       if (actionName) {
         return yield* runSupervisionAction(actionName, params, ctx)
       }
-      if (!params.description || !params.prompt || !params.subagent_type) {
+      // retrieve=true with task_id reads the durable result only. It must not
+      // require a new prompt/description/subagent_type and must not prompt for
+      // permission to start work that is not being started.
+      const retrieveOnly =
+        params.retrieve === true && Boolean(String(params.task_id ?? "").trim())
+      if (!retrieveOnly && (!params.description || !params.prompt || !params.subagent_type)) {
         return yield* Effect.fail(
           new Error("description, prompt and subagent_type are required when action is not set"),
         )
       }
-      const description = params.description
-      const promptText = params.prompt
-      const subagentType = params.subagent_type
-      const runInBackground = params.background === true
+      const description = params.description ?? (retrieveOnly ? "Retrieve task result" : "")
+      const promptText = params.prompt ?? ""
+      const subagentType = params.subagent_type ?? ""
+      const runInBackground = params.background === true && !retrieveOnly
       if (runInBackground && !flags.experimentalBackgroundSubagents) {
         return yield* Effect.fail(
           new Error("Background subagents require OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"),
         )
       }
 
-      if (!ctx.extra?.bypassAgentCheck) {
+      if (!retrieveOnly && !ctx.extra?.bypassAgentCheck) {
         yield* ctx.ask({
           permission: id,
           patterns: [subagentType],
@@ -1182,18 +1187,7 @@ export const TaskTool = Tool.define(
         })
       }
 
-      const next = yield* agent.get(subagentType)
-      if (!next) {
-        return yield* Effect.fail(new Error(`Unknown agent type: ${subagentType} is not a valid agent type`))
-      }
-      // A hidden agent (title, summary, compaction, ...) is a system helper, not
-      // a callable subagent. The prompt's callable-subagent list filters hidden
-      // agents, so admission must apply the SAME eligibility rule: a permission
-      // grant naming a hidden agent does not make it spawnable, and the prompt
-      // cannot disagree with what the task tool will accept.
-      if (!isCallableSubagent(next)) {
-        return yield* Effect.fail(new Error(`Agent type "${subagentType}" is not a callable subagent`))
-      }
+      const next = retrieveOnly ? undefined : yield* agent.get(subagentType)
       const registeredTools = (ctx.extra?.toolIDs as string[] | undefined) ?? DEFAULT_TOOL_IDS
 
       // A task that outlived its parent's wait is still recorded in the durable
@@ -1307,6 +1301,23 @@ export const TaskTool = Tool.define(
             }
           }
         }
+      }
+
+      if (retrieveOnly) {
+        return yield* Effect.fail(
+          new Error(`No durable task record found for task_id ${String(params.task_id)} to retrieve`),
+        )
+      }
+      if (!next) {
+        return yield* Effect.fail(new Error(`Unknown agent type: ${subagentType} is not a valid agent type`))
+      }
+      // A hidden agent (title, summary, compaction, ...) is a system helper, not
+      // a callable subagent. The prompt's callable-subagent list filters hidden
+      // agents, so admission must apply the SAME eligibility rule: a permission
+      // grant naming a hidden agent does not make it spawnable, and the prompt
+      // cannot disagree with what the task tool will accept.
+      if (!isCallableSubagent(next)) {
+        return yield* Effect.fail(new Error(`Agent type "${subagentType}" is not a callable subagent`))
       }
 
       const session = params.task_id

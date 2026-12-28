@@ -126,8 +126,9 @@ export async function evidenceCommand(
       if (!engagementId || !packageId) {
         return "Usage: evidence show <engagement-id> <package-id>"
       }
-      // Pass encryption context if master key is cached
-      const masterKey = EncryptionManager.getCachedMasterKey() ?? undefined
+      // Load the key (not only the short-lived cache) so verification after
+      // a restart still works.
+      const masterKey = EncryptionManager.loadKeySync() ?? undefined
       const result = await verifyPackage(evidenceBaseDir, engagementId, packageId, { masterKey })
       lines.push(`Package ID: ${result.packageId}`)
       lines.push(`Valid: ${result.valid}`)
@@ -188,8 +189,9 @@ export async function evidenceCommand(
       if (!engagementId || !packageId) {
         return "Usage: evidence verify-package <engagement-id> <package-id>"
       }
-      // Pass encryption context if master key is cached
-      const masterKey = EncryptionManager.getCachedMasterKey() ?? undefined
+      // Load the key (not only the short-lived cache) so verification after
+      // a restart still works.
+      const masterKey = EncryptionManager.loadKeySync() ?? undefined
       const result = await verifyPackage(evidenceBaseDir, engagementId, packageId, { masterKey })
       const fingerprint = result.keyId ? `, key id ${result.keyId}` : ""
       if (result.authenticated) {

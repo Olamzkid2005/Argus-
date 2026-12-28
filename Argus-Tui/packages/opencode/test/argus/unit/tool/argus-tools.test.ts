@@ -886,7 +886,8 @@ describe("engagement binding", () => {
         },
         () => {
           expect(engagementForRun("https://first.example")).toBe("ENG-run-first")
-          expect(engagementForRun("https://second.example")).toBe("ENG-run-first")
+          expect(engagementForRun("https://first.example/admin")).toBe("ENG-run-first")
+          expect(engagementForRun("https://second.example")).toBeUndefined()
           expect(readFileSync(log, "utf-8").trim().split("\n")).toHaveLength(1)
         },
       )

@@ -183,11 +183,23 @@ export class CredentialStore {
       writeFileSync(resolved, encrypted)
       _warnedPaths.delete(`${resolved}|plaintext`)
     } else {
-      // No master key available — write as plaintext with warning
+      const override = [
+        process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK,
+        process.env.ARGUS_ALLOW_UNENCRYPTED_STORAGE,
+      ]
+        .map((value) => (value || "").trim().toLowerCase())
+        .some((value) => ["1", "true", "yes"].includes(value))
+      if (!override) {
+        throw new Error(
+          `Cannot save credentials to ${resolved}: no master key could be loaded. ` +
+            "Refusing to write credentials in plaintext. Run `argus encryption init`, " +
+            "or explicitly opt out with ARGUS_ALLOW_PLAINTEXT_FALLBACK=1.",
+        )
+      }
       warnOnce(
         `${resolved}|plaintext-write`,
-        `[Argus] WARNING: Saving credentials to ${resolved} in plaintext. ` +
-        "Run `argus encryption init` to enable encryption at rest.",
+        `[Argus] WARNING: Saving credentials to ${resolved} in plaintext ` +
+          "(explicit operator override). Run `argus encryption init` to enable encryption at rest.",
       )
       writeFileSync(resolved, JSON.stringify(data, null, 2))
     }

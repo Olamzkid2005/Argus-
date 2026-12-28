@@ -893,6 +893,18 @@ def _spec_recall_block(
             tenant_id = str(row[0] or "").strip() if row else ""
             if tenant_id:
                 service = SpecService(store=get_spec_store(str(db_path)))
+            else:
+                return {
+                    "available": False,
+                    "objective": query,
+                    "reason": (
+                        "engagement has no owning tenant; SPEC recall is refused"
+                    ),
+                    "applicable_count": 0,
+                    "candidates": [],
+                    "packet": "",
+                    "intents": [],
+                }
 
         if service is None:
             service = SpecService()
