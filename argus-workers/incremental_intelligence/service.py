@@ -1847,6 +1847,13 @@ class IncrementalIntelligenceService:
                 )
                 result.skipped += 1
                 continue
+            if not record.has_consistent_provenance():
+                result.errors.append(
+                    f"experience {record.experience_id}: the SPEC record's "
+                    "evidence engagement differs from its source engagement"
+                )
+                result.skipped += 1
+                continue
             try:
                 state = str(record.state or "")
                 if _is_verified_spec_record(record):

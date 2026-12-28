@@ -357,7 +357,10 @@ mismatched rows never consume result slots or hide valid records. Upserts also
 synchronize the projected provenance columns. Read boundaries apply the Python
 check as defense in depth. Incremental Intelligence accumulation explicitly
 reads inconsistent rows so it can reject and report them instead of silently
-omitting them. An operator can list such rows in an existing database with
+omitting them. It applies the consistency check to every SPEC record before
+branching by record kind or state, so diagnostic, stale and invalidated records
+cannot enter intelligence or mutate an existing head. An operator can list such
+rows in an existing database with
 `argus spec audit --engagement-id <id>` (JSON with `--json`); the audit pages
 through the whole tenant catalogue and quarantine or removal is manual.
 
