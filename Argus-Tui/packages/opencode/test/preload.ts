@@ -51,6 +51,12 @@ process.env["XDG_STATE_HOME"] = path.join(dir, "state")
 // whole suite hermetic.
 process.env["ARGUS_DATA_DIR"] = path.join(dir, "argus-data")
 
+// CI and local runs have no operator master key in this isolated data dir.
+// Protected writes would otherwise fail closed in every test that does not
+// initialise encryption itself. Explicitly opt into the plaintext test path;
+// the encryption suites clear this variable when they test the refusal.
+process.env["ARGUS_ALLOW_PLAINTEXT_FALLBACK"] = "1"
+
 // ── Argus keychain isolation ──
 // EncryptionManager reads and writes the OS keychain under service "argus",
 // account "master-key". The encryption suites call destroy() + initialize() to

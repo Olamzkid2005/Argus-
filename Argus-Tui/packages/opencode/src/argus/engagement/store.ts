@@ -1218,10 +1218,23 @@ export class EngagementStore implements IEngagementStore {
 
     const pe = this._ensureEngagementDb(engagementId)
 
+    // A dual-DB root may not have the legacy tables (for example a fresh root
+    // whose engagement was marked legacy, or an older partial schema). Only
+    // query tables that exist in the root database.
+    const rootTables = new Set(
+      this._rootSqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((row) => String((row as { name?: unknown }).name ?? "")),
+    )
+    const hasRoot = (name: string) => rootTables.has(name)
+
     // Migrate phases — use raw SQL to avoid type issues with cross-DB drizzle instances
-    const phaseRows = this.rootDb.select().from(phasesTable)
-      .where(eq(phasesTable.engagement_id, engagementId))
-      .all()
+    const phaseRows = hasRoot("phases")
+      ? this.rootDb.select().from(phasesTable)
+          .where(eq(phasesTable.engagement_id, engagementId))
+          .all()
+      : []
     for (const row of phaseRows) {
       try {
         pe.drizzle.insert(phasesTable).values(row as any).onConflictDoNothing().run()
@@ -1231,9 +1244,11 @@ export class EngagementStore implements IEngagementStore {
     }
 
     // Migrate findings
-    const findingRows = this.rootDb.select().from(findingsTable)
-      .where(eq(findingsTable.engagement_id, engagementId))
-      .all()
+    const findingRows = hasRoot("findings")
+      ? this.rootDb.select().from(findingsTable)
+          .where(eq(findingsTable.engagement_id, engagementId))
+          .all()
+      : []
     for (const row of findingRows) {
       try {
         pe.drizzle.insert(findingsTable).values(row as any).onConflictDoNothing().run()
@@ -1243,9 +1258,11 @@ export class EngagementStore implements IEngagementStore {
     }
 
     // Migrate audit_log
-    const auditRows = this.rootDb.select().from(audit_log)
-      .where(eq(audit_log.engagement_id, engagementId))
-      .all()
+    const auditRows = hasRoot("audit_log")
+      ? this.rootDb.select().from(audit_log)
+          .where(eq(audit_log.engagement_id, engagementId))
+          .all()
+      : []
     for (const row of auditRows) {
       try {
         pe.drizzle.insert(audit_log).values(row as any).onConflictDoNothing().run()
@@ -1256,18 +1273,22 @@ export class EngagementStore implements IEngagementStore {
 
     // Migrate evidence_packages → artifacts
     for (const f of findingRows) {
-      const pkgRows = this.rootDb.select().from(evidence_packages)
-        .where(eq(evidence_packages.finding_id, f.id))
-        .all()
+      const pkgRows = hasRoot("evidence_packages")
+        ? this.rootDb.select().from(evidence_packages)
+            .where(eq(evidence_packages.finding_id, f.id))
+            .all()
+        : []
       for (const pkg of pkgRows) {
         try {
           pe.drizzle.insert(evidence_packages).values(pkg as any).onConflictDoNothing().run()
         } catch (err) {
           console.warn(`[store] Migration: failed to insert evidence_package ${pkg.id}:`, (err as Error).message)
         }
-        const artRows = this.rootDb.select().from(artifacts)
-          .where(eq(artifacts.package_id, pkg.id))
-          .all()
+        const artRows = hasRoot("artifacts")
+          ? this.rootDb.select().from(artifacts)
+              .where(eq(artifacts.package_id, pkg.id))
+              .all()
+          : []
         for (const art of artRows) {
           try {
             pe.drizzle.insert(artifacts).values(art as any).onConflictDoNothing().run()
@@ -1279,9 +1300,11 @@ export class EngagementStore implements IEngagementStore {
     }
 
     // Migrate workflow_snapshots
-    const snapRows = this.rootDb.select().from(workflow_snapshots)
-      .where(eq(workflow_snapshots.engagement_id, engagementId))
-      .all()
+    const snapRows = hasRoot("workflow_snapshots")
+      ? this.rootDb.select().from(workflow_snapshots)
+          .where(eq(workflow_snapshots.engagement_id, engagementId))
+          .all()
+      : []
     for (const row of snapRows) {
       try {
         pe.drizzle.insert(workflow_snapshots).values(row as any).onConflictDoNothing().run()

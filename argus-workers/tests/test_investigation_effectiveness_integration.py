@@ -182,7 +182,10 @@ def _rate_limit_handler(agent_one_objective: str, agent_two_objective: str):
 
 def test_429_by_one_agent_changes_shared_strategy_for_the_next_agent():
     """Gate C scenario 1: shared backpressure across agents."""
-    limiter = PerHostRateLimiter(persist=False)
+    # A frozen clock makes the remaining pause deterministic: the deferred
+    # agent must see the full 0.25s Retry-After window regardless of how long
+    # process scheduling takes between the two agents.
+    limiter = PerHostRateLimiter(persist=False, clock=lambda: 1000.0)
     telemetry = BlitzTelemetry("ENG-INT", "recon", emit_log=False, persist=False)
     executed: list[dict] = []
     llm = ScriptedLLM(

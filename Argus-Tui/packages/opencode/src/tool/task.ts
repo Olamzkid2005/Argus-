@@ -17,6 +17,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import * as Log from "@opencode-ai/core/util/log"
 import { recordSubagentResult } from "@/argus/engagement/subagent-results"
 import { callCollaborationLifecycle } from "@/argus/engagement/collaboration-lifecycle"
+import { currentEngagementId } from "@/argus/engagement/run-context"
 import {
   buildProgressSnapshot,
   buildSnapshotFromText,
@@ -398,10 +399,12 @@ export const TaskTool = Tool.define(
       const engagementId =
         (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
         String(existingJob?.metadata?.engagementId ?? "").trim() ||
-        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+        (currentEngagementId() ?? "").trim()
       if (!engagementId) {
         return yield* Effect.fail(
-          new Error("Subagent supervision requires an engagement id (ARGUS_ENGAGEMENT_ID or ctx.extra.engagementId)"),
+          new Error(
+            "Subagent supervision requires an engagement id (run engagement, ARGUS_ENGAGEMENT_ID or ctx.extra.engagementId)",
+          ),
         )
       }
       if (action !== "list" && !taskIdText) {
@@ -866,7 +869,7 @@ export const TaskTool = Tool.define(
               const resumeEngagement =
                 (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
                 String(existing.metadata?.engagementId ?? "").trim() ||
-                (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+                (currentEngagementId() ?? "").trim()
               if (resumeEngagement) {
                 yield* startMonitor({
                   taskId: SessionID.make(params.task_id),
@@ -948,7 +951,7 @@ export const TaskTool = Tool.define(
         : undefined
       const engagementId =
         (typeof ctx.extra?.engagementId === "string" ? String(ctx.extra.engagementId).trim() : "") ||
-        (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+        (currentEngagementId() ?? "").trim()
       const nextSession =
         session ??
         (yield* sessions.create({
