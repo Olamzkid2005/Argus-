@@ -4,22 +4,26 @@ Status: implemented on `remediation/programme-2026-12-26` (starting from
 `4ba8897d`, M4 accepted). Independent-review remediation checkpoints:
 `6730593a`, `9bf9d267`, `d6ac2d5a`, `96f62982`, `81324636`, `d54a6778`,
 `7055247a` (plus evidence preservation checkpoints `eb15a6b1`, `259a78a4`). The
-latest patch on 2026-12-28 (after `7055247a`) enforces OS-level default-deny read
-confinement for repair/verifier shells, pins native reads to one validated file
-descriptor, and adds the corresponding production-path regressions. The
-real-agent LIVE CHECK 5 passed at `81324636`; run 9 at `d54a6778` returned
-`INSUFFICIENT_EVIDENCE` and is preserved (see §5). **M5 is awaiting independent
-review, is not approved, and nothing was merged.**
+latest patch on 2026-12-28 (after `7055247a`, checkpoint `de5017bd`) enforces
+OS-level default-deny read confinement for repair/verifier shells, pins native
+reads to one validated file descriptor, and adds the corresponding
+production-path regressions. The real-agent LIVE CHECK 5 passed at `81324636`;
+run 10 at `de5017bd` passed (2 pass, 0 fail, 26 expect() calls); run 9 at
+`d54a6778` returned `INSUFFICIENT_EVIDENCE` and is preserved (see §5). **M5 is
+awaiting independent review, is not approved, and nothing was merged.**
 
-> **LIVE CHECK 5 status:** Latest completed live run 9 (2026-12-28) returned
-> `INSUFFICIENT_EVIDENCE` for both attempts; its output is preserved in
+> **LIVE CHECK 5 status:** Latest completed live run 10 (2026-12-28, at
+> checkpoint `de5017bd`) PASSED: 2 tests passed, 0 failed, 26 expect() calls;
+> full output and real Code Refactor / Verifier transcripts are in
+> `docs/milestones/milestone-5-evidence/live-check-5-run10-de5017bd.txt`.
+> Attempt 1 returned `INSUFFICIENT_EVIDENCE` (retry), attempt 2 returned
+> `VERIFIED` with `checkedCommit === repairCommit`, final decision
+> `await_user_approval`, `autoMerged: false`. Run 8 on 2026-12-27 passed at
+> `81324636`; run 9 at `d54a6778` returned `INSUFFICIENT_EVIDENCE` and is
+> preserved in
 > `docs/milestones/milestone-5-evidence/live-check-5-run9-insufficient-evidence.txt`.
-> Run 8 on 2026-12-27 passed at `81324636` (2 tests passed, 0 failed, 26
-> expect() calls; complete output and real Code Refactor / Verifier transcripts
-> in `docs/milestones/milestone-5-evidence/live-check-5.txt`). A fresh LIVE
-> CHECK 5 run at the current patch is still required before treating M5 as
-> complete. Earlier failed or aborted live attempts are preserved separately
-> (see §5).
+> A fresh independent review is still required before treating M5 as complete.
+> Earlier failed or aborted live attempts are preserved separately (see §5).
 
 ## 1. Implementation summary
 
@@ -281,6 +285,30 @@ production Argus. It exercises the real production path:
   `LIVE5-VERIFY-TRANSCRIPT`).
 - Negative: `ignored: true`, `inFlightRepairs: 0`, `repairBranches: ""`.
 
+### Run 10 result (PASS, 2026-12-28, checkpoint `de5017bd`)
+
+- Positive test: pass (520238.56 ms); negative test: pass (1323.63 ms).
+  `2 pass, 0 fail`, 26 expect() calls, `LIVE_EXIT=0`. Full output, including
+  transcripts, is preserved in
+  `docs/milestones/milestone-5-evidence/live-check-5-run10-de5017bd.txt`.
+- `LIVE5-INVESTIGATION`: totalSteps `18040`; stepsDuringRepair `18040`;
+  stepsDuringRepairTurn `11019`; stepsDuringVerifyTurn `6642`; first step 1,
+  last step 18040 — the controlled investigation progressed during both real
+  agent turns.
+- `LIVE5-RESULT`: `started: true`; `cls: argus_defect`; attempts 2.
+  - attempt 1: verdict `INSUFFICIENT_EVIDENCE`, decision `retry` (recorded by
+    the production runner; complete verifier reply is in the evidence file).
+  - attempt 2: branch `repair/rep-my73bpvm-d045ffe0-a2`, repair commit
+    `0bb02fbe5ba44c0148b975f107c7aecaf6881b7a`, checked commit
+    `0bb02fbe5ba44c0148b975f107c7aecaf6881b7a`, verdict `VERIFIED`, decision
+    `await_user_approval`, `autoMerged: false`.
+- Real agent session IDs: repair attempt 1
+  `ses_d43f69918ffeeK80G6m2VoagGl`; verify attempt 1
+  `ses_d43f3cc16ffe79cjvXyBaW2IR7`; repair attempt 2
+  `ses_d43f22249ffevFyrxKkggk3yHn`; verify attempt 2
+  `ses_d43eff3e2ffeU1tpzdmExRCGMP`.
+- Negative: `ignored: true`, `inFlightRepairs: 0`, `repairBranches: ""`.
+
 ### Preserved failed / aborted live attempts
 
 Each failed attempt was kept as evidence while the read-only allowlist or
@@ -296,6 +324,7 @@ parser was corrected; none were discarded:
 | `live-check-5-run6-aborted.txt` | verifier hit `verifier_read_only` on stdin-pipe `bun -` / subshell grouping |
 | `live-check-5-run7-aborted.txt` | parser treated explanatory bold `Verdict: ...` prose as a malformed declaration despite a later standalone `VERIFIED` line; fixed with regression test |
 | `live-check-5-run9-insufficient-evidence.txt` | attempts 1 and 2 verifiers returned `INSUFFICIENT_EVIDENCE` (verifier boundary refused base/candidate staging commands); complete transcript and final result preserved |
+| `live-check-5-run10-de5017bd.txt` | run 10 at `de5017bd` PASSED (2 pass, 0 fail, 26 expect calls); attempt 1 `INSUFFICIENT_EVIDENCE` retry, attempt 2 `VERIFIED`; complete transcripts and result preserved |
 
 ## 6. Acceptance criteria
 
@@ -304,13 +333,13 @@ Status is based on executed evidence, not on the presence of functions.
 | Criterion | Status | Evidence |
 | --- | --- | --- |
 | AC5.1 Genuine Argus defect | PASS | classification tests (eligible with provenance; bare TypeError unresolved) + orchestrate `argus_defect` + live run 8 `cls: argus_defect` |
-| AC5.2 Investigation continues | PASS | deterministic autonomous tests (non-blocking, fire-and-forget, in-flight repair) + live run 8: `reportInternalFailure` returned <500 ms with one in-flight repair, while a controlled concurrent investigation progressed 25,276 steps, including 13,971 during the real Code Refactor turn and 11,037 during the real Verifier turn |
+| AC5.2 Investigation continues | PASS | deterministic autonomous tests (non-blocking, fire-and-forget, in-flight repair) + live run 8: `reportInternalFailure` returned <500 ms with one in-flight repair, while a controlled concurrent investigation progressed 25,276 steps, including 13,971 during the real Code Refactor turn and 11,037 during the real Verifier turn; live run 10 at `de5017bd`: 18,040 total steps, 11,019 during repair turn and 6,642 during verify turn |
 | AC5.3 Repository isolation | PASS | clone workspace with own `.git` and no `origin`; boundary + hardened shell checks; real-git tests for `git update-ref` on original `main`, direct shared-metadata writes, no-push; sandbox escape tests (python/node/substitution/wrappers/redirs/symlink); runtime-gate; verifier sandbox tests prove allowed test execution cannot modify tracked/untracked candidate files or git metadata |
-| AC5.4 Repair commit | PASS | workflow/orchestrate real commit + handover validation; live run 8 real Code Refactor created commit `5584d62cbfce79a94563fa1e3a3280d07b5a4271` in isolated branch `repair/rep-my68wee1-69ba9741-a2` |
-| AC5.5 Independent verification | PASS | detached checkout, mandatory `checkedCommit` missing/mismatch/equality tests, before/after tree and cleanliness checks, read-only verifier context and OS verify sandbox; live run 8 real Verifier returned `VERIFIED` with `checkedCommit === repairCommit` and no candidate mutation |
-| AC5.6 Rejected repair | PASS | bounded retry tests (attempt 1 insufficient/rejected → attempt 2 in its own clone/branch → verified) + retries stop at `maxAttempts` and abandon; live run 8 retried attempt 1 `INSUFFICIENT_EVIDENCE` and succeeded on attempt 2 |
-| AC5.7 No automatic integration | PASS | `autoMerged: false`; original `main` HEAD unchanged in orchestrate, real-git and live tests; handover validation; retry/abandon tests assert no integration |
-| AC5.8 Normal security failure | PASS | classification exclusion (403/401/clean scan) + orchestrate negative test + autonomous negative test + live negative test (no branch, no in-flight repair) |
+| AC5.4 Repair commit | PASS | workflow/orchestrate real commit + handover validation; live run 8 real Code Refactor created commit `5584d62cbfce79a94563fa1e3a3280d07b5a4271` in isolated branch `repair/rep-my68wee1-69ba9741-a2`; live run 10 created commit `0bb02fbe5ba44c0148b975f107c7aecaf6881b7a` in `repair/rep-my73bpvm-d045ffe0-a2` |
+| AC5.5 Independent verification | PASS | detached checkout, mandatory `checkedCommit` missing/mismatch/equality tests, before/after tree and cleanliness checks, read-only verifier context and OS verify sandbox; live run 8 real Verifier returned `VERIFIED` with `checkedCommit === repairCommit` and no candidate mutation; live run 10 returned `VERIFIED` with `checkedCommit === repairCommit` |
+| AC5.6 Rejected repair | PASS | bounded retry tests (attempt 1 insufficient/rejected → attempt 2 in its own clone/branch → verified) + retries stop at `maxAttempts` and abandon; live run 8 and run 10 both retried attempt 1 `INSUFFICIENT_EVIDENCE` and succeeded on attempt 2 |
+| AC5.7 No automatic integration | PASS | `autoMerged: false`; original `main` HEAD unchanged in orchestrate, real-git and live tests; handover validation; retry/abandon tests assert no integration; live run 10 `autoMerged: false` |
+| AC5.8 Normal security failure | PASS | classification exclusion (403/401/clean scan) + orchestrate negative test + autonomous negative test + live negative tests (run 8 and run 10: no branch, no in-flight repair) |
 
 ## 7. Remaining limitations
 
@@ -330,9 +359,11 @@ Status is based on executed evidence, not on the presence of functions.
   that attempt as `INSUFFICIENT_EVIDENCE`; bounded retry can recover (as in run
   8), and the allowlist may need extension for new read-only inspection tools.
   The OS sandbox remains the read-only enforcement.
-- LIVE CHECK 5 has not been re-run at this patch. Run 9 at `d54a6778` returned
-  `INSUFFICIENT_EVIDENCE` and its transcript/result are preserved; a fresh live
-  run at this patch is required before treating M5 as complete.
+- LIVE CHECK 5 run 10 at `de5017bd` passed (2 pass, 0 fail, 26 expect calls),
+  with complete transcripts in `live-check-5-run10-de5017bd.txt`. Run 9 at
+  `d54a6778` returned `INSUFFICIENT_EVIDENCE` and its transcript/result are
+  preserved. A fresh independent review is still required before treating M5
+  as complete.
 - Verdict parsing is strict by design: explanatory prose is ignored unless a
   valid structured declaration or a single exact standalone token is present;
   ambiguous, conflicting, malformed or missing verdicts are
@@ -392,7 +423,8 @@ treating M5 as complete.**
 Deterministic evidence at this patch covers AC5.1–AC5.8 (repair 86 pass with 2
 gated skips, self-maintenance 69 pass, task/security-role 29 pass, focused
 boundary/sandbox 47 pass, and clean typechecking). LIVE CHECK 5 passed with
-real Code Refactor and Verifier turns at commit `81324636`; run 9 at
-`d54a6778` returned `INSUFFICIENT_EVIDENCE` and is preserved. A fresh LIVE
-CHECK 5 run at this patch and fresh independent review are required before M5
-is complete. No milestone branch was created and no merge was performed.
+real Code Refactor and Verifier turns at commit `81324636`; fresh run 10 at
+`de5017bd` passed (2 pass, 0 fail, 26 expect calls) and is preserved. Run 9 at
+`d54a6778` returned `INSUFFICIENT_EVIDENCE` and is preserved. A fresh
+independent review is required before M5 is complete. No milestone branch was
+created and no merge was performed.
