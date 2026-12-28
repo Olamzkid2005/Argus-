@@ -9,8 +9,12 @@ M7.**
 
 > **LIVE CHECK 6 status:** PASSED on 2026-12-28 through the real
 > `SessionPrompt` / tool / Python / SQLite runtime path with an isolated
-> engagement, seeded SPEC knowledge and a controlled skill library. Raw output
-> is in `docs/milestones/milestone-6-evidence/live-check-6.txt`.
+> engagement, seeded SPEC knowledge and a controlled skill library. A second
+> LIVE CHECK 6 run used **real model inference** (`refuseless/qwen4-35b-abliterated`)
+> through the same runtime path and also passed. Raw output is in
+> `docs/milestones/milestone-6-evidence/live-check-6.txt` (scripted provider)
+> and `docs/milestones/milestone-6-evidence/live-check-6-real-model.txt` (real
+> model).
 >
 > **Independent review:** Finding 1 (replan path skipped role enforcement and
 > exposed replan skill guidance to Code Refactor) was independently verified
@@ -120,7 +124,7 @@ library are kept as distinct mechanisms and connected through one lifecycle:
 | `Argus-Tui/packages/opencode/test/argus/unit/skills/helpers.ts` | Fixture library helper updates | Test support for M6 skill fixtures |
 | `Argus-Tui/packages/opencode/test/argus/unit/auto-brief.test.ts` | Plan influence/exclusion and excerpt-not-full-skill assertions | Brief contract coverage |
 | `Argus-Tui/packages/opencode/test/argus/unit/auto-brief-cache.test.ts` (new) | TTL and cache-clear tests | Freshness after learning |
-| `Argus-Tui/packages/opencode/test/session/prompt.test.ts` | `[M6] LIVE CHECK 6` real runtime-path test | End-to-end M6 evidence |
+| `Argus-Tui/packages/opencode/test/session/prompt.test.ts` | `[M6] LIVE CHECK 6` real runtime-path test; `[M6] LIVE CHECK 6 (real model)` gated real-inference test | End-to-end M6 evidence with both scripted and real model turns |
 | `argus-workers/tests/test_m6_skills_spec_intelligence.py` (new) | Role activation/dispatch, unverified withholding, negative diagnostic, plan influence tests | Python M6 coverage |
 | `argus-workers/tests/test_spec_cross_engagement.py` | Now verifies SPEC does not recall, link to or learn from another engagement in a tenant, and a same-procedure failure in B cannot stale A | Engagement-boundary and proof-ingestion regression coverage |
 | `argus-workers/tests/test_spec_tenant_isolation.py`, `test_spec_experience.py`, `test_spec_staleness.py`, `test_investigation_learning_persistence.py`, `test_coordination_integration.py`, `test_spec_intent.py` | Updated same-tenant cross-engagement expectations to engagement-scoped behaviour; added cross-engagement intent test | Align existing SPEC tests with the boundary |
@@ -159,7 +163,9 @@ or intelligence store was created.
 | SPEC intent boundary test | `python3 -m pytest -q tests/test_spec_intent.py` | **PASS** — included in 67-passed focused run below | Observed run; not stored in evidence files |
 | Focused SPEC engagement-boundary suites (after proof-ingestion fix) | `python3 -m pytest -q tests/test_spec_cross_engagement.py tests/test_spec_tenant_isolation.py tests/test_spec_experience.py tests/test_spec_staleness.py tests/test_spec_intent.py` | **PASS** — 67 passed, 43.21s | Observed run; included in final combined run in `python-tests.txt` |
 | Incremental Intelligence security (after proof-ingestion fix) | `python3 -m pytest -q tests/test_incremental_intelligence_security.py` | **PASS** — 16 passed, 20.33s | Observed run; included in final combined run in `python-tests.txt` |
-| LIVE CHECK 6 (after proof-ingestion fix) | `bun test --timeout 240000 test/session/prompt.test.ts -t "LIVE CHECK 6"` | **PASS** — 1 pass, 0 fail, 79 expect() calls, 38.18s file time (test 33115.49ms) | `docs/milestones/milestone-6-evidence/live-check-6.txt` |
+| LIVE CHECK 6 (after proof-ingestion fix, scripted provider) | `bun test --timeout 240000 test/session/prompt.test.ts -t "LIVE CHECK 6"` | **PASS** — 1 pass, 0 fail, 79 expect() calls, 38.18s file time (test 33115.49ms) | `docs/milestones/milestone-6-evidence/live-check-6.txt` |
+| LIVE CHECK 6 (real model) | `ARGUS_LIVE_MODEL=1 ARGUS_TEST_ALLOW_LIVE_LLM=1 bun test --timeout 600000 test/session/prompt.test.ts -t "LIVE CHECK 6 (real model)"` | **PASS** — 1 pass, 0 fail, 65 expect() calls, 134.68s file time (test 130277.81ms), provider `refuseless`, model `qwen4-35b-abliterated`, 10 captured live provider requests | `docs/milestones/milestone-6-evidence/live-check-6-real-model.txt` |
+| LIVE CHECK 4 (real model role check) | `ARGUS_LIVE_MODEL=1 ARGUS_TEST_ALLOW_LIVE_LLM=1 bun test --timeout 300000 test/session/prompt.test.ts -t "LIVE CHECK 4 (real model)"` | **PASS** — 1 pass, 0 fail, 7 expect() calls, 44.49s file time (test 40014.89ms) | `docs/milestones/milestone-6-evidence/live-check-4-real-model.txt` |
 
 Notes:
 
@@ -181,7 +187,8 @@ Notes:
 ## 5. Live runtime check
 
 LIVE CHECK 6 is a real runtime-path test in
-`Argus-Tui/packages/opencode/test/session/prompt.test.ts`, using:
+`Argus-Tui/packages/opencode/test/session/prompt.test.ts`. The deterministic
+run uses:
 
 - the real `SessionPrompt` loop, real session storage/DB, real permission and
   tool execution, real `argus-intelligence` and `skill` tools;
@@ -189,8 +196,11 @@ LIVE CHECK 6 is a real runtime-path test in
 - an isolated temporary engagement, controlled fixture skill library and
   seeded SPEC knowledge;
 - scripted model turns at the provider boundary (`TestLLMServer`), matching
-  the accepted M2/M3/M4 runtime-test pattern. No real model inference or
-  interactive TUI rendering was used.
+  the accepted M2/M3/M4 runtime-test pattern. No interactive TUI rendering was
+  used.
+
+The gated `[M6] LIVE CHECK 6 (real model)` run uses the same runtime path and
+fixtures with real provider calls; see the real-model run section below.
 
 | Behaviour | Expected | Actual | Evidence | Result |
 | --- | --- | --- | --- | --- |
@@ -211,6 +221,40 @@ LIVE-CHECK-6 {"engagementId":"fd967f11-ed79-4c39-bf44-ba27e56ff66c", ... ,"claim
 1 pass, 0 fail, 79 expect() calls
 ```
 
+### Real-model run
+
+`[M6] LIVE CHECK 6 (real model)` repeats the M6 path with real provider calls
+instead of scripted model responses. Its assertions match the runtime events
+and inspect captured outbound provider request bodies test-side to prove the
+automatic brief reached the real model.
+
+- **Provider/model:** `refuseless/qwen4-35b-abliterated` (configured provider;
+  no credential hard-coded).
+- **Engagement:** `2ac7c066-cf94-4321-81ce-82a9484b8894`; seeded experience
+  `e2cb7cfc-41a9-40ce-9387-de979c7c092c`; learned experience
+  `7fc7fa6a-c9a8-43ab-a9a3-3573527685d8`; diagnostic experience
+  `912bd1ae-a15c-41af-ae51-a9e2f0f5320d`.
+- **Sessions:** coordinator `ses_d42b46fc6ffeM8CejWmlkG9uu4`, attacker
+  `ses_d42b2f3f4ffeD595VLTOP5UVBC`, code-refactor
+  `ses_d42b2be3cffe93My9VqLwy3NyV`.
+- **Receipt:** `skill-13bea3cd-edaa-4e64-b9d9-86154359cb23` for
+  `ctf-demo--solve-challenge`, `loaded: 1`.
+- **Captured live requests:** 10; the first coordinator request contained the
+  automatic brief, seeded experience id, role-selected skill excerpt and plan
+  influence without the full skill document. The turn-3 automatic brief
+  contained the newly learned verified experience id after the explicit brief
+  cleared the cache.
+- **Real model tool use:** the model called `argus-intelligence` and `skill`
+  in turn 1 (full document loaded), called `argus-intelligence` again in turn
+  2 (verified finding learned, failed finding recorded as diagnostic and
+  excluded from applicable recall), attacker loaded the full CTF skill, and
+  code-refactor's `skill` call was refused with a role-policy error and no
+  activation or receipt.
+- **Result:** 1 pass, 0 fail, 65 expect() calls; raw output in
+  `docs/milestones/milestone-6-evidence/live-check-6-real-model.txt`. The
+  real-model role check LIVE CHECK 4 also passed in the same run session
+  (`live-check-4-real-model.txt`).
+
 ## 6. Acceptance criteria
 
 | Criterion | Status | Evidence reference |
@@ -223,22 +267,29 @@ LIVE-CHECK-6 {"engagementId":"fd967f11-ed79-4c39-bf44-ba27e56ff66c", ... ,"claim
 | AC6.6 Subsequent recall | **PASS** | Live explicit `argus-intelligence` learned/recalled and cleared auto-brief cache; next model decision's automatic brief contained new verified id and plan influence; explicit recall included new verified id and excluded diagnostic id. TS `auto-brief-cache.test.ts` (clear makes learning visible); Python plan-influence/recall tests. |
 | M6 requirement — Incremental Intelligence project/tenant/sharing constraints | **PASS** (existing constraints preserved; suite run) | `tests/test_incremental_intelligence_security.py` passed in Python suite (cross-tenant isolation, project isolation, explicit sharing controls, non-sharing source exclusion, mixed-project provenance, secret leakage). `run_intel_brief._incremental_intelligence_block` calls the existing service `retrieve(engagement_id, ...)`, and plan influence marks the block without granting execution. No new M6-specific Incremental Intelligence live seed was added. |
 
+All six acceptance criteria are also exercised by the passed real-model
+LIVE CHECK 6 run (real `argus-intelligence` and `skill` tool calls, automatic
+brief request capture, learning/recall, attacker full load and code-refactor
+role refusal).
+
 ## 7. Remaining limitations
 
-- **Live check model boundary:** LIVE CHECK 6 uses scripted provider
-  responses (`TestLLMServer`) at the model boundary; no real LLM inference or
-  interactive TUI click-through/screenshots were used. The session, prompt
-  loop, permissions, tools, Python brief/workers and SQLite persistence are
-  real. This matches the M2/M3/M4 runtime-check pattern, but a real-model
-  run remains unverified for M6.
+- **Live check model boundary:** the original LIVE CHECK 6 retains scripted
+  provider responses (`TestLLMServer`) for determinism, and a separate gated
+  LIVE CHECK 6 run used real model inference through the same runtime path and
+  passed (`refuseless/qwen4-35b-abliterated`, 10 captured provider requests).
+  Real-model behavior depends on the external provider and prompt obedience;
+  it is re-run only with `ARGUS_LIVE_MODEL=1` and
+  `ARGUS_TEST_ALLOW_LIVE_LLM=1`. Interactive TUI click-through/screenshots
+  were not used.
 - **Independent review still open:** Finding 1 (replan path skipped role
   enforcement and exposed replan skill guidance to Code Refactor) was
   independently verified as closed in `3a649a15`. Finding 2's recall, intent,
   lineage and failure-attribution fixes were verified correct, but re-review
   found a remaining proof-ingestion gap (B could learn from A's verification
   in the same tenant), now fixed in the proof-ingestion boundary commit with
-  regression tests. Independent re-review and sign-off remain required before
-  approval.
+  regression tests. Real-model LIVE CHECK 6 and LIVE CHECK 4 passed after that
+  fix. Independent re-review and sign-off remain required before approval.
 - **PostgreSQL path not run:** one intelligence brief PostgreSQL test was
   skipped because `pgserver` is unavailable; SQLite runs passed.
 - **Scope of regression suites:** focused M6/related TS and Python suites were
@@ -282,8 +333,10 @@ LIVE-CHECK-6 {"engagementId":"fd967f11-ed79-4c39-bf44-ba27e56ff66c", ... ,"claim
   `m6-skill-tool.test.ts` and existing `test/tool/skill.test.ts`; no changes
   were made to the filesystem skill loader/registry or OpenCode slash-command
   definitions.
-- Not run: full repository test suites, `/assess` live TUI execution,
-  PostgreSQL brief test (skipped dependency), real-model provider test.
+- Live real-model checks (LIVE CHECK 4 and LIVE CHECK 6) passed; they are
+  gated separately from the normal deterministic suite.
+- Not run: full repository test suites, `/assess` live TUI execution, and the
+  PostgreSQL brief test (skipped dependency).
 
 ## 9. Independent review
 
@@ -346,8 +399,10 @@ LIVE-CHECK-6 {"engagementId":"fd967f11-ed79-4c39-bf44-ba27e56ff66c", ... ,"claim
   scoped contract.
 - **Acknowledged remaining limitations:** filesystem skills remain unrestricted
   by the Argus library role policy (documented OpenCode compatibility); one
-  PostgreSQL brief test is skipped because `pgserver` is unavailable; and
-  LIVE CHECK 6 uses scripted model responses, not real model inference.
+  PostgreSQL brief test is skipped because `pgserver` is unavailable; the
+  deterministic LIVE CHECK 6 still uses scripted model responses, while the
+  gated LIVE CHECK 6 (real model) and LIVE CHECK 4 real-model runs now pass
+  with a live configured provider.
 
 The following changes are security-sensitive and should receive independent
 review before M6 is accepted:
@@ -374,7 +429,8 @@ required independent review criterion remains open until re-review completes.
 **IMPLEMENTED — AWAITING INDEPENDENT REVIEW (NOT APPROVED, NOT MERGED).**
 
 Executed evidence covers AC6.1–AC6.6 and the M6 Incremental Intelligence
-constraint check with passed unit/integration/regression suites and a passed
+constraint check with passed unit/integration/regression suites, passing
+LIVE CHECK 4 and LIVE CHECK 6 real-model runs, and a passed scripted-provider
 LIVE CHECK 6 through the real SessionPrompt/tool/Python/SQLite path. Under
 PART 7, `ACCEPTED` requires independent review for these security-sensitive
 permission and learning-gate changes. Finding 1 was verified closed by
