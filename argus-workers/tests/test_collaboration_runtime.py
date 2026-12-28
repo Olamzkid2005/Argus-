@@ -637,3 +637,67 @@ def test_collaboration_tools_are_advertised_over_mcp_list_tools():
 
     advertised = {t["name"] for t in get_mcp_server().get_tools()}
     assert set(COLLABORATION_TOOL_NAMES) <= advertised
+
+
+# ── Delegation policy: empty parent scope defers to the engagement gate ──
+# A real root is created without an explicit scope (react_agent, blitz, TUI,
+# MCP all pass scope=None), so an empty parent scope must not veto a child that
+# narrows scope or moves to another in-scope target. Regression guard for the
+# PR #108 hardening that flipped this to fail-closed and rejected legitimate
+# sub-target delegation.
+class TestEmptyParentScopeDelegation:
+    def test_pure_policy_defers_empty_parent(self):
+        from agent.collaboration.policy import scope_covered, target_covered
+
+        assert scope_covered(["app.target.test"], []) is True
+        assert (
+            target_covered("https://app.target.test/api", "https://app.target.test", [])
+            is True
+        )
+
+    def test_pure_policy_still_rejects_escape_when_scoped(self):
+        from agent.collaboration.policy import scope_covered, target_covered
+
+        assert scope_covered(["other.example.com"], ["app.target.test"]) is False
+        assert (
+            target_covered(
+                "https://evil.example.com",
+                "https://app.target.test",
+                ["app.target.test"],
+            )
+            is False
+        )
+
+    def test_root_without_scope_allows_child_target_change(self, tmp_path):
+        auth = _authority(tmp_path)
+        root = auth.create_root(
+            "ENG-NOSCOPE",
+            role="Authority Coordinator",
+            objective="root without explicit scope",
+            target="https://app.target.test",
+        )
+        child = auth.delegate(
+            root["id"],
+            objective="probe the admin API",
+            reason="delegated",
+            target="https://app.target.test/api/admin",
+        )
+        assert child["target"] == "https://app.target.test/api/admin"
+
+    def test_root_with_scope_still_blocks_out_of_scope_target(self, tmp_path):
+        auth = _authority(tmp_path)
+        root = auth.create_root(
+            "ENG-SCOPED",
+            role="Authority Coordinator",
+            objective="root with explicit scope",
+            scope=["app.target.test"],
+            target="https://app.target.test",
+        )
+        with pytest.raises(DelegationDenied) as excinfo:
+            auth.delegate(
+                root["id"],
+                objective="pivot elsewhere",
+                reason="delegated",
+                target="https://evil.example.com",
+            )
+        assert excinfo.value.reason == "target_escape"

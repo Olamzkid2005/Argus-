@@ -242,8 +242,44 @@ const PREFIX_POSITIONALS: ReadonlySet<string> = new Set([
   "flock",
 ])
 
-const NETWORK_INDICATOR =
-  /\b(?:curl|wget|requests|httpx|aiohttp|urllib|urlopen|http\.client|urllib\.request|urllib3|socket\.|\.connect\s*\(|fetch\s*\(|axios|got\s*\(|http\.get|https\.get|net\.connect|ftplib|telnetlib|smtplib|imapclient|open_connection|create_connection|http:\/\/|https:\/\/|wss?:\/\/)\b/i
+const NETWORK_INDICATOR = new RegExp(
+  [
+    // Outbound CLI clients referenced inside scripts/heredocs.
+    String.raw`\b(?:curl|wget)\b`,
+    // Network libraries/calls, module-qualified so a bare `import requests`
+    // in an otherwise local helper does not count as network activity.
+    String.raw`\b(?:requests|httpx|aiohttp|urllib|urllib3|http\.client|ftplib|telnetlib|smtplib|imapclient|paramiko|websockets?|axios)\s*\.`,
+    String.raw`\b(?:urlopen|open_connection|create_connection|fetch|got|net\.connect|http\.get|https\.get)\s*\(`,
+    // Socket-level APIs. A bare `.connect(` is deliberately NOT an indicator:
+    // local databases (`sqlite3.connect`, `psycopg2.connect` to a local
+    // server) and other local objects use the same method name, so matching
+    // it blocked ordinary local scripts and migration tooling.
+    String.raw`\bsocket\.|\bsocket\s*\(|\bfrom\s+socket\s+import\b|\bssl\.wrap_socket\b`,
+    // Literal remote schemes, including database DSNs.
+    String.raw`\b(?:https?|wss?|ftp|sftp|ssh|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqp|amqps):\/\/`,
+  ].join("|"),
+  "i",
+)
+
+/** File extensions that are local artifacts, never a bare network host. */
+const LOCAL_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  "py", "pyc", "pyo", "json", "jsonl", "ndjson", "txt", "md", "rst", "db",
+  "sqlite", "sqlite3", "sql", "csv", "tsv", "log", "yaml", "yml", "toml",
+  "ini", "cfg", "conf", "sh", "bash", "zsh", "js", "mjs", "cjs", "ts",
+  "tsx", "jsx", "html", "htm", "css", "xml", "svg", "png", "jpg", "jpeg",
+  "gif", "webp", "pdf", "zip", "gz", "tgz", "tar", "lock", "env", "pid",
+  "sock", "tmp", "bak", "out", "err", "ipynb", "pem", "crt", "cert", "key",
+  "map", "doc", "docx", "xls", "xlsx", "pt", "onnx", "whl", "egg",
+])
+
+/** `manifest.json`, `runner.py`, `out.txt`: a quoted filename, not a host. */
+function looksLikeLocalFile(value: string): boolean {
+  const text = stripQuotes(value).replace(/[,]+$/, "")
+  const hostname = text.split("/")[0].split(":")[0].toLowerCase()
+  const dot = hostname.lastIndexOf(".")
+  if (dot === -1) return false
+  return LOCAL_FILE_EXTENSIONS.has(hostname.slice(dot + 1))
+}
 
 const URL_PATTERN = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s'"`<>|;]+/gi
 
@@ -360,9 +396,49 @@ export function tokenize(segment: string): string[] {
   return tokens
 }
 
+/** git subcommands that open a network connection. */
+const GIT_NETWORK_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "clone",
+  "fetch",
+  "pull",
+  "push",
+  "ls-remote",
+  "submodule",
+  "send-email",
+])
+
+/** git global options whose value is the next token, not the subcommand. */
+const GIT_GLOBAL_ARG_FLAGS: ReadonlySet<string> = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config-env",
+  "--exec-path",
+  "--super-prefix",
+  "--list-cmds",
+])
+
+/** The git subcommand, skipping global options and their values. */
+function gitSubcommand(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (!arg) continue
+    if (arg.startsWith("-")) {
+      const flag = arg.split("=")[0]
+      if (!arg.includes("=") && GIT_GLOBAL_ARG_FLAGS.has(flag)) i++
+      continue
+    }
+    return arg
+  }
+  return undefined
+}
+
 function looksLikeHost(value: string): boolean {
   const text = stripQuotes(value).replace(/[,]+$/, "")
   if (!text || text.startsWith("-") || text.startsWith("/") || text.startsWith(".")) return false
+  if (!text.includes("://") && looksLikeLocalFile(text)) return false
   if (text.includes("=") && !text.includes("://")) return false
   if (text.includes("@")) {
     const host = text.slice(text.lastIndexOf("@") + 1)
@@ -400,7 +476,8 @@ function collectQuotedHosts(text: string, out: string[]): void {
   let match: RegExpExecArray | null
   while ((match = pattern.exec(text)) !== null) {
     const host = match[1]
-    if (host && !out.some((item) => hostFromDestination(item) === hostFromDestination(host))) {
+    if (!host || looksLikeLocalFile(host)) continue
+    if (!out.some((item) => hostFromDestination(item) === hostFromDestination(host))) {
       out.push(host)
     }
   }
@@ -594,20 +671,22 @@ function analyzeSegment(segment: string, out: ShellAnalysis, depth: number, opts
     return
   }
 
-  out.isNetwork = true
-  out.tools.push(cmd)
-
-  // git only reaches the network for these subcommands.
+  // git and openssl are in NETWORK_TOOLS because some of their subcommands reach
+  // the network. Local subcommands (`git status`, `git log`, `git add`,
+  // `git commit`, `git diff`, `openssl rand`, ...) are local computation and
+  // must return before the analysis is marked as network: otherwise the gate
+  // sees a network command with no destination and refuses every local git call.
   if (cmd === "git") {
-    const sub = args.find((arg) => !arg.startsWith("-"))
-    if (!sub || !["clone", "fetch", "pull", "push", "ls-remote", "submodule", "send-email"].includes(sub)) {
-      return
-    }
+    const sub = gitSubcommand(args)
+    if (!sub || !GIT_NETWORK_SUBCOMMANDS.has(sub)) return
   }
   if (cmd === "openssl") {
     const sub = args.find((arg) => !arg.startsWith("-"))
     if (sub !== "s_client" && sub !== "s_time") return
   }
+
+  out.isNetwork = true
+  out.tools.push(cmd)
 
   const destinations: string[] = []
   collectUrlLikes(segment, destinations)

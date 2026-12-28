@@ -100,13 +100,56 @@ const SCRATCH_SUFFIXES = [
  */
 const MIN_DIRECTORY_SWEEP_AGE_MS = 60_000
 
+/** Wall-clock time (ms) this process started; lets a reader spot a reused PID. */
+const PROCESS_START_MS = Math.round(Date.now() - process.uptime() * 1000)
+
 /**
- * Remove the scratch files for one encrypted DB path.
- *
- * @param encryptedDbPath path to the encrypted `.db` (not the scratch file)
- * @param olderThanMs only remove scratch files at least this old (0 = all)
- * @returns the paths removed
+ * A live foreign owner marker older than this is treated as a reused PID rather
+ * than a real session. The bound only applies to the background directory sweep,
+ * and only when the scratch copy has also been untouched for as long, so an
+ * actively-used (or recently-used) session is never reclaimed.
  */
+const MAX_STALE_OWNER_AGE_MS = 24 * 60 * 60 * 1000
+
+interface OwnerMarker {
+  pid: number
+  /** Process start time (epoch ms); 0 for legacy bare-integer markers. */
+  start: number
+}
+
+/** Read the owner sidecar, tolerating both the legacy integer and JSON forms. */
+function _readOwnerMarker(ownerPath: string): OwnerMarker | null {
+  try {
+    if (!existsSync(ownerPath)) return null
+    const text = readFileSync(ownerPath, "utf-8").trim()
+    if (text.startsWith("{")) {
+      const parsed = JSON.parse(text) as { pid?: unknown; start?: unknown }
+      const pid = Number(parsed.pid)
+      if (!Number.isInteger(pid) || pid <= 0) return null
+      const start = Number(parsed.start)
+      return { pid, start: Number.isFinite(start) ? start : 0 }
+    }
+    const pid = parseInt(text, 10)
+    if (!Number.isInteger(pid) || pid <= 0) return null
+    return { pid, start: 0 }
+  } catch {
+    return null
+  }
+}
+
+/** Write this process's ownership marker (best-effort; not required to open). */
+function _writeOwnerMarker(ownerPath: string): void {
+  try {
+    writeFileSync(
+      ownerPath,
+      JSON.stringify({ pid: process.pid, start: PROCESS_START_MS }),
+      { mode: 0o600 },
+    )
+  } catch {
+    /* marker is a recovery aid, not required to open */
+  }
+}
+
 function _pidIsAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
@@ -118,29 +161,64 @@ function _pidIsAlive(pid: number): boolean {
   }
 }
 
-export function sweepEngagementScratchFiles(encryptedDbPath: string, olderThanMs = 0): string[] {
+/** True when an unencrypted scratch copy of this database exists on disk. */
+function _scratchExists(encryptedDbPath: string): boolean {
+  return SCRATCH_SUFFIXES.some((suffix) => existsSync(encryptedDbPath + suffix))
+}
+
+/** True when the marker and the primary scratch copy have both been idle ≥ MAX. */
+function _ownerLooksReclaimedByPidReuse(ownerPath: string, encryptedDbPath: string): boolean {
+  try {
+    if (Date.now() - statSync(ownerPath).mtimeMs < MAX_STALE_OWNER_AGE_MS) return false
+    const decrypted = encryptedDbPath + TEMP_SUFFIX
+    if (!existsSync(decrypted)) return true
+    return Date.now() - statSync(decrypted).mtimeMs >= MAX_STALE_OWNER_AGE_MS
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Remove the scratch files for one encrypted DB path.
+ *
+ * @param encryptedDbPath path to the encrypted `.db` (not the scratch file)
+ * @param olderThanMs only remove scratch files at least this old (0 = all)
+ * @param options.reclaimStaleOwner reclaim a scratch copy whose owner PID is
+ *   alive but is almost certainly reused (marker and scratch both idle ≥ MAX).
+ *   Only the background directory sweep sets this; `_open`/`close` never reclaim
+ *   a live foreign owner's copy.
+ * @returns the paths removed
+ */
+export function sweepEngagementScratchFiles(
+  encryptedDbPath: string,
+  olderThanMs = 0,
+  options: { reclaimStaleOwner?: boolean } = {},
+): string[] {
   const removed: string[] = []
   const ownerPath = encryptedDbPath + OWNER_SUFFIX
   let effectiveOlderThan = olderThanMs
   let liveOwner = false
-  try {
-    if (existsSync(ownerPath)) {
-      const recorded = parseInt(readFileSync(ownerPath, "utf-8").trim(), 10)
-      if (!_pidIsAlive(recorded)) {
-        // The session that created this scratch copy is gone (crash/SIGKILL):
-        // its plaintext file is stale regardless of how recently it was made.
-        effectiveOlderThan = 0
-      } else if (recorded !== process.pid) {
-        // Any other live process owns this scratch copy, even on an explicit
-        // full sweep (olderThanMs = 0); deleting it would corrupt that session.
-        liveOwner = true
-      }
+  const owner = _readOwnerMarker(ownerPath)
+  if (owner) {
+    if (owner.pid === process.pid) {
+      // Our own marker: the scratch copy is ours to clean up.
+    } else if (!_pidIsAlive(owner.pid)) {
+      // The session that created this scratch copy is gone (crash/SIGKILL):
+      // its plaintext file is stale regardless of how recently it was made.
+      effectiveOlderThan = 0
+    } else if (
+      !options.reclaimStaleOwner ||
+      !_ownerLooksReclaimedByPidReuse(ownerPath, encryptedDbPath)
+    ) {
+      // A different live process owns this copy and it is not provably a reused
+      // PID; deleting it would corrupt that session.
+      liveOwner = true
+    } else {
+      // PID is alive, but marker and scratch were both untouched for a long
+      // time: a reused PID from a crashed run. Reclaim it.
+      effectiveOlderThan = 0
     }
-  } catch {
-    /* an unreadable marker falls back to the age heuristic */
   }
-  // A live owner keeps its working copy; a directory sweep must not delete the
-  // plaintext database of another running session even if its mtime is old.
   if (liveOwner) return removed
   for (const suffix of SCRATCH_SUFFIXES) {
     const candidate = encryptedDbPath + suffix
@@ -196,7 +274,11 @@ export function sweepEngagementsDir(
     } catch {
       continue
     }
-    removed.push(...sweepEngagementScratchFiles(join(dir, "engagement.db"), olderThanMs))
+    removed.push(
+      ...sweepEngagementScratchFiles(join(dir, "engagement.db"), olderThanMs, {
+        reclaimStaleOwner: true,
+      }),
+    )
   }
   return removed
 }
@@ -305,11 +387,25 @@ export class EncryptedDbHandle {
     // branch overwrites it, but the create-fresh branch *opens* it — and a
     // stale file would then be read as if it were a database (SQLITE_NOTADB).
     sweepEngagementScratchFiles(this.encryptedDbPath)
+    // Refuse a concurrent open from another process: two processes decrypting to
+    // the same scratch path would corrupt each other. This fails closed; a stale
+    // marker whose scratch copy is already gone is simply replaced below.
+    const ownerPath = this.encryptedDbPath + OWNER_SUFFIX
+    const existingOwner = _readOwnerMarker(ownerPath)
+    if (
+      existingOwner &&
+      existingOwner.pid !== process.pid &&
+      _pidIsAlive(existingOwner.pid) &&
+      _scratchExists(this.encryptedDbPath)
+    ) {
+      throw new EncryptedDbError(
+        `another live process (pid ${existingOwner.pid}) is using this engagement database; refusing a concurrent open`,
+        "CONCURRENT_OPEN",
+      )
+    }
     // Mark ownership of the plaintext scratch copy so a crashed process's
     // leftover is identifiable as stale even on the very next startup.
-    try {
-      writeFileSync(this.encryptedDbPath + OWNER_SUFFIX, String(process.pid), { mode: 0o600 })
-    } catch { /* marker is a recovery aid, not required to open */ }
+    _writeOwnerMarker(ownerPath)
 
     if (existsSync(this.encryptedDbPath)) {
       // ── Existing encrypted DB — decrypt and load ──
