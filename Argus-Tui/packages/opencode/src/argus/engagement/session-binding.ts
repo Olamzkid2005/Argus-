@@ -387,10 +387,31 @@ export function ensureSessionBinding(
       try: () => pending!,
       catch: asBindingError,
     })
+    // The creation lock is keyed by session, so a concurrent request for a
+    // different target can await a promise created for the first target. Never
+    // bind that engagement to the wrong target.
+    if (wanted && !targetsMatch(created.target, wanted)) {
+      return yield* Effect.fail(
+        new EngagementBindingError(
+          `concurrent engagement binding for this session created target '${created.target}'; ` +
+            `refusing to attribute target '${wanted}' to it. Open a new session for a different target.`,
+        ),
+      )
+    }
     // Another tool call in the same session may have bound while we waited for
     // the shared creation promise; re-resolve before writing.
     const raced = yield* resolveSessionBinding(sessions, sessionID)
-    if (raced) return raced
+    if (raced) {
+      if (wanted && !targetsMatch(raced.target, wanted)) {
+        return yield* Effect.fail(
+          new EngagementBindingError(
+            `this session is bound to engagement ${raced.engagementId} for target '${raced.target}'; ` +
+              `refusing to attribute target '${wanted}' to it. Open a new session for a different target.`,
+          ),
+        )
+      }
+      return raced
+    }
     const binding: EngagementBinding = {
       engagementId: created.engagementId,
       target: created.target,

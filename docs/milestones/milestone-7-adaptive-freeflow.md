@@ -1,8 +1,10 @@
 # Milestone 7 — adaptive free-flow investigation and dynamic TODO
 
 Status: implemented and self-reviewed on `remediation/programme-2026-12-26`
-(working tree on top of the Milestone 6 baseline). Changes are uncommitted.
-**M7 is awaiting independent review.** The existing untracked report files in
+(commit `4acbd61a`). Independent review on 2026-12-28 fixed: local/IP target
+extraction (`localhost:8080`, `127.0.0.1:3000`, `[::1]:8443`), malformed-binding
+visibility, bound-target mismatch notices, session-scoped task replacement and
+the collaboration store default path. The existing untracked report files in
 `reports/` were left untouched.
 
 > **LIVE CHECK 7 status:** PASSED on 2026-12-28 through the real

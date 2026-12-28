@@ -2115,7 +2115,10 @@ def _collaboration_discoveries_block(
         }
     db = os.getenv("ARGUS_COLLABORATION_DB") or None
     try:
-        store = CollaborationStore(db or db_path)
+        # Resolve the same default store path the collaboration tool uses (env
+        # override or ~/.argus/collaboration.db). The brief's assessments
+        # db_path is not a collaboration store and must not fork discoveries.
+        store = CollaborationStore(db)
         rows = store.query_discoveries(
             engagement_id, include_superseded=False, limit=limit
         )

@@ -9,7 +9,6 @@ observability. Reuses the existing supervision store; no separate database.
 from __future__ import annotations
 
 import hashlib
-import re
 from typing import Any
 
 from .store import (
@@ -183,6 +182,12 @@ def sync_tasks(
         if replace:
             for key, current in existing.items():
                 if key in seen:
+                    continue
+                # The model-facing todo list is per session. Replacing one
+                # session's list must not cancel open tasks owned by another
+                # session/agent in the same engagement.
+                row_session = str(current.get("session_id") or "")
+                if session_id and row_session and row_session != str(session_id):
                     continue
                 status = _normalize_status(current.get("status"))
                 if status in {"pending", "in_progress"}:

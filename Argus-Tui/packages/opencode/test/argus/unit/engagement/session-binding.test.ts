@@ -128,6 +128,24 @@ describe("milestone 1 — engagement identity, session binding and isolation", (
     expect((await run(resolveSessionBinding(sessions, b)))?.engagementId).toBe(bb.engagementId)
   })
 
+  test("3b. concurrent first requests for different targets never bind the wrong target", async () => {
+    const sessions = new FakeSessions()
+    const id = sessions.seed("ses_race") as SessionID
+    const results = await Promise.allSettled([
+      run(ensureSessionBinding(sessions, id, "https://race-a.example")),
+      run(ensureSessionBinding(sessions, id, "https://race-b.example")),
+    ])
+    expect(results.filter((item) => item.status === "fulfilled")).toHaveLength(1)
+    expect(results.filter((item) => item.status === "rejected")).toHaveLength(1)
+    const stored = readEngagementBinding(sessions.rows.get("ses_race")?.metadata)
+    expect(stored).toBeDefined()
+    expect(["https://race-a.example", "https://race-b.example"]).toContain(stored!.target)
+    const rejected = results.find((item) => item.status === "rejected") as PromiseRejectedResult
+    expect(String(rejected.reason?.message ?? rejected.reason)).toMatch(
+      /refusing to attribute target|bound to engagement/,
+    )
+  })
+
   // 4. A previous engagement cannot leak into a new session.
   test("4. a new session never inherits an old engagement via global/env/disk", async () => {
     const sessions = new FakeSessions()

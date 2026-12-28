@@ -209,3 +209,68 @@ def test_unavailable_tool_forces_replan_and_alternative_todo(tmp_path, monkeypat
     assert second["available"] is True
     decisions_after = progress.list_replan_decisions("eng-m7", db_path=db_path)
     assert len(decisions_after) == len(decisions_before)
+
+
+def test_todo_replace_does_not_cancel_another_sessions_tasks(tmp_path, monkeypatch):
+    db_path = _seed(tmp_path, monkeypatch)
+    freeflow_tasks.sync_tasks(
+        "eng-m7",
+        [{"content": "Coordinator task", "status": "pending", "priority": "high"}],
+        session_id="sess-a",
+        source="brief",
+        db_path=db_path,
+    )
+    freeflow_tasks.sync_tasks(
+        "eng-m7",
+        [{"content": "Child task", "status": "pending", "priority": "high"}],
+        session_id="sess-b",
+        source="brief",
+        db_path=db_path,
+    )
+    synced = freeflow_tasks.sync_tasks(
+        "eng-m7",
+        [{"content": "Child task", "status": "in_progress", "priority": "high"}],
+        session_id="sess-b",
+        source="todo",
+        replace=True,
+        db_path=db_path,
+    )
+    assert synced["cancelled"] == 0
+    tasks = freeflow_tasks.list_tasks("eng-m7", include_cancelled=True, db_path=db_path)
+    by_content = {task["content"]: task for task in tasks}
+    assert by_content["Coordinator task"]["status"] == "pending"
+    assert by_content["Child task"]["status"] == "in_progress"
+
+
+def test_brief_reads_default_collab_store_without_env_override(tmp_path, monkeypatch):
+    db_path = _seed(tmp_path, monkeypatch)
+    monkeypatch.delenv("ARGUS_COLLABORATION_DB", raising=False)
+    collab_path = tmp_path / "default-collab.db"
+    monkeypatch.setenv("ARGUS_RUN_DB", str(collab_path))
+    authority = DelegationAuthority(store=CollaborationStore(collab_path))
+    root = authority.create_root(
+        "eng-m7",
+        role="Authority Coordinator",
+        objective="Investigate https://m7.example.test",
+        session_id="sess-m7",
+        scope=["m7.example.test"],
+        target="https://m7.example.test",
+    )
+    child = authority.delegate(root["id"], role="recon", objective="map surface", reason="map surface")
+    discovery = authority.publish_discovery(
+        child["id"],
+        "endpoint",
+        "Discovered default-store route /internal/default",
+        payload={"method": "GET"},
+        evidence_refs=["ev-m7-default"],
+    )
+    brief = build_brief(
+        "eng-m7",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        max_objectives=2,
+        session_id="sess-m7",
+    )
+    ids = [item["id"] for item in brief["collaboration_discoveries"]["discoveries"]]
+    assert discovery["id"] in ids

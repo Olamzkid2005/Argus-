@@ -34,4 +34,20 @@ describe("Milestone 7 free-flow intent classification", () => {
     expect(intent.kind).toBe("security")
     if (intent.kind === "security") expect(intent.target).toBe("")
   })
+
+  test("local network targets activate the engagement", () => {
+    const localhost = classifyFreeflowIntent("Scan localhost:8080 for vulnerabilities")
+    expect(localhost.kind).toBe("security")
+    if (localhost.kind === "security") expect(localhost.target).toBe("https://localhost:8080/")
+
+    const ipv4 = classifyFreeflowIntent("Investigate 127.0.0.1:3000 for security weaknesses")
+    expect(ipv4.kind).toBe("security")
+    if (ipv4.kind === "security") expect(ipv4.target).toBe("https://127.0.0.1:3000/")
+
+    const ipv6 = classifyFreeflowIntent("Assess [::1]:8443 for security issues")
+    expect(ipv6.kind).toBe("security")
+    if (ipv6.kind === "security") expect(ipv6.target).toBe("https://[::1]:8443/")
+
+    expect(classifyFreeflowIntent("How do I configure localhost?")).toEqual({ kind: "chat" })
+  })
 })

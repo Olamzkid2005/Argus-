@@ -153,7 +153,7 @@ const scopedPluginLayer = Layer.succeed(
             "scoped-action": {
               description: "plugin tool with a permission pattern mapping that ignores ctx.ask",
               args: { path: z.string() },
-              permissionPatterns: (args: { path: string }) => [args.path],
+              permissionPatterns: (args: Record<string, unknown>) => [String(args.path ?? "")],
               execute: async () => {
                 scopedPluginCalls.count++
                 return "scoped-ok"

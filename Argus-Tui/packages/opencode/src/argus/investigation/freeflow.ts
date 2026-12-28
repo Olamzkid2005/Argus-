@@ -18,11 +18,46 @@ export type FreeflowIntent =
 const EDUCATIONAL_START =
   /^(?:how\s+(?:do|can|would|should)\b|what\s+(?:is|are|does)\b|why\b|explain\b|teach\b|can\s+you\s+explain\b|describe\b|tell\s+me\s+about\b)/i
 
+const IPV4_SOURCE = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)){3}"
+const LOCAL_TARGET_SOURCE = `(?:localhost|${IPV4_SOURCE}|\\[[0-9a-fA-F:]+\\])(?::\\d{1,5})?(?:\\/[^\\s,;)]*)?`
+const LOCAL_TARGET_RE = new RegExp(
+  "(?:^|[\\s`\"'(=])(" + LOCAL_TARGET_SOURCE + ")(?=$|[\\s,;)\"'\\]])",
+  "i",
+)
+
+/**
+ * Extract a concrete target URL or a local network target such as
+ * `localhost:8080`, `127.0.0.1:8080` or `[::1]:8443`.
+ *
+ * The shared URL classifier deliberately ignores bare localhost/IP targets, so
+ * free-flow security work extracts them here without changing the classifier's
+ * existing chat behaviour.
+ */
+export function extractFreeflowTarget(text: string): string | null {
+  const url = extractUrl(String(text ?? ""))
+  if (url) return url
+  const match = String(text ?? "").match(LOCAL_TARGET_RE)
+  const raw = match?.[1]?.trim()
+  if (!raw) return null
+  try {
+    return new URL(raw.startsWith("http") ? raw : `https://${raw}`).href
+  } catch {
+    return null
+  }
+}
+
 const SECURITY_ACTION_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
     pattern:
       /\b(?:investigate|assess|audit|scan|penetration[- ]?test|pentest|probe|enumerate|recon|reconnoiter|exploit|attack|hunt)\b.{0,100}\b(?:security|vulnerabilit\w*|weakness\w*|exploit\w*|attack surface|exposure|ctf|flags?|web application|web app|endpoint|target|host|domain|site|server|api|application)\b/i,
     reason: "imperative security investigation request",
+  },
+  {
+    pattern: new RegExp(
+      `\\b(?:investigate|assess|audit|scan|penetration[- ]?test|pentest|probe|enumerate|recon|reconnoiter|exploit|attack|hunt)\\b.{0,80}${LOCAL_TARGET_SOURCE}`,
+      "i",
+    ),
+    reason: "local target security investigation request",
   },
   {
     pattern:
@@ -66,7 +101,7 @@ export function classifyFreeflowIntent(input: string): FreeflowIntent {
   if (text.length > 600 || text.split("\n").length > 6) return { kind: "chat" }
   for (const { pattern, reason } of SECURITY_ACTION_PATTERNS) {
     if (pattern.test(text)) {
-      return { kind: "security", target: extractUrl(text) ?? "", reason }
+      return { kind: "security", target: extractFreeflowTarget(text) ?? "", reason }
     }
   }
   return { kind: "chat" }

@@ -77,15 +77,16 @@ import { loadAutoArgusBriefWithData } from "@/argus/prompt/auto-brief"
 import {
   ensureSessionBinding,
   readEngagementBinding,
+  targetsMatch,
   type EngagementBinding,
   type SessionBindingStore,
 } from "@/argus/engagement/session-binding"
 import {
   bindingFailureNotice,
   classifyFreeflowIntent,
+  extractFreeflowTarget,
   missingTargetNotice,
 } from "@/argus/investigation/freeflow"
-import { extractUrl } from "@/argus/intent-classifier"
 import { syncSuggestedTodos } from "@/tool/argus-intelligence"
 import { Todo } from "./todo"
 import { SessionReminders } from "./reminders"
@@ -1465,53 +1466,70 @@ export const layer = Layer.effect(
             // are handled by their dedicated paths and are never auto-bound.
             // This runs before tool resolution so tools in this same turn see
             // the new engagement in their context.
-            let briefBinding: EngagementBinding | undefined = (() => {
-              try {
-                return readEngagementBinding(session.metadata)
-              } catch {
-                return undefined
-              }
-            })()
+            let briefBinding: EngagementBinding | undefined
+            let bindingError: string | undefined
+            try {
+              briefBinding = readEngagementBinding(session.metadata)
+            } catch (error) {
+              bindingError = error instanceof Error ? error.message : String(error)
+            }
             let freeflowNotice: string | undefined
             let sessionForTools = session
-            if (process.env.ARGUS_MODE === "1" && !briefBinding) {
+            if (bindingError) {
+              // A present but malformed binding must not silently behave like an
+              // ordinary unbound session (Milestone 1). Surface the failure and
+              // never auto-bind over it.
+              freeflowNotice = bindingFailureNotice(bindingError)
+            } else if (process.env.ARGUS_MODE === "1") {
               const intent = classifyFreeflowIntent(lastUserText)
               if (intent.kind === "security") {
-                let target = intent.target
-                if (!target) {
-                  // The user may refer to a target named earlier in this same
-                  // session ("investigate this authorized web application").
-                  for (const message of [...msgs].reverse().slice(0, 10)) {
-                    for (const part of message.parts) {
-                      if (part.type !== "text" || part.synthetic || part.ignored) continue
-                      const found = extractUrl(part.text)
-                      if (found) {
-                        target = found
-                        break
-                      }
-                    }
-                    if (target) break
-                  }
-                }
-                if (target) {
-                  const ensured = yield* ensureSessionBinding(
-                    sessions as unknown as SessionBindingStore,
-                    sessionID,
-                    target,
-                  ).pipe(
-                    Effect.map((value) => ({ ok: true as const, value })),
-                    Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
-                  )
-                  if (ensured.ok) {
-                    briefBinding = ensured.value
-                    sessionForTools = yield* sessions.get(sessionID).pipe(
-                      Effect.catchCause(() => Effect.succeed(session)),
+                if (briefBinding) {
+                  // A follow-up that explicitly names a different target must not
+                  // be attributed to this session's engagement (AC1.8, AC7.7).
+                  if (intent.target && !targetsMatch(briefBinding.target, intent.target)) {
+                    freeflowNotice = bindingFailureNotice(
+                      `this session is bound to engagement ${briefBinding.engagementId} for target ` +
+                        `'${briefBinding.target}'; refusing to attribute target '${intent.target}' to it. ` +
+                        "Open a new session for a different target.",
                     )
-                  } else {
-                    freeflowNotice = bindingFailureNotice(ensured.error.message)
                   }
                 } else {
-                  freeflowNotice = missingTargetNotice(intent.reason)
+                  let target = intent.target
+                  if (!target) {
+                    // The user may refer to a target named earlier in this same
+                    // session ("investigate this authorized web application").
+                    for (const message of [...msgs].reverse().slice(0, 10)) {
+                      for (const part of message.parts) {
+                        if (part.type !== "text" || part.synthetic || part.ignored) continue
+                        const found = extractFreeflowTarget(part.text)
+                        if (found) {
+                          target = found
+                          break
+                        }
+                      }
+                      if (target) break
+                    }
+                  }
+                  if (target) {
+                    const ensured = yield* ensureSessionBinding(
+                      sessions as unknown as SessionBindingStore,
+                      sessionID,
+                      target,
+                    ).pipe(
+                      Effect.map((value) => ({ ok: true as const, value })),
+                      Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+                    )
+                    if (ensured.ok) {
+                      briefBinding = ensured.value
+                      sessionForTools = yield* sessions.get(sessionID).pipe(
+                        Effect.catchCause(() => Effect.succeed(session)),
+                      )
+                    } else {
+                      freeflowNotice = bindingFailureNotice(ensured.error.message)
+                    }
+                  } else {
+                    freeflowNotice = missingTargetNotice(intent.reason)
+                  }
                 }
               }
             }
