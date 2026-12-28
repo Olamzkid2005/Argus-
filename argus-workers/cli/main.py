@@ -800,7 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
         spec_list, spec_show, spec_stats, spec_recall, spec_audit, spec_remember
     ):
         _spec_sub.add_argument("--db", "-d", default=None, help="SQLite database path")
-    for _spec_sub in (spec_list, spec_show, spec_stats, spec_audit): 
+    for _spec_sub in (spec_list, spec_show, spec_stats, spec_audit):
         _spec_sub.add_argument(
             "--engagement-id", default="",
             help=(

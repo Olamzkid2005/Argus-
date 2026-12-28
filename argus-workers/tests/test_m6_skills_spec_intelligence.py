@@ -5,12 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-
-import pytest
-
-from datetime import UTC, datetime, timedelta
 
 from supervision import capabilities, progress
 from tools import investigation_supervision, run_engagement, run_intel_brief

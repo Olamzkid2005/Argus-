@@ -440,16 +440,19 @@ class SpecLearner:
         # never become a diagnostic or experience owned by the submitting
         # engagement.
         explicit_evidence = str(submission.evidence_engagement_id or "").strip()
-        if explicit_evidence and explicit_evidence != submitting_engagement:
-            if (
+        if (
+            explicit_evidence
+            and explicit_evidence != submitting_engagement
+            and (
                 str(submission.proof_status or "").strip().lower() == REPRODUCED
                 or str(submission.verification_result_id or "").strip()
-            ):
-                return LearningDecision(
-                    False,
-                    "the verification evidence engagement differs from the "
-                    "submitting engagement; refusing to learn across engagements",
-                )
+            )
+        ):
+            return LearningDecision(
+                False,
+                "the verification evidence engagement differs from the "
+                "submitting engagement; refusing to learn across engagements",
+            )
         # The tenant is established from the engagement record, never trusted
         # from the queue job, agent, tool result or caller. A caller-supplied
         # value is only a cross-check.
