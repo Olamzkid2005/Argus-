@@ -5,6 +5,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Ripgrep } from "@opencode-ai/core/filesystem/ripgrep"
 import { assertExternalDirectoryEffect } from "./external-directory"
+import type { RepairBinding } from "@/argus/repair/boundary"
 import DESCRIPTION from "./glob.txt"
 import * as Tool from "./tool"
 import { Reference } from "@/reference/reference"
@@ -41,6 +42,18 @@ export const GlobTool = Tool.define(
 
           let search = params.path ?? ins.directory
           search = path.isAbsolute(search) ? search : path.resolve(ins.directory, search)
+          const repairBinding = ctx.extra?.["repairBinding"] as RepairBinding | undefined
+          if (repairBinding) {
+            const { REPAIR_METADATA_KEY, checkRepairToolCall } = yield* Effect.promise(
+              () => import("@/argus/repair/boundary"),
+            )
+            const violation = checkRepairToolCall({ [REPAIR_METADATA_KEY]: repairBinding }, "glob", {
+              path: search,
+            })
+            if (violation) {
+              return yield* Effect.fail(new Error(`[repair-boundary:${violation.code}] ${violation.message}`))
+            }
+          }
           yield* reference.ensure(search)
           const info = yield* fs.stat(search).pipe(Effect.catch(() => Effect.succeed(undefined)))
           if (info?.type === "File") {

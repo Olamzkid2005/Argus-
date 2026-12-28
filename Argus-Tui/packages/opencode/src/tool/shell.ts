@@ -518,6 +518,8 @@ export const ShellTool = Tool.define(
                 worktree?: string
                 repo?: string
                 repairId?: string
+                branch?: string
+                protectedRoot?: string
                 mode?: "repair" | "verify"
               }
             }
@@ -526,9 +528,8 @@ export const ShellTool = Tool.define(
       let profile: string | undefined
       let sandboxEnv: NodeJS.ProcessEnv = input.env
       if (repair) {
-        const { shellSandboxAvailable, repairSandboxProfile, verifySandboxProfile, repairShellEnv } = yield* Effect.promise(
-          () => import("@/argus/repair/boundary"),
-        )
+        const { shellSandboxAvailable, repairSandboxProfile, verifySandboxProfile, repairShellEnv, repairTempDir } =
+          yield* Effect.promise(() => import("@/argus/repair/boundary"))
         if (!shellSandboxAvailable()) {
           return yield* Effect.fail(
             new Error(
@@ -537,22 +538,23 @@ export const ShellTool = Tool.define(
           )
         }
         const worktree = repair.worktree ?? input.cwd
-        // Dedicated per-repair temp dir under the repair root (never the system
-        // temp root, so the sandbox cannot be used to touch arbitrary temp files).
+        // Dedicated per-repair temp dir, derived by the same helper the path
+        // boundary uses (never the system temp root, so the sandbox cannot be
+        // used to touch arbitrary temp files).
         const mode = repair.mode === "verify" ? "verify" : "repair"
-        const tempDir = path.join(
-          path.dirname(worktree),
-          `.tmp-${repair.repairId ?? "repair"}${mode === "verify" ? "-verify" : ""}`,
-        )
+        const tempDir = repairTempDir({
+          repairId: repair.repairId ?? "repair",
+          worktree,
+          branch: repair.branch ?? "",
+          repo: repair.repo ?? worktree,
+          protectedRoot: repair.protectedRoot,
+          mode,
+        })
         try {
           ;(yield* Effect.promise(() => import("node:fs"))).mkdirSync(tempDir, { recursive: true })
         } catch {
           // best effort; a missing temp dir simply stays read-only
         }
-        profile =
-          mode === "verify"
-            ? verifySandboxProfile({ tempDir })
-            : repairSandboxProfile(worktree, { tempDir })
         // Point tools at the writable temp dir and hand the child a minimal,
         // explicit environment: the host process environment (provider keys,
         // cloud credentials, GitHub/SSH tokens) is NOT inherited, so `env` cannot
@@ -561,6 +563,13 @@ export const ShellTool = Tool.define(
         // (which would need a write to the candidate checkout's metadata).
         sandboxEnv = repairShellEnv(input.env, { TMPDIR: tempDir })
         if (mode === "verify") sandboxEnv.GIT_OPTIONAL_LOCKS = "0"
+        // Derive the sandbox read-deny rules from the same effective sanitized
+        // environment (custom HOME/XDG directories included), not from the host
+        // process environment.
+        profile =
+          mode === "verify"
+            ? verifySandboxProfile({ tempDir, env: sandboxEnv })
+            : repairSandboxProfile(worktree, { tempDir, env: sandboxEnv })
       }
       const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, sandboxEnv, profile))
 

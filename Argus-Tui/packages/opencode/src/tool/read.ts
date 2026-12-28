@@ -3,6 +3,7 @@ import { NonNegativeInt } from "@opencode-ai/core/schema"
 import * as path from "path"
 import * as Tool from "./tool"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import type { RepairBinding } from "@/argus/repair/boundary"
 import { LSP } from "@/lsp/lsp"
 import DESCRIPTION from "./read.txt"
 import { InstanceState } from "@/effect/instance-state"
@@ -209,6 +210,21 @@ export const ReadTool = Tool.define(
       }
       if (process.platform === "win32") {
         filepath = FSUtil.normalizePath(filepath)
+      }
+      // Native filesystem tools run in the Argus process, not inside the Bash
+      // OS sandbox. In a repair/verifier session, confine reads to the assigned
+      // workspace before any stat/read, with symlinks resolved.
+      const repairBinding = ctx.extra?.["repairBinding"] as RepairBinding | undefined
+      if (repairBinding) {
+        const { REPAIR_METADATA_KEY, checkRepairToolCall } = yield* Effect.promise(
+          () => import("@/argus/repair/boundary"),
+        )
+        const violation = checkRepairToolCall({ [REPAIR_METADATA_KEY]: repairBinding }, "read", {
+          filePath: filepath,
+        })
+        if (violation) {
+          return yield* Effect.fail(new Error(`[repair-boundary:${violation.code}] ${violation.message}`))
+        }
       }
       yield* reference.ensure(filepath)
       const title = path.relative(instance.worktree, filepath)

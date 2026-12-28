@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
@@ -64,7 +64,7 @@ function gitRepo(): { dir: string; repo: string; baseSha: string } {
   return { dir, repo, baseSha: git(["rev-parse", "HEAD"]).trim() }
 }
 
-function runSandboxed(profile: string, command: string, opts: { cwd: string; env?: Record<string, string> }) {
+function runSandboxed(profile: string, command: string, opts: { cwd: string; env?: NodeJS.ProcessEnv }) {
   try {
     const out = execFileSync("sandbox-exec", ["-p", profile, "/bin/bash", "-c", command], {
       cwd: opts.cwd,
@@ -615,5 +615,69 @@ describe("milestone 5 — review round 2: native scanners and shell environment"
     expect(profile).toContain(`(deny file-read* (subpath "${real}/.aws"))`)
     expect(profile).toContain(`(deny file-read* (subpath "${real}/.config/gh"))`)
     expect(profile).toContain(`(deny file-read* (subpath "${real}/.local/share/opencode/auth.json"))`)
+  })
+
+  test("a custom XDG_DATA_HOME OpenCode auth file is denied by the effective sanitized environment", () => {
+    if (!shellSandboxAvailable()) return
+    const base = mkdtempSync(path.join(tmpdir(), "argus-m5-xdg-"))
+    try {
+      const wt = path.join(base, "wt")
+      const tmp = path.join(base, "tmp")
+      const home = path.join(base, "home")
+      const xdgData = path.join(base, "xdg-data")
+      const xdgConfig = path.join(base, "xdg-config")
+      mkdirSync(wt)
+      mkdirSync(tmp)
+      mkdirSync(path.join(home, ".ssh"), { recursive: true })
+      mkdirSync(path.join(xdgData, "opencode"), { recursive: true })
+      mkdirSync(path.join(xdgConfig, "opencode"), { recursive: true })
+
+      const secret = "XDG-FAKE-OPENCODE-AUTH-DO-NOT-LEAK-91bd"
+      const authPath = path.join(xdgData, "opencode", "auth.json")
+      const configPath = path.join(xdgConfig, "opencode", "auth.json")
+      const sshPath = path.join(home, ".ssh", "id_ed25519")
+      writeFileSync(authPath, `{"token":"${secret}"}\n`)
+      writeFileSync(configPath, `{"token":"${secret}-config"}\n`)
+      writeFileSync(sshPath, `HOME-SECRET-${secret}\n`)
+
+      const source: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: home,
+        XDG_DATA_HOME: xdgData,
+        XDG_CONFIG_HOME: xdgConfig,
+        TMPDIR: tmp,
+      }
+      const env = repairShellEnv(source, { TMPDIR: tmp })
+      // The allowlist keeps the custom HOME/XDG directories the child sees...
+      expect(env.HOME).toBe(home)
+      expect(env.XDG_DATA_HOME).toBe(xdgData)
+      expect(env.XDG_CONFIG_HOME).toBe(xdgConfig)
+
+      const realXdgData = realpathSync(xdgData)
+      const realXdgConfig = realpathSync(xdgConfig)
+      const realHome = realpathSync(home)
+      const profiles = [
+        repairSandboxProfile(wt, { tempDir: tmp, env }),
+        verifySandboxProfile({ tempDir: tmp, env }),
+      ]
+      for (const profile of profiles) {
+        // ...and the deny rules are derived from that same effective environment.
+        expect(profile).toContain(`(deny file-read* (subpath "${realXdgData}/opencode/auth.json"))`)
+        expect(profile).toContain(`(deny file-read* (subpath "${realXdgConfig}/opencode"))`)
+        expect(profile).toContain(`(deny file-read* (subpath "${realHome}/.ssh"))`)
+
+        for (const [name, target] of [
+          ["XDG_DATA_HOME opencode auth", authPath],
+          ["XDG_CONFIG_HOME opencode auth", configPath],
+          ["custom HOME ssh key", sshPath],
+        ] as const) {
+          const result = runSandboxed(profile, `cat ${JSON.stringify(target)}`, { cwd: wt, env })
+          expect(result.ok, `${name} must be denied by the sandbox`).toBe(false)
+          expect(result.out).not.toContain(secret)
+        }
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
   })
 })

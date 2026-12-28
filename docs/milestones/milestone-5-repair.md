@@ -2,19 +2,23 @@
 
 Status: implemented on `remediation/programme-2026-12-26` (starting from
 `4ba8897d`, M4 accepted). Independent-review remediation checkpoints:
-`6730593a`, `9bf9d267`, `d6ac2d5a`, `96f62982`, `81324636` (plus evidence
-preservation checkpoints `eb15a6b1`, `259a78a4`). The real-agent LIVE CHECK 5
-passed at `81324636`; docs/evidence follow in the next commit. **M5 is awaiting
-independent review, is not approved, and nothing was merged.**
+`6730593a`, `9bf9d267`, `d6ac2d5a`, `96f62982`, `81324636`, `d54a6778` (plus
+evidence preservation checkpoints `eb15a6b1`, `259a78a4`). The latest patch on
+2026-12-28 confines native filesystem tools to the assigned workspace and
+derives sandbox credential-read denies from the effective sanitized
+environment. The real-agent LIVE CHECK 5 passed at `81324636`; run 9 at
+`d54a6778` returned `INSUFFICIENT_EVIDENCE` and is preserved (see §5). **M5 is
+awaiting independent review, is not approved, and nothing was merged.**
 
-> **LIVE CHECK 5 status:** PASSED — run 8 on 2026-12-27, 2 tests passed, 0
-> failed, 26 expect() calls. Attempt 1 was `INSUFFICIENT_EVIDENCE` (read-only
-> probe errors) and retried; attempt 2 was `VERIFIED` with
-> `checkedCommit === repairCommit === 5584d62cbfce79a94563fa1e3a3280d07b5a4271`,
-> `decision: await_user_approval`, `autoMerged: false`. Complete output and real
-> Code Refactor / Verifier transcripts are in
-> `docs/milestones/milestone-5-evidence/live-check-5.txt`. Earlier failed or
-> aborted live attempts are preserved separately (see §5).
+> **LIVE CHECK 5 status:** Latest completed live run 9 (2026-12-28) returned
+> `INSUFFICIENT_EVIDENCE` for both attempts; its output is preserved in
+> `docs/milestones/milestone-5-evidence/live-check-5-run9-insufficient-evidence.txt`.
+> Run 8 on 2026-12-27 passed at `81324636` (2 tests passed, 0 failed, 26
+> expect() calls; complete output and real Code Refactor / Verifier transcripts
+> in `docs/milestones/milestone-5-evidence/live-check-5.txt`). A fresh LIVE
+> CHECK 5 run at the current patch is still required before treating M5 as
+> complete. Earlier failed or aborted live attempts are preserved separately
+> (see §5).
 
 ## 1. Implementation summary
 
@@ -47,12 +51,24 @@ A repair workflow built on the existing runtime, not a new framework:
   resolved before the check so a link inside the tree cannot point outside it.
   A malformed binding or unavailable session fails closed; an ordinary session
   is unaffected.
+- **Native filesystem read confinement** (`boundary.ts`, `src/tool/read.ts`,
+  `src/tool/grep.ts`, `src/tool/glob.ts`) — native filesystem tools run in the
+  Argus process, not inside `sandbox-exec`, so `read`, `grep`, `glob`, and
+  `list` targets are checked against the assigned workspace for both repair and
+  verifier sessions. Paths are resolved with symlinks (including dangling
+  links) before containment, relative paths resolve against the workspace,
+  and outside targets are refused even when reached through an in-workspace
+  symlink. Repair reads stay within the repair clone; verifier reads stay
+  within the detached candidate checkout. Native ReadTool/GrepTool/GlobTool
+  also enforce the binding carried in `ctx.extra.repairBinding`; ordinary
+  non-repair sessions are unchanged.
 - **Explicit tool allowlists** (`boundary.ts`) — repair and verifier modes each
   allow only explicit tool sets; unknown registry or MCP tools are refused
-  (`tool_not_allowed`) rather than passed through. Repair mode includes
-  classified repo-scan/static-analysis tools; verifier mode excludes them
-  (they run outside the shell sandbox) and allows only file reads, read-only
-  shell commands, and read-only Argus metadata tools.
+  (`tool_not_allowed`) rather than passed through. Native registry scanners
+  (`semgrep`, `gitleaks`, `bandit`, `eslint`, …) are excluded from both modes
+  because they execute outside the OS shell sandbox. Verifier mode is strictly
+  read-only: file reads, read-only shell commands, and read-only Argus metadata
+  tools only.
 - **OS-level shell confinement** (`boundary.ts` + `src/tool/shell.ts`) — a
   repair-bound session runs Bash inside `sandbox-exec` (macOS). Repair mode
   (`repairSandboxProfile`) permits writes only inside the repair clone and a
@@ -61,8 +77,11 @@ A repair workflow built on the existing runtime, not a new framework:
   exemption). Verifier mode uses a distinct `verifySandboxProfile`: only the
   private temp dir is writable; the detached candidate checkout, clone metadata
   and original git metadata are read-only, with `GIT_OPTIONAL_LOCKS=0` to stop
-  opportunistic index refreshes. On a platform with no supported sandbox,
-  repair/verifier Bash is refused rather than run unconfined.
+  opportunistic index refreshes. Credential-read denies are derived from the
+  effective sanitized shell environment (`HOME`, `XDG_CONFIG_HOME`,
+  `XDG_DATA_HOME`, plus the host roots as a fallback), so custom HOME/XDG
+  directories cannot expose credential stores. On a platform with no supported
+  sandbox, repair/verifier Bash is refused rather than run unconfined.
 - **Verifier read-only commands** (`isReadOnlyCommand`) — quote-aware segment
   splitting and a read-only allowlist covering git inspection (including
   `status`/`log`/`show`/`diff`/`rev-parse`/`cat-file`/`ls-files`/`ls-tree`/
@@ -127,17 +146,18 @@ A repair workflow built on the existing runtime, not a new framework:
 
 | File | Change |
 | --- | --- |
-| `src/argus/repair/boundary.ts` | clone-based sandbox profiles, verify-only profile, explicit repair/verifier allowlists, hardened shell checks, read-only verifier command allowlist, `update-ref` refusal |
+| `src/argus/repair/boundary.ts` | clone-based sandbox profiles, verify-only profile, explicit repair/verifier allowlists, hardened shell checks, read-only verifier command allowlist, `update-ref` refusal, native read-tool path confinement with symlink resolution, effective-environment credential deny rules, shared `repairTempDir` |
 | `src/argus/repair/workflow.ts` | separate `git clone --shared` workspace, own `.git`, `origin` removed, branch `repair/<id>` |
 | `src/argus/repair/orchestrate.ts` | detached candidate checkout, mandatory `checkedCommit`, before/after tree and cleanliness checks (incl. ignored/untracked), bounded retry loop |
 | `src/argus/repair/production-runner.ts` | real turns, fail-loud `prompt.loop()`, tool-failure → `INSUFFICIENT_EVIDENCE`, strict `parseVerdict`, diagnostic observer |
 | `src/argus/repair/autonomous.ts` | `hasRepairRunner`/`setRepairRunner`, observable missing-runner error, trigger target seam |
 | `src/argus/repair/runtime-gate` wiring | `src/session/tools.ts` passes `repairBinding`; `src/index.ts` registers production runner |
-| `src/tool/shell.ts` | repair/verify `sandbox-exec` wrapping, separate temp dirs, `GIT_OPTIONAL_LOCKS=0` in verify mode |
+| `src/tool/shell.ts` | repair/verify `sandbox-exec` wrapping, separate temp dirs, `GIT_OPTIONAL_LOCKS=0` in verify mode, sandbox deny rules derived from the sanitized child environment |
+| `src/tool/read.ts`, `src/tool/grep.ts`, `src/tool/glob.ts` | native filesystem tools enforce repair/verifier workspace confinement from the session binding before stat/read/search |
 | `src/agent/prompt/code-refactor.txt` | accurate runtime clone/branch/sandbox/prohibition instructions |
 | `src/agent/prompt/verifier.txt` | Mode 2 read-only/probe/verdict instructions |
 | `src/argus/agents/security-roles.ts` | Code Refactor role description aligned with runtime isolation |
-| `test/argus/repair/*.test.ts` | boundary, hardened probes, real-git metadata/no-push, verifier read-only tests, verdict parser, orchestrate, autonomous, sandbox/runner, production-path live check |
+| `test/argus/repair/*.test.ts` | boundary, hardened probes, real-git metadata/no-push, verifier read-only tests, verdict parser, orchestrate, autonomous, sandbox/runner, production-path live check, native filesystem boundary with fake outside credential file and symlink (repair + verifier), custom XDG_DATA_HOME deny test |
 | `docs/milestones/milestone-5-evidence/*` | actual test/live outputs and preserved failed/aborted live attempts |
 
 ## 3. Existing functionality reused
@@ -149,27 +169,29 @@ agent framework.
 
 ## 4. Tests executed
 
-Complete command output is in `docs/milestones/milestone-5-evidence/tests.txt`;
-complete live output is in `docs/milestones/milestone-5-evidence/live-check-5.txt`.
-All commands ran on branch `remediation/programme-2026-12-26` at code commit
-`81324636` and exited 0.
+### Current patch verification (2026-12-28)
+
+All commands below ran on branch `remediation/programme-2026-12-26` in the
+worktree at this patch and exited 0:
 
 | Test command | Result |
 | --- | --- |
-| `bun test --timeout 120000 test/argus/repair` | **72 pass, 2 skip (gated live), 0 fail** across 9 files, 316 expect() calls |
-| ↳ `boundary-hardened.test.ts` | 15 pass |
-| ↳ `boundary.test.ts` | 9 pass |
-| ↳ `workflow.test.ts` | 13 pass |
-| ↳ `runtime-gate.test.ts` | 2 pass |
-| ↳ `orchestrate.test.ts` | 11 pass |
-| ↳ `autonomous.test.ts` | 5 pass |
-| ↳ `sandbox-and-runner.test.ts` | 9 pass |
-| ↳ `verdict-parser.test.ts` | 8 pass |
-| ↳ `live-check-5.test.ts` | 2 skip (gated; run separately below) |
-| `bun test --timeout 120000 test/argus/self-maintenance` | 69 pass, 0 fail (7 files), 487 expect() calls |
-| `bun test --timeout 120000 test/tool/task.test.ts` | 22 pass, 0 fail, 80 expect() calls |
-| `bun run typecheck` | clean (`$ tsgo --noEmit`, exit 0) |
-| `ARGUS_LIVE_MODEL=1 ARGUS_TEST_ALLOW_LIVE_LLM=1 bun test test/argus/repair/live-check-5.test.ts` | **2 pass, 0 fail**, 26 expect() calls (726.53 s) |
+| `bun test --timeout 120000 test/argus/repair/native-filesystem-boundary.test.ts test/argus/repair/boundary.test.ts test/argus/repair/boundary-hardened.test.ts test/argus/repair/sandbox-and-runner.test.ts` | **43 pass, 0 fail**, 288 expect() calls across 4 files (40.97 s) |
+| `bun test --timeout 120000 test/argus/repair` | **82 pass, 2 skip (gated live), 0 fail**, 451 expect() calls across 10 files (142.63 s) |
+| `bun test --timeout 120000 test/argus/self-maintenance` | **69 pass, 0 fail** across 7 files (172.48 s) |
+| `bun test --timeout 120000 test/tool/task.test.ts test/argus/unit/security-roles.test.ts` | **29 pass, 0 fail**, 276 expect() calls across 2 files (23.29 s) |
+| `bun run typecheck` (`tsgo --noEmit`) | clean, exit 0 |
+
+The native filesystem boundary tests use a temporary fake credential file
+outside the assigned workspace and symlinks inside the workspace pointing to
+it. They exercise the actual production `ReadTool` (not only
+`checkRepairToolCall()`) in both repair and verifier modes, assert refusal and
+that no credential contents or line reaches model-visible output, verify
+`read`/`grep`/`glob`/`list` path checks and defaults, and assert ordinary
+non-repair reads still work. The XDG test uses a custom `XDG_DATA_HOME` with a
+fake OpenCode `auth.json`; `repairShellEnv()` keeps the directory, and both
+sandbox profiles deny reading it (and a custom HOME `.ssh` key) with no secret
+in output.
 
 The sandbox tests exercise real writes through Python, Node, shell command
 substitution, wrappers, redirections and a symlink pointing outside the repair
@@ -180,6 +202,15 @@ metadata writes/config/hooks fail under the sandbox; a direct `git push` to an
 external bare repo fails; and an allowed verifier test command can use its
 temp dir while being unable to modify tracked or untracked candidate files or
 clone metadata.
+
+### Historical run at `81324636` (2026-12-27)
+
+Complete older command output is in
+`docs/milestones/milestone-5-evidence/tests.txt`; complete live output is in
+`docs/milestones/milestone-5-evidence/live-check-5.txt`. Those results belong
+to `81324636` (repair 72 pass, self-maintenance 69 pass, task 22 pass,
+typecheck clean, live check 2 pass) and are historical, not claimed for this
+patch.
 
 ## 5. LIVE CHECK 5 (real agents)
 
@@ -244,6 +275,7 @@ parser was corrected; none were discarded:
 | `live-check-5-run5-aborted.txt` | verifier hit `verifier_read_only` on `git branch -a` |
 | `live-check-5-run6-aborted.txt` | verifier hit `verifier_read_only` on stdin-pipe `bun -` / subshell grouping |
 | `live-check-5-run7-aborted.txt` | parser treated explanatory bold `Verdict: ...` prose as a malformed declaration despite a later standalone `VERIFIED` line; fixed with regression test |
+| `live-check-5-run9-insufficient-evidence.txt` | attempts 1 and 2 verifiers returned `INSUFFICIENT_EVIDENCE` (verifier boundary refused base/candidate staging commands); complete transcript and final result preserved |
 
 ## 6. Acceptance criteria
 
@@ -262,11 +294,18 @@ Status is based on executed evidence, not on the presence of functions.
 
 ## 7. Remaining limitations
 
+- Native filesystem `read`/`grep`/`glob`/`list` are confined to the assigned
+  repair clone or detached candidate checkout; outside paths (including through
+  in-workspace symlinks) are refused. Sibling scratch files are not readable by
+  these tools.
 - The verifier command allowlist is deliberately conservative. A benign
   read-only command outside the list causes a refused tool call, which fails
   that attempt as `INSUFFICIENT_EVIDENCE`; bounded retry can recover (as in run
   8), and the allowlist may need extension for new read-only inspection tools.
   The OS sandbox remains the read-only enforcement.
+- LIVE CHECK 5 has not been re-run at this patch. Run 9 at `d54a6778` returned
+  `INSUFFICIENT_EVIDENCE` and its transcript/result are preserved; a fresh live
+  run at this patch is required before treating M5 as complete.
 - Verdict parsing is strict by design: explanatory prose is ignored unless a
   valid structured declaration or a single exact standalone token is present;
   ambiguous, conflicting, malformed or missing verdicts are
@@ -297,12 +336,25 @@ remediation checkpoints listed in the status header, with focused regression
 tests for each finding (shared git metadata/no-push, OS-level read-only
 verifier sandbox, candidate immutability before/after, explicit tool
 allowlists, strict verdict parser, fail-loud agent turns, prompt/role accuracy,
-concurrent-investigation live proof). **A fresh independent review is requested
-before treating M5 as complete.**
+concurrent-investigation live proof).
+
+Post-`d54a6778` review found one P1: native filesystem tools bypassed the
+credential-read sandbox (`checkRepairToolCall()` allowed `read` without a path
+check, while native ReadTool executes outside `sandbox-exec`), plus the
+`repairShellEnv()` / `sensitiveReadDenies()` custom HOME/XDG mismatch. This
+patch confines native `read`/`grep`/`glob`/`list` paths to the assigned
+workspace with symlink resolution, guards native ReadTool/GrepTool/GlobTool
+execution via the session repair binding, derives sandbox deny rules from the
+effective sanitized environment, and adds repair/verifier and XDG regression
+tests. **A fresh independent review is required before treating M5 as
+complete.**
 
 ## 10. Milestone verdict
 
 **IMPLEMENTED — AWAITING INDEPENDENT REVIEW (NOT APPROVED, NOT MERGED).**
-Deterministic evidence covers AC5.1–AC5.8, and LIVE CHECK 5 passed with real
-Code Refactor and Verifier turns at commit `81324636`. No milestone branch was
-created and no merge was performed.
+Deterministic evidence at this patch covers AC5.1–AC5.8 (repair,
+self-maintenance, task/security-role and typecheck suites passed). LIVE CHECK 5
+passed with real Code Refactor and Verifier turns at commit `81324636`; run 9 at
+`d54a6778` returned `INSUFFICIENT_EVIDENCE` and is preserved. A fresh LIVE
+CHECK 5 run at this patch and fresh independent review are required before M5
+is complete. No milestone branch was created and no merge was performed.

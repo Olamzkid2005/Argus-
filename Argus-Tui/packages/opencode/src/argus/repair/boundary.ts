@@ -22,7 +22,7 @@
  * sandbox is available the shell is refused rather than run unconfined.
  */
 import { spawnSync } from "node:child_process"
-import { realpathSync } from "node:fs"
+import { lstatSync, readlinkSync, realpathSync } from "node:fs"
 import path from "node:path"
 import type { SessionID } from "../../session/schema"
 import { Effect } from "effect"
@@ -50,7 +50,11 @@ function str(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
 }
 
-/** Resolve symlinks on the deepest existing ancestor so links cannot escape. */
+/**
+ * Resolve symlinks on the deepest existing ancestor so links cannot escape,
+ * including dangling links whose target does not exist yet: the link target is
+ * followed explicitly instead of being treated as an ordinary internal path.
+ */
 export function resolveReal(target: string): string {
   const absolute = path.resolve(target)
   const tail: string[] = []
@@ -60,6 +64,18 @@ export function resolveReal(target: string): string {
       const real = realpathSync(cursor)
       return tail.length ? path.join(real, ...tail.reverse()) : real
     } catch {
+      try {
+        if (lstatSync(cursor).isSymbolicLink()) {
+          const link = readlinkSync(cursor)
+          const rest = [...tail].reverse()
+          const targetPath = path.resolve(path.dirname(cursor), link)
+          cursor = rest.length ? path.join(targetPath, ...rest) : targetPath
+          tail.length = 0
+          continue
+        }
+      } catch {
+        // Missing path component; walk up to the deepest existing ancestor.
+      }
       const parent = path.dirname(cursor)
       if (parent === cursor) break
       tail.push(path.basename(cursor))
@@ -67,6 +83,25 @@ export function resolveReal(target: string): string {
     }
   }
   return absolute
+}
+
+/**
+ * The dedicated scratch directory for a repair or verifier session: a sibling
+ * of the session's worktree (never the system temp root), so the OS sandbox can
+ * allow writes there without opening arbitrary temp-file access.
+ *
+ * Both the sandbox profile and the path boundary use this single definition, so
+ * the directory the sandbox makes writable is exactly the one the boundary
+ * accepts — and nothing else. The repair id is validated so a crafted binding
+ * cannot traverse out with separators or `..`.
+ */
+export function repairTempDir(binding: RepairBinding): string {
+  const id = binding.repairId
+  if (!id || id.includes("/") || id.includes("\\") || id.includes("..")) {
+    throw new Error(`invalid repair id for a temp directory: ${id}`)
+  }
+  const base = path.dirname(path.resolve(binding.worktree))
+  return path.join(base, `.tmp-${id}${binding.mode === "verify" ? "-verify" : ""}`)
 }
 
 /**
@@ -132,13 +167,72 @@ export function checkRepairPath(binding: RepairBinding, target: string): RepairV
       message: `repair session cannot modify protected tree ${binding.protectedRoot}: ${resolved}`,
     }
   }
+  if (isInsideRoot(resolved, binding.worktree)) return undefined
+  // The session's own scratch directory is writable (the sandbox allows it too);
+  // it is derived deterministically from the binding and never the system temp root.
+  let scratch: string | undefined
+  try {
+    scratch = repairTempDir(binding)
+  } catch {
+    scratch = undefined
+  }
+  if (scratch && isInsideRoot(resolved, scratch)) return undefined
+  return {
+    code: "path_outside_worktree",
+    message: `path escapes the repair worktree ${binding.worktree}: ${resolved}`,
+  }
+}
+
+/**
+ * Check a native filesystem read tool (`read`, `grep`, `glob`, `list`) against
+ * the assigned workspace. Read tools are not used by the Bash sandbox, so the
+ * boundary must confine them separately: repair reads stay within the repair
+ * clone and verifier reads within the detached candidate checkout. Symlinks are
+ * resolved before containment, so a link inside the workspace cannot read an
+ * outside credential file.
+ */
+export function checkRepairReadPath(binding: RepairBinding, target: string): RepairViolation | undefined {
+  const resolved = resolveReal(target)
+  if (binding.protectedRoot && isInsideRoot(resolved, binding.protectedRoot)) {
+    return {
+      code: "protected_tree",
+      message: `repair session cannot read protected tree ${binding.protectedRoot}: ${resolved}`,
+    }
+  }
   if (!isInsideRoot(resolved, binding.worktree)) {
+    const scope = binding.mode === "verify" ? "detached candidate checkout" : "repair worktree"
     return {
       code: "path_outside_worktree",
-      message: `path escapes the repair worktree ${binding.worktree}: ${resolved}`,
+      message: `native read path escapes the ${scope} ${binding.worktree}: ${resolved}`,
     }
   }
   return undefined
+}
+
+function readToolTarget(tool: string, args: Record<string, unknown>): string | undefined {
+  if (tool === "read") return typeof args.filePath === "string" ? args.filePath : ""
+  if (tool === "grep" || tool === "glob") return typeof args.path === "string" ? args.path : undefined
+  if (tool === "list") return typeof args.target === "string" ? args.target : undefined
+  return undefined
+}
+
+function checkRepairFileReadToolCall(
+  binding: RepairBinding,
+  tool: string,
+  args: Record<string, unknown>,
+): RepairViolation | undefined {
+  const raw = readToolTarget(tool, args)
+  if (raw === undefined) return undefined // grep/glob/list default to the workspace root
+  if (!raw) {
+    if (tool === "read") {
+      return {
+        code: "path_outside_worktree",
+        message: "native read requires a path inside the assigned workspace",
+      }
+    }
+    return undefined
+  }
+  return checkRepairReadPath(binding, path.isAbsolute(raw) ? raw : path.join(binding.worktree, raw))
 }
 
 /** git subcommands that would integrate, publish or re-point the repair. */
@@ -338,13 +432,22 @@ export function checkRepairCommand(
 /** Shell commands the read-only verifier context may run. */
 const VERIFY_ALLOWED = [
   /^\s*git\s+(status|log|show|diff|rev-parse|cat-file|ls-files|ls-tree|blame|grep|merge-base|describe|show-ref|rev-list|for-each-ref|remote\s+-v)\b/,
+  /^\s*git\s+stash\s+list\b/,
   /^\s*git\s+branch(?:\s+(?:-a|--all|-r|--remotes|-v|-vv|--show-current|--list))?(?![\s])/,
-  /^\s*(cat|head|tail|ls|grep|rg|find|wc|stat|file|pwd|which|type|command\s+-v|uname|sw_vers|id|whoami|echo|diff|cmp|sort|uniq|cut|tr|dirname|basename|realpath|readlink|shasum|sha256sum|md5|awk|sed\s+-n)\b/,
+  /^\s*(cat|head|tail|ls|grep|rg|find|wc|stat|file|pwd|which|type|command\s+-v|uname|sw_vers|id|whoami|echo|printf|diff|cmp|sort|uniq|cut|tr|dirname|basename|realpath|readlink|shasum|sha256sum|md5|awk|sed\s+-n)\b/,
+  // Bare `env` prints only the allowlisted repair environment (see repairShellEnv).
+  /^\s*env\s*$/,
   /^\s*(bun|npm|npx|node|python3?|pytest|git)\s+(--version|-v|version)\b/,
   /^\s*(bun|npm|npx|node|python3?|pytest)\s+(-e|-c|--eval)\b/,
   /^\s*(bun|node|python3?)\s+-\s*$/,
   /^\s*(bun|npm|npx|node|python3?|pytest)\s+(test|typecheck|run\b|--test)/,
   /^\s*(bun|npm|npx)\s+(test|typecheck|vitest)\b/,
+  // The verifier may stage read-only copies of the base/candidate trees in its own
+  // scratch dir (TMPDIR; the only writable path in the verify sandbox, and the only
+  // path checkRepairPath accepts beyond the checkout). `tar -c` creates an archive;
+  // extraction is refused.
+  /^\s*mkdir\s+-p\s+\S+/,
+  /^\s*tar\s+-(?:c|cz|cj)[a-zA-Z]*\s/,
 ]
 
 export function isReadOnlyCommand(command: string): boolean {
@@ -450,6 +553,7 @@ export function checkRepairToolCall(
         message: `the verifier context may not call tool ${tool}`,
       }
     }
+    if (FILE_READ_TOOLS.has(tool)) return checkRepairFileReadToolCall(binding, tool, args)
     return undefined
   }
 
@@ -465,14 +569,12 @@ export function checkRepairToolCall(
     const workdir = typeof args.workdir === "string" && args.workdir ? args.workdir : binding.worktree
     return checkRepairCommand(binding, command, workdir)
   }
-  if (tool === "edit" || tool === "write" || tool === "read") {
+  if (tool === "edit" || tool === "write") {
     const filePath = typeof args.filePath === "string" ? args.filePath : ""
     if (!filePath) return undefined
-    // `read` is allowed outside the worktree (reading the repo is fine); only
-    // mutations are confined.
-    if (tool === "read") return undefined
     return checkRepairPath(binding, path.isAbsolute(filePath) ? filePath : path.join(binding.worktree, filePath))
   }
+  if (FILE_READ_TOOLS.has(tool)) return checkRepairFileReadToolCall(binding, tool, args)
   if (tool === "apply_patch") {
     const text = typeof args.patchText === "string" ? args.patchText : ""
     for (const match of text.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)) {
@@ -520,14 +622,17 @@ export function shellSandboxAvailable(): boolean {
  * path inside the worktree is resolved by the OS sandbox, so a link pointing
  * outside is not writable.
  */
-export function repairSandboxProfile(worktree: string, opts?: { tempDir?: string }): string {
+export function repairSandboxProfile(
+  worktree: string,
+  opts?: { tempDir?: string; env?: NodeJS.ProcessEnv },
+): string {
   const roots: string[] = [resolveReal(worktree)]
   if (opts?.tempDir) roots.push(resolveReal(opts.tempDir))
-  return sandboxProfile(roots)
+  return sandboxProfile(roots, opts?.env ?? repairShellEnv(process.env))
 }
 
-export function verifySandboxProfile(opts: { tempDir: string }): string {
-  return sandboxProfile([resolveReal(opts.tempDir)])
+export function verifySandboxProfile(opts: { tempDir: string; env?: NodeJS.ProcessEnv }): string {
+  return sandboxProfile([resolveReal(opts.tempDir)], opts.env ?? repairShellEnv(process.env))
 }
 
 /**
@@ -601,16 +706,42 @@ const SENSITIVE_READ_PATHS = [
   ".config/gcloud",
 ]
 
-function sensitiveReadDenies(): string[] {
+function sensitiveReadDenies(env: NodeJS.ProcessEnv): string[] {
   const esc = (value: string) => value.replace(/"/g, '\\"')
-  const home = resolveReal(process.env.HOME ?? "")
-  if (!home) return []
-  return SENSITIVE_READ_PATHS.map(
-    (rel) => `(deny file-read* (subpath "${esc(path.join(home, rel))}"))`,
-  )
+  const paths = new Set<string>()
+  const add = (value: string) => {
+    const real = resolveReal(value)
+    if (real) paths.add(real)
+  }
+  // Read the roots used by the actual effective sanitized environment (custom
+  // HOME/XDG directories included), and keep the host process roots as a
+  // fallback so overriding HOME cannot expose the real user's credential stores.
+  const envRoots = (key: string) => {
+    const roots: string[] = []
+    for (const source of [env, process.env]) {
+      const value = source[key]?.trim()
+      if (!value) continue
+      const real = resolveReal(value)
+      if (!roots.includes(real)) roots.push(real)
+    }
+    return roots
+  }
+  for (const home of new Set([...envRoots("HOME"), ...envRoots("USERPROFILE")])) {
+    for (const rel of SENSITIVE_READ_PATHS) add(path.join(home, rel))
+  }
+  for (const xdg of envRoots("XDG_CONFIG_HOME")) {
+    add(path.join(xdg, "opencode"))
+    add(path.join(xdg, "gh"))
+    add(path.join(xdg, "gcloud"))
+  }
+  for (const xdg of envRoots("XDG_DATA_HOME")) {
+    add(path.join(xdg, "opencode"))
+    add(path.join(xdg, "opencode", "auth.json"))
+  }
+  return [...paths].map((value) => `(deny file-read* (subpath "${esc(value)}"))`)
 }
 
-function sandboxProfile(writableRoots: string[]): string {
+function sandboxProfile(writableRoots: string[], env: NodeJS.ProcessEnv): string {
   const esc = (value: string) => value.replace(/"/g, '\\"')
   const allowed = [...new Set(writableRoots)].map(
     (root) => `(allow file-write* (subpath "${esc(root)}"))`,
@@ -621,7 +752,7 @@ function sandboxProfile(writableRoots: string[]): string {
     "(deny network*)",
     "(deny file-write*)",
     // Re-allow nothing but the writable roots after the deny above.
-    ...sensitiveReadDenies(),
+    ...sensitiveReadDenies(env),
     ...allowed,
     '(allow file-write* (literal "/dev/null"))',
     '(allow file-write* (literal "/dev/stdout"))',
