@@ -7,5 +7,5 @@
 # semgrep is a core tool in `argus doctor`'s toolchain check; install it
 # here so a fresh worker passes without a separate step.
 semgrep
-sqlmap==1.10.11
+sqlmap==1.10.12
 arjun==2.2.7
