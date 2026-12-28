@@ -1658,6 +1658,48 @@ def _summarize_replan(result: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _sanitize_replan_skill_for_role(
+    replan_block: dict[str, Any],
+    *,
+    role: str,
+    skill_policy: dict[str, Any],
+) -> dict[str, Any]:
+    """Remove replan skill guidance for roles without library skill access.
+
+    Defense in depth: the replan call is already role-gated, and this ensures a
+    brief for an ineligible role (for example code-refactor) never retains
+    selected skill data, procedures or an instructions excerpt.
+    """
+    if not replan_block or skill_policy.get("library"):
+        return replan_block
+    cleaned = dict(replan_block)
+    cleaned["activation"] = _summarize_activation(
+        {
+            "loaded": False,
+            "role": role,
+            "role_eligible": False,
+            "skill_id": "",
+            "reason": str(skill_policy.get("reason") or ""),
+        }
+    )
+    for key in ("selected_strategy", "failed_strategy"):
+        item = cleaned.get(key)
+        if not isinstance(item, dict):
+            continue
+        cleaned[key] = {
+            field: value
+            for field, value in item.items()
+            if field
+            not in {
+                "skill_id",
+                "skill_name",
+                "skill_loaded",
+                "skill_missing_dependencies",
+            }
+        }
+    return cleaned
+
+
 def _supervision_block(
     engagement_id: str,
     *,
@@ -1726,14 +1768,21 @@ def _supervision_block(
         target_value = str(goal.get("target") or target or "")
         replan_block: dict[str, Any] = {}
         replan_result: dict[str, Any] = {}
+        role_value = cap_service.normalize_skill_role(role) if str(role or "").strip() else "authority-coordinator"
+        skill_policy = cap_service.skill_policy_for_role(role_value)
         if evaluation.get("detected"):
             replan_result = prog_service.replan_investigation(
                 engagement_id,
                 objective=goal_objective,
                 target=target_value,
+                role=role_value,
                 db_path=db_path,
             )
-            replan_block = _summarize_replan(replan_result)
+            replan_block = _sanitize_replan_skill_for_role(
+                _summarize_replan(replan_result),
+                role=role_value,
+                skill_policy=skill_policy,
+            )
         strategy_status = prog_service.get_strategy_status(engagement_id, db_path=db_path)
         domain = prog_service._infer_domain(
             " ".join(
@@ -1754,8 +1803,6 @@ def _supervision_block(
             )
         )
         permitted, policy_meta = cap_service.permitted_tools_for_engagement(engagement_id)
-        role_value = cap_service.normalize_skill_role(role) if str(role or "").strip() else "authority-coordinator"
-        skill_policy = cap_service.skill_policy_for_role(role_value)
         preferred_phase = str(skill_policy.get("preferred_phase") or "recon")
         reuse_replan_skill = role_value == "authority-coordinator" and bool(skill_policy.get("library"))
         if reuse_replan_skill and replan_block.get("replanned"):

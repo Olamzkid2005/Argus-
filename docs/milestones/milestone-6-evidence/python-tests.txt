@@ -1,5 +1,5 @@
-........................................................................ [ 65%]
-.........s............................                                   [100%]
+s....................................................................... [ 63%]
+.........................................                                [100%]
 =============================== warnings summary ===============================
 ../../../argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113
   /Users/mac/Documents/Argus-/argus-workers/.venv/lib/python3.13/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.8.0) or chardet (7.7.0)/charset_normalizer (3.5.3) doesn't match a supported version!
@@ -14,4 +14,5 @@
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 =========================== short test summary info ============================
 SKIPPED [1] tests/test_run_intel_brief.py:458: pgserver unavailable for PostgreSQL intelligence brief test
-109 passed, 1 skipped, 3 warnings in 131.91s (0:02:11)
+112 passed, 1 skipped, 3 warnings in 133.46s (0:02:13)
+PY_EXIT=0

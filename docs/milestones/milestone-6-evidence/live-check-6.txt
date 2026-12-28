@@ -1,11 +1,12 @@
 bun test v1.3.14 (0d9b296a)
 
 test/session/prompt.test.ts:
-LIVE-CHECK-6 {"engagementId":"361baae8-99a8-4acd-86a4-f793ca787cc5","target":"https://ctf.example.test","seededExperienceIds":["49436cf1-1a27-46a8-96de-5be847f93f4d"],"learnedExperienceId":"24c84e17-a594-4f2d-af43-a663190319c6","diagnosticExperienceId":"2f97272f-a51a-473e-b794-4be243269899","claimedFindingWithheld":true,"coordinatorSessionId":"ses_d436a22f6ffe0DzkurfOc1Oxbw","attackerSessionId":"ses_d43698511ffeQKxZZXKanhYcsy","codeRefactorSessionId":"ses_d436973a0ffe4z1hGb9sh7s0hr","activationReceipts":[{"id":"skill-92652bb6-1e98-4eef-bcc8-2deb5af5b3b0","skill_id":"ctf-demo--solve-challenge","loaded":1}],"specRows":[{"experience_id":"49436cf1-1a27-46a8-96de-5be847f93f4d","record_kind":"experience","outcome":"verified","independently_verified":1},{"experience_id":"24c84e17-a594-4f2d-af43-a663190319c6","record_kind":"experience","outcome":"verified","independently_verified":1},{"experience_id":"2f97272f-a51a-473e-b794-4be243269899","record_kind":"diagnostic","outcome":"unsuccessful","independently_verified":0}]}
-(pass) [M6] LIVE CHECK 6 — seeded SPEC recall, skill discovery/activation, evidence-gated learning and subsequent recall [57701.25ms]
+LIVE-CHECK-6 {"engagementId":"44625e2b-4884-4948-bddf-50fa9a0d39fd","target":"https://ctf.example.test","seededExperienceIds":["9c91fde1-2c7e-4eff-bd09-361618a3434f"],"learnedExperienceId":"4918317e-8ac5-4896-bdcf-53f345fceda0","diagnosticExperienceId":"91fc894a-811e-4c8d-8034-f7063b5e0beb","claimedFindingWithheld":true,"coordinatorSessionId":"ses_d4313ccecffe31kIMq8GVesBtG","attackerSessionId":"ses_d43133f38ffehrKvCj8Xn8btUb","codeRefactorSessionId":"ses_d43132bf1ffe28Y7LRVZZ1l4bh","activationReceipts":[{"id":"skill-f6d9c806-99b4-4168-a66e-a00c4249c031","skill_id":"ctf-demo--solve-challenge","loaded":1}],"specRows":[{"experience_id":"9c91fde1-2c7e-4eff-bd09-361618a3434f","record_kind":"experience","outcome":"verified","independently_verified":1},{"experience_id":"4918317e-8ac5-4896-bdcf-53f345fceda0","record_kind":"experience","outcome":"verified","independently_verified":1},{"experience_id":"91fc894a-811e-4c8d-8034-f7063b5e0beb","record_kind":"diagnostic","outcome":"unsuccessful","independently_verified":0}]}
+(pass) [M6] LIVE CHECK 6 — seeded SPEC recall, skill discovery/activation, evidence-gated learning and subsequent recall [50631.80ms]
 
  1 pass
  63 filtered out
  0 fail
  79 expect() calls
-Ran 1 test across 1 file. [61.54s]
+Ran 1 test across 1 file. [55.29s]
+LIVE_EXIT=0

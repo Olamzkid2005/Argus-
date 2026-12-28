@@ -1816,6 +1816,7 @@ def replan_investigation(
     max_total: int | None = None,
     stagnation_seconds: float | None = None,
     permitted_tools: list[str] | None = None,
+    role: str = "",
     availability_fn: Callable[[str], bool] | None = None,
     spec_recall_fn: Callable[..., dict[str, Any]] | None = None,
     db_path: Any = None,
@@ -2284,6 +2285,7 @@ def replan_investigation(
             objective_id=objective_id,
             hypothesis_id=hypothesis_id,
             permitted_tools=permitted_tools,
+            role=role,
             availability_fn=availability_fn,
             db_path=db_path,
         )

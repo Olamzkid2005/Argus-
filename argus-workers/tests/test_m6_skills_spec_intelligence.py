@@ -10,7 +10,9 @@ from typing import Any
 
 import pytest
 
-from supervision import capabilities
+from datetime import UTC, datetime, timedelta
+
+from supervision import capabilities, progress
 from tools import investigation_supervision, run_engagement, run_intel_brief
 
 CTF_BODY = """# Solve CTF Challenge
@@ -228,6 +230,88 @@ def test_activate_skill_enforces_role_policy_and_dispatch_passes_role(tmp_path, 
     assert dedupe_attempt["loaded"] is False
     assert "outside role reporter permitted skill phases" in dedupe_attempt["reason"]
     assert len(capabilities.list_skill_invocations(engagement_id, db_path=db)) == 1
+
+
+def test_replan_investigation_enforces_role_policy_on_skill(tmp_path, monkeypatch):
+    db, engagement_id = _fixture_env(tmp_path, monkeypatch)
+
+    result = investigation_supervision.dispatch(
+        "replan",
+        {
+            "engagement_id": engagement_id,
+            "objective": "Solve the CTF challenge and capture the flag",
+            "target": "https://ctf.example.test",
+            "force": True,
+            "role": "code-refactor",
+            "db_path": str(db),
+        },
+    )
+    assert result["replanned"] is True
+    skill = result["skill"]
+    assert skill["loaded"] is False
+    assert skill["role"] == "code-refactor"
+    assert skill["role_eligible"] is False
+    assert skill["skill_id"] == ""
+    assert "does not receive Argus security library skills" in skill["reason"]
+    assert skill.get("instructions_excerpt", "") == ""
+    assert result["selected_strategy"]["skill_id"] == ""
+    assert not any(
+        "Apply loaded skill" in str(todo) for todo in result.get("todos") or []
+    )
+    assert capabilities.list_skill_invocations(engagement_id, db_path=db) == []
+
+
+def test_replan_default_role_applies_policy_and_activates_skill(tmp_path, monkeypatch):
+    db, engagement_id = _fixture_env(tmp_path, monkeypatch)
+
+    result = progress.replan_investigation(
+        engagement_id,
+        objective="Solve the CTF challenge and capture the flag",
+        target="https://ctf.example.test",
+        force=True,
+        db_path=db,
+    )
+    assert result["replanned"] is True
+    skill = result["skill"]
+    assert skill["role"] == "authority-coordinator"
+    assert skill["role_eligible"] is True
+    assert skill["loaded"] is True
+    assert skill["skill_id"] == "ctf-demo--solve-challenge"
+
+
+def test_build_brief_replan_strips_skill_for_ineligible_role(tmp_path, monkeypatch):
+    db, engagement_id = _fixture_env(tmp_path, monkeypatch)
+    progress.record_activity(
+        engagement_id,
+        "evidence",
+        payload={"summary": "earlier evidence"},
+        now_ts=datetime.now(UTC) - timedelta(hours=1),
+        db_path=db,
+    )
+
+    brief = run_intel_brief.build_brief(
+        engagement_id,
+        target="https://ctf.example.test",
+        objective="Solve the CTF challenge and capture the flag",
+        db_path=db,
+        graph=None,
+        max_objectives=2,
+        role="code-refactor",
+    )
+    assert brief["available"] is True
+    assert brief["replan"]["replanned"] is True
+    replan_activation = brief["replan"]["activation"]
+    assert replan_activation["loaded"] is False
+    assert replan_activation["role"] == "code-refactor"
+    assert replan_activation["role_eligible"] is False
+    assert replan_activation["skill_id"] == ""
+    assert replan_activation["procedures"] == []
+    assert replan_activation["instructions_excerpt"] == ""
+    assert "skill_id" not in brief["replan"]["selected_strategy"]
+    serialized = json.dumps(brief)
+    assert "FULL-PY-MARKER-CTF" not in serialized
+    assert "ctf-demo--solve-challenge" not in serialized
+    assert capabilities.list_skill_invocations(engagement_id, db_path=db) == []
 
 
 def _set_tenant(db: Path, engagement_id: str) -> str:

@@ -102,6 +102,7 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             max_total=payload.get("max_total"),
             stagnation_seconds=payload.get("stagnation_seconds"),
             permitted_tools=payload.get("permitted_tools"),
+            role=str(payload.get("role") or ""),
             db_path=db_path,
         )
     if command == "replan-outcome":

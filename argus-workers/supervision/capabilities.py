@@ -226,7 +226,9 @@ def search_skills(
             "excluded": [],
             "role": "",
         }
-    policy = skill_policy_for_role(role) if str(role or "").strip() else None
+    # An omitted role uses the default coordinator policy instead of skipping
+    # enforcement, so role gating always applies.
+    policy = skill_policy_for_role(role)
     base_response: dict[str, Any] = {
         "available": True,
         "library": str(library_root() or ""),
@@ -689,7 +691,9 @@ def activate_skill(
     if not engagement_id or not skill_id:
         return {"loaded": False, "reason": "engagement_id and skill_id are required"}
     role_value = str(role or "").strip()
-    policy = skill_policy_for_role(role_value) if role_value else None
+    # An omitted role uses the default coordinator policy instead of skipping
+    # enforcement, so role gating always applies.
+    policy = skill_policy_for_role(role_value)
     if policy is not None and not policy["library"]:
         return {
             "loaded": False,
@@ -865,7 +869,9 @@ def select_skill_for_investigation(
     and the activation result. An ineligible role receives no skill and an
     explicit reason instead of a generic empty result.
     """
-    policy = skill_policy_for_role(role) if str(role or "").strip() else None
+    # An omitted role uses the default coordinator policy instead of skipping
+    # enforcement, so role gating always applies.
+    policy = skill_policy_for_role(role)
     if policy is not None and not policy["library"]:
         return {
             "loaded": False,
