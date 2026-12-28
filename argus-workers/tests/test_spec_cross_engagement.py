@@ -12,6 +12,9 @@ experience. Cross-tenant refusals live in ``test_spec_tenant_isolation.py``.
 
 from __future__ import annotations
 
+import copy
+import uuid
+
 import pytest
 
 from spec.learner import OutcomeSubmission
@@ -395,6 +398,91 @@ def test_mismatched_stored_record_is_ignored_at_recall_and_lineage(
     # The audit reports exactly the mismatched row.
     audit = service.audit_provenance(TENANT)
     assert [r.experience_id for r in audit] == [tampered.experience_id]
+    service.stop()
+
+
+def _mismatched_copy(record, *, source: str, evidence: str, index: int):
+    clone = copy.deepcopy(record)
+    clone.experience_id = str(uuid.uuid4())
+    clone.source_engagement_id = source
+    clone.evidence_engagement_id = evidence
+    clone.submission_key = f"legacy-mismatch-{index}-{clone.experience_id}"
+    clone.created_at = f"2030-01-01T00:00:{index % 60:02d}+00:00"
+    return clone
+
+
+def test_mismatched_rows_do_not_consume_the_recall_limit(
+    store, contract, engagements
+):
+    """More mismatched rows than the query limit cannot hide a valid record."""
+    service = SpecService(store)
+    learned_b = service.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["b"], action="b-valid",
+            contract=contract,
+        ),
+    )
+    valid_id = learned_b.record.experience_id
+    base = store.get(TENANT, valid_id)
+    assert base is not None
+    # 105 newer mismatched rows exceed the 100-row recall window.
+    for index in range(105):
+        store.save(
+            _mismatched_copy(
+                base,
+                source=engagements["b"],
+                evidence=engagements["a"],
+                index=index,
+            )
+        )
+    recall_b = service.recall_for_objective(
+        "bypass a login form using default administrative credentials",
+        category="authentication-weakness",
+        environment=_environment(),
+        engagement_id=engagements["b"],
+    )
+    assert {m.record.experience_id for m in recall_b.applicable} == {valid_id}
+    service.stop()
+
+
+def test_audit_provenance_paginates_through_the_whole_catalogue(
+    monkeypatch, store, contract, engagements
+):
+    """The audit crosses page boundaries and finds every mismatch."""
+    import spec.service as service_module
+
+    monkeypatch.setattr(service_module, "_AUDIT_PAGE_SIZE", 2)
+    service = SpecService(store)
+    service.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["a"], action="a-valid",
+            contract=contract,
+        ),
+    )
+    learned_b = service.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["b"], action="b-valid",
+            contract=contract,
+        ),
+    )
+    base = store.get(TENANT, learned_b.record.experience_id)
+    assert base is not None
+    expected = []
+    for index in range(3):
+        clone = _mismatched_copy(
+            base,
+            source=engagements["b"],
+            evidence=engagements["a"],
+            index=index,
+        )
+        store.save(clone)
+        expected.append(clone.experience_id)
+    # 5 total rows with page size 2 means 3 pages.
+    audit = service.audit_provenance(TENANT)
+    assert {r.experience_id for r in audit} == set(expected)
     service.stop()
 
 

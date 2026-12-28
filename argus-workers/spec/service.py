@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 #: experience, never time.
 DEFAULT_QUEUE_SIZE = 32
 
+#: Page size for the full-catalogue provenance audit.
+_AUDIT_PAGE_SIZE = 1000
+
 
 @dataclass
 class LearningJob:
@@ -474,15 +477,28 @@ class SpecService:
 
         Reads ignore such rows at recall and lineage boundaries. This audit
         lets an operator find them in an existing database and quarantine or
-        remove them manually.
+        remove them manually. It pages through the whole catalogue so no
+        mismatch is hidden behind a row limit.
         """
         if not tenant_id:
             return []
-        return [
-            record
-            for record in self.store.list_all(tenant_id, limit=10000)
-            if not record.has_consistent_provenance()
-        ]
+        mismatched: list[Any] = []
+        offset = 0
+        while True:
+            page = self.store.list_all(
+                tenant_id, limit=_AUDIT_PAGE_SIZE, offset=offset
+            )
+            if not page:
+                break
+            mismatched.extend(
+                record
+                for record in page
+                if not record.has_consistent_provenance()
+            )
+            if len(page) < _AUDIT_PAGE_SIZE:
+                break
+            offset += len(page)
+        return mismatched
 
     def stats(self, tenant_id: str) -> dict:
         """Aggregate view of one tenant's catalogue."""

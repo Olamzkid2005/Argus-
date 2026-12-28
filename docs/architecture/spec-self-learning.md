@@ -349,9 +349,13 @@ cross-engagement intelligence.
 matching, lineage parent selection, failure attribution and the legacy
 verification-result lookup all skip a stored row whose `source_engagement_id`
 and `evidence_engagement_id` are both set and differ
-(`ExperienceRecord.has_consistent_provenance()`). An operator can list such
-rows in an existing database with `argus spec audit --engagement-id <id>`
-(JSON with `--json`) and quarantine or remove them manually.
+(`ExperienceRecord.has_consistent_provenance()`). Engagement-scoped store
+queries apply that consistency condition in SQL before `LIMIT` in both SQLite
+and PostgreSQL, so mismatched rows never consume result slots and cannot hide
+valid records; read boundaries also apply the Python check as defense in depth.
+An operator can list such rows in an existing database with
+`argus spec audit --engagement-id <id>` (JSON with `--json`); the audit pages
+through the whole tenant catalogue and quarantine or removal is manual.
 
 **A verification id is required.** `VerificationAgent._persist_result()`
 returns an empty id when persistence fails and the verification flow

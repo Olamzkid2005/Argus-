@@ -762,8 +762,14 @@ class _SQLiteSpecStore(SpecStore):
         if source_engagement_id:
             # Exact source engagement boundary. SPEC experiences and intents
             # belong to the engagement that learned them; cross-engagement
-            # reuse belongs to Incremental Intelligence.
+            # reuse belongs to Incremental Intelligence. The evidence
+            # engagement must be empty (legacy rows) or equal the source
+            # engagement, so a mismatched row never consumes a query slot.
             clauses.append("source_engagement_id = ?")
+            params.append(source_engagement_id)
+            clauses.append(
+                "COALESCE(evidence_engagement_id, '') IN ('', ?)"
+            )
             params.append(source_engagement_id)
         if after_created_at is not None and after_experience_id:
             clauses.append(
@@ -1086,8 +1092,14 @@ class _PostgresSpecStore(SpecStore):
         if source_engagement_id:
             # Exact source engagement boundary. SPEC experiences and intents
             # belong to the engagement that learned them; cross-engagement
-            # reuse belongs to Incremental Intelligence.
+            # reuse belongs to Incremental Intelligence. The evidence
+            # engagement must be empty (legacy rows) or equal the source
+            # engagement, so a mismatched row never consumes a query slot.
             clauses.append("source_engagement_id = %s")
+            params.append(source_engagement_id)
+            clauses.append(
+                "COALESCE(evidence_engagement_id, '') IN ('', %s)"
+            )
             params.append(source_engagement_id)
         if after_created_at is not None and after_experience_id:
             clauses.append(
