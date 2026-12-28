@@ -62,6 +62,33 @@ curl, python network requests, script files, nested `bash -c`, local commands,
 unresolvable destinations, webfetch allow/deny, `targetHost` canonicalization
 and `canReuseEngagement`. Result: **ALL PURE TS CHECKS PASSED**.
 
+## PostgreSQL run (after merge to master)
+
+PostgreSQL 15 was available locally. The Python 3.11 venv with `pgserver` was
+used for the database suites. Migrations were run against the app database
+(`argus_pentest`) and the test database (`argus_audit`); both had no pending
+migrations. `argus_audit` has one historical failed row for the old filename
+`065_investigation_intelligence.sql` (now `065b_...`), which is not a current
+migration and had no pending replacement.
+
+- `pytest -m requires_db`: **150 passed, 0 failed, 0 skipped** (against
+  `argus_audit`).
+- Graph/delegation/control-plane group from CI: **281 passed**.
+- Continuity, SPEC live/PostgreSQL, resume, trust-chain and intelligence
+  group: **317 passed**.
+- SQLite coordination suite: **199 passed**.
+- `estate_peer_bridge.py --selfcheck` (untracked assessment script): all
+  fixture checks passed.
+
+Two PostgreSQL failures were found and fixed:
+- `coordination/store.py`: `result_validated` was written as an integer
+  `0`/`1` into the Boolean PostgreSQL column added by migration 068. It now
+  passes a Boolean, which still maps to `0`/`1` in SQLite.
+- `tests/test_shared_intelligence_pg.py`: the `_record_subtask` helper passed
+  no canonical objective id, so the delegation store rejected it. The helper
+  now creates an `investigation_objectives` row for the engagement and passes
+  its id.
+
 ## What could NOT be run
 
 - The full TUI `bun test` suite: only the targeted files above were run, not

@@ -246,6 +246,23 @@ def _directions(engagement_id: str) -> list[dict]:
     ]
 
 
+def _create_objective(engagement_id: str) -> str:
+    """Create the canonical objective a delegation task must reference."""
+    objective_id = f"obj-{uuid.uuid4().hex[:8]}"
+    with get_db().connection() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "INSERT INTO investigation_objectives "
+                "(id, engagement_id, kind, description, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, NOW()::text, NOW()::text)",
+                (objective_id, engagement_id, "web", "derived objective"),
+            )
+        finally:
+            cursor.close()
+    return objective_id
+
+
 def _record_subtask(
     delegation,
     engagement_id: str,
@@ -257,7 +274,10 @@ def _record_subtask(
 ) -> dict:
     """Persist one real delegation subtask in the requested terminal state."""
     task = delegation.create_task(
-        engagement_id, "derived objective", intent_id=str(intent_id)
+        engagement_id,
+        "derived objective",
+        intent_id=str(intent_id),
+        objective_id=_create_objective(engagement_id),
     )
     delegation.insert_plan(
         task["id"],
