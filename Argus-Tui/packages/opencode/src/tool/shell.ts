@@ -526,7 +526,7 @@ export const ShellTool = Tool.define(
       let profile: string | undefined
       let sandboxEnv: NodeJS.ProcessEnv = input.env
       if (repair) {
-        const { shellSandboxAvailable, repairSandboxProfile, verifySandboxProfile } = yield* Effect.promise(
+        const { shellSandboxAvailable, repairSandboxProfile, verifySandboxProfile, repairShellEnv } = yield* Effect.promise(
           () => import("@/argus/repair/boundary"),
         )
         if (!shellSandboxAvailable()) {
@@ -553,10 +553,13 @@ export const ShellTool = Tool.define(
           mode === "verify"
             ? verifySandboxProfile({ tempDir })
             : repairSandboxProfile(worktree, { tempDir })
-        // Point tools at the writable temp dir. For a read-only verifier, also
-        // stop git from opportunistically refreshing the index (which would need
-        // a write to the candidate checkout's metadata).
-        sandboxEnv = { ...input.env, TMPDIR: tempDir }
+        // Point tools at the writable temp dir and hand the child a minimal,
+        // explicit environment: the host process environment (provider keys,
+        // cloud credentials, GitHub/SSH tokens) is NOT inherited, so `env` cannot
+        // print a credential into the agent conversation. For a read-only
+        // verifier, also stop git from opportunistically refreshing the index
+        // (which would need a write to the candidate checkout's metadata).
+        sandboxEnv = repairShellEnv(input.env, { TMPDIR: tempDir })
         if (mode === "verify") sandboxEnv.GIT_OPTIONAL_LOCKS = "0"
       }
       const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, sandboxEnv, profile))

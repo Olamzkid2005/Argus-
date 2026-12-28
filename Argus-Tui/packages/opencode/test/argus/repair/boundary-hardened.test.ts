@@ -203,12 +203,16 @@ describe("milestone 5 — unknown tools are denied in repair and verifier modes 
     ).toBeUndefined()
   })
 
-  test("a registry scanner is allowed in repair mode but refused in verifier mode", () => {
+  test("a registry scanner is refused in both repair and verifier mode (no OS sandbox behind it)", () => {
+    // Native registry scanners run through direct execFile with their own cwd
+    // resolution and no OS sandbox, so a scanner target path could read files
+    // outside the repair clone. They are excluded from REPAIR_ALLOWED entirely
+    // until their subprocesses are routed through the repair sandbox.
     expect(
-      checkRepairToolCall({ [REPAIR_METADATA_KEY]: repair }, "semgrep", { target: root }),
-    ).toBeUndefined()
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: repair }, "semgrep", { target: "/etc/hosts" })?.code,
+    ).toBe("tool_not_allowed")
     expect(
-      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "semgrep", { target: root })?.code,
+      checkRepairToolCall({ [REPAIR_METADATA_KEY]: verify }, "semgrep", { target: "/etc/hosts" })?.code,
     ).toBe("tool_not_allowed")
   })
 })

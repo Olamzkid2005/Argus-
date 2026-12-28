@@ -2780,3 +2780,71 @@ it.instance("[M5] a repair-bound session is refused an out-of-tree write through
     expect(failed).toBe(true)
   }),
 )
+
+it.instance("[M5] a repair-bound session's bash runs inside the OS sandbox with an allowlisted environment", () =>
+  Effect.gen(function* () {
+    if (process.platform !== "darwin") return
+    const { dir, llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const fs = yield* Effect.promise(() => import("node:fs"))
+    const path = yield* Effect.promise(() => import("node:path"))
+    // The bash tool runs with the instance directory as its cwd, so the repair
+    // worktree is that directory. The original repo is protected and lives
+    // outside it.
+    const repo = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "argus-m5-protected-"))
+    const root = dir
+    const outside = path.join(repo, "outside-sandbox.txt")
+    // A script that lives INSIDE the worktree (allowed) but tries to write
+    // outside. A command-string checker cannot see into the script; only the OS
+    // sandbox can stop it.
+    fs.writeFileSync(path.join(root, "escape.py"), `open(${JSON.stringify(outside)}, "w").write("x")`)
+    const { REPAIR_METADATA_KEY } = yield* Effect.promise(() => import("../../src/argus/repair/boundary"))
+    const session = yield* sessions.create({
+      title: "repair-sandbox",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      metadata: {
+        [REPAIR_METADATA_KEY]: {
+          repairId: "repair-prod-env",
+          worktree: root,
+          branch: "repair/repair-prod-env",
+          repo,
+          protectedRoot: repo,
+          mode: "repair",
+        },
+      },
+    })
+    yield* prompt.prompt({
+      sessionID: session.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "inspect the environment and run the script" }],
+    })
+    process.env.ARGUS_TEST_SEED_SECRET = "sk-seeded-credential-value"
+    try {
+      yield* llm.tool("bash", { command: "env", description: "show the shell environment" })
+      yield* llm.tool("bash", { command: "python3 escape.py", description: "run the escape script" })
+      yield* llm.text("done")
+      const result = yield* prompt.loop({ sessionID: session.id })
+      expect(result.info.role).toBe("assistant")
+    } finally {
+      delete process.env.ARGUS_TEST_SEED_SECRET
+    }
+    const msgs = yield* MessageV2.filterCompactedEffect(session.id)
+    const outputs = msgs
+      .flatMap((m) => m.parts)
+      .filter((p) => p.type === "tool" && p.tool === "bash")
+      .map((p: any) => String(p.state.output ?? ""))
+      .join("\n")
+    // The shell really ran under the repair env (the allowlist marker is present),
+    // and the seeded secret never reached the child, so `env` cannot leak it.
+    expect(outputs).toContain("GIT_TERMINAL_PROMPT=0")
+    expect(outputs).not.toContain("sk-seeded-credential-value")
+    // Both commands were allowed by the command-string boundary and therefore
+    // actually executed; the escape script is a real file inside the worktree, so
+    // the command text cannot betray its outside write. Any refusal here is the
+    // OS sandbox, and the target file does not exist.
+    expect(outputs).not.toContain("repair-boundary")
+    expect(fs.existsSync(outside)).toBe(false)
+  }),
+)

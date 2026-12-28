@@ -364,12 +364,15 @@ export function isReadOnlyCommand(command: string): boolean {
  * Tools a repair-mode session may call. Anything not on this explicit list is
  * refused, so an unknown registry or MCP tool cannot silently pass through.
  */
-const REPOSCAN_PHASES: ReadonlySet<string> = new Set(["repo_scan", "source_analysis"])
-const REPAIR_SCAN_TOOLS: ReadonlySet<string> = new Set(
-  REGISTRY_TOOL_SPECS.filter(
-    (spec) => spec.risk !== "unclassified" && spec.phases.some((p) => REPOSCAN_PHASES.has(p)),
-  ).map((spec) => spec.id),
-)
+/**
+ * Native registry scanners (semgrep, gitleaks, bandit, eslint, ...) are NOT
+ * allowed in a repair or verifier session. They run through direct `execFile`
+ * in the registry tool implementation, with its own cwd resolution and no OS
+ * sandbox, so a scanner invoked with an arbitrary target path could read files
+ * outside the repair clone. Registry permissions and a tool's "read-only"
+ * description are not OS isolation. They stay out of REPAIR_ALLOWED until
+ * their subprocesses are routed through the repair sandbox themselves.
+ */
 const META_TOOLS: ReadonlySet<string> = new Set([
   "argus-capabilities",
   "argus-collaboration",
@@ -383,7 +386,6 @@ const REPAIR_ALLOWED: ReadonlySet<string> = new Set([
   ...FILE_WRITE_TOOLS,
   ...SHELL_TOOLS,
   ...META_TOOLS,
-  ...REPAIR_SCAN_TOOLS,
 ])
 // Verifier mode is strictly read-only: only file reads, read-only shell
 // commands, and the read-only Argus metadata tools. Active registry scanners
@@ -528,6 +530,86 @@ export function verifySandboxProfile(opts: { tempDir: string }): string {
   return sandboxProfile([resolveReal(opts.tempDir)])
 }
 
+/**
+ * Minimal explicit environment for repair and verifier shells. The host
+ * process environment is never inherited wholesale: a parent process may hold
+ * provider keys, cloud credentials, database URLs, GitHub tokens or SSH agent
+ * settings, and the sandbox denies writes and network but not reads, so an
+ * inherited variable would be readable by `env` and printed into the agent
+ * conversation. Only operational variables genuinely needed to run a shell and
+ * tests survive.
+ */
+const REPAIR_ENV_ALLOWLIST: ReadonlySet<string> = new Set([
+  "PATH",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TZ",
+  "SHELL",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "BUN_INSTALL",
+  "BUN_INSTALL_CACHE_DIR",
+  "BUN_FORCE_COLOR",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "CI",
+  "NODE_ENV",
+  "GIT_AUTHOR_NAME",
+  "GIT_AUTHOR_EMAIL",
+  "GIT_COMMITTER_NAME",
+  "GIT_COMMITTER_EMAIL",
+  "GIT_TERMINAL_PROMPT",
+  "GIT_OPTIONAL_LOCKS",
+])
+
+export function repairShellEnv(source: NodeJS.ProcessEnv, overrides?: Record<string, string>): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {}
+  for (const key of Object.keys(source)) {
+    if (REPAIR_ENV_ALLOWLIST.has(key)) out[key] = source[key]
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (REPAIR_ENV_ALLOWLIST.has(key)) out[key] = value
+    }
+  }
+  // No credential prompt, no opportunistic git index refresh.
+  out.GIT_TERMINAL_PROMPT = "0"
+  return out
+}
+
+/** Paths a repair or verifier shell must not read: credential stores. */
+const SENSITIVE_READ_PATHS = [
+  ".ssh",
+  ".aws",
+  ".config/opencode",
+  ".local/share/opencode/auth.json",
+  ".config/gh",
+  ".netrc",
+  ".npmrc",
+  ".git-credentials",
+  ".kube",
+  ".docker",
+  ".config/gcloud",
+]
+
+function sensitiveReadDenies(): string[] {
+  const esc = (value: string) => value.replace(/"/g, '\\"')
+  const home = resolveReal(process.env.HOME ?? "")
+  if (!home) return []
+  return SENSITIVE_READ_PATHS.map(
+    (rel) => `(deny file-read* (subpath "${esc(path.join(home, rel))}"))`,
+  )
+}
+
 function sandboxProfile(writableRoots: string[]): string {
   const esc = (value: string) => value.replace(/"/g, '\\"')
   const allowed = [...new Set(writableRoots)].map(
@@ -538,6 +620,8 @@ function sandboxProfile(writableRoots: string[]): string {
     "(allow default)",
     "(deny network*)",
     "(deny file-write*)",
+    // Re-allow nothing but the writable roots after the deny above.
+    ...sensitiveReadDenies(),
     ...allowed,
     '(allow file-write* (literal "/dev/null"))',
     '(allow file-write* (literal "/dev/stdout"))',

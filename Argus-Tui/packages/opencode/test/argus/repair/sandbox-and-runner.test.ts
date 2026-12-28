@@ -9,7 +9,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
+  REPAIR_METADATA_KEY,
+  checkRepairToolCall,
   repairSandboxProfile,
+  repairShellEnv,
   shellSandboxAvailable,
   verifySandboxProfile,
 } from "../../../src/argus/repair/boundary"
@@ -93,7 +96,10 @@ describe("milestone 5 — sandbox profile confines writes (finding 1)", () => {
       // No broad temp-root allowance and no original repo .git allowance.
       expect(profile).not.toContain('(subpath "/private/var/folders")')
       expect(profile).not.toContain('(subpath "/tmp")')
-      expect(profile).not.toContain("/.git")
+      // No readable/writable repo .git subpath (the only .git mention is the
+      // denied ~/.git-credentials credential store).
+      const writes = [...profile.matchAll(/\(allow file-write\* \(subpath "([^"]+)"\)\)/g)].map((m) => m[1]!)
+      expect(writes.some((w) => w.includes("/.git"))).toBe(false)
       expect(profile).toContain("(deny file-write*)")
       expect(profile).toContain("(deny network*)")
     } finally {
@@ -498,5 +504,116 @@ describe("milestone 5 — mandatory verifier identity (finding 3)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe("milestone 5 — review round 2: native scanners and shell environment", () => {
+  const binding = (wt: string, mode: "repair" | "verify") => ({
+    repairId: "repair-scan",
+    worktree: wt,
+    branch: "repair/repair-scan",
+    repo: wt,
+    baseSha: "abc1234",
+    protectedRoot: wt,
+    mode,
+  })
+
+  test("a repair or verifier session cannot call a native registry scanner (no OS sandbox behind it)", () => {
+    const wt = mkdtempSync(path.join(tmpdir(), "argus-m5-scan-"))
+    try {
+      for (const tool of ["semgrep", "gitleaks", "bandit", "eslint", "trivy", "pip-audit"]) {
+        for (const mode of ["repair", "verify"] as const) {
+          const v = checkRepairToolCall(
+            { [REPAIR_METADATA_KEY]: binding(wt, mode) },
+            tool,
+            { target: "/etc/hosts" },
+          )
+          expect(v?.code, `${mode} session must refuse ${tool}`).toBe("tool_not_allowed")
+        }
+      }
+    } finally {
+      rmSync(wt, { recursive: true, force: true })
+    }
+  })
+
+  test("ordinary (non-repair) scanner execution is unaffected by the repair allowlist", () => {
+    // No repair binding means no repair boundary: an ordinary session's scanner
+    // call is not checked here at all.
+    expect(checkRepairToolCall({}, "semgrep", { target: "/anything" })).toBeUndefined()
+  })
+
+  test("the repair shell env is an allowlist: seeded credentials never reach the child", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/Users/tester",
+      TMPDIR: "/tmp/argus-m5-tmp",
+      LANG: "en_US.UTF-8",
+      // Secrets a parent process may hold.
+      OPENAI_API_KEY: "sk-test-secret",
+      ANTHROPIC_API_KEY: "sk-ant-secret",
+      REFUSELESS_API_KEY: "rf-secret",
+      GITHUB_TOKEN: "ghp_secret",
+      AWS_SECRET_ACCESS_KEY: "aws-secret",
+      DATABASE_URL: "postgres://user:pw@host/db",
+      SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+      ARGUS_SPEC_DB: "/Users/tester/secret.db",
+      NPM_TOKEN: "npm_secret",
+      GOOGLE_APPLICATION_CREDENTIALS: "/Users/tester/gcp.json",
+    }
+    const env = repairShellEnv(source, { TMPDIR: "/tmp/argus-m5-tmp" })
+    for (const key of [
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "REFUSELESS_API_KEY",
+      "GITHUB_TOKEN",
+      "AWS_SECRET_ACCESS_KEY",
+      "DATABASE_URL",
+      "SSH_AUTH_SOCK",
+      "ARGUS_SPEC_DB",
+      "NPM_TOKEN",
+      "GOOGLE_APPLICATION_CREDENTIALS",
+    ]) {
+      expect(env[key], `${key} must not be inherited by a repair shell`).toBeUndefined()
+    }
+    expect(env.PATH).toBe("/usr/bin:/bin")
+    expect(env.TMPDIR).toBe("/tmp/argus-m5-tmp")
+    expect(env.GIT_TERMINAL_PROMPT).toBe("0")
+    // A seeded secret is not printable by `env` inside a sandboxed repair shell.
+    if (shellSandboxAvailable()) {
+      const dir = mkdtempSync(path.join(tmpdir(), "argus-m5-env-"))
+      try {
+        const wt = path.join(dir, "wt")
+        const tmp = path.join(dir, "tmp")
+        mkdirSync(wt)
+        mkdirSync(tmp)
+        const profile = repairSandboxProfile(wt, { tempDir: tmp })
+        const out = execFileSync(
+          "sandbox-exec",
+          ["-p", profile, "/bin/bash", "-c", "env"],
+          { cwd: wt, encoding: "utf-8", env: repairShellEnv({ ...source, TMPDIR: tmp }, { TMPDIR: tmp }) },
+        )
+        expect(out).not.toContain("sk-test-secret")
+        expect(out).not.toContain("ghp_secret")
+        expect(out).not.toContain("aws-secret")
+        expect(out).toContain("GIT_TERMINAL_PROMPT=0")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  test("credential-bearing paths are not readable by a repair shell (ssh, aws, gh, opencode auth)", () => {
+    if (!shellSandboxAvailable()) return
+    const profile = repairSandboxProfile("/tmp/argus-m5-cred-wt", { tempDir: "/tmp/argus-m5-cred-tmp" })
+    const home = process.env.HOME ?? ""
+    if (!home) return
+    // Deny rules are emitted for the credential stores when a home is known.
+    const real = execFileSync("python3", ["-c", `import os;print(os.path.realpath(${JSON.stringify(home)}))`], {
+      encoding: "utf-8",
+    }).trim()
+    expect(profile).toContain(`(deny file-read* (subpath "${real}/.ssh"))`)
+    expect(profile).toContain(`(deny file-read* (subpath "${real}/.aws"))`)
+    expect(profile).toContain(`(deny file-read* (subpath "${real}/.config/gh"))`)
+    expect(profile).toContain(`(deny file-read* (subpath "${real}/.local/share/opencode/auth.json"))`)
   })
 })
