@@ -12,9 +12,10 @@ same kind of thing as a verified procedure:
   still decide every action — the intent says what the words mean, not what is
   allowed.
 
-It is tenant-scoped like every other record: :func:`record_intent` resolves the
-tenant from the engagement record, and :func:`match_intents` only ever reads
-the tenant it is given.
+It is tenant- and engagement-scoped like every other SPEC record:
+:func:`record_intent` resolves the tenant from the engagement record, includes
+the engagement in the record identity, and :func:`match_intents` only reads the
+records of the given tenant and engagement.
 """
 
 from __future__ import annotations
@@ -39,8 +40,13 @@ NOT_AUTHORIZATION = (
 )
 
 
-def _key(tenant_id: str, phrase: str, meaning: str) -> str:
-    material = f"intent|{tenant_id}|{phrase.strip().lower()}|{meaning.strip().lower()}"
+def _key(
+    tenant_id: str, engagement_id: str, phrase: str, meaning: str
+) -> str:
+    material = (
+        f"intent|{tenant_id}|{engagement_id}|"
+        f"{phrase.strip().lower()}|{meaning.strip().lower()}"
+    )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
@@ -96,7 +102,7 @@ def record_intent(
         source_engagement_id=engagement_id,
         evidence_engagement_id=engagement_id,
         environment=EnvironmentProfile(),
-        submission_key=_key(tenant_id, phrase, meaning),
+        submission_key=_key(tenant_id, engagement_id, phrase, meaning),
     )
     saved, created = store.claim_submission(record)
     return saved, created, tenant_id
@@ -106,17 +112,19 @@ def match_intents(
     tenant_id: str,
     text: str,
     *,
+    engagement_id: str = "",
     store: Any = None,
     limit: int = 5,
 ) -> list[ExperienceRecord]:
-    """The tenant's intents whose phrase appears in *text*.
+    """The current engagement's intents whose phrase appears in *text*.
 
-    An empty tenant or an empty text matches nothing: there is no global read
-    and no "show everything" path.
+    An empty tenant, empty engagement or empty text matches nothing: there is
+    no global or cross-engagement read and no "show everything" path.
     """
     tenant_id = str(tenant_id or "").strip()
+    engagement_id = str(engagement_id or "").strip()
     wanted = str(text or "").strip().lower()
-    if not tenant_id or not wanted:
+    if not tenant_id or not engagement_id or not wanted:
         return []
     if store is None:
         from spec.store import get_spec_store
@@ -126,6 +134,7 @@ def match_intents(
         records = store.query(
             tenant_id,
             record_kind=RECORD_KIND_INTENT,
+            source_engagement_id=engagement_id,
             limit=200,
         )
     except Exception:  # noqa: BLE001 - recall must never break a run

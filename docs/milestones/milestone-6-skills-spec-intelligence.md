@@ -2,19 +2,22 @@
 
 Status: implemented on `remediation/programme-2026-12-26` (starting from
 `455a6958`, M5 baseline). Implementation commit `9e23104d`, evidence/report
-commit `030f3212`, and an independent-review fix commit on the same branch.
-**M6 is awaiting independent re-review, is not approved, and has not
-progressed to M7.**
+commit `030f3212`, review fix commit `3a649a15`, and an engagement-boundary
+fix commit on the same branch. **M6 is awaiting independent re-review, is not
+approved, and has not progressed to M7.**
 
 > **LIVE CHECK 6 status:** PASSED on 2026-12-28 through the real
 > `SessionPrompt` / tool / Python / SQLite runtime path with an isolated
 > engagement, seeded SPEC knowledge and a controlled skill library. Raw output
 > is in `docs/milestones/milestone-6-evidence/live-check-6.txt`.
 >
-> **Independent review:** started on revision `030f3212`. The first finding
-> (replan path skipped role enforcement and exposed replan skill guidance to
-> Code Refactor) is fixed in the follow-up commit with regression tests.
-> Re-review is still required, so the milestone verdict remains
+> **Independent review:** Finding 1 (replan path skipped role enforcement and
+> exposed replan skill guidance to Code Refactor) was independently verified
+> as closed in `3a649a15`. Finding 2 (SPEC recall crossed engagements within a
+> tenant) is fixed in the follow-up commit: SPEC recall, intents, lineage and
+> failure attribution now stay inside the current engagement, while
+> Incremental Intelligence keeps cross-engagement reuse. Re-review is still
+> required, so the milestone verdict remains
 > **IMPLEMENTED — AWAITING INDEPENDENT REVIEW**, not `ACCEPTED`.
 
 ## 1. Implementation summary
@@ -66,14 +69,17 @@ library are kept as distinct mechanisms and connected through one lifecycle:
 - **Freshness for subsequent decisions** — the automatic brief is cached
   briefly; an explicit `argus-intelligence` call clears the cache after
   learning/recall so the next model decision sees new verified learning.
-- **SPEC learning** — existing verification authority is preserved. Verified
-  canonical outcomes are learned; unverified claimed findings are withheld with
-  a reason; failed verification outcomes are recorded as diagnostic history
-  (`outcome: unsuccessful`, not independently verified) rather than as
-  successful techniques. Subsequent briefs recall verified experience with
-  applicable filtering and expose the influence in `plan_influence`.
-  Incremental Intelligence retrieval continues through the existing service
-  and its tenant/project/sharing gates.
+- **SPEC learning (engagement-scoped)** — existing verification authority is
+  preserved. Verified canonical outcomes are learned; unverified claimed
+  findings are withheld with a reason; failed verification outcomes are recorded
+  as diagnostic history (`outcome: unsuccessful`, not independently verified)
+  rather than as successful techniques. Recall, operator-intent matching,
+  lineage and failure attribution are limited to the current engagement: a
+  different engagement in the same tenant cannot recall or mutate this
+  engagement's SPEC experience. Subsequent briefs recall verified experience
+  with applicable filtering and expose the influence in `plan_influence`.
+  Incremental Intelligence remains the cross-engagement path under its
+  existing tenant/project/sharing gates.
 
 ## 2. Files changed
 
@@ -99,6 +105,11 @@ library are kept as distinct mechanisms and connected through one lifecycle:
 | `argus-workers/supervision/progress.py` | `replan_investigation` accepts and forwards `role` to skill selection/activation | Close review finding: replan path bypassed role policy |
 | `argus-workers/tools/investigation_supervision.py` | Pass `role` to `skill-activate` and `replan` | Prevent dispatch bypassing role policy |
 | `argus-workers/tools/run_intel_brief.py` | Role-aware activation/reuse, replan role propagation, replan skill stripping for ineligible roles, plan-influence block, skill wording, role CLI flag | Brief-driven role selection and explicit planning influence |
+| `argus-workers/spec/service.py` | Recall filters experiences and intents by the current engagement | Enforce SPEC / Incremental Intelligence boundary (review Finding 2) |
+| `argus-workers/spec/store.py` | `source_engagement_id` query filter is an exact engagement match | Prevent evidence-engagement fallback from crossing engagements |
+| `argus-workers/spec/intent.py` | Intent identity and matching include the engagement | Keep operator intents engagement-scoped |
+| `argus-workers/spec/learner.py` | Lineage and failure attribution filter to the candidate's engagement | No cross-engagement variants or stale marking |
+| `docs/architecture/spec-self-learning.md` | Explicit engagement-scoped SPEC boundary | Record the architectural decision |
 | `Argus-Tui/packages/opencode/test/argus/unit/skills/m6-skill-tool.test.ts` (new) | Library full-document, role denial, reporter allow and filesystem precedence tests | Unit/integration coverage for skill tool |
 | `Argus-Tui/packages/opencode/test/argus/unit/skills/m6-role-policy.test.ts` (new) | Role policy, attacker/refactor routing, preferred id selection tests | Role-gating coverage |
 | `Argus-Tui/packages/opencode/test/argus/unit/skills/helpers.ts` | Fixture library helper updates | Test support for M6 skill fixtures |
@@ -106,6 +117,8 @@ library are kept as distinct mechanisms and connected through one lifecycle:
 | `Argus-Tui/packages/opencode/test/argus/unit/auto-brief-cache.test.ts` (new) | TTL and cache-clear tests | Freshness after learning |
 | `Argus-Tui/packages/opencode/test/session/prompt.test.ts` | `[M6] LIVE CHECK 6` real runtime-path test | End-to-end M6 evidence |
 | `argus-workers/tests/test_m6_skills_spec_intelligence.py` (new) | Role activation/dispatch, unverified withholding, negative diagnostic, plan influence tests | Python M6 coverage |
+| `argus-workers/tests/test_spec_cross_engagement.py` | Now verifies SPEC does not recall or link across engagements in a tenant | Engagement-boundary regression coverage |
+| `argus-workers/tests/test_spec_tenant_isolation.py`, `test_spec_experience.py`, `test_spec_staleness.py`, `test_investigation_learning_persistence.py`, `test_coordination_integration.py`, `test_spec_intent.py` | Updated same-tenant cross-engagement expectations to engagement-scoped behaviour; added cross-engagement intent test | Align existing SPEC tests with the boundary |
 | `docs/milestones/milestone-6-evidence/*` (new) | Raw test and live-check outputs | Evidence preservation |
 
 ## 3. Existing functionality reused
@@ -135,9 +148,11 @@ or intelligence store was created.
 | TypeScript typecheck | `bun run typecheck` (from `Argus-Tui/packages/opencode`) | **PASS** (exit 0; `tsgo --noEmit`) | `docs/milestones/milestone-6-evidence/ts-tests.txt` |
 | Focused TS M6 + related regression suite (21 files) | `bun test --timeout 240000 test/argus/unit/skills test/argus/unit/argus-intelligence.test.ts test/argus/unit/auto-brief.test.ts test/argus/unit/auto-brief-cache.test.ts test/tool/skill.test.ts test/argus/unit/commands/skill-command.test.ts test/argus/unit/prompt-layers.test.ts test/argus/unit/subagent-supervision.test.ts test/argus/unit/engagement/session-binding.test.ts` | **PASS** — 169 pass, 0 fail, 4053 expect() calls, 46.12s | `docs/milestones/milestone-6-evidence/ts-tests.txt` |
 | TS prompt M4 regression | `bun test --timeout 180000 test/session/prompt.test.ts -t "M4"` | **PASS** — 3 pass, 1 skipped (gated real-model LIVE CHECK 4), 0 fail, 48 expect() calls, 13.57s | `docs/milestones/milestone-6-evidence/prompt-m4-regression.txt` |
-| Python M6 + related regression suite (after review fix) | `python3 -m pytest -q tests/test_m6_skills_spec_intelligence.py tests/test_run_intel_brief.py tests/test_autonomous_supervision.py tests/test_spec_experience.py tests/test_spec_production_integration.py tests/test_spec_tenant_isolation.py tests/test_incremental_intelligence_security.py` (from `argus-workers`) | **PASS** — 112 passed, 1 skipped (`pgserver unavailable` for PostgreSQL brief test), 133.46s | `docs/milestones/milestone-6-evidence/python-tests.txt` |
-| Python M6 focused (after review fix) | `python3 -m pytest -q tests/test_m6_skills_spec_intelligence.py` | **PASS** — 11 passed, 23.61s (adds replan role-gating and brief stripping tests) | Standalone run observed 11 pass; final combined run in `python-tests.txt` |
-| LIVE CHECK 6 (after review fix) | `bun test --timeout 240000 test/session/prompt.test.ts -t "LIVE CHECK 6"` | **PASS** — 1 pass, 0 fail, 79 expect() calls, 55.29s | `docs/milestones/milestone-6-evidence/live-check-6.txt` |
+| Python M6 + related regression suite (after boundary fix) | `python3 -m pytest -q tests/test_m6_skills_spec_intelligence.py tests/test_run_intel_brief.py tests/test_autonomous_supervision.py tests/test_spec_cross_engagement.py tests/test_spec_experience.py tests/test_spec_tenant_isolation.py tests/test_spec_production_integration.py tests/test_investigation_learning_persistence.py tests/test_coordination_integration.py tests/test_incremental_intelligence_security.py` (from `argus-workers`) | **PASS** — 127 passed, 1 skipped (`pgserver unavailable` for PostgreSQL brief test), 170.09s | `docs/milestones/milestone-6-evidence/python-tests.txt` |
+| Additional SPEC / access-control regression run | `python3 -m pytest -q tests/test_spec_deterministic.py tests/test_spec_graph_activation.py tests/test_spec_identity.py tests/test_spec_matching.py tests/test_spec_multi_step_procedure.py tests/test_spec_production_integration.py tests/test_spec_tenant_routing.py tests/test_spec_verification_provenance.py tests/test_investigation_learning.py tests/test_access_control_estate.py tests/test_access_control_tool.py tests/test_access_control_unit.py tests/test_spec_postgres_store.py tests/test_spec_postgres_live.py` | **PASS** — 150 passed, 14 skipped (pgserver/PostgreSQL unavailable) | Observed run; not stored in evidence files |
+| Python M6 focused (after review fix) | `python3 -m pytest -q tests/test_m6_skills_spec_intelligence.py` | **PASS** — 11 passed, 23.61s (adds replan role-gating and brief stripping tests) | Standalone run observed 11 pass; included in final combined run in `python-tests.txt` |
+| SPEC intent boundary test | `python3 -m pytest -q tests/test_spec_intent.py` | **PASS** — 8 passed, 5.47s | Observed run; not stored in evidence files |
+| LIVE CHECK 6 (after review fix) | `bun test --timeout 240000 test/session/prompt.test.ts -t "LIVE CHECK 6"` | **PASS** — 1 pass, 0 fail, 79 expect() calls, 67.08s | `docs/milestones/milestone-6-evidence/live-check-6.txt` |
 
 Notes:
 
@@ -172,20 +187,20 @@ LIVE CHECK 6 is a real runtime-path test in
 
 | Behaviour | Expected | Actual | Evidence | Result |
 | --- | --- | --- | --- | --- |
-| Isolated engagement + controlled SPEC/skill seeded | Seeded verified SPEC experience and CTF skill are discoverable in the real path | Engagement `44625e2b-4884-4948-bddf-50fa9a0d39fd`; seeded experience `9c91fde1-2c7e-4eff-bd09-361618a3434f`; fixture skill `ctf-demo--solve-challenge` selected | `live-check-6.txt` | **PASS** |
+| Isolated engagement + controlled SPEC/skill seeded | Seeded verified SPEC experience and CTF skill are discoverable in the real path | Engagement `6306cab7-0aef-4c6f-9434-9746c4621145`; seeded experience `5359c327-c40b-4415-a9e1-fc6c78903331`; fixture skill `ctf-demo--solve-challenge` selected | `live-check-6.txt` | **PASS** |
 | Coordinator auto brief + explicit brief | Brief carries seeded recall, selected skill excerpt, plan influence; excerpt is explicitly not the full skill | Model input contained `## Automatic pre-recon intelligence`, `SPEC recall`, seeded id, skill id, start marker, excerpt caveat and `### Plan influence`; did **not** contain full-document end marker; `argus-intelligence` reported role coordinator, selected skill and SPEC recall used in suggested TODOs | `live-check-6.txt` | **PASS** |
-| Full skill document load | `skill` tool returns complete `ctf-demo--solve-challenge` document and records activation | Tool output contained both start and end markers, no activation warning; session metadata activation (`library`, role `authority-coordinator`) and durable receipt `skill-f6d9c806-99b4-4168-a66e-a00c4249c031` (`loaded=1`) recorded; suggested TODO contained skill id | `live-check-6.txt` | **PASS** |
+| Full skill document load | `skill` tool returns complete `ctf-demo--solve-challenge` document and records activation | Tool output contained both start and end markers, no activation warning; session metadata activation (`library`, role `authority-coordinator`) and durable receipt `skill-6b9b42bb-c186-4b69-8089-a166d822af2d` (`loaded=1`) recorded; suggested TODO contained skill id | `live-check-6.txt` | **PASS** |
 | Unverified claim gating | Unverified claimed finding is withheld from SPEC learning | `find-m6-live-claim` decision had `recorded: false`, reason `no canonical verifier record; not learned`; SPEC had one verified experience and zero diagnostics before turn 2 | `live-check-6.txt` | **PASS** |
-| Verified + failed outcomes | Verified canonical finding learned; failed verification recorded as diagnostic, not a successful technique | Learned experience `4918317e-8ac5-4896-bdcf-53f345fceda0` (`verified`, `independently_verified=1`); diagnostic experience `91fc894a-811e-4c8d-8034-f7063b5e0beb` (`record_kind=diagnostic`, `outcome=unsuccessful`, `independently_verified=0`); decisions recorded verified and diagnostic respectively | `live-check-6.txt` | **PASS** |
+| Verified + failed outcomes | Verified canonical finding learned; failed verification recorded as diagnostic, not a successful technique | Learned experience `76fbed28-bae8-4037-bff0-e54c166da55a` (`verified`, `independently_verified=1`); diagnostic experience `fbea4bdc-f645-4713-84e2-9f98a1c39096` (`record_kind=diagnostic`, `outcome=unsuccessful`, `independently_verified=0`); decisions recorded verified and diagnostic respectively | `live-check-6.txt` | **PASS** |
 | Subsequent recall | Next decision recalls new verified learning; diagnostic is not presented as an applicable success | Explicit `argus-intelligence` call learned/recalled and cleared auto-brief cache; next turn's automatic brief contained seeded id, new experience id and plan influence; `argus-intelligence` applicable recall included seeded + new id, excluded diagnostic id, and plan influence included new id with `suggested_todos` | `live-check-6.txt` | **PASS** |
-| Attacker child | Attacker gets CTF skill guidance and full load | Attacker session `ses_d43133f38ffehrKvCj8Xn8btUb` received role attacker, CTF skill excerpt, and full-document load; activation metadata recorded for role `attacker` | `live-check-6.txt` | **PASS** |
-| Code Refactor child | No offensive skill guidance or successful activation | Code Refactor session `ses_d43132bf1ffe28Y7LRVZZ1l4bh` received role code-refactor, no CTF skill id/start marker and explicit “does not receive Argus security library skills”; direct `skill` attempt errored with role refusal; zero activation records and zero receipts | `live-check-6.txt` | **PASS** |
+| Attacker child | Attacker gets CTF skill guidance and full load | Attacker session `ses_d42ed9948ffeE6TgT6WZh2LGAr` received role attacker, CTF skill excerpt, and full-document load; activation metadata recorded for role `attacker` | `live-check-6.txt` | **PASS** |
+| Code Refactor child | No offensive skill guidance or successful activation | Code Refactor session `ses_d42ed7e8affeLAifILMxzoZCnW` received role code-refactor, no CTF skill id/start marker and explicit “does not receive Argus security library skills”; direct `skill` attempt errored with role refusal; zero activation records and zero receipts | `live-check-6.txt` | **PASS** |
 
 Raw live output (summary line):
 
 ```text
-LIVE-CHECK-6 {"engagementId":"44625e2b-4884-4948-bddf-50fa9a0d39fd", ... ,"claimedFindingWithheld":true, ... ,"activationReceipts":[{"id":"skill-f6d9c806-99b4-4168-a66e-a00c4249c031","skill_id":"ctf-demo--solve-challenge","loaded":1}], ...}
-(pass) [M6] LIVE CHECK 6 — seeded SPEC recall, skill discovery/activation, evidence-gated learning and subsequent recall [50631.80ms]
+LIVE-CHECK-6 {"engagementId":"6306cab7-0aef-4c6f-9434-9746c4621145", ... ,"claimedFindingWithheld":true, ... ,"activationReceipts":[{"id":"skill-6b9b42bb-c186-4b69-8089-a166d822af2d","skill_id":"ctf-demo--solve-challenge","loaded":1}], ...}
+(pass) [M6] LIVE CHECK 6 — seeded SPEC recall, skill discovery/activation, evidence-gated learning and subsequent recall [60093.14ms]
 1 pass, 0 fail, 79 expect() calls
 ```
 
@@ -195,9 +210,9 @@ LIVE-CHECK-6 {"engagementId":"44625e2b-4884-4948-bddf-50fa9a0d39fd", ... ,"claim
 | --- | --- | --- |
 | AC6.1 Skill discovery | **PASS** | Live check turn 1: seeded CTF request discovers `ctf-demo--solve-challenge` in brief, loads full document with `skill` tool, records session activation + durable receipt. TS `m6-skill-tool.test.ts`, `m6-role-policy.test.ts`, `auto-brief.test.ts`; Python `test_m6_skills_spec_intelligence.py` and `test_autonomous_supervision.py` (final suite). |
 | AC6.2 Subagent skills | **PASS** | Live attacker receives CTF guidance and full load; live Code Refactor receives no CTF guidance and a role refusal with no activation/receipt. TS `m6-role-policy.test.ts` (Attacker guidance, Code Refactor none), `m6-skill-tool.test.ts` (attacker allowed, reporter phase denied, code-refactor denied, reporter reporting skill allowed); Python role policy/dispatch tests. |
-| AC6.3 SPEC recall | **PASS** | Live seeded experience `9c91fde1-2c7e-4eff-bd09-361618a3434f` appeared in automatic brief and `argus-intelligence` `plan_influence.spec_recall.experience_ids` with `used_in: ["suggested_todos"]`, and seeded id was present before skill guidance. Python `test_build_brief_plan_influence_reports_spec_recall`; existing `test_spec_experience.py`, `test_spec_production_integration.py` in passing suite. |
-| AC6.4 Evidence-backed learning | **PASS** | Live unverified `find-m6-live-claim` withheld (`recorded:false`, no canonical verifier record); verified `find-m6-live-new` persisted as verified independently verified experience `4918317e-8ac5-4896-bdcf-53f345fceda0`. Python `test_build_brief_withholds_unverified_claimed_finding`; existing SPEC authority/security tests in passing suite. |
-| AC6.5 Negative learning | **PASS** | Live failed verification `find-m6-live-negative` recorded as diagnostic `91fc894a-811e-4c8d-8034-f7063b5e0beb`, outcome `unsuccessful`, `independently_verified=0`, actual result contains `verification outcome: failed`; Python `test_build_brief_negative_verification_is_diagnostic_history`. |
+| AC6.3 SPEC recall | **PASS** | Live seeded experience `5359c327-c40b-4415-a9e1-fc6c78903331` appeared in automatic brief and `argus-intelligence` `plan_influence.spec_recall.experience_ids` with `used_in: ["suggested_todos"]`, and seeded id was present before skill guidance. Python `test_build_brief_plan_influence_reports_spec_recall`; existing `test_spec_experience.py`, `test_spec_production_integration.py` in passing suite. |
+| AC6.4 Evidence-backed learning | **PASS** | Live unverified `find-m6-live-claim` withheld (`recorded:false`, no canonical verifier record); verified `find-m6-live-new` persisted as verified independently verified experience `76fbed28-bae8-4037-bff0-e54c166da55a`. Python `test_build_brief_withholds_unverified_claimed_finding`; existing SPEC authority/security tests in passing suite. |
+| AC6.5 Negative learning | **PASS** | Live failed verification `find-m6-live-negative` recorded as diagnostic `fbea4bdc-f645-4713-84e2-9f98a1c39096`, outcome `unsuccessful`, `independently_verified=0`, actual result contains `verification outcome: failed`; Python `test_build_brief_negative_verification_is_diagnostic_history`. |
 | AC6.6 Subsequent recall | **PASS** | Live explicit `argus-intelligence` learned/recalled and cleared auto-brief cache; next model decision's automatic brief contained new verified id and plan influence; explicit recall included new verified id and excluded diagnostic id. TS `auto-brief-cache.test.ts` (clear makes learning visible); Python plan-influence/recall tests. |
 | M6 requirement — Incremental Intelligence project/tenant/sharing constraints | **PASS** (existing constraints preserved; suite run) | `tests/test_incremental_intelligence_security.py` passed in Python suite (cross-tenant isolation, project isolation, explicit sharing controls, non-sharing source exclusion, mixed-project provenance, secret leakage). `run_intel_brief._incremental_intelligence_block` calls the existing service `retrieve(engagement_id, ...)`, and plan influence marks the block without granting execution. No new M6-specific Incremental Intelligence live seed was added. |
 
@@ -209,12 +224,12 @@ LIVE-CHECK-6 {"engagementId":"44625e2b-4884-4948-bddf-50fa9a0d39fd", ... ,"claim
   loop, permissions, tools, Python brief/workers and SQLite persistence are
   real. This matches the M2/M3/M4 runtime-check pattern, but a real-model
   run remains unverified for M6.
-- **Independent review still open:** the first independent-review finding
-  (replan path skipped role enforcement and exposed replan skill guidance to
-  Code Refactor) is fixed and covered by regression tests. M6 changes still
-  include role-based skill permission enforcement, dispatch role propagation,
-  activation ledger writes and prompt metadata stamping; independent re-review
-  and sign-off remain required before approval.
+- **Independent review still open:** Finding 1 (replan path skipped role
+  enforcement and exposed replan skill guidance to Code Refactor) was
+  independently verified as closed in `3a649a15`. Finding 2 (SPEC recall
+  crossed engagements within a tenant) is fixed in the engagement-boundary
+  commit with regression tests. Independent re-review and sign-off remain
+  required before approval.
 - **PostgreSQL path not run:** one intelligence brief PostgreSQL test was
   skipped because `pgserver` is unavailable; SQLite runs passed.
 - **Scope of regression suites:** focused M6/related TS and Python suites were
@@ -249,10 +264,11 @@ LIVE-CHECK-6 {"engagementId":"44625e2b-4884-4948-bddf-50fa9a0d39fd", ... ,"claim
 - M4 prompt tests passed (3 pass, 1 real-model skip) after the `prompt.ts`
   metadata merge fix, showing role prompt/runtime contract behavior remains
   intact.
-- Python suite (109 passed, 1 skipped) exercised existing intelligence brief
-  tests, autonomous supervision/brief integration, SPEC experience and
-  production integration, SPEC tenant isolation, and Incremental Intelligence
-  security/isolation tests, in addition to the new M6 Python tests.
+- Python suite (127 passed, 1 skipped) exercised existing intelligence brief
+  tests, autonomous supervision/brief integration, SPEC engagement and tenant
+  isolation, investigation learning persistence, coordination integration,
+  SPEC production integration, and Incremental Intelligence security/isolation
+  tests, in addition to the new M6 Python tests.
 - Ordinary OpenCode filesystem skill output shape is covered by
   `m6-skill-tool.test.ts` and existing `test/tool/skill.test.ts`; no changes
   were made to the filesystem skill loader/registry or OpenCode slash-command
@@ -263,9 +279,9 @@ LIVE-CHECK-6 {"engagementId":"44625e2b-4884-4948-bddf-50fa9a0d39fd", ... ,"claim
 ## 9. Independent review
 
 **IN PROGRESS — AWAITING RE-REVIEW.** Independent review started on revision
-`030f3212`. First finding received and fixed in the follow-up commit:
+`030f3212` and has re-checked `3a649a15`:
 
-- **Finding 1 (fixed):** `progress.replan_investigation()` called
+- **Finding 1 (closed, verified by independent review):** `progress.replan_investigation()` called
   `select_skill_for_investigation()` without a role, so selection ran without
   role filtering and activation ran without role policy. In addition,
   `run_intel_brief.py` summarized the replan skill activation (including its
@@ -279,7 +295,27 @@ LIVE-CHECK-6 {"engagementId":"44625e2b-4884-4948-bddf-50fa9a0d39fd", ... ,"claim
   `tests/test_m6_skills_spec_intelligence.py`
   (`test_replan_investigation_enforces_role_policy_on_skill`,
   `test_replan_default_role_applies_policy_and_activates_skill`,
-  `test_build_brief_replan_strips_skill_for_ineligible_role`).
+  `test_build_brief_replan_strips_skill_for_ineligible_role`). The independent
+  reviewer confirmed all four corrective changes and the three regression
+  tests, including the real `build_brief()` path.
+- **Finding 2 (fixed, awaiting re-review):** `SpecService.recall_for_objective()`
+  resolved the engagement's tenant but recalled experiences across the whole
+  tenant catalogue, and SPEC lineage/failure attribution also crossed
+  engagements. This conflicted with the programme boundary: SPEC is
+  engagement-scoped learning; Incremental Intelligence owns authorized reuse
+  across engagements and projects.
+  **Fix:** recall now filters experiences to `source_engagement_id ==` the
+  current engagement (store filter is an exact source-engagement match, not an
+  evidence-engagement fallback). Operator intents are engagement-scoped in
+  identity and matching. Learner lineage and failure attribution only compare
+  or stale records in the candidate's engagement. `test_spec_cross_engagement.py`
+  now verifies that a same-tenant engagement cannot recall, link to or mutate
+  another engagement's SPEC experience, and the affected SPEC tests were
+  updated. `docs/architecture/spec-self-learning.md` states the boundary.
+- **Acknowledged remaining limitations:** filesystem skills remain unrestricted
+  by the Argus library role policy (documented OpenCode compatibility); one
+  PostgreSQL brief test is skipped because `pgserver` is unavailable; and
+  LIVE CHECK 6 uses scripted model responses, not real model inference.
 
 The following changes are security-sensitive and should receive independent
 review before M6 is accepted:
@@ -293,7 +329,9 @@ review before M6 is accepted:
 - session metadata merge during prompt version stamping in
   `src/session/prompt.ts` (prevents activation metadata loss);
 - brief cache invalidation and subsequent-recall behavior;
-- evidence-gated learning and diagnostic exclusion from applicable recall.
+- evidence-gated learning and diagnostic exclusion from applicable recall;
+- engagement-scoped SPEC recall, intent matching, lineage and failure
+  attribution, and the boundary with Incremental Intelligence.
 
 No self-approval is claimed. This report records executed evidence only; the
 required independent review criterion remains open until re-review completes.
@@ -306,6 +344,7 @@ Executed evidence covers AC6.1–AC6.6 and the M6 Incremental Intelligence
 constraint check with passed unit/integration/regression suites and a passed
 LIVE CHECK 6 through the real SessionPrompt/tool/Python/SQLite path. Under
 PART 7, `ACCEPTED` requires independent review for these security-sensitive
-permission and learning-gate changes. The first review finding was fixed and
-retested, but independent re-review is still required, so M6 is not marked
-accepted and progression to Milestone 7 is not claimed.
+permission and learning-gate changes. Finding 1 was verified closed by
+independent review; Finding 2 was fixed and retested, but independent
+re-review is still required, so M6 is not marked accepted and progression to
+Milestone 7 is not claimed.

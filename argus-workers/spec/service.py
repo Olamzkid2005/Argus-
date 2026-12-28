@@ -130,10 +130,12 @@ class SpecService:
     ) -> RecallResult:
         """Recall and rank verified experience for one objective.
 
-        ``engagement_id`` establishes the tenant boundary and reads the
-        engagement's already-resolved policy (prohibited method categories).
-        It is never used to authorize anything: the execution gate stays
-        authoritative.
+        ``engagement_id`` is the boundary: recall reads only experiences
+        learned in that engagement (and operator intents recorded there), not
+        the tenant's whole catalogue. Cross-engagement reuse belongs to
+        Incremental Intelligence. The engagement also supplies its
+        already-resolved policy (prohibited method categories). It is never
+        used to authorize anything: the execution gate stays authoritative.
 
         An engagement whose tenant cannot be resolved gets no recall at all
         (fail closed) rather than a global read.
@@ -175,6 +177,7 @@ class SpecService:
                 category=query.category,
                 record_kind=RECORD_KIND_EXPERIENCE,
                 states=("verified", "revalidated", "stale"),
+                source_engagement_id=engagement_id,
                 limit=100,
             )
         except Exception as exc:  # noqa: BLE001 - recall must never break a run
@@ -196,7 +199,10 @@ class SpecService:
             from spec.intent import match_intents
 
             result.intents = match_intents(
-                tenant_id, query.objective, store=self.store
+                tenant_id,
+                query.objective,
+                engagement_id=engagement_id,
+                store=self.store,
             )
         except Exception as exc:  # noqa: BLE001 - recall must never break a run
             logger.debug("SPEC intent recall unavailable: %s", exc)

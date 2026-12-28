@@ -95,8 +95,8 @@ def test_matching_failure_stales_the_recalled_experience(store, contract):
     learner = SpecLearner(store)
     record = learner.submit(_verified(contract), tenant_id=TENANT).record
     failure = OutcomeSubmission(
-        engagement_id="ENG-b",
-        action_id="b-1",
+        engagement_id="ENG-a",
+        action_id="a-fail",
         category=record.category,
         objective=record.objective,
         tool="nmap",
@@ -301,7 +301,9 @@ def test_live_hook_stales_a_recalled_experience_after_its_failure(
     engaged_service, contract
 ):
     service, engagement_id = engaged_service
-    seeded = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    seeded = service.learn_now(
+        tenant_id=TENANT, submission=_verified(contract, engagement=engagement_id)
+    ).record
     agent = _agent(service, engagement_id)
     # The agent recalls the procedure for its objective...
     agent._spec_recall(seeded.objective)
@@ -317,7 +319,9 @@ def test_live_hook_stales_a_recalled_experience_after_its_failure(
 
 def test_live_hook_ignores_an_unrelated_failure(engaged_service, contract):
     service, engagement_id = engaged_service
-    seeded = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    seeded = service.learn_now(
+        tenant_id=TENANT, submission=_verified(contract, engagement=engagement_id)
+    ).record
     # This engagement cannot run the stored procedure's tools, so the matcher
     # excludes it and nothing is recalled.
     agent = _agent(service, engagement_id, can_run_procedure=False)
@@ -334,7 +338,9 @@ def test_live_hook_ignores_an_unrelated_failure(engaged_service, contract):
 def test_live_hook_ignores_a_different_tool_after_recall(engaged_service, contract):
     """A failure after recall is not proof it belonged to the procedure."""
     service, engagement_id = engaged_service
-    seeded = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    seeded = service.learn_now(
+        tenant_id=TENANT, submission=_verified(contract, engagement=engagement_id)
+    ).record
     agent = _agent(service, engagement_id)
     agent._spec_recall(seeded.objective)
     assert agent._spec_recalled_experience_id == seeded.experience_id
@@ -348,7 +354,9 @@ def test_live_hook_ignores_a_different_tool_after_recall(engaged_service, contra
 
 def test_live_hook_ignores_a_blocked_replay(engaged_service, contract):
     service, engagement_id = engaged_service
-    seeded = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    seeded = service.learn_now(
+        tenant_id=TENANT, submission=_verified(contract, engagement=engagement_id)
+    ).record
     agent = _agent(service, engagement_id)
     agent._spec_recall(seeded.objective)
     agent._spec_learn(
@@ -361,7 +369,9 @@ def test_live_hook_ignores_a_blocked_replay(engaged_service, contract):
 
 def test_live_hook_ignores_an_infrastructure_failure(engaged_service, contract):
     service, engagement_id = engaged_service
-    seeded = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    seeded = service.learn_now(
+        tenant_id=TENANT, submission=_verified(contract, engagement=engagement_id)
+    ).record
     agent = _agent(service, engagement_id)
     agent._spec_recall(seeded.objective)
     agent._spec_learn(
@@ -376,10 +386,17 @@ def test_failure_attributed_to_one_procedure_does_not_stale_a_sibling(
     engaged_service, contract
 ):
     service, engagement_id = engaged_service
-    first = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    first = service.learn_now(
+        tenant_id=TENANT, submission=_verified(contract, engagement=engagement_id)
+    ).record
     second = service.learn_now(
         tenant_id=TENANT,
-        submission=_verified(contract, action="a-2", objective="escalate privileges"),
+        submission=_verified(
+            contract,
+            engagement=engagement_id,
+            action="a-2",
+            objective="escalate privileges",
+        ),
     ).record
     agent = _agent(service, engagement_id)
     agent._spec_recall(first.objective)

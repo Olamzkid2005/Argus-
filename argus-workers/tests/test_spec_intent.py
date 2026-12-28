@@ -101,6 +101,22 @@ def test_recall_shows_the_meaning_and_still_grants_nothing(service, engagement):
     assert "<spec_operator_intent>" in result.packet
 
 
+def test_intent_does_not_cross_engagements(db_path, service, engagement):
+    other = _engagement(db_path, TENANT, "https://other.example.test")
+    first = service.learn_intent(engagement, PHRASE, MEANING)
+
+    result = service.recall_for_objective(
+        "upload my picture to the profile page", engagement_id=other
+    )
+    assert result.intents == []
+    assert result.packet == ""
+
+    # The same phrase in another engagement is that engagement's own record.
+    second = service.learn_intent(other, PHRASE, MEANING)
+    assert second["relation"] == "new"
+    assert second["experience_id"] != first["experience_id"]
+
+
 def test_another_tenant_cannot_read_the_intent(db_path, service, engagement):
     service.learn_intent(engagement, PHRASE, MEANING)
     other = _engagement(db_path, OTHER_TENANT, "https://other.example.test")

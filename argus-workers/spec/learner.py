@@ -564,7 +564,9 @@ class SpecLearner:
         """The verified experience this candidate is an instance or variant of.
 
         Same category and objective is the identity of the *problem*; the
-        procedure digest then says whether it is the same *solution*.
+        procedure digest then says whether it is the same *solution*. Lineage
+        stays inside the candidate's engagement: cross-engagement reuse belongs
+        to Incremental Intelligence, not SPEC.
         """
         rows = self.store.query(
             candidate.tenant_id,
@@ -572,6 +574,7 @@ class SpecLearner:
             objective=candidate.objective,
             record_kind=RECORD_KIND_EXPERIENCE,
             states=("verified", "revalidated"),
+            source_engagement_id=candidate.source_engagement_id,
             limit=20,
         )
         if not rows:
@@ -706,13 +709,20 @@ class SpecLearner:
         try:
             if recalled_experience_id:
                 row = self.store.get(tenant_id, recalled_experience_id)
-                rows = [row] if row is not None else []
+                rows = (
+                    [row]
+                    if row is not None
+                    and row.source_engagement_id
+                    == str(submission.engagement_id or "").strip()
+                    else []
+                )
             else:
                 rows = self.store.query(
                     tenant_id,
                     procedure_digest=digest,
                     record_kind=RECORD_KIND_EXPERIENCE,
                     states=("verified", "revalidated"),
+                    source_engagement_id=str(submission.engagement_id or "").strip(),
                     limit=5,
                 )
         except Exception as exc:  # noqa: BLE001 - learning must not break the run

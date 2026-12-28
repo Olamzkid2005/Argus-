@@ -2,7 +2,8 @@
 
 Two tenants (A and B) with real engagement records in the local store. Every
 cross-tenant attempt must fail safely, without exposing any of A's experience
-content. Same-tenant reuse across A's own engagements must keep working.
+content. Same-tenant recall also stays inside the current engagement: reuse
+across engagements belongs to Incremental Intelligence.
 
 The tenant is never passed as a trusted value by these tests: recall resolves
 it from the engagement record, and the learning paths take it from
@@ -180,18 +181,27 @@ def test_4_tenant_b_cannot_submit_against_tenant_a_engagement(
     a_service.stop()
 
 
-def test_5_tenant_a_reuses_its_own_experience_across_engagements(
+def test_5_tenant_a_does_not_recall_another_engagements_experience(
     store, engagements, a_experience
 ):
     service = SpecService(store)
-    result = service.recall_for_objective(
+    own = service.recall_for_objective(
+        "escalate through a writable service configuration",
+        category="privilege-escalation",
+        environment=EnvironmentProfile(platform="linux"),
+        engagement_id=engagements["a1"],
+    )
+    assert own.applicable
+    assert own.applicable[0].record.experience_id == a_experience
+    other = service.recall_for_objective(
         "escalate through a writable service configuration",
         category="privilege-escalation",
         environment=EnvironmentProfile(platform="linux"),
         engagement_id=engagements["a2"],
     )
-    assert result.applicable
-    assert result.applicable[0].record.experience_id == a_experience
+    assert not other.applicable
+    assert other.matches == []
+    assert other.packet == ""
     service.stop()
 
 

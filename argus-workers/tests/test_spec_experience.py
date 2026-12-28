@@ -62,22 +62,13 @@ def service(store) -> SpecService:
 
 @pytest.fixture()
 def engagement(db_path) -> str:
-    """A second real local engagement owned by TENANT, and its id.
+    """A real local engagement owned by TENANT, and its id.
 
     Recall resolves the tenant from the engagement record (never from the
-    caller), so the tests provide a real record rather than passing a tenant in.
+    caller) and stays inside this engagement. The store fixture seeds ENG-a
+    for TENANT, so tests use that real record.
     """
-    from database.sqlite_backend import SQLiteEngagementRepo
-
-    created = SQLiteEngagementRepo(db_path).create(
-        {
-            "org_id": TENANT,
-            "target": "https://example.com",
-            "target_url": "https://example.com",
-            "status": "running",
-        }
-    )
-    return str(created["id"])
+    return "ENG-a"
 
 
 @pytest.fixture()
@@ -250,7 +241,7 @@ def _insert_verified(store, *, objective: str, category: str = "privilege-escala
         category=category,
         objective=objective,
         tool_sequence=["nmap"],
-        source_engagement_id="ENG-origin",
+        source_engagement_id="ENG-a",
         environment=environment or EnvironmentProfile(platform="linux"),
         state="verified",
         outcome="verified",
@@ -269,7 +260,7 @@ def _insert_verified(store, *, objective: str, category: str = "privilege-escala
     return record
 
 
-def test_relevant_experience_is_recalled_across_engagements(service, store, engagement):
+def test_relevant_experience_is_recalled_within_the_current_engagement(service, store, engagement):
     _insert_verified(
         store, objective="privilege escalation via writable sudoers"
     )
@@ -498,7 +489,7 @@ def test_failure_does_not_invalidate_an_experience_verified_elsewhere(service, s
     # A failure in a different environment is diagnostic only.
     service.learn_now(tenant_id=TENANT, submission=
         OutcomeSubmission(
-            engagement_id="ENG-b",
+            engagement_id="ENG-a",
             action_id="act-fail",
             category="privilege-escalation",
             objective=verified.record.objective,
@@ -528,7 +519,7 @@ def test_failure_in_the_same_environment_marks_stale_without_deleting(service):
     parent = service.get_experience(TENANT, experience_id)
     service.learn_now(tenant_id=TENANT, submission=
         OutcomeSubmission(
-            engagement_id="ENG-b",
+            engagement_id="ENG-a",
             action_id="act-fail",
             category=parent.category,
             objective=parent.objective,

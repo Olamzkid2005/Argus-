@@ -747,10 +747,11 @@ class _SQLiteSpecStore(SpecStore):
             clauses.append("procedure_digest = ?")
             params.append(procedure_digest)
         if source_engagement_id:
-            clauses.append(
-                "(source_engagement_id = ? OR evidence_engagement_id = ?)"
-            )
-            params.extend([source_engagement_id, source_engagement_id])
+            # Exact source engagement boundary. SPEC experiences and intents
+            # belong to the engagement that learned them; cross-engagement
+            # reuse belongs to Incremental Intelligence.
+            clauses.append("source_engagement_id = ?")
+            params.append(source_engagement_id)
         if after_created_at is not None and after_experience_id:
             clauses.append(
                 "(created_at < ? OR (created_at = ? AND experience_id > ?))"
@@ -1063,10 +1064,11 @@ class _PostgresSpecStore(SpecStore):
             clauses.append("procedure_digest = %s")
             params.append(procedure_digest)
         if source_engagement_id:
-            clauses.append(
-                "(source_engagement_id = %s OR evidence_engagement_id = %s)"
-            )
-            params.extend([source_engagement_id, source_engagement_id])
+            # Exact source engagement boundary. SPEC experiences and intents
+            # belong to the engagement that learned them; cross-engagement
+            # reuse belongs to Incremental Intelligence.
+            clauses.append("source_engagement_id = %s")
+            params.append(source_engagement_id)
         if after_created_at is not None and after_experience_id:
             clauses.append(
                 "(created_at < %s OR (created_at = %s AND experience_id > %s))"

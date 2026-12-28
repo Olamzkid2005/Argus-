@@ -1,12 +1,19 @@
 # SPEC — Security Procedure & Experience Cache
 
-SPEC is Argus's experience-based learning subsystem: it remembers *verified technical
-procedures* from authorized engagements, recalls them when a similar technical situation
-appears, and records improvements only when the new outcome is independently verified.
+SPEC is Argus's engagement-scoped experience-based learning subsystem: it remembers
+*verified technical procedures* learned inside an authorized engagement, recalls them
+when a similar technical situation appears in that same engagement, and records
+improvements only when the new outcome is independently verified.
 
 It is not a preference learner and not a second memory system. It reuses the existing
 continuity journal, verification contracts, engagement policy gate and graph/taxonomy
-vocabulary, and adds one new persistence surface for cross-engagement procedural experience.
+vocabulary, and adds one persistence surface for engagement-scoped procedural
+experience within a tenant.
+
+**Boundary with Incremental Intelligence:** SPEC learns, retains and recalls within
+the current engagement. Incremental Intelligence owns reusable knowledge shared
+across engagements and projects, subject to its tenant, project and sharing controls.
+The two systems stay separate and are not collapsed into one store.
 
 ## Position in the existing architecture
 
@@ -92,6 +99,9 @@ Recall is a hard-filter-then-rank pipeline:
 
 1. **Hard filters** (any failure excludes the record):
    - record is a verified success (not diagnostic, not stale/invalidated);
+   - the record was learned in the current engagement (`source_engagement_id`
+     matches the recalling engagement); cross-engagement reuse is provided by
+     Incremental Intelligence, not SPEC;
    - category/objective compatibility when the caller names one;
    - platform/OS compatibility when the current environment declares one;
    - required privileges are present in the current access level;
@@ -119,6 +129,11 @@ record instead of creating a duplicate. Two outcomes are possible:
   the differences recorded. The parent is never overwritten; its history is kept
   and `superseded_by` points forward.
 
+Lineage is decided inside the candidate's engagement. Learning the same
+procedure in another engagement creates that engagement's own experience, not a
+cross-engagement child of the first one. Failure attribution likewise only
+stales an experience learned in the same engagement.
+
 A failure records a diagnostic record and, when the environment matches the
 verified one, can mark the experience `stale` for revalidation. A failure in one
 environment never invalidates a procedure verified in another.
@@ -137,8 +152,14 @@ blocking the assessment.
   a meaningful (HIT or verified) outcome is submitted to the learner. Trivial
   turns are not.
 
-## Cross-engagement isolation and authorization
+## Engagement isolation and authorization
 
+- Recall is scoped to the current engagement and tenant. An experience learned in
+  engagement A is not recalled by engagement B, even when both belong to the
+  same tenant. Cross-engagement reuse requires Incremental Intelligence and its
+  tenant, project and sharing controls.
+- Operator intents are also engagement-scoped: matching reads only intents
+  recorded for the current engagement.
 - Recall returns sanitized procedure knowledge only: no credentials, tokens,
   keys, cookies, session material or raw target evidence. Stored fields pass
   through `spec/redaction.py`, which reuses the canonical redaction helpers.
@@ -147,8 +168,7 @@ blocking the assessment.
   the normal `evaluate_execution_gate` dispatch path.
 - The recall packet is labelled untrusted/historical data, bounded, and never
   injected as an instruction.
-- Provenance keeps `source_engagement_id`; cross-engagement reads expose it as
-  an opaque reference, not as confidential content.
+- Provenance keeps `source_engagement_id` for operator visibility.
 
 ## Operator visibility
 
@@ -222,7 +242,9 @@ never taken from a caller, model, tool result or submission field.
   tenant's engagement or changing tenant after write.
 - Recall, lookup, listing, stats, updates, stale marking and variant
   operations are all tenant-scoped; lineage never crosses tenants.
-- An unresolved tenant fails closed for cross-engagement recall.
+- Recall, lineage and failure attribution are also engagement-scoped; they
+  never cross engagements within a tenant.
+- An unresolved tenant or engagement fails closed for recall.
 
 ## Canonical verification
 
