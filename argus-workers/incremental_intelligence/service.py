@@ -546,11 +546,19 @@ def _validate_spec_provenance(
     if _parse_instant(verified_at) is None:
         return "the SPEC record has no valid verification timestamp"
 
+    source_engagement = str(record.source_engagement_id or "").strip()
     evidence_engagement = str(
         record.evidence_engagement_id or record.source_engagement_id or ""
     ).strip()
+    if not source_engagement:
+        return "the SPEC record names no source engagement"
     if not evidence_engagement:
         return "the SPEC record names no evidence engagement"
+    if evidence_engagement != source_engagement:
+        return (
+            "the SPEC record's evidence engagement differs from its source "
+            "engagement"
+        )
     try:
         from spec.tenancy import resolve_engagement_tenant
 

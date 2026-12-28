@@ -332,6 +332,19 @@ canonical proof block into `OutcomeSubmission.verification_result_id`.
   references are its `evidence_refs`, its `control_refs` and the paths of its
   persisted `artifacts` records.
 
+**The proof must belong to the learning engagement.** A verified submission
+whose explicit `evidence_engagement_id` differs from its submitting
+`engagement_id` is refused before any record is written: it becomes neither a
+verified experience nor a diagnostic owned by the submitting engagement. The
+learner checks this invariant centrally in `submit()` and again in
+`_proof_is_verified()`, so correctness does not depend on every caller. The
+verified-submission identity is `(tenant, submitting engagement,
+verification_result_id)`, and the legacy verification-result lookup is scoped
+to the submitting engagement in both SQLite and PostgreSQL. Incremental
+Intelligence re-checks that a SPEC record's source and evidence engagement
+match before accepting its provenance, so a mismatched row cannot become
+cross-engagement intelligence.
+
 **A verification id is required.** `VerificationAgent._persist_result()`
 returns an empty id when persistence fails and the verification flow
 continues; a proof that cites no id is therefore a claim, not experience. An
@@ -366,11 +379,11 @@ empty tenant is refused, not treated as "all tenants".
 **An unresolved owner is a refusal.** If the authority cannot be read, the
 learner does not substitute the caller-supplied tenant; the submission is
 refused (`the tenant of the submission engagement could not be resolved`).
-`_tenant_owns_evidence()` applies the same rule to the evidence engagement,
-including when it is the same engagement as the submission: an unresolved
-owner is never treated as permission, and its owner must equal the submitting
-engagement's tenant. Evidence from a different engagement is never accepted on
-the submitting engagement's word.
+`_tenant_owns_evidence()` applies the same rule to the evidence engagement:
+an unresolved owner is never treated as permission, its owner must equal the
+submitting engagement's tenant, and the evidence engagement itself must equal
+the submitting engagement. Evidence from a different engagement is refused,
+not accepted on the submitting engagement's word.
 
 **Enforcement in both backends.** Migration 055's PostgreSQL trigger now
 requires both `source_engagement_id` and `evidence_engagement_id` to name an

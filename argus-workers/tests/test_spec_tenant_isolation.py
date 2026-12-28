@@ -261,19 +261,19 @@ def test_submission_for_an_unresolvable_engagement_is_refused(store, contract):
     service.stop()
 
 
-def test_unresolvable_evidence_owner_is_refused(store, engagements, contract):
-    """A different evidence engagement must resolve; unknown is not permission."""
-    submission = _verified(engagements["a1"], contract, action="ghost-evidence")
-    # The row and the submission agree on a ghost engagement: the only thing
-    # that can decide ownership is the resolver, and it cannot.
-    submission.evidence_engagement_id = "ENG-ghost-evidence"
-    support.RECORDS[submission.verification_result_id]["engagement_id"] = (
-        submission.evidence_engagement_id
-    )
+def test_evidence_from_another_engagement_is_refused(store, engagements, contract):
+    """A verification from another engagement cannot become this engagement's experience."""
+    submission = _verified(engagements["a1"], contract, action="cross-proof")
+    # The proof is valid and belongs to the same tenant, but it was recorded
+    # in engagement a1 while the submission asks engagement a2 to learn it.
+    submission.engagement_id = engagements["a2"]
+    submission.evidence_engagement_id = engagements["a1"]
     service = SpecService(store)
     decision = service.learn_now(tenant_id=TENANT_A, submission=submission)
-    assert not (decision.record and decision.record.is_reusable)
-    assert "could not be resolved" in decision.reason
+    assert not decision.recorded
+    assert decision.record is None
+    assert "differs" in decision.reason
+    assert store.query(TENANT_A, source_engagement_id=engagements["a2"]) == []
     service.stop()
 
 

@@ -687,7 +687,7 @@ def test_shutdown_counts_undrained_work_instead_of_losing_it_silently(
     assert service.dropped == 2
 
 
-def test_verification_submission_key_identity_is_tenant_evidence_and_result():
+def test_verification_submission_key_identity_is_tenant_engagement_and_result():
     from spec.learner import verification_submission_key
 
     base = OutcomeSubmission(
@@ -697,7 +697,7 @@ def test_verification_submission_key_identity_is_tenant_evidence_and_result():
         verification_result_id="vr-1",
     )
     same = OutcomeSubmission(
-        engagement_id="ENG-b",
+        engagement_id="ENG-a",
         action_id="act-2",
         evidence_engagement_id="ENG-a",
         verification_result_id="vr-1",
@@ -708,14 +708,14 @@ def test_verification_submission_key_identity_is_tenant_evidence_and_result():
     assert verification_submission_key(base, TENANT) != verification_submission_key(
         base, "another-tenant"
     )
-    other_evidence = OutcomeSubmission(
-        engagement_id="ENG-a",
+    other_engagement = OutcomeSubmission(
+        engagement_id="ENG-b",
         evidence_engagement_id="ENG-b",
         verification_result_id="vr-1",
     )
     assert verification_submission_key(
         base, TENANT
-    ) != verification_submission_key(other_evidence, TENANT)
+    ) != verification_submission_key(other_engagement, TENANT)
     other_result = OutcomeSubmission(
         engagement_id="ENG-a",
         evidence_engagement_id="ENG-a",

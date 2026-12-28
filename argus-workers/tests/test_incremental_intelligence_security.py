@@ -807,6 +807,35 @@ def test_tampered_mixed_project_provenance_record_is_rejected(
     assert alpha_ref not in result_beta.packet and eng_alpha not in result_beta.packet
 
 
+def test_spec_record_with_mismatched_source_and_evidence_engagement_is_rejected(
+    db_path, spec_store, spec, contract, intelligence
+):
+    """Incremental Intelligence refuses a SPEC row whose proof names another engagement."""
+    eng_a = _eng(db_path)
+    eng_b = _eng(db_path)
+    learned = helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="mismatch-proof",
+        evidence_refs=[f"evidence/{eng_a}/proof.json"],
+    )
+    record = spec_store.query(TENANT_A, source_engagement_id=eng_a)[0]
+    assert record.experience_id == learned.experience_id
+    # Same tenant, different engagement: the stored provenance is inconsistent.
+    record.evidence_engagement_id = eng_b
+    spec_store.update(record)
+
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 0
+    assert acc.records == []
+    assert acc.skipped == 1
+    assert any(
+        "evidence engagement differs" in error for error in acc.errors
+    ), acc.errors
+
+
 def test_read_access_does_not_allow_mutation_or_supersession(
     db_path, spec, contract, intelligence
 ):

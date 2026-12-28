@@ -202,12 +202,18 @@ class SpecStore:
         raise NotImplementedError
 
     def find_by_verification_result(
-        self, tenant_id: str, verification_result_id: str
+        self,
+        tenant_id: str,
+        verification_result_id: str,
+        *,
+        engagement_id: str = "",
     ) -> Any:
         """Find the verified row that cited a persisted verification result.
 
         Used to recognise pre-existing rows whose ``submission_key`` predates
         the verification-result identity and to backfill that key on touch.
+        The lookup is scoped to the submitting engagement so one engagement's
+        proof is never returned as another engagement's learned row.
         """
         raise NotImplementedError
 
@@ -673,15 +679,21 @@ class _SQLiteSpecStore(SpecStore):
         return _record_from_row(rows[0]) if rows else None
 
     def find_by_verification_result(
-        self, tenant_id: str, verification_result_id: str
+        self,
+        tenant_id: str,
+        verification_result_id: str,
+        *,
+        engagement_id: str = "",
     ) -> Any:
-        if not verification_result_id or not tenant_id:
+        engagement_id = str(engagement_id or "").strip()
+        if not verification_result_id or not tenant_id or not engagement_id:
             return None
         rows = self._execute(
             f"SELECT experience_id, record FROM {TABLE} "
             "WHERE org_id = ? AND json_extract(record, '$.verification_result_id') = ? "
+            "AND json_extract(record, '$.source_engagement_id') = ? "
             "LIMIT 1",
-            (tenant_id, verification_result_id),
+            (tenant_id, verification_result_id, engagement_id),
         )
         return _record_from_row(rows[0]) if rows else None
 
@@ -988,16 +1000,22 @@ class _PostgresSpecStore(SpecStore):
         return _record_from_row(row) if row else None
 
     def find_by_verification_result(
-        self, tenant_id: str, verification_result_id: str
+        self,
+        tenant_id: str,
+        verification_result_id: str,
+        *,
+        engagement_id: str = "",
     ) -> Any:
-        if not verification_result_id or not tenant_id:
+        engagement_id = str(engagement_id or "").strip()
+        if not verification_result_id or not tenant_id or not engagement_id:
             return None
         with self._cursor() as cursor:
             cursor.execute(
                 f"SELECT experience_id, record FROM {TABLE} "
                 "WHERE org_id = %s AND record->>'verification_result_id' = %s "
+                "AND record->>'source_engagement_id' = %s "
                 "LIMIT 1",
-                (tenant_id, verification_result_id),
+                (tenant_id, verification_result_id, engagement_id),
             )
             row = cursor.fetchone()
         return _record_from_row(row) if row else None
@@ -1167,10 +1185,14 @@ class TenantRoutingSpecStore(SpecStore):
         return self._for(tenant_id).find_by_submission(tenant_id, submission_key)
 
     def find_by_verification_result(
-        self, tenant_id: str, verification_result_id: str
+        self,
+        tenant_id: str,
+        verification_result_id: str,
+        *,
+        engagement_id: str = "",
     ) -> Any:
         return self._for(tenant_id).find_by_verification_result(
-            tenant_id, verification_result_id
+            tenant_id, verification_result_id, engagement_id=engagement_id
         )
 
     def query(self, tenant_id: str, **kwargs: Any) -> list[Any]:

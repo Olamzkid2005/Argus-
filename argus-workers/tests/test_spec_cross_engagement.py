@@ -75,7 +75,7 @@ def engagements(db_path):
 
 
 def _procedure(environment: EnvironmentProfile, *, engagement: str, action: str,
-               contract) -> OutcomeSubmission:
+               contract, persist: bool = True) -> OutcomeSubmission:
     submission = OutcomeSubmission(
         engagement_id=engagement,
         action_id=action,
@@ -105,7 +105,7 @@ def _procedure(environment: EnvironmentProfile, *, engagement: str, action: str,
     )
     # Reusable experience requires the persisted verification row the production
     # path writes; register the row this submission cites.
-    return support.persist(submission)
+    return support.persist(submission) if persist else submission
 
 
 def _environment() -> EnvironmentProfile:
@@ -231,6 +231,98 @@ def test_incompatible_environment_does_not_auto_recommend_within_engagement(
     assert recall.packet == ""
     assert any("platform" in r for r in recall.matches[0].exclusion_reasons)
     engagement_a.stop()
+
+
+def test_engagement_b_cannot_learn_from_engagement_a_verification(
+    store, contract, engagements
+):
+    """A valid verification from A cannot be re-labelled as B's experience."""
+    service_a = SpecService(store)
+    learned_a = service_a.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["a"], action="a-1", contract=contract
+        ),
+    )
+    proof_id = learned_a.record.verification_result_id
+    assert proof_id
+
+    # B submits the same persisted verification result, explicitly naming A as
+    # its evidence engagement. The proof row is valid and owned by the same
+    # tenant, but it does not belong to B's engagement.
+    borrowed = _procedure(
+        _environment(),
+        engagement=engagements["b"],
+        action="b-1",
+        contract=contract,
+        persist=False,
+    )
+    borrowed.evidence_engagement_id = engagements["a"]
+    borrowed.verification_result_id = proof_id
+
+    service_b = SpecService(store)
+    decision = service_b.learn_now(tenant_id=TENANT, submission=borrowed)
+    assert not decision.recorded
+    assert decision.record is None
+    assert "differs" in decision.reason
+
+    # No B-owned record was created from A's proof, and B recalls nothing.
+    assert store.query(TENANT, source_engagement_id=engagements["b"]) == []
+    recall_b = service_b.recall_for_objective(
+        "bypass a login form using default administrative credentials",
+        category="authentication-weakness",
+        environment=_environment(),
+        engagement_id=engagements["b"],
+    )
+    assert recall_b.matches == []
+    assert recall_b.packet == ""
+    assert learned_a.record.experience_id not in str(recall_b.to_dict())
+
+    for service in (service_a, service_b):
+        service.stop()
+
+
+def test_engagement_b_failure_with_same_procedure_does_not_stale_a(
+    store, contract, engagements
+):
+    """A failure in B with the same digest and environment cannot stale A's record."""
+    service_a = SpecService(store)
+    learned_a = service_a.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["a"], action="a-1", contract=contract
+        ),
+    )
+    experience_a = learned_a.record.experience_id
+
+    failure = _procedure(
+        _environment(),
+        engagement=engagements["b"],
+        action="b-fail",
+        contract=contract,
+        persist=False,
+    )
+    failure.proof_status = ""
+    failure.verification_result_id = ""
+    failure.verification_result = ""
+    failure.independently_verified = False
+    failure.evidence_refs = []
+    failure.failed = True
+    failure.failure_kind = "procedure_step"
+    failure.error = "hydra login returned an unexpected error page"
+
+    service_b = SpecService(store)
+    decision = service_b.learn_now(tenant_id=TENANT, submission=failure)
+    assert decision.recorded
+    assert decision.relation == "diagnostic"
+
+    original = store.get(TENANT, experience_a)
+    assert original.state == "verified"
+    assert original.failure_count == 0
+    assert original.success_count == 1
+
+    for service in (service_a, service_b):
+        service.stop()
 
 
 def test_recall_without_resolvable_engagement_is_refused(store, contract):

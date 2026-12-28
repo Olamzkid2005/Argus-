@@ -88,8 +88,9 @@ class OutcomeSubmission:
     evidence_refs: list[str] = field(default_factory=list)
     tool_execution_refs: list[str] = field(default_factory=list)
     verification_result: str = ""
-    #: The engagement the persisted verification belongs to. Used to refuse
-    #: evidence that was recorded under another tenant.
+    #: The engagement the persisted verification belongs to. It must equal
+    #: ``engagement_id``: evidence from another engagement (even in the same
+    #: tenant) is refused, never learned into this engagement.
     evidence_engagement_id: str = ""
     independently_verified: bool = False
 
@@ -155,16 +156,14 @@ def verification_submission_key(
     A persisted verification is the execution identity for verified
     experience. ReAct, deterministic MCP execution and the orchestrator can all
     observe the same result; this key makes their second submission a replay,
-    not a second experience. The evidence engagement is part of the key because
-    a reproduction in another engagement is a legitimate new instance.
+    not a second experience. The submitting engagement is part of the key: a
+    verification belongs to the engagement that learned from it, and SPEC does
+    not learn the same proof into another engagement.
     """
-    evidence_engagement = (
-        submission.evidence_engagement_id or submission.engagement_id
-    )
     material = "|".join(
         (
             str(tenant_id or ""),
-            str(evidence_engagement or ""),
+            str(submission.engagement_id or ""),
             "verified",
             str(submission.verification_result_id or ""),
         )
@@ -197,7 +196,8 @@ def _proof_is_verified(
        oracle and captured evidence are recorded, and real HTTP is attested);
     5. the named contract is the one the verifier says it ran
        (:func:`check_contract_passed`);
-    6. the verification belongs to this tenant's engagement.
+    6. the verification belongs to the submitting engagement and this
+       tenant's engagement.
 
     A nested ``verification`` dictionary from a tool result is *not* proof: it
     never contributes the contract block or the persisted id, so it fails
@@ -222,9 +222,15 @@ def _proof_is_verified(
             "metadata alone is not experience"
         )
 
+    submitting_engagement = str(submission.engagement_id or "").strip()
     evidence_engagement = str(
-        submission.evidence_engagement_id or submission.engagement_id or ""
+        submission.evidence_engagement_id or submitting_engagement or ""
     ).strip()
+    if evidence_engagement != submitting_engagement:
+        return False, (
+            "the verification evidence engagement differs from the submitting "
+            "engagement; SPEC does not learn across engagements"
+        )
     try:
         from spec.verification_authority import (
             load_verification_record,
@@ -423,10 +429,27 @@ class SpecLearner:
             return LearningDecision(
                 False, "no authoritative tenant context; refusing to learn"
             )
-        if not str(submission.engagement_id or "").strip():
+        submitting_engagement = str(submission.engagement_id or "").strip()
+        if not submitting_engagement:
             return LearningDecision(
                 False, "the submission names no engagement; refusing to learn"
             )
+        # A verified outcome must be proof from the same engagement that learns
+        # it. Cross-engagement reuse belongs to Incremental Intelligence, not
+        # SPEC. Refuse before any record is written so a mismatched proof can
+        # never become a diagnostic or experience owned by the submitting
+        # engagement.
+        explicit_evidence = str(submission.evidence_engagement_id or "").strip()
+        if explicit_evidence and explicit_evidence != submitting_engagement:
+            if (
+                str(submission.proof_status or "").strip().lower() == REPRODUCED
+                or str(submission.verification_result_id or "").strip()
+            ):
+                return LearningDecision(
+                    False,
+                    "the verification evidence engagement differs from the "
+                    "submitting engagement; refusing to learn across engagements",
+                )
         # The tenant is established from the engagement record, never trusted
         # from the queue job, agent, tool result or caller. A caller-supplied
         # value is only a cross-check.
@@ -516,11 +539,14 @@ class SpecLearner:
         existing = self.store.find_by_submission(tenant_id, key)
         if existing is None and hasattr(self.store, "find_by_verification_result"):
             # Compatibility with rows written before verified submissions were
-            # keyed by (tenant, evidence engagement, verification_result_id).
-            # Recognise them by the persisted result they cite and backfill the
-            # new key so later lookups take the fast path.
+            # keyed by (tenant, engagement, verification_result_id). Recognise
+            # them by the persisted result they cite inside the submitting
+            # engagement and backfill the new key so later lookups take the
+            # fast path.
             existing = self.store.find_by_verification_result(
-                tenant_id, str(submission.verification_result_id or "")
+                tenant_id,
+                str(submission.verification_result_id or ""),
+                engagement_id=submitting_engagement,
             )
             if existing is not None and existing.submission_key != key:
                 try:
