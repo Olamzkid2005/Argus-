@@ -1173,6 +1173,7 @@ class IncrementalIntelligenceService:
                             limit=page_size,
                             after_created_at=cursor[0] if cursor is not None else None,
                             after_experience_id=cursor[1] if cursor is not None else "",
+                            include_inconsistent=True,
                         )
                     except NotImplementedError:
                         supports_keyset = False
@@ -1189,6 +1190,7 @@ class IncrementalIntelligenceService:
                         record_kind=record_kind,
                         source_engagement_id=engagement_id,
                         limit=page_size,
+                        include_inconsistent=True,
                     )
                     next_cursor = None
                 if not batch:

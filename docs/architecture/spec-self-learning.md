@@ -351,9 +351,13 @@ verification-result lookup all skip a stored row whose `source_engagement_id`
 and `evidence_engagement_id` are both set and differ
 (`ExperienceRecord.has_consistent_provenance()`). Engagement-scoped store
 queries apply that consistency condition in SQL before `LIMIT` in both SQLite
-and PostgreSQL, so mismatched rows never consume result slots and cannot hide
-valid records; read boundaries also apply the Python check as defense in depth.
-An operator can list such rows in an existing database with
+and PostgreSQL, reading source and evidence provenance from the JSON record
+(the same values the Python check reads), so stale projected columns and
+mismatched rows never consume result slots or hide valid records. Upserts also
+synchronize the projected provenance columns. Read boundaries apply the Python
+check as defense in depth. Incremental Intelligence accumulation explicitly
+reads inconsistent rows so it can reject and report them instead of silently
+omitting them. An operator can list such rows in an existing database with
 `argus spec audit --engagement-id <id>` (JSON with `--json`); the audit pages
 through the whole tenant catalogue and quarantine or removal is manual.
 

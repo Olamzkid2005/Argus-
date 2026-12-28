@@ -4,9 +4,9 @@ Status: implemented on `remediation/programme-2026-12-26` (starting from
 `455a6958`, M5 baseline). Implementation commit `9e23104d`, evidence/report
 commit `030f3212`, review fix commit `3a649a15`, an engagement-boundary fix
 commit, a proof-ingestion boundary fix commit, a legacy-provenance read
-guard commit, and a query-paging fix commit on the same branch. **M6 is
-awaiting independent re-review, is not approved, and has not progressed to
-M7.**
+guard commit, and query-paging plus stale-projection fix commits on the same
+branch. **M6 is awaiting independent re-review, is not approved, and has not
+progressed to M7.**
 
 > **LIVE CHECK 6 status:** PASSED on 2026-12-28 through the real
 > `SessionPrompt` / tool / Python / SQLite runtime path with an isolated
@@ -120,7 +120,7 @@ library are kept as distinct mechanisms and connected through one lifecycle:
 | `argus-workers/spec/models.py` | `has_consistent_provenance()` rejects a stored row whose source and evidence engagements differ | Shared defensive read check |
 | `argus-workers/spec/service.py` | Recall skips mismatched stored rows; `audit_provenance()` pages through the whole catalogue to list them for an operator | Legacy-record read guard and complete audit (P2) |
 | `argus-workers/spec/intent.py` | Intent matching skips mismatched stored rows | Legacy-record read guard (P2) |
-| `argus-workers/spec/store.py` | Legacy verification-result lookup requires the submitting engagement and a consistent evidence engagement in SQLite and PostgreSQL; engagement-scoped queries filter provenance consistency before `LIMIT` | Proof lookup and paged reads stay inside the reviewing engagement |
+| `argus-workers/spec/store.py` | Legacy verification-result lookup requires the submitting engagement and a consistent evidence engagement in SQLite and PostgreSQL; engagement-scoped queries filter provenance consistency from the JSON record before `LIMIT`; upserts synchronize the projected provenance columns | Proof lookup and paged reads stay inside the reviewing engagement, including rows updated in place |
 | `argus-workers/spec/tenancy.py` | Docstring describes SPEC as engagement-scoped, not cross-engagement | Correct boundary documentation |
 | `argus-workers/cli/main.py`, `argus-workers/cli/cmd/spec.py` | `argus spec audit` lists mismatched stored rows with `--json` and tenant scope | One-time audit of existing databases |
 | `argus-workers/incremental_intelligence/service.py` | Provenance validation rejects a SPEC record whose source and evidence engagement differ | Defensive cross-engagement provenance guard |
@@ -163,11 +163,11 @@ or intelligence store was created.
 | TypeScript typecheck | `bun run typecheck` (from `Argus-Tui/packages/opencode`) | **PASS** (exit 0; `tsgo --noEmit`) | `docs/milestones/milestone-6-evidence/ts-tests.txt` |
 | Focused TS M6 + related regression suite (21 files) | `bun test --timeout 240000 test/argus/unit/skills test/argus/unit/argus-intelligence.test.ts test/argus/unit/auto-brief.test.ts test/argus/unit/auto-brief-cache.test.ts test/tool/skill.test.ts test/argus/unit/commands/skill-command.test.ts test/argus/unit/prompt-layers.test.ts test/argus/unit/subagent-supervision.test.ts test/argus/unit/engagement/session-binding.test.ts` | **PASS** — 169 pass, 0 fail, 4053 expect() calls, 46.12s | `docs/milestones/milestone-6-evidence/ts-tests.txt` |
 | TS prompt M4 regression | `bun test --timeout 180000 test/session/prompt.test.ts -t "M4"` | **PASS** — 3 pass, 1 skipped (gated real-model LIVE CHECK 4), 0 fail, 48 expect() calls, 13.57s | `docs/milestones/milestone-6-evidence/prompt-m4-regression.txt` |
-| Python M6 + related regression suite (after query-paging fix) | `python3 -m pytest -q tests/test_m6_skills_spec_intelligence.py tests/test_run_intel_brief.py tests/test_autonomous_supervision.py tests/test_spec_cross_engagement.py tests/test_spec_experience.py tests/test_spec_tenant_isolation.py tests/test_spec_production_integration.py tests/test_investigation_learning_persistence.py tests/test_coordination_integration.py tests/test_incremental_intelligence_security.py` (from `argus-workers`) | **PASS** — 133 passed, 1 skipped (`pgserver unavailable` for PostgreSQL brief test), 145.34s; includes the mismatched-record, pre-limit recall and audit-pagination tests | `docs/milestones/milestone-6-evidence/python-tests.txt` |
+| Python M6 + related regression suite (after stale-projection fix) | `python3 -m pytest -q tests/test_m6_skills_spec_intelligence.py tests/test_run_intel_brief.py tests/test_autonomous_supervision.py tests/test_spec_cross_engagement.py tests/test_spec_experience.py tests/test_spec_tenant_isolation.py tests/test_spec_postgres_store.py tests/test_spec_production_integration.py tests/test_investigation_learning_persistence.py tests/test_coordination_integration.py tests/test_incremental_intelligence_security.py` (from `argus-workers`) | **PASS** — 140 passed, 1 skipped (`pgserver unavailable` for PostgreSQL brief test), 144.61s; includes the mismatched-record, pre-limit recall, in-place update and audit-pagination tests | `docs/milestones/milestone-6-evidence/python-tests.txt` |
 | Additional SPEC / access-control regression run | `python3 -m pytest -q tests/test_spec_deterministic.py tests/test_spec_graph_activation.py tests/test_spec_identity.py tests/test_spec_matching.py tests/test_spec_multi_step_procedure.py tests/test_spec_production_integration.py tests/test_spec_tenant_routing.py tests/test_spec_verification_provenance.py tests/test_investigation_learning.py tests/test_access_control_estate.py tests/test_access_control_tool.py tests/test_access_control_unit.py tests/test_spec_postgres_store.py tests/test_spec_postgres_live.py` | **PASS** — 150 passed, 14 skipped (pgserver/PostgreSQL unavailable) | Observed run; not stored in evidence files |
 | Python M6 focused (after review fix) | `python3 -m pytest -q tests/test_m6_skills_spec_intelligence.py` | **PASS** — 11 passed, 23.61s (adds replan role-gating and brief stripping tests) | Standalone run observed 11 pass; included in final combined run in `python-tests.txt` |
 | SPEC intent boundary test | `python3 -m pytest -q tests/test_spec_intent.py` | **PASS** — included in 67-passed focused run below | Observed run; not stored in evidence files |
-| Focused SPEC engagement-boundary suites (after query-paging fix) | `python3 -m pytest -q tests/test_spec_cross_engagement.py tests/test_spec_intent.py tests/test_spec_tenant_isolation.py` | **PASS** — 28 passed, 38.12s; includes pagination and pre-limit tests | Observed run; included in final combined run in `python-tests.txt` |
+| Focused SPEC engagement-boundary suites (after stale-projection fix) | `python3 -m pytest -q tests/test_incremental_intelligence_security.py::test_spec_record_with_mismatched_source_and_evidence_engagement_is_rejected tests/test_spec_cross_engagement.py` | **PASS** — 11 passed, 18.55s; includes updated-provenance and pagination tests | Observed run; included in final combined run in `python-tests.txt` |
 | Incremental Intelligence security (after proof-ingestion fix) | `python3 -m pytest -q tests/test_incremental_intelligence_security.py` | **PASS** — 16 passed, 20.33s | Observed run; included in final combined run in `python-tests.txt` |
 | LIVE CHECK 6 (after proof-ingestion fix, scripted provider) | `bun test --timeout 240000 test/session/prompt.test.ts -t "LIVE CHECK 6"` | **PASS** — 1 pass, 0 fail, 79 expect() calls, 38.18s file time (test 33115.49ms) | `docs/milestones/milestone-6-evidence/live-check-6.txt` |
 | LIVE CHECK 6 (real model) | `ARGUS_LIVE_MODEL=1 ARGUS_TEST_ALLOW_LIVE_LLM=1 bun test --timeout 600000 test/session/prompt.test.ts -t "LIVE CHECK 6 (real model)"` | **PASS** — 1 pass, 0 fail, 65 expect() calls, 134.68s file time (test 130277.81ms), provider `refuseless`, model `qwen4-35b-abliterated`, 10 captured live provider requests | `docs/milestones/milestone-6-evidence/live-check-6-real-model.txt` |
@@ -330,7 +330,7 @@ role refusal).
 - M4 prompt tests passed (3 pass, 1 real-model skip) after the `prompt.ts`
   metadata merge fix, showing role prompt/runtime contract behavior remains
   intact.
-- Python suite (133 passed, 1 skipped) exercised existing intelligence brief
+- Python suite (140 passed, 1 skipped) exercised existing intelligence brief
   tests, autonomous supervision/brief integration, SPEC engagement and tenant
   isolation, investigation learning persistence, coordination integration,
   SPEC production integration, and Incremental Intelligence security/isolation
@@ -431,6 +431,20 @@ role refusal).
   rows cannot hide a valid record from recall) and
   `test_audit_provenance_paginates_through_the_whole_catalogue` (multiple
   pages; every mismatch reported).
+- **Stale projected provenance columns (fixed, awaiting re-review):**
+  independent re-review found that `save()` updated the JSON document and
+  counters on conflict but left the projected `source_engagement_id` and
+  `evidence_engagement_id` columns stale, so a row changed in place through
+  `store.update()` could pass the column-based pre-limit filter and consume a
+  recall slot. **Fix:** both upserts now synchronize the projected provenance
+  columns, and the pre-limit SQL predicate reads source and evidence from the
+  JSON document (SQLite `json_extract`, PostgreSQL `record->>`) so existing
+  stale projections cannot bypass it. Incremental Intelligence accumulation
+  passes `include_inconsistent=True` to keep its explicit rejection and error
+  report. Regression test
+  `test_updated_mismatched_records_do_not_consume_the_recall_limit` stores 105
+  consistent records, corrupts their evidence engagement through
+  `store.update()`, and confirms recall still returns the valid older record.
 - **Acknowledged remaining limitations:** filesystem skills remain unrestricted
   by the Argus library role policy (documented OpenCode compatibility); one
   PostgreSQL brief test is skipped because `pgserver` is unavailable; the

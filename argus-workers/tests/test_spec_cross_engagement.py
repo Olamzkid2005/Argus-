@@ -446,6 +446,48 @@ def test_mismatched_rows_do_not_consume_the_recall_limit(
     service.stop()
 
 
+def test_updated_mismatched_records_do_not_consume_the_recall_limit(
+    store, contract, engagements
+):
+    """In-place updates that corrupt provenance cannot hide a valid record."""
+    service = SpecService(store)
+    learned_b = service.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["b"], action="b-valid",
+            contract=contract,
+        ),
+    )
+    valid_id = learned_b.record.experience_id
+    base = store.get(TENANT, valid_id)
+    assert base is not None
+    # Store 105 newer consistent records, then corrupt their provenance in
+    # place through store.update(). They exceed the 100-row recall window.
+    tampered_ids = []
+    for index in range(105):
+        clone = _mismatched_copy(
+            base,
+            source=engagements["b"],
+            evidence=engagements["b"],
+            index=index,
+        )
+        store.save(clone)
+        tampered_ids.append(clone.experience_id)
+    for tampered_id in tampered_ids:
+        stored = store.get(TENANT, tampered_id)
+        assert stored is not None
+        stored.evidence_engagement_id = engagements["a"]
+        store.update(stored)
+    recall_b = service.recall_for_objective(
+        "bypass a login form using default administrative credentials",
+        category="authentication-weakness",
+        environment=_environment(),
+        engagement_id=engagements["b"],
+    )
+    assert {m.record.experience_id for m in recall_b.applicable} == {valid_id}
+    service.stop()
+
+
 def test_audit_provenance_paginates_through_the_whole_catalogue(
     monkeypatch, store, contract, engagements
 ):

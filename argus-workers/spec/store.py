@@ -230,6 +230,7 @@ class SpecStore:
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> list[Any]:
         raise NotImplementedError
 
@@ -246,6 +247,7 @@ class SpecStore:
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> tuple[list[Any], tuple[Any, str] | None]:
         """Return one keyset page and the cursor for the next page."""
         raise NotImplementedError
@@ -453,6 +455,8 @@ class _SQLiteSpecStore(SpecStore):
                     "ON CONFLICT(experience_id) DO UPDATE SET "
                     "record=excluded.record, updated_at=excluded.updated_at, "
                     "state=excluded.state, outcome=excluded.outcome, "
+                    "source_engagement_id=excluded.source_engagement_id, "
+                    "evidence_engagement_id=excluded.evidence_engagement_id, "
                     "submission_key=excluded.submission_key, "
                     "independently_verified=excluded.independently_verified, "
                     "verified_environment_count=excluded.verified_environment_count, "
@@ -711,6 +715,7 @@ class _SQLiteSpecStore(SpecStore):
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> list[Any]:
         records, _cursor = self.query_page(
             tenant_id,
@@ -723,6 +728,7 @@ class _SQLiteSpecStore(SpecStore):
             limit=limit,
             after_created_at=after_created_at,
             after_experience_id=after_experience_id,
+            include_inconsistent=include_inconsistent,
         )
         return records
 
@@ -739,6 +745,7 @@ class _SQLiteSpecStore(SpecStore):
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> tuple[list[Any], tuple[Any, str] | None]:
         if not tenant_id:
             return [], None
@@ -765,12 +772,19 @@ class _SQLiteSpecStore(SpecStore):
             # reuse belongs to Incremental Intelligence. The evidence
             # engagement must be empty (legacy rows) or equal the source
             # engagement, so a mismatched row never consumes a query slot.
-            clauses.append("source_engagement_id = ?")
-            params.append(source_engagement_id)
+            # Read provenance from the JSON document, the same values that
+            # ExperienceRecord.has_consistent_provenance() checks. Projected
+            # columns can be stale on rows written by older releases.
             clauses.append(
-                "COALESCE(evidence_engagement_id, '') IN ('', ?)"
+                "TRIM(COALESCE(json_extract(record, '$.source_engagement_id'), '')) = ?"
             )
             params.append(source_engagement_id)
+            if not include_inconsistent:
+                clauses.append(
+                    "TRIM(COALESCE(json_extract(record, '$.evidence_engagement_id'), '')) "
+                    "IN ('', ?)"
+                )
+                params.append(source_engagement_id)
         if after_created_at is not None and after_experience_id:
             clauses.append(
                 "(created_at < ? OR (created_at = ? AND experience_id > ?))"
@@ -846,6 +860,8 @@ class _PostgresSpecStore(SpecStore):
                 "ON CONFLICT (experience_id) DO UPDATE SET "
                 "record=EXCLUDED.record, updated_at=EXCLUDED.updated_at, "
                 "state=EXCLUDED.state, outcome=EXCLUDED.outcome, "
+                "source_engagement_id=EXCLUDED.source_engagement_id, "
+                "evidence_engagement_id=EXCLUDED.evidence_engagement_id, "
                 "submission_key=EXCLUDED.submission_key, "
                 "independently_verified=EXCLUDED.independently_verified, "
                 "verified_environment_count=EXCLUDED.verified_environment_count, "
@@ -1041,6 +1057,7 @@ class _PostgresSpecStore(SpecStore):
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> list[Any]:
         records, _cursor = self.query_page(
             tenant_id,
@@ -1053,6 +1070,7 @@ class _PostgresSpecStore(SpecStore):
             limit=limit,
             after_created_at=after_created_at,
             after_experience_id=after_experience_id,
+            include_inconsistent=include_inconsistent,
         )
         return records
 
@@ -1069,6 +1087,7 @@ class _PostgresSpecStore(SpecStore):
         limit: int = 50,
         after_created_at: Any = None,
         after_experience_id: str = "",
+        include_inconsistent: bool = False,
     ) -> tuple[list[Any], tuple[Any, str] | None]:
         if not tenant_id:
             return [], None
@@ -1095,12 +1114,19 @@ class _PostgresSpecStore(SpecStore):
             # reuse belongs to Incremental Intelligence. The evidence
             # engagement must be empty (legacy rows) or equal the source
             # engagement, so a mismatched row never consumes a query slot.
-            clauses.append("source_engagement_id = %s")
-            params.append(source_engagement_id)
+            # Read provenance from the JSON document, the same values that
+            # ExperienceRecord.has_consistent_provenance() checks. Projected
+            # columns can be stale on rows written by older releases.
             clauses.append(
-                "COALESCE(evidence_engagement_id, '') IN ('', %s)"
+                "BTRIM(COALESCE(record->>'source_engagement_id', '')) = %s"
             )
             params.append(source_engagement_id)
+            if not include_inconsistent:
+                clauses.append(
+                    "BTRIM(COALESCE(record->>'evidence_engagement_id', '')) "
+                    "IN ('', %s)"
+                )
+                params.append(source_engagement_id)
         if after_created_at is not None and after_experience_id:
             clauses.append(
                 "(created_at < %s OR (created_at = %s AND experience_id > %s))"
