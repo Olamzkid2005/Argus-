@@ -1,0 +1,272 @@
+$ tsgo --noEmit
+bun test v1.3.14 (0d9b296a)
+
+test/tool/skill.test.ts:
+(pass) tool.skill > execute returns skill content block with files [18637.45ms]
+(pass) tool.skill > execute preserves not found message [691.46ms]
+
+test/argus/unit/subagent-supervision.test.ts:
+(pass) subagent supervision limits > uses defaults, environment overrides, and per-task overrides [0.57ms]
+(pass) subagent supervision limits > replacement inherits stored limits unless explicitly overridden [0.54ms]
+(pass) subagent progress snapshot > extracts structured markers, flags, URLs and tool metadata without the raw transcript [1.55ms]
+(pass) subagent progress snapshot > deduplicates repeated markers and final text snapshots [0.38ms]
+(pass) handover and automatic brief supervision sections > formats replacement handover with discoveries, rejected leads, negative results and blocker [0.79ms]
+(pass) handover and automatic brief supervision sections > formats objectives, strategy, replan, skill activation and capability map [1.11ms]
+
+test/argus/unit/auto-brief-cache.test.ts:
+(pass) automatic brief cache > reads a fresh entry and honours the TTL override [0.43ms]
+(pass) automatic brief cache > clear drops every cached brief so learning is visible on the next turn [0.05ms]
+
+test/argus/unit/argus-intelligence.test.ts:
+(pass) argus-intelligence environment > keeps engagement/DB settings, drops credential-looking ARGUS values and augments PATH [1.92ms]
+(pass) argus-intelligence environment > prefers configured ARGUS_PYTHON, then a repo venv, then python3 [1.63ms]
+(pass) argus-intelligence environment > runIntelligenceBrief parses helper JSON and rejects non-JSON output [580.16ms]
+(pass) argus-intelligence environment > loadBriefSkillGuidance returns empty guidance when the library is absent [1.78ms]
+(pass) argus-intelligence environment > runIntelligenceBrief forwards CTF objective, flag total and flag updates [616.06ms]
+(pass) argus-intelligence todo sync > merges suggestions without overwriting existing work or duplicating content [0.97ms]
+(pass) argus-intelligence todo sync > advancing both status and priority counts one updated item [0.11ms]
+(pass) argus-intelligence todo sync > syncSuggestedTodos writes only when new work is added and respects sync_todos=false [1.22ms]
+(pass) currentRunContext > recovers the target and engagement from the recorded run pointer [1.85ms]
+(pass) Argus free-form guidance > lists native Argus tools, intelligence brief and todo handling only in ARGUS_MODE [0.17ms]
+(pass) Argus free-form guidance > all security roles permit the read-only intelligence brief [0.13ms]
+(pass) argus-intelligence scope and limits > clamps max_objectives to 1-10 without treating 0 as unset [0.16ms]
+(pass) argus-intelligence scope and limits > does not pair a different explicit target with the open run engagement [0.16ms]
+
+test/argus/unit/prompt-layers.test.ts:
+(pass) milestone 4 — layered agent instructions > AC4.6 core instructions appear once per composition [106.62ms]
+(pass) milestone 4 — layered agent instructions > delegation predicate follows findLast precedence, not any-non-deny [81.35ms]
+(pass) milestone 4 — layered agent instructions > delegation predicate reads the effective ruleset, so a session deny wins over a role allow [118.57ms]
+(pass) milestone 4 — layered agent instructions > an approval-required permission is not described as unconditional [262.86ms]
+(pass) milestone 4 — layered agent instructions > a role with a wildcard deny is told collaboration/intelligence are unavailable [169.60ms]
+(pass) milestone 4 — layered agent instructions > effectiveSurface counts match the evaluator over the registry [153.94ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries depth, budget, permitted and denied tools [149.24ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 an ordinary unbound session is told it has no engagement [106.95ms]
+(pass) milestone 4 — layered agent instructions > AC4.5 the prompt fingerprint changes when the role prompt or composed text changes [73.39ms]
+(pass) milestone 4 — layered agent instructions > a scoped delegation grant naming a nonexistent subagent is not reported as a delegation right [85.12ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 runtime context carries remaining direct-child capacity [74.53ms]
+(pass) milestone 4 — layered agent instructions > hidden agents are not callable subagents on either the prompt or the runtime side [87.89ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 bound-session capacity lookup failure is rendered as unknown, not as available [88.82ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 an unbound session is 'not applicable', not a failed authority lookup [102.82ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 a bound root before its first delegation gets the effective root depth and budget [73.47ms]
+(pass) milestone 4 — layered agent instructions > AC4.4 a bound session whose authority depth cannot be established renders depth unknown [80.25ms]
+
+test/argus/unit/auto-brief.test.ts:
+(pass) automatic pre-recon intelligence brief > formats SPEC recall, CTF flag format and skill guidance [0.29ms]
+(pass) automatic pre-recon intelligence brief > returns undefined when the brief has nothing to add [0.07ms]
+(pass) automatic pre-recon intelligence brief > shows plan influence and why a role received no library skill [0.25ms]
+(pass) automatic pre-recon intelligence brief > never presents a bounded activation excerpt as the complete loaded skill [0.13ms]
+(pass) automatic pre-recon intelligence brief > shows excluded candidates when a relevant skill was blocked by role policy [0.09ms]
+
+test/argus/unit/engagement/session-binding.test.ts:
+(pass) milestone 1 — engagement identity, session binding and isolation > 1. an ordinary session resolves to no engagement and no store is touched [1.70ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 2. opening a security engagement binds that engagement to the session [549.94ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 3. two sessions keep independent engagement identities [716.88ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 4. a new session never inherits an old engagement via global/env/disk [498.98ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 5. a different target cannot reuse the session's engagement [402.47ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 6. a child session carries its parent's validated engagement [393.09ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 7. a grandchild carries the same validated engagement [600.06ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 8. a session with no engagement fails explicitly [1.68ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 9. a resumed session restores its persisted engagement [1515.85ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 10. UUID and ENG-style ids are both accepted and canonicalised [1.34ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > 14. an ENG-style id created by /assess binds through the real store lookup [1333.37ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > a session cannot be silently rebound to a different engagement [2060.08ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > R14. an engagement with no stored target cannot be bound using a caller-supplied target [551.00ms]
+(pass) milestone 1 — engagement identity, session binding and isolation > a binding whose engagement does not exist in the store is refused [540.72ms]
+
+test/argus/unit/commands/skill-command.test.ts:
+(pass) skillCommandExitCode > human output: OK exits 0, FAILED exits 1 [0.16ms]
+(pass) skillCommandExitCode > JSON output follows the report's own verdict [0.11ms]
+(pass) skillCommandExitCode > unparseable JSON output is a failure, not a silent pass [0.07ms]
+(pass) skillCommandExitCode > other actions never fail the process [0.04ms]
+(pass) skillCommandExitCode > a real verify run reports its verdict through the exit code in both modes [1730.23ms]
+
+test/argus/unit/skills/security.test.ts:
+(pass) skill documents have no execution authority > the subsystem contains no process, shell or code-execution API [3.38ms]
+(pass) skill documents have no execution authority > the subsystem cannot reach the tool registry, executor, AEE or evidence pipeline [1.87ms]
+(pass) skill documents have no execution authority > a skill reference carries only identity, version, hash and reason [30.87ms]
+(pass) skill documents have no execution authority > a malicious document is delivered as data and adds no capability or tool [5.23ms]
+(pass) skill documents have no execution authority > discovery of a malicious document cannot widen the selected capabilities [4.28ms]
+(pass) skill documents have no execution authority > the skill library cannot be reached through an environment-driven override to arbitrary files [0.61ms]
+
+test/argus/unit/skills/full-library-load.test.ts:
+(pass) full library loadability > every skill record loads through the real loader with a matching ref [194.63ms]
+
+test/argus/unit/skills/library-import.test.ts:
+(pass) imported skill library > is present and pinned to the exact upstream commit [0.23ms]
+(pass) imported skill library > accounts for every declared skill: imported + excluded = declared [20.60ms]
+(pass) imported skill library > upstream inventory matches the collection's own metadata [27.31ms]
+(pass) imported skill library > preserves the original category directory layout [21.38ms]
+(pass) imported skill library > every imported skill keeps source, licence and content provenance [34.06ms]
+(pass) imported skill library > excludes copyleft, non-commercial and unlicensed material [21.32ms]
+(pass) imported skill library > index and content manifest agree, and every document hashes correctly [572.18ms]
+(pass) imported skill library > original upstream metadata and licence evidence are preserved [7.29ms]
+(pass) library integrity detection > reports a missing document instead of ignoring it [3.98ms]
+(pass) library integrity detection > reports tampered content as a hash mismatch, never as valid [3.58ms]
+(pass) library integrity detection > reports a content manifest that disagrees with the index [3.08ms]
+
+test/argus/unit/skills/m6-skill-tool.test.ts:
+(pass) M6 SkillTool library routing and role enforcement > loads the complete library document, not a bounded brief excerpt [826.57ms]
+(pass) M6 SkillTool library routing and role enforcement > attacker gets the CTF skill while code-refactor and reporter are denied with reasons [445.75ms]
+(pass) M6 SkillTool library routing and role enforcement > filesystem skills still take precedence and keep the OpenCode output shape [843.98ms]
+
+test/argus/unit/skills/discovery.test.ts:
+(pass) skill discovery signals > exact keyword match selects the matching skill [37.53ms]
+(pass) skill discovery signals > technology match follows the detected stack [11.29ms]
+(pass) skill discovery signals > capability match follows the phase's required capabilities [15.10ms]
+(pass) skill discovery signals > phase relevance selects skills that declare the phase [7.84ms]
+(pass) skill discovery signals > category is derived from the phase and capability, not guessed [7.05ms]
+(pass) skill discovery signals > hypothesis text can drive discovery [15.50ms]
+(pass) skill discovery signals > findings can drive discovery [15.51ms]
+(pass) skill discovery signals > synonym expansion matches a related term [9.58ms]
+(pass) discovery ranking and safety > is deterministic across runs [19.82ms]
+(pass) discovery ranking and safety > scores are ordered and every selection explains itself [12.04ms]
+(pass) discovery ranking and safety > does not return two skills from the same category/cluster [14.02ms]
+(pass) discovery ranking and safety > honours the maxSkills bound [11.08ms]
+(pass) discovery ranking and safety > penalises an already-used skill [22.56ms]
+(pass) discovery ranking and safety > returns nothing when the context carries no signal [7.93ms]
+(pass) discovery ranking and safety > only returns ids that exist in the imported index [7.95ms]
+(pass) discovery ranking and safety > works with no LLM at all (no planner or provider is consulted) [5.57ms]
+(pass) planner phase mapping > maps capabilities onto assessment phases [0.38ms]
+
+test/argus/unit/skills/source-map-remediation.test.ts:
+(pass) source-leak discovery metadata > source-leak is recon, analysis and verification scoped [0.15ms]
+(pass) source-leak discovery metadata > source-leak is discoverable during reconnaissance [9.11ms]
+(pass) source-leak discovery metadata > a web-exploit skill is not eligible in every phase [6.74ms]
+(pass) source-leak discovery metadata > the delivered document is the Argus correction with the upstream hash intact [1.00ms]
+(pass) source-leak discovery metadata > the real library index has no fatal validation issues for the correction [3.39ms]
+(pass) technology matching > javascript does not match java [5.31ms]
+(pass) technology matching > java matches java [5.12ms]
+(pass) technology matching > node.js matches nodejs [5.12ms]
+(pass) technology matching > react matches react and similar names do not collide [10.87ms]
+(pass) technology matching > no indexed skill is labelled both javascript and java [0.35ms]
+(pass) technology matching > the JavaScript analysis methodology is indexed as javascript only [0.05ms]
+(pass) skill prerequisites > discovery reports a skill whose prerequisite is absent [5.85ms]
+(pass) skill prerequisites > the loader refuses a prerequisite that does not exist [0.47ms]
+(pass) agent language boundary > a skill cannot override the user's requested response language [0.08ms]
+(pass) agent language boundary > guidance explicitly preserves the user's language [0.22ms]
+(pass) correction integrity > a replacement correction is delivered without changing the upstream entry [4.15ms]
+(pass) correction integrity > an append correction keeps the upstream text [3.69ms]
+(pass) correction integrity > a tampered correction is refused [4.09ms]
+
+test/argus/unit/skills/recovery.test.ts:
+(pass) skill references in checkpoints > references are persisted verbatim and no document body is stored [10.35ms]
+(pass) skill references in checkpoints > recovery loads exactly the pinned content [2.84ms]
+(pass) skill references in checkpoints > a library update does not silently change an in-progress engagement [3.72ms]
+(pass) skill references in checkpoints > a missing pinned version is reported, not replaced [2.69ms]
+
+test/argus/unit/skills/planner-integration.test.ts:
+(pass) WorkflowPlanner skill integration > an initial plan attaches resolvable skill references to phases [52.17ms]
+(pass) WorkflowPlanner skill integration > skill selection does not change required capabilities or the phase list [40.88ms]
+(pass) WorkflowPlanner skill integration > disabling skills produces exactly the pre-existing plan [0.38ms]
+(pass) WorkflowPlanner skill integration > the same document is not attached to every phase [41.89ms]
+(pass) WorkflowPlanner skill integration > replanning discovers newly relevant skills from new observations [25.60ms]
+(pass) WorkflowPlanner skill integration > replanning with skills disabled produces the same phases and capabilities [32.84ms]
+(pass) WorkflowPlanner skill integration > a skill reference carries no execution authority fields [50.07ms]
+(pass) WorkflowPlanner skill integration > already-used skill ids are honoured by replanning [45.71ms]
+(pass) WorkflowPlanner skill integration > planner still works when no library is installed [0.53ms]
+(pass) planner LLM receives skill guidance > initial planning is grounded in selected skill knowledge [49.78ms]
+(pass) planner LLM receives skill guidance > replanning is grounded in selected skill knowledge [24.33ms]
+(pass) planner LLM receives skill guidance > disabled skills pass no guidance to the planner LLM [1.28ms]
+
+test/argus/unit/skills/worker-integration.test.ts:
+(pass) worker skill delivery > the phase's selected skill reaches agent_init with bounded content and metadata [1876.35ms]
+(pass) worker skill delivery > no skill is delivered when the phase has none selected [0.69ms]
+(pass) worker skill delivery > an unresolvable reference is reported and does not substitute another document [0.61ms]
+(pass) worker skill delivery > a malformed reference is rejected instead of being coerced [0.50ms]
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ test-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+(pass) worker skill delivery > MCP dispatch is unchanged when skills are present [10.10ms]
+(pass) worker skill delivery > the worker is offered every phase-eligible tool, not just the pipeline [2.66ms]
+(pass) worker skill delivery > a pipeline tool that fails the phase's gates is neither offered nor dispatchable [1.13ms]
+(pass) worker skill delivery > new observations trigger mid-phase skill rediscovery on agent_next [12.47ms]
+
+test/argus/unit/skills/phase-gate-context.test.ts:
+(pass) phase gate context > configured phase techStack satisfies requires.tech_contains in the eligible set [92.65ms]
+(pass) phase gate context > a non-technology finding title does not satisfy requires.tech_contains [48.57ms]
+(pass) phase gate context > a technology finding does satisfy requires.tech_contains [17.76ms]
+(pass) planner → executor technology context > technology known only at plan time still makes its tool eligible at execution [52.13ms]
+(pass) planner → executor technology context > a replanned phase keeps the replan context's technology [42.66ms]
+(pass) planner → executor technology context > a chain-generated replan phase keeps the technology too [13.61ms]
+
+test/argus/unit/skills/loader.test.ts:
+(pass) skill loader > loads a selected document with its provenance intact [4.50ms]
+(pass) skill loader > rejects a missing document [5.49ms]
+(pass) skill loader > refuses a document whose hash changed [5.01ms]
+(pass) skill loader > refuses a reference whose recorded hash differs from the index [3.77ms]
+(pass) skill loader > refuses a reference pinned to a different library version [3.52ms]
+(pass) skill loader > rejects path traversal in a record entry path [4.41ms]
+(pass) skill loader > rejects path traversal in a record id [3.44ms]
+(pass) skill loader > bounds a large document and says that it was truncated [3.79ms]
+(pass) skill loader > caches a document within one loader [4.30ms]
+(pass) skill loader > loads several skills within a shared byte budget and reports what was skipped [5.58ms]
+(pass) index validation > rejects an entry that is not among the recorded files [3.79ms]
+(pass) index validation > treats an empty entry document as malformed [3.19ms]
+
+test/argus/unit/skills/deterministic-skill-delivery.test.ts:
+[executor]  ⚠ scalar-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ reason-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+(pass) deterministic skill delivery > only the reasoning tool receives guidance; the scalar tool's args are unchanged [6.67ms]
+[executor]  ⚠ scalar-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+[executor]  ⚠ reason-tool: 2 bytes of unstructured output on https://example.com — recorded as an observation, not a finding
+(pass) deterministic skill delivery > a reasoning tool on a skill-less phase gets no guidance key [1.54ms]
+
+test/argus/unit/skills/m6-role-policy.test.ts:
+(pass) M6 role skill policy > security roles are phase-gated and generic/code-refactor roles get no library skills [4.66ms]
+(pass) M6 role skill policy > CTF coordinator selects and loads the controlled CTF skill [5.20ms]
+(pass) M6 role skill policy > Attacker gets role-appropriate guidance; Code Refactor gets none [6.79ms]
+(pass) M6 role skill policy > an eligible role with only excluded candidates explains the exclusion [4.41ms]
+(pass) M6 role skill policy > the brief activation id feeds planning guidance without a second selection [4.54ms]
+(pass) M6 role skill policy > skills disabled leaves role policy intact [3.14ms]
+
+ 169 pass
+ 0 fail
+ 4053 expect() calls
+Ran 169 tests across 21 files. [46.12s]
