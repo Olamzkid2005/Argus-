@@ -1,8 +1,8 @@
 """Sanitizing an experience before it is stored or recalled.
 
-SPEC is cross-engagement: a procedure verified in Engagement A is shown to the
-agent working Engagement B. That is only safe if nothing target-specific and
-confidential travels with it.
+SPEC is engagement-scoped, and cross-engagement reuse goes through Incremental
+Intelligence. In either case, target-specific and confidential values must not
+travel with a stored or recalled procedure.
 
 Two rules, applied to every stored field:
 

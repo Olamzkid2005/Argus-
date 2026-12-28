@@ -184,6 +184,13 @@ class SpecService:
             result.reason = f"SPEC is unavailable: {exc}"
             logger.warning("SPEC recall unavailable: %s", exc)
             return result
+        # Defensive read guard: a legacy or manually altered row whose evidence
+        # engagement differs from its source engagement is never recalled.
+        candidates = [
+            record
+            for record in candidates
+            if record.has_consistent_provenance()
+        ]
 
         matches = rank_experiences(candidates, query)
         result.matches = matches
@@ -461,6 +468,21 @@ class SpecService:
 
     def get_experience(self, tenant_id: str, experience_id: str) -> Any:
         return self.store.get(tenant_id, experience_id)
+
+    def audit_provenance(self, tenant_id: str) -> list[Any]:
+        """Return stored rows whose source and evidence engagements disagree.
+
+        Reads ignore such rows at recall and lineage boundaries. This audit
+        lets an operator find them in an existing database and quarantine or
+        remove them manually.
+        """
+        if not tenant_id:
+            return []
+        return [
+            record
+            for record in self.store.list_all(tenant_id, limit=10000)
+            if not record.has_consistent_provenance()
+        ]
 
     def stats(self, tenant_id: str) -> dict:
         """Aggregate view of one tenant's catalogue."""

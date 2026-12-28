@@ -1,14 +1,16 @@
 """The authoritative tenant of an engagement, for SPEC's boundary.
 
-SPEC is cross-engagement but never cross-tenant. The tenant is always derived
-from the engagement record's ``org_id`` through Argus's existing authority
-resolver (``control_plane.intelligence.resolve_authority``) — never from a
-model, a tool result, an experience submission or any request field.
+SPEC is engagement-scoped and never cross-tenant: recall reads only the
+current engagement's records, and cross-engagement reuse belongs to
+Incremental Intelligence. The tenant is always derived from the engagement
+record's ``org_id`` through Argus's existing authority resolver
+(``control_plane.intelligence.resolve_authority``) — never from a model, a
+tool result, an experience submission or any request field.
 
 In local (SQLite) mode there is no PostgreSQL engagement row; the local
 engagement store is the authority instead, and its ``org_id`` column is read
 with the same fail-closed rule: no engagement, or no owning tenant, means no
-tenant context, and a cross-engagement recall then returns nothing.
+tenant context, and recall then returns nothing.
 
 The same fallback applies when the control plane simply does not know an
 engagement id: a free-form/TUI run and a local-plan engagement are created in

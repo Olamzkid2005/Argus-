@@ -142,6 +142,7 @@ def match_intents(
     matches = [
         record
         for record in records
-        if (record.intent_phrase or record.objective or "").strip().lower() in wanted
+        if record.has_consistent_provenance()
+        and (record.intent_phrase or record.objective or "").strip().lower() in wanted
     ]
     return matches[: max(1, limit)]

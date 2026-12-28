@@ -345,6 +345,14 @@ Intelligence re-checks that a SPEC record's source and evidence engagement
 match before accepting its provenance, so a mismatched row cannot become
 cross-engagement intelligence.
 
+**Legacy or altered rows are ignored at read boundaries.** Recall, intent
+matching, lineage parent selection, failure attribution and the legacy
+verification-result lookup all skip a stored row whose `source_engagement_id`
+and `evidence_engagement_id` are both set and differ
+(`ExperienceRecord.has_consistent_provenance()`). An operator can list such
+rows in an existing database with `argus spec audit --engagement-id <id>`
+(JSON with `--json`) and quarantine or remove them manually.
+
 **A verification id is required.** `VerificationAgent._persist_result()`
 returns an empty id when persistence fails and the verification flow
 continues; a proof that cites no id is therefore a claim, not experience. An

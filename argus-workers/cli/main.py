@@ -772,6 +772,13 @@ def build_parser() -> argparse.ArgumentParser:
     spec_recall.add_argument("--json", action="store_true")
     spec_recall.add_argument("--local", action="store_true")
 
+    spec_audit = spec_sub.add_parser(
+        "audit",
+        help="List stored rows whose evidence engagement differs from their source",
+    )
+    spec_audit.add_argument("--json", action="store_true")
+    spec_audit.add_argument("--local", action="store_true")
+
     spec_remember = spec_sub.add_parser(
         "remember",
         help=(
@@ -789,9 +796,11 @@ def build_parser() -> argparse.ArgumentParser:
     spec_remember.add_argument("--json", action="store_true")
     spec_remember.add_argument("--local", action="store_true")
 
-    for _spec_sub in (spec_list, spec_show, spec_stats, spec_recall, spec_remember):
+    for _spec_sub in (
+        spec_list, spec_show, spec_stats, spec_recall, spec_audit, spec_remember
+    ):
         _spec_sub.add_argument("--db", "-d", default=None, help="SQLite database path")
-    for _spec_sub in (spec_list, spec_show, spec_stats):
+    for _spec_sub in (spec_list, spec_show, spec_stats, spec_audit): 
         _spec_sub.add_argument(
             "--engagement-id", default="",
             help=(

@@ -179,7 +179,7 @@ def _proof_is_verified(
     This is the one canonical rule for SPEC. It does not invent a second
     verification format: it judges the *same* evidence shape Argus's
     persistence gate judges (``database.verification_provenance``) and adds
-    only the checks that a cross-engagement experience needs on top:
+    only the checks that an engagement-scoped experience needs on top:
 
     1. the proof status is ``reproduced`` and the evidence references are
        non-empty;
@@ -603,6 +603,7 @@ class SpecLearner:
             source_engagement_id=candidate.source_engagement_id,
             limit=20,
         )
+        rows = [row for row in rows if row.has_consistent_provenance()]
         if not rows:
             return None
         digest = candidate.procedure_digest()
@@ -754,6 +755,7 @@ class SpecLearner:
         except Exception as exc:  # noqa: BLE001 - learning must not break the run
             logger.debug("SPEC could not look up matching successes: %s", exc)
             return
+        rows = [row for row in rows if row.has_consistent_provenance()]
 
         failing_environment = submission.environment.identity()
         for row in rows:

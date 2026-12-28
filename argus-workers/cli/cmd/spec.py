@@ -215,6 +215,24 @@ def cmd_spec(args: argparse.Namespace) -> int:
                 print(f"Error       : {stats['error']}")
             return 0
 
+        if action == "audit":
+            records = service.audit_provenance(_require_tenant(args))
+            if getattr(args, "json", False):
+                print(json.dumps([r.to_dict() for r in records], indent=2, default=str))
+                return 0
+            if not records:
+                print("No mismatched provenance records.")
+                return 0
+            print(
+                f"{len(records)} record(s) with mismatched source/evidence engagement:"
+            )
+            for record in records:
+                print(
+                    f"{record.experience_id}  source={record.source_engagement_id}  "
+                    f"evidence={record.evidence_engagement_id}"
+                )
+            return 0
+
         if action == "recall":
             result = service.recall_for_objective(
                 getattr(args, "objective", ""),

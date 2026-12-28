@@ -325,6 +325,79 @@ def test_engagement_b_failure_with_same_procedure_does_not_stale_a(
         service.stop()
 
 
+def test_mismatched_stored_record_is_ignored_at_recall_and_lineage(
+    store, contract, engagements
+):
+    """A legacy row with source B and evidence A is never recalled or used as lineage."""
+    service = SpecService(store)
+    learned_a = service.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["a"], action="a-1", contract=contract
+        ),
+    )
+    learned_b = service.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["b"], action="b-1", contract=contract
+        ),
+    )
+    tampered = store.get(TENANT, learned_b.record.experience_id)
+    assert tampered is not None
+    tampered.evidence_engagement_id = engagements["a"]
+    store.update(tampered)
+    assert not tampered.has_consistent_provenance()
+
+    # Recall for B ignores the mismatched row.
+    recall_b = service.recall_for_objective(
+        "bypass a login form using default administrative credentials",
+        category="authentication-weakness",
+        environment=_environment(),
+        engagement_id=engagements["b"],
+    )
+    assert recall_b.matches == []
+    assert recall_b.packet == ""
+    assert tampered.experience_id not in str(recall_b.to_dict())
+
+    # A failure in B cannot stale a mismatched row either.
+    failure = _procedure(
+        _environment(),
+        engagement=engagements["b"],
+        action="b-fail",
+        contract=contract,
+        persist=False,
+    )
+    failure.proof_status = ""
+    failure.verification_result_id = ""
+    failure.verification_result = ""
+    failure.independently_verified = False
+    failure.evidence_refs = []
+    failure.failed = True
+    failure.failure_kind = "procedure_step"
+    failure.error = "hydra login returned an unexpected error page"
+    assert service.learn_now(tenant_id=TENANT, submission=failure).recorded
+    assert store.get(TENANT, tampered.experience_id).state == "verified"
+
+    # A new verified outcome in B does not link to the mismatched row.
+    learned_b2 = service.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            _environment(), engagement=engagements["b"], action="b-2", contract=contract
+        ),
+    )
+    assert learned_b2.recorded
+    assert learned_b2.record.variant_of == ""
+    assert learned_b2.record.experience_id != tampered.experience_id
+
+    # A's own record is still consistent and unaffected.
+    assert store.get(TENANT, learned_a.record.experience_id).state == "verified"
+
+    # The audit reports exactly the mismatched row.
+    audit = service.audit_provenance(TENANT)
+    assert [r.experience_id for r in audit] == [tampered.experience_id]
+    service.stop()
+
+
 def test_recall_without_resolvable_engagement_is_refused(store, contract):
     """No tenant context means no recall, never a global read."""
     service = SpecService(store)

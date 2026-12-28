@@ -692,8 +692,9 @@ class _SQLiteSpecStore(SpecStore):
             f"SELECT experience_id, record FROM {TABLE} "
             "WHERE org_id = ? AND json_extract(record, '$.verification_result_id') = ? "
             "AND json_extract(record, '$.source_engagement_id') = ? "
+            "AND COALESCE(json_extract(record, '$.evidence_engagement_id'), '') IN ('', ?) "
             "LIMIT 1",
-            (tenant_id, verification_result_id, engagement_id),
+            (tenant_id, verification_result_id, engagement_id, engagement_id),
         )
         return _record_from_row(rows[0]) if rows else None
 
@@ -1014,8 +1015,9 @@ class _PostgresSpecStore(SpecStore):
                 f"SELECT experience_id, record FROM {TABLE} "
                 "WHERE org_id = %s AND record->>'verification_result_id' = %s "
                 "AND record->>'source_engagement_id' = %s "
+                "AND COALESCE(record->>'evidence_engagement_id', '') IN ('', %s) "
                 "LIMIT 1",
-                (tenant_id, verification_result_id, engagement_id),
+                (tenant_id, verification_result_id, engagement_id, engagement_id),
             )
             row = cursor.fetchone()
         return _record_from_row(row) if row else None
