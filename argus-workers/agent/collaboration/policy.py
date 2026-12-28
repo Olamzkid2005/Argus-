@@ -38,14 +38,16 @@ def tool_allowed(tool: str, tools: list[str]) -> bool:
 def scope_covered(child_scope: list[str], parent_scope: list[str]) -> bool:
     """A child may only narrow its parent scope, never widen it.
 
-    An empty child scope means inherit. An empty parent scope authorizes no
-    explicit target, so a child cannot invent one; the engagement's own scope
-    authority remains a separate outer gate.
+    An empty child scope means inherit. An empty parent scope means the parent
+    placed no explicit narrowing of its own; the engagement's own scope
+    authority remains the outer boundary, so a child may still declare a
+    narrower explicit scope. (Real roots are created without a scope and rely on
+    that engagement gate, so denying here would reject every narrowing child.)
     """
     if not child_scope:
         return True
     if not parent_scope:
-        return False
+        return True
     for target in child_scope:
         lowered = target.lower()
         if not any(
@@ -60,17 +62,24 @@ def scope_covered(child_scope: list[str], parent_scope: list[str]) -> bool:
 def target_covered(
     child_target: str, parent_target: str, parent_scope: list[str]
 ) -> bool:
-    """Whether a child may act on a different explicit target than its parent."""
+    """Whether a child may act on a different explicit target than its parent.
+
+    A child may only move to a different target when the parent carries an
+    explicit scope that covers it. When the parent has no explicit scope — the
+    common case, since roots inherit the engagement's scope authority — defer to
+    that outer engagement gate instead of denying every differing target (which
+    would reject legitimate same-engagement sub-target delegation).
+    """
     if not child_target or not parent_target or child_target == parent_target:
         return True
+    if not parent_scope:
+        return True
     lowered = str(child_target).lower()
-    if parent_scope:
-        return any(
-            fnmatch.fnmatch(lowered, str(allowed).lower())
-            or lowered == str(allowed).lower()
-            for allowed in parent_scope
-        )
-    return False
+    return any(
+        fnmatch.fnmatch(lowered, str(allowed).lower())
+        or lowered == str(allowed).lower()
+        for allowed in parent_scope
+    )
 
 
 def tools_covered(child_tools: list[str], parent_tools: list[str]) -> bool:
