@@ -126,6 +126,24 @@ def test_ws5_changed_flag_proof_updates_verified_objective(tmp_path):
     audit = objectives.objective_audit(engagement_id, db_path=db)
     assert audit["ctf"]["consistent"] is True, audit
 
+    # Re-seeding an unchanged ledger must not re-verify or re-emit the proof.
+    def verified_event_count() -> int:
+        conn = sqlite3.connect(str(db))
+        try:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM supervision_events "
+                    "WHERE engagement_id = ? AND event_type = 'objective.verified'",
+                    (engagement_id,),
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+
+    before = verified_event_count()
+    objectives.seed_ctf_objectives(engagement_id, db_path=db)
+    assert verified_event_count() == before
+
 
 def test_ws6_local_recall_without_tenant_fails_closed(tmp_path, monkeypatch):
     """Local SPEC recall must refuse, not fall through to the default store."""

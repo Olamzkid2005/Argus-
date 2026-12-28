@@ -101,7 +101,8 @@ Worktree: `.worktrees/fix-runtime-integrity-investigation-governance`
 - `run-context.ts`: docstring updated to match host-bound engagement reuse.
 - `objectives.py`: a stale verified CTF objective with invalid refreshed proof
   is left to the objective audit instead of attempting an illegal
-  `verified -> blocked` transition.
+  `verified -> blocked` transition. The stale check tests membership in the
+  stored evidence references, so an unchanged ledger is idempotent.
 
 ## Migrations
 None. No persistent schema changes.

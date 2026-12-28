@@ -25,17 +25,27 @@ worktree's `argus-workers` directory.
 - `tests/test_ctf_ledger.py tests/test_hypothesis_engine.py`: **23 passed**.
 - `tests/test_autonomous_supervision.py -k "c4_02 or c4_03 or c4_04"`:
   **3 passed, 22 deselected** (after the WS5 terminal-status guard).
+- `tests/test_run_intel_brief.py tests/test_autonomous_supervision.py
+  tests/test_engagement_closeout.py`: **71 passed, 2 skipped** (existing
+  PostgreSQL/pgserver skips).
+- `tests/test_hypothesis_engine.py tests/test_hypothesis_pipeline.py
+  tests/test_hypothesis_repository.py tests/test_hypothesis_e2e_integration.py
+  tests/test_spec_cross_engagement.py tests/test_spec_experience.py`:
+  **92 passed, 19 skipped** (existing PostgreSQL/DSN skips).
 
 ### TypeScript (bun:test)
 TUI dependencies were linked read-only from the original tree
 (`Argus-Tui/node_modules` and `Argus-Tui/packages/opencode/node_modules`) into
 the worktree for the duration of the test run; the links were removed after.
 
-- `bun test --timeout 20000 test/argus/unit/security/shell-egress.test.ts
-  test/argus/unit/security/run-context-target-binding.test.ts
-  test/tool/task.test.ts`: **37 passed, 0 failed, 119 expect() calls**.
-  Covers WS1 shell/webfetch egress decisions, WS2 target-host binding, and the
-  WS8 bare `retrieve=true` + `task_id` case (plus the existing task tests).
+- `bun test --timeout 20000 test/argus/unit/auto-brief.test.ts
+  test/argus/unit/security/ test/tool/task.test.ts
+  test/argus/unit/reporting/generator.test.ts
+  test/argus/unit/engagement/reconciliation.test.ts`: **90 passed, 0 failed,
+  327 expect() calls** across 7 files. Covers WS1 shell/webfetch egress
+  decisions, WS2 target-host binding, WS8 bare `retrieve=true` + `task_id`,
+  the auto-brief graph-hypotheses fallback, and existing reporting and
+  reconciliation suites.
 - During the first combined run, the existing test `description hides denied
   subagents for the caller` timed out at 5s under load. It passed when run
   alone and in the final run with `--timeout 20000`.
@@ -83,6 +93,12 @@ and `canReuseEngagement`. Result: **ALL PURE TS CHECKS PASSED**.
 - The WS5 refresh no longer attempts the illegal `verified -> blocked`
   transition when a refreshed proof is invalid; the objective audit reports
   the mismatch and blocks completion.
+- Second review: the WS5 stale-proof check compared only the first stored
+  evidence reference, so a refreshed proof kept re-verifying on every seed
+  once old references were retained. It now checks whether the ledger reference
+  is already in the stored references; a test asserts an unchanged ledger does
+  not emit another `objective.verified` event. A test was added for the
+  auto-brief `graph.hypotheses` fallback.
 
 ## Outstanding risks
 

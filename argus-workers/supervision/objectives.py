@@ -1094,13 +1094,13 @@ def seed_ctf_objectives(engagement_id: str, *, db_path: Any = None) -> list[dict
         )
         stored_value = str(existing.get("flag_value") or "").strip()
         stored_refs = list_of_strings(existing.get("evidence_refs"))
-        stored_ref = stored_refs[0] if stored_refs else ""
+        ledger_ref = str(flag.get("evidence_ref") or "").strip()
         stale_verified = (
             existing["status"] == "verified"
             and captured
             and (
                 stored_value != str(flag.get("value") or "").strip()
-                or stored_ref != str(flag.get("evidence_ref") or "").strip()
+                or ledger_ref not in stored_refs
             )
         )
         if existing["status"] != "verified" or stale_verified:

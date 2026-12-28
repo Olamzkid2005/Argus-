@@ -26,6 +26,17 @@ describe("automatic pre-recon intelligence brief", () => {
     expect(text).toContain("Check /api/partner/v1/export")
   })
 
+  test("formats outstanding hypotheses from the graph block", () => {
+    const text = formatAutoBrief({
+      graph: {
+        hypotheses: [{ description: "Check object id scoping on /records/{id}" }],
+      },
+    })
+    expect(text).toBeDefined()
+    expect(text).toContain("Outstanding hypotheses")
+    expect(text).toContain("Check object id scoping")
+  })
+
   test("returns undefined when the brief has nothing to add", () => {
     expect(formatAutoBrief({ spec_recall: {}, ctf: { tracked: false }, hypotheses: [] })).toBeUndefined()
   })
