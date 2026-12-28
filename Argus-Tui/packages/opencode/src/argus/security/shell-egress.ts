@@ -192,6 +192,54 @@ const PREFIX_COMMANDS: ReadonlySet<string> = new Set([
   "do",
   "else",
   "elif",
+  "if",
+  "while",
+  "until",
+  "nice",
+  "ionice",
+  "timeout",
+  "watch",
+  "xargs",
+  "setsid",
+  "stdbuf",
+  "taskset",
+  "chroot",
+  "strace",
+  "ltrace",
+  "busybox",
+  "flock",
+])
+
+/** Wrapper options that consume the next token as their value. */
+const PREFIX_ARG_FLAGS: Record<string, ReadonlySet<string>> = {
+  sudo: new Set([
+    "-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-T", "-D", "-R",
+    "--user", "--group", "--host", "--prompt", "--chdir",
+  ]),
+  env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+  exec: new Set(["-a"]),
+  nice: new Set(["-n", "--adjustment"]),
+  ionice: new Set(["-c", "-n", "-p", "-t", "--class", "--classdata", "--pid"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  timeout: new Set(["-s", "-k", "--signal", "--kill-after"]),
+  watch: new Set(["-n", "--interval"]),
+  xargs: new Set([
+    "-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "-J", "-R",
+    "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
+    "--replace", "--eof",
+  ]),
+  strace: new Set(["-e", "-o", "-p", "-s", "-u", "--trace", "--output"]),
+  ltrace: new Set(["-e", "-o", "-p", "-s", "-u"]),
+  chroot: new Set(["--userspec", "--groups"]),
+  flock: new Set(["-w", "-E"]),
+}
+
+/** Wrappers that take one leading positional argument before the command. */
+const PREFIX_POSITIONALS: ReadonlySet<string> = new Set([
+  "timeout",
+  "taskset",
+  "chroot",
+  "flock",
 ])
 
 const NETWORK_INDICATOR =
@@ -266,7 +314,9 @@ export function splitSegments(command: string, depth = 0): string[] {
       i++
       continue
     }
-    if (ch === "|") {
+    // A single `&` backgrounds the left side and starts a new command; it
+    // separates segments just like `;`.
+    if (ch === "|" || ch === "&") {
       push()
       continue
     }
@@ -418,10 +468,10 @@ function analyzeInterpreter(
     const content = opts.readFile?.(path)
     if (content === undefined) {
       // The body is unknown; an interpreter can open sockets from anywhere.
-      if (NETWORK_INDICATOR.test(rawSegment)) {
-        out.isNetwork = true
-        out.unresolved = true
-      }
+      // Refuse instead of trusting the command line to mention the network.
+      out.isNetwork = true
+      out.tools.push(cmd)
+      out.unresolved = true
       return
     }
     if (NETWORK_INDICATOR.test(content)) {
@@ -454,25 +504,67 @@ function analyzeSegment(segment: string, out: ShellAnalysis, depth: number, opts
   const tokens = tokenize(segment)
   let index = 0
   while (index < tokens.length) {
-    const token = tokens[index]
+    // Strip shell grouping and negation characters: `(curl ...)`,
+    // `{ curl ...; }`, `! curl ...`.
+    const token = tokens[index].replace(/^[({!]+/, "")
+    if (!token) {
+      index++
+      continue
+    }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
       index++
       continue
     }
     const name = baseName(token)
-    if (PREFIX_COMMANDS.has(name)) {
-      index++
-      continue
+    if (name === "command" && (tokens[index + 1] === "-v" || tokens[index + 1] === "-V")) {
+      // `command -v name` only prints a path; it runs nothing.
+      return
     }
-    break
+    if (name === "eval") {
+      const nested = tokens.slice(index + 1).join(" ")
+      if (nested.trim()) {
+        for (const inner of splitSegments(nested, depth + 1)) {
+          analyzeSegment(inner, out, depth + 1, opts)
+        }
+      }
+      return
+    }
+    if (name === "flock") {
+      const cIndex = tokens.indexOf("-c", index + 1)
+      if (cIndex !== -1) {
+        const nested = tokens[cIndex + 1] ?? ""
+        for (const inner of splitSegments(nested, depth + 1)) {
+          analyzeSegment(inner, out, depth + 1, opts)
+        }
+        return
+      }
+    }
+    if (!PREFIX_COMMANDS.has(name)) break
+    index++
+    const argFlags = PREFIX_ARG_FLAGS[name]
+    while (index < tokens.length && tokens[index].startsWith("-") && tokens[index] !== "-") {
+      const flag = tokens[index].split("=")[0]
+      const inline = tokens[index].includes("=")
+      index++
+      if (argFlags?.has(flag) && !inline && index < tokens.length) index++
+    }
+    if (
+      PREFIX_POSITIONALS.has(name) &&
+      index < tokens.length &&
+      !tokens[index].startsWith("-")
+    ) {
+      index++
+    }
   }
   if (index >= tokens.length) return
-  const commandToken = tokens[index]
+  const commandToken = tokens[index].replace(/^[({!]+/, "")
+  if (!commandToken) return
   const cmd = baseName(commandToken)
   const args = tokens.slice(index + 1)
 
   if (SHELLS.has(cmd)) {
-    const cIndex = args.findIndex((arg) => arg === "-c" || arg === "-lc" || arg === "-ec")
+    // Short options may be bundled: -c, -lc, -ec, -xc, ...
+    const cIndex = args.findIndex((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg))
     if (cIndex !== -1) {
       const nested = args[cIndex + 1] ?? ""
       for (const inner of splitSegments(nested, depth + 1)) {
@@ -595,6 +687,20 @@ function analyzeScriptFile(
 export function analyzeShellCommand(command: string, opts: Omit<ShellEgressOptions, "checkDestination"> = {}): ShellAnalysis {
   const out: ShellAnalysis = { isNetwork: false, destinations: [], unresolved: false, tools: [] }
   if (typeof command !== "string" || command.trim() === "") return out
+  // A heredoc feeds its body to the command, but newline splitting separates
+  // the body from the command line. Scan the whole text when a heredoc is
+  // present so body-level network use is checked, not skipped.
+  if (/(?<!<)<<(?!=)/.test(command) && NETWORK_INDICATOR.test(command)) {
+    analyzeText(command, out, 0, { ...opts, checkDestination: () => ({ ok: true }) })
+  }
+  // Piped source code fed to an interpreter's stdin (`echo "...code..." |
+  // python3 -`) is not a command segment of its own. Scan the whole command.
+  if (
+    /\|\s*(?:python[0-9.]*|node|bun|deno|perl|ruby|php)(?:\s|$)/i.test(command) &&
+    NETWORK_INDICATOR.test(command)
+  ) {
+    analyzeText(command, out, 0, { ...opts, checkDestination: () => ({ ok: true }) })
+  }
   for (const segment of splitSegments(command)) {
     analyzeSegment(segment, out, 0, { ...opts, checkDestination: () => ({ ok: true }) })
   }

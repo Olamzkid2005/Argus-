@@ -76,7 +76,12 @@ function looksLikeLocalPath(target: string): boolean {
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) return false
   if (text.startsWith("/") || text.startsWith("./") || text.startsWith("../") || text.startsWith(".\\")) return true
   if (/^[a-zA-Z]:[\\/]/.test(text)) return true
-  return !text.includes(".") || /[\\/]/.test(text)
+  // A host:port, an IPv6 literal, "localhost" or a dotted authority is a
+  // network target, not a bare filename or a relative path.
+  const first = text.split(/[\\/]/)[0]
+  if (first.includes(":") || first.includes(".") || /^localhost$/i.test(first)) return false
+  if (/[\\/]/.test(text)) return true
+  return !text.includes(":") && !text.includes(".")
 }
 
 function workersDir(): string {

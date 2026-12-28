@@ -41,11 +41,12 @@ the worktree for the duration of the test run; the links were removed after.
 - `bun test --timeout 20000 test/argus/unit/auto-brief.test.ts
   test/argus/unit/security/ test/tool/task.test.ts
   test/argus/unit/reporting/generator.test.ts
-  test/argus/unit/engagement/reconciliation.test.ts`: **90 passed, 0 failed,
-  327 expect() calls** across 7 files. Covers WS1 shell/webfetch egress
-  decisions, WS2 target-host binding, WS8 bare `retrieve=true` + `task_id`,
-  the auto-brief graph-hypotheses fallback, and existing reporting and
-  reconciliation suites.
+  test/argus/unit/engagement/reconciliation.test.ts`: **97 passed, 0 failed,
+  375 expect() calls** across 7 files. Covers WS1 shell/webfetch egress
+  decisions (including wrappers, grouping, heredocs, piped code and single `&`),
+  WS2 target-host binding (including bare host:port targets), WS8 bare
+  `retrieve=true` + `task_id`, the auto-brief graph-hypotheses fallback, and
+  existing reporting and reconciliation suites.
 - During the first combined run, the existing test `description hides denied
   subagents for the caller` timed out at 5s under load. It passed when run
   alone and in the final run with `--timeout 20000`.
@@ -99,6 +100,12 @@ and `canReuseEngagement`. Result: **ALL PURE TS CHECKS PASSED**.
   is already in the stored references; a test asserts an unchanged ledger does
   not emit another `objective.verified` event. A test was added for the
   auto-brief `graph.hypotheses` fallback.
+- Line-by-line review (third pass): closed shell egress bypasses through a
+  single `&`, wrapper commands, grouping/negation, `eval`, bundled shell `-c`
+  options, unreadable interpreter scripts, heredoc bodies and code piped to an
+  interpreter; fixed bare `host:port` targets being treated as local paths in
+  engagement reuse. Regression tests were added for each case; the combined
+  TUI run is now 97 passed, 0 failed.
 
 ## Outstanding risks
 

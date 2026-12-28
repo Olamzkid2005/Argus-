@@ -117,6 +117,105 @@ describe("shell egress gate", () => {
     expect(decision.reason).toContain("cannot be verified")
   })
 
+  test("a single ampersand separates commands so the backgrounded client is checked", () => {
+    const decision = checkShellEgress("echo ok & curl -s https://other.ctfbox.net/data", {
+      checkDestination: allowTarget(["lab1.ctfbox.net"]),
+    })
+    expect(decision.allowed).toBe(false)
+    expect(decision.destinations).toContain("https://other.ctfbox.net/data")
+  })
+
+  test("wrapper commands cannot hide a network tool", () => {
+    const commands = [
+      "timeout 5 curl -s https://other.ctfbox.net/x",
+      "sudo -E -u root curl -s https://other.ctfbox.net/x",
+      "xargs -I {} curl -s https://other.ctfbox.net/x",
+      "nice -n 5 curl -s https://other.ctfbox.net/x",
+      "watch -n 1 curl -s https://other.ctfbox.net/x",
+      `bash -c "timeout 5 curl -s https://other.ctfbox.net/x"`,
+      `flock /tmp/egress.lock -c "curl -s https://other.ctfbox.net/x"`,
+    ]
+    for (const command of commands) {
+      const decision = checkShellEgress(command, {
+        checkDestination: allowTarget(["lab1.ctfbox.net"]),
+      })
+      expect(decision.allowed, command).toBe(false)
+      expect(decision.destinations.join(" "), command).toContain("other.ctfbox.net")
+    }
+    const allowed = checkShellEgress("timeout 5 curl -s https://lab1.ctfbox.net/x", {
+      checkDestination: allowTarget(["lab1.ctfbox.net"]),
+    })
+    expect(allowed.allowed).toBe(true)
+  })
+
+  test("grouping, negation and eval do not hide a network tool", () => {
+    const commands = [
+      "(curl -s https://other.ctfbox.net/x)",
+      "{ curl -s https://other.ctfbox.net/x; }",
+      "! curl -s https://other.ctfbox.net/x",
+      `eval "curl -s https://other.ctfbox.net/x"`,
+      `bash -xc "curl -s https://other.ctfbox.net/x"`,
+      `zsh -lc "curl -s https://other.ctfbox.net/x"`,
+      `if curl -s https://other.ctfbox.net/x; then echo done; fi`,
+    ]
+    for (const command of commands) {
+      const decision = checkShellEgress(command, {
+        checkDestination: allowTarget(["lab1.ctfbox.net"]),
+      })
+      expect(decision.allowed, command).toBe(false)
+      expect(decision.destinations.join(" "), command).toContain("other.ctfbox.net")
+    }
+  })
+
+  test("an unreadable interpreter script is refused even without a URL", () => {
+    const decision = checkShellEgress("python3 ./generated.py", {
+      checkDestination: () => ({ ok: true }),
+      readFile: () => undefined,
+      cwd: "/tmp/ctfbox",
+    })
+    expect(decision.allowed).toBe(false)
+    expect(decision.reason).toContain("cannot be verified")
+    expect(decision.tools).toContain("python3")
+  })
+
+  test("python heredoc network use is checked from the body", () => {
+    const literal = `python3 - <<'PY'\nimport requests\nrequests.get("https://other.ctfbox.net/x")\nPY`
+    const denied = checkShellEgress(literal, {
+      checkDestination: allowTarget(["lab1.ctfbox.net"]),
+    })
+    expect(denied.allowed).toBe(false)
+    expect(denied.destinations).toContain("https://other.ctfbox.net/x")
+
+    const dynamic = `python3 - <<'PY'\nimport socket\nsocket.create_connection((host, 443))\nPY`
+    const refused = checkShellEgress(dynamic, { checkDestination: () => ({ ok: true }) })
+    expect(refused.allowed).toBe(false)
+    expect(refused.reason).toContain("cannot be verified")
+
+    const local = `python3 - <<'PY'\nprint("hello")\nPY`
+    const allowed = checkShellEgress(local, {
+      checkDestination: () => ({ ok: false, reason: "deny" }),
+    })
+    expect(allowed.allowed).toBe(true)
+  })
+
+  test("source code piped to an interpreter is checked", () => {
+    const literal = `echo "import requests; requests.get('https://other.ctfbox.net/x')" | python3 -`
+    const denied = checkShellEgress(literal, {
+      checkDestination: allowTarget(["lab1.ctfbox.net"]),
+    })
+    expect(denied.allowed).toBe(false)
+    expect(denied.destinations).toContain("https://other.ctfbox.net/x")
+
+    const dynamic = `echo "import socket; socket.create_connection((h, 80))" | python3 -`
+    const refused = checkShellEgress(dynamic, { checkDestination: () => ({ ok: true }) })
+    expect(refused.allowed).toBe(false)
+    expect(refused.reason).toContain("cannot be verified")
+
+    const local = `printf '1+1' | python3 -`
+    const allowed = checkShellEgress(local, { checkDestination: () => ({ ok: false, reason: "deny" }) })
+    expect(allowed.allowed).toBe(true)
+  })
+
   test("analysis reports the tools and destinations without a verdict", () => {
     const analysis = analyzeShellCommand('curl -X POST https://lab1.ctfbox.net/api/v1/accounts -d "{}"')
     expect(analysis.isNetwork).toBe(true)

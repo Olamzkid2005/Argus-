@@ -103,6 +103,16 @@ Worktree: `.worktrees/fix-runtime-integrity-investigation-governance`
   is left to the objective audit instead of attempting an illegal
   `verified -> blocked` transition. The stale check tests membership in the
   stored evidence references, so an unchanged ledger is idempotent.
+- Line-by-line review pass:
+  - `shell-egress.ts`: a single `&` now separates commands; wrapper commands
+    (`timeout`, `sudo`, `xargs`, `nice`, `watch`, `env`, `flock`, `strace`,
+    etc.) are unwrapped; grouping/negation (`(`, `{`, `!`), `eval` and shell
+    `-c` option bundles (`-xc`, `-lc`) are analysed; an unreadable interpreter
+    script is refused regardless of command-line text; heredoc bodies and
+    code piped to an interpreter are scanned.
+  - `run-context.ts`: `looksLikeLocalPath` no longer treats bare host:port
+    strings such as `localhost:8080` as local artifact paths, so they cannot
+    reuse another host's engagement.
 
 ## Migrations
 None. No persistent schema changes.

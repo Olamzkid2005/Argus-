@@ -18,4 +18,11 @@ describe("engagement target binding", () => {
     expect(canReuseEngagement("https://gablewrick.ctfbox.net", "https://gablewrick.ctfbox.net/api/v1")).toBe(true)
     expect(canReuseEngagement("https://gablewrick.ctfbox.net", "https://tarnblisset.ctfbox.net")).toBe(false)
   })
+
+  test("bare host:port targets are network targets, not local paths", () => {
+    expect(canReuseEngagement("https://gablewrick.ctfbox.net", "localhost:8080")).toBe(false)
+    expect(canReuseEngagement("https://gablewrick.ctfbox.net", "intranet:8080")).toBe(false)
+    expect(canReuseEngagement("https://gablewrick.ctfbox.net", "evidence/notes.txt")).toBe(true)
+    expect(canReuseEngagement("https://gablewrick.ctfbox.net", "notes.txt")).toBe(false)
+  })
 })
