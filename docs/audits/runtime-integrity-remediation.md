@@ -91,6 +91,18 @@ Worktree: `.worktrees/fix-runtime-integrity-investigation-governance`
   brief now reads outstanding hypotheses from `graph.hypotheses` when no
   top-level list is present.
 
+### Review follow-ups
+- `shell-egress.ts`: `splitSegments` is quote-aware, so quoted separators in
+  `python3 -c` or script bodies no longer hide a literal destination.
+- `shell-egress-runtime.ts`: an allowed `webfetch` decision fails closed when
+  its audit record cannot be written and emits an activity event; shell and
+  webfetch payloads include `unsuccessful`.
+- `runtime-telemetry.ts`: activity payloads include `unsuccessful`.
+- `run-context.ts`: docstring updated to match host-bound engagement reuse.
+- `objectives.py`: a stale verified CTF objective with invalid refreshed proof
+  is left to the objective audit instead of attempting an illegal
+  `verified -> blocked` transition.
+
 ## Migrations
 None. No persistent schema changes.
 

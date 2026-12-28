@@ -13,7 +13,12 @@ const allowTarget = (allowed: string[]): DestinationChecker => (destination) => 
     .replace(/^.*@/, "")
     .split(":")[0]
     .toLowerCase()
-  if (allowed.includes(host)) return { ok: true }
+  const matches = (pattern: string) => {
+    const value = pattern.toLowerCase()
+    if (value.startsWith("*.")) return host.endsWith(value.slice(1))
+    return host === value
+  }
+  if (allowed.some(matches)) return { ok: true }
   return { ok: false, reason: `network access refused: destination ${destination} is outside the engagement scope` }
 }
 
@@ -43,6 +48,15 @@ describe("shell egress gate", () => {
     expect(decision.allowed).toBe(false)
     expect(decision.tools).toContain("python3")
     expect(decision.destinations[0]).toContain("other.example")
+  })
+
+  test("quoted python code keeps its literal destination across semicolons", () => {
+    const decision = checkShellEgress(
+      `python3 -c "import urllib.request; urllib.request.urlopen('https://lab1.ctfbox.net/api')"`,
+      { checkDestination: allowTarget(["lab1.ctfbox.net"]) },
+    )
+    expect(decision.allowed).toBe(true)
+    expect(decision.destinations).toEqual(["https://lab1.ctfbox.net/api"])
   })
 
   test("python request with a runtime-built destination is refused", () => {

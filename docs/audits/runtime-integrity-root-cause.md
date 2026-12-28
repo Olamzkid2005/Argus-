@@ -32,6 +32,13 @@ authority applied to shell, every destination was reachable.
 lab host and generating `api.sh`. `shell.ts` execute path contained no scope
 check; `argus-tools.ts` contains `checkNativeScope` only for registry tools.
 
+**Follow-up defect found in self-review:** `splitSegments` in
+`shell-egress.ts` split on quoted separators (`;`, `|`, `&&`, newlines), so a
+literal destination inside `python3 -c "import urllib.request; ...('https://...')"`
+or a quoted script body was torn apart and reported as no destination. The
+gate still refused the command (fail closed) but could not report or evaluate
+the literal destination. Segmentation is now quote-aware.
+
 **Required correction:** one destination check for every network-capable
 command in shell/webfetch, fail-closed when the destination cannot be
 determined or no explicit allowlist scope is active, and an audit record for

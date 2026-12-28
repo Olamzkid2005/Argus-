@@ -125,6 +125,7 @@ function auditAndRecord(
         destinations: decision.destinations,
         network_tools: decision.tools,
         reason: decision.reason,
+        unsuccessful: !decision.allowed,
         source: "tui_shell_egress",
       },
     })
@@ -145,28 +146,54 @@ export function enforceShellEgress(command: string, cwd?: string): ShellEgressDe
 /** Check and audit one webfetch URL before the request is made. */
 export function enforceFetchEgress(url: string): { ok: true } | { ok: false; reason: string } {
   const verdict = checkFetchEgress(url, { checkDestination: checkShellDestination })
+  const context = currentRunContext()
+  const engagementId = context?.engagementId ?? ""
   if (verdict.ok) {
-    writeAudit({
+    const audited = writeAudit({
       at: new Date().toISOString(),
       tool: "webfetch",
-      engagement_id: currentRunContext()?.engagementId ?? "",
-      target: currentRunContext()?.target ?? "",
+      engagement_id: engagementId,
+      target: context?.target ?? "",
       decision: "allowed",
       reason: `destination authorized: ${url}`,
       destinations: [url],
     })
+    if (!audited) {
+      return {
+        ok: false,
+        reason:
+          "network access refused: the egress decision could not be written to the audit log",
+      }
+    }
+    if (engagementId) {
+      recordEgressActivity({
+        engagement_id: engagementId,
+        kind: "activity",
+        tool: "webfetch",
+        endpoint: url,
+        signature: `webfetch:allowed:${url}`,
+        material: false,
+        outcome_class: "NETWORK_AUTHORIZED",
+        response_class: "",
+        payload: {
+          destination: url,
+          reason: "destination authorized",
+          unsuccessful: false,
+          source: "tui_webfetch_egress",
+        },
+      })
+    }
     return verdict
   }
   writeAudit({
     at: new Date().toISOString(),
     tool: "webfetch",
-    engagement_id: currentRunContext()?.engagementId ?? "",
-    target: currentRunContext()?.target ?? "",
+    engagement_id: engagementId,
+    target: context?.target ?? "",
     decision: "denied",
     reason: verdict.reason,
     destinations: [url],
   })
-  const engagementId = currentRunContext()?.engagementId ?? ""
   if (engagementId) {
     recordEgressActivity({
       engagement_id: engagementId,
@@ -177,7 +204,12 @@ export function enforceFetchEgress(url: string): { ok: true } | { ok: false; rea
       material: false,
       outcome_class: "NETWORK_DENIED",
       response_class: "egress_denied",
-      payload: { destination: url, reason: verdict.reason, source: "tui_webfetch_egress" },
+      payload: {
+        destination: url,
+        reason: verdict.reason,
+        unsuccessful: true,
+        source: "tui_webfetch_egress",
+      },
     })
   }
   return verdict

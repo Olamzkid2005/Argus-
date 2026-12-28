@@ -66,6 +66,7 @@ export function buildNativeActivityPayload(activity: NativeToolActivity): Record
       source: "tui_native_tool",
       target,
       success: activity.success,
+      unsuccessful: !activity.success || kind === "blocked",
       error: activity.error ? String(activity.error).slice(0, 300) : "",
       ...(activity.destinations?.length ? { destinations: activity.destinations } : {}),
     },

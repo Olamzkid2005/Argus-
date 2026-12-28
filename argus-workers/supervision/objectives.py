@@ -1120,13 +1120,18 @@ def seed_ctf_objectives(engagement_id: str, *, db_path: Any = None) -> list[dict
                         db_path=db_path,
                     )
                 except ObjectiveError as exc:
-                    existing = update_objective_status(
-                        engagement_id,
-                        oid,
-                        "blocked",
-                        reason=f"captured proof rejected: {exc}",
-                        db_path=db_path,
-                    )
+                    if existing["status"] == "verified":
+                        # Verified is terminal; a stale capture with invalid proof
+                        # is reported by objective_audit and blocks completion.
+                        pass
+                    else:
+                        existing = update_objective_status(
+                            engagement_id,
+                            oid,
+                            "blocked",
+                            reason=f"captured proof rejected: {exc}",
+                            db_path=db_path,
+                        )
             else:
                 ledger_status = str(flag.get("status") or "not_started")
                 target = {

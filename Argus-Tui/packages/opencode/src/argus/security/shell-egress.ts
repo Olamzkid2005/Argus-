@@ -229,10 +229,50 @@ export function splitSegments(command: string, depth = 0): string[] {
     if (inner.trim()) nested.push(inner)
     return " "
   })
-  const segments = text
-    .split(/(?:\r?\n|;|&&|\|\||\|)/)
-    .map((item) => item.trim())
-    .filter(Boolean)
+  const segments: string[] = []
+  let current = ""
+  let quote = ""
+  const push = () => {
+    const trimmed = current.trim()
+    if (trimmed) segments.push(trimmed)
+    current = ""
+  }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (quote) {
+      current += ch
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        current += text[++i]
+        continue
+      }
+      if (ch === quote) quote = ""
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      current += ch + text[++i]
+      continue
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";") {
+      push()
+      continue
+    }
+    if ((ch === "&" || ch === "|") && text[i + 1] === ch) {
+      push()
+      i++
+      continue
+    }
+    if (ch === "|") {
+      push()
+      continue
+    }
+    current += ch
+  }
+  push()
   return [...segments, ...nested.flatMap((inner) => splitSegments(inner, depth + 1))]
 }
 

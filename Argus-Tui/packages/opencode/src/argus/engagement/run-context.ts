@@ -102,10 +102,11 @@ function pythonCommand(): string {
 /**
  * The engagement for *target*, created on first use.
  *
- * One engagement per run/process: once opened, every tool in the run (including
- * path-only tools and calls against another target) reuses the same id instead
- * of opening another engagement. An operator-supplied `ARGUS_ENGAGEMENT_ID`
- * (for example a resumed run) wins and is never replaced.
+ * One engagement per run/process: once opened, tools on the same canonical
+ * host (and path-only tools) reuse the same id. A call against a different
+ * host is refused instead of inheriting this engagement's authorization. An
+ * operator-supplied `ARGUS_ENGAGEMENT_ID` (for example a resumed run) wins and
+ * is never replaced.
  */
 export function engagementForRun(target: unknown): string | undefined {
   if (typeof target !== "string" || target.trim().length === 0) return undefined
