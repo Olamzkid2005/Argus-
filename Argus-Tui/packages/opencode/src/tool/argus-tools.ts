@@ -26,6 +26,7 @@ import {
   SCOPE_MODE_ENV_VAR,
 } from "../argus/shared/target-validator"
 import { engagementForRun } from "../argus/engagement/run-context"
+import { recordNativeToolActivity } from "../argus/security/runtime-telemetry"
 
 /** One declared parameter, in registry declaration order. */
 export interface RegistryToolParamSpec {
@@ -429,6 +430,59 @@ export function checkNativeScope(target: unknown): { ok: true } | { ok: false; r
       `(allowlist: ${scope.allowed.join(", ")}). The scope is the engagement's authorization ` +
       `boundary — a target the LLM supplies can never authorize itself.`,
   }
+}
+
+/**
+ * Strict destination verdict for the shell and webfetch egress gate.
+ *
+ * `checkNativeScope` keeps its legacy compatibility for genuinely local runs
+ * (unset/warn/open scope adds no allowlist check). Shell and webfetch traffic
+ * is different: the December 28 assessment had a deny-all/empty-scope policy
+ * and still reached target hosts through curl. These tools therefore require
+ * an explicit allowlist authorization. An unset, warn, open or empty-allowlist
+ * scope authorizes no network destination, and the denial names the reason.
+ */
+export function checkShellDestination(target: unknown): { ok: true } | { ok: false; reason: string } {
+  if (typeof target !== "string" || target.trim() === "") {
+    return { ok: false, reason: "network access refused: no destination was supplied" }
+  }
+  const host = extractHostname(target)
+  if (isLoopbackOrLinkLocal(host)) {
+    return {
+      ok: false,
+      reason: `network access refused: ${target} is a loopback, link-local or cloud-metadata destination (SSRF prevention)`,
+    }
+  }
+  const scope = effectiveScope()
+  const blockedHit = scope.blocked.find((pattern) => matchesAllowlist(target, pattern))
+  if (blockedHit) {
+    return {
+      ok: false,
+      reason: `network access refused: destination ${target} matches blocked pattern ${blockedHit}`,
+    }
+  }
+  const mode = scope.mode
+  if (mode !== "allowlist" && mode !== "enforce") {
+    return {
+      ok: false,
+      reason:
+        `network access refused: no explicit allowlist scope is active ` +
+        `(scope mode '${mode || "unset"}'); an empty or non-enforcing scope authorizes no network destination`,
+    }
+  }
+  if (scope.allowed.length === 0) {
+    return {
+      ok: false,
+      reason: "network access refused: scope mode is allowlist but no allowed targets are configured",
+    }
+  }
+  if (!scope.allowed.some((pattern) => matchesAllowlist(target, pattern))) {
+    return {
+      ok: false,
+      reason: `network access refused: destination ${target} is outside the engagement scope (allowlist: ${scope.allowed.join(", ")})`,
+    }
+  }
+  return { ok: true }
 }
 
 /**
@@ -1254,7 +1308,7 @@ function shapeLauncherOutput(stdout: string, start: number, failed: boolean, fal
  * `runRegistryInvocationAsync` in tool execute paths so long-running
  * scanners never block the event loop.
  */
-export function runRegistryInvocation(
+function runRegistryInvocationInner(
   spec: RegistryToolSpec,
   params: Record<string, unknown>,
 ): RegistryToolResult {
@@ -1327,6 +1381,27 @@ export function runRegistryInvocation(
 }
 
 /**
+ * Native registry invocation with investigation-activity recording.
+ *
+ * Activity is recorded after the run (success or failure) under the run's
+ * engagement so runtime execution reaches investigation intelligence. It is
+ * never material progress on its own.
+ */
+export function runRegistryInvocation(
+  spec: RegistryToolSpec,
+  params: Record<string, unknown>,
+): RegistryToolResult {
+  const result = runRegistryInvocationInner(spec, params)
+  recordNativeToolActivity({
+    tool: spec.toolName,
+    target: params["target"],
+    success: result.success,
+    error: result.error,
+  })
+  return result
+}
+
+/**
  * Async variant of `runRegistryInvocation` for tool execute paths.
  *
  * The runner used `execFileSync` inside `Effect.sync`, blocking the TUI event
@@ -1334,7 +1409,7 @@ export function runRegistryInvocation(
  * `execFile` so the loop stays responsive; semantics (scope gate,
  * availability, launcher envelope, per-tool exit codes) are identical.
  */
-export function runRegistryInvocationAsync(
+function runRegistryInvocationAsyncInner(
   spec: RegistryToolSpec,
   params: Record<string, unknown>,
 ): Promise<RegistryToolResult> {
@@ -1431,6 +1506,22 @@ export function runRegistryInvocationAsync(
     // dnsx, ...) get an immediate EOF instead of blocking for all eternity on
     // an open, idle pipe. Matches the worker's `stdin=subprocess.DEVNULL`.
     child.stdin?.end()
+  })
+}
+
+/** Async native registry invocation with investigation-activity recording. */
+export function runRegistryInvocationAsync(
+  spec: RegistryToolSpec,
+  params: Record<string, unknown>,
+): Promise<RegistryToolResult> {
+  return runRegistryInvocationAsyncInner(spec, params).then((result) => {
+    recordNativeToolActivity({
+      tool: spec.toolName,
+      target: params["target"],
+      success: result.success,
+      error: result.error,
+    })
+    return result
   })
 }
 
