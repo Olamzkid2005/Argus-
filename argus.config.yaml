@@ -26,7 +26,7 @@ security:
   # matching targets are always rejected (takes precedence over allowed).
   # Glob patterns: *.example.com, example.*, * (all), or exact hostnames.
   scope:
-    mode: warn  # "warn" | "allowlist" | "open" (default: warn)
+    mode: allowlist  # "warn" | "allowlist" | "open" (default: warn)
     #
     # Autonomous mode (ARGUS_AUTONOMOUS=1) REQUIREMENT:
     # When running autonomously, scope.mode MUST be set to 'allowlist'.
@@ -40,7 +40,10 @@ security:
     #     allowed_targets:
     #       - "*.example.com"
     #       - "api.example.com"
-    allowed_targets: []
+    allowed_targets:
+      - "*.ctfbox.net"
+      - "ctf.blackboxarena.ai"
+      - "*.blackboxarena.ai"
     blocked_targets: []
     # require_confirmation: false  # Ask before scanning new targets
     git_host_policy: allowlist  # "allowlist" | "allow_all"
