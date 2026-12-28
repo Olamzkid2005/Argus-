@@ -12,6 +12,8 @@ import { Truncate } from "@/tool/truncate"
 import { Plugin } from "@/plugin"
 import { readEngagementBinding, type EngagementBinding } from "@/argus/engagement/session-binding"
 import { enforceRepairBoundary, readRepairBinding } from "@/argus/repair/boundary"
+import { clearAutoBriefCache } from "@/argus/prompt/auto-brief-cache"
+import { recordFreeflowToolFailure } from "@/argus/investigation/supervision-bridge"
 
 function readRepairBindingSafe(metadata: unknown) {
   try {
@@ -156,6 +158,42 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { args },
             )
             const result = yield* item.execute(args, ctx)
+            // Free-flow adaptation (Milestone 7): an engagement-bound tool
+            // outcome may change the next planning step. Clear the cached
+            // brief, and record an unavailable/failing engagement tool so the
+            // next brief replans instead of repeating the same call.
+            if (engagement?.engagementId && process.env.ARGUS_MODE === "1") {
+              const metadata = (result.metadata ?? {}) as Record<string, unknown>
+              const failed =
+                metadata.success === false ||
+                /completed with issues|unavailable|not installed|not found/i.test(result.title ?? "")
+              if (failed && item.id !== "todowrite" && item.id !== "argus-intelligence") {
+                const errorText = [
+                  typeof metadata.error === "string" ? metadata.error : "",
+                  typeof result.output === "string" ? result.output.slice(0, 500) : "",
+                ]
+                  .filter(Boolean)
+                  .join(" | ")
+                clearAutoBriefCache()
+                yield* Effect.promise(() =>
+                  recordFreeflowToolFailure({
+                    engagementId: engagement.engagementId,
+                    sessionId: String(ctx.sessionID),
+                    tool: item.id,
+                    target: engagement.target,
+                    endpoint:
+                      typeof (args as Record<string, unknown>)?.target === "string"
+                        ? String((args as Record<string, unknown>).target)
+                        : typeof (args as Record<string, unknown>)?.url === "string"
+                          ? String((args as Record<string, unknown>).url)
+                          : engagement.target,
+                    error: errorText,
+                    agent: ctx.agent,
+                  }),
+                ).pipe(Effect.catch(() => Effect.succeed({ recorded: false })))
+              }
+            }
+            if (engagement?.engagementId) clearAutoBriefCache()
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({

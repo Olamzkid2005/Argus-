@@ -62,7 +62,7 @@ import { makeFixtureLibrary } from "../argus/unit/skills/helpers"
 import { resolveTestPython } from "../argus/unit/helpers/argus-python"
 import { PROJECT_ROOT } from "../../src/argus/shared/path"
 import { clearAutoBriefCache } from "../../src/argus/prompt/auto-brief-cache"
-import { resetSessionBindingCache } from "../../src/argus/engagement/session-binding"
+import { readEngagementBinding, resetSessionBindingCache } from "../../src/argus/engagement/session-binding"
 import { readSkillActivations } from "../../src/argus/engagement/skill-activation"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -3420,6 +3420,259 @@ print(json.dumps({"engagement_id": eng, "contract": contract.to_dict(), "learnin
   }),
 )
 
+// MILESTONE 7 — LIVE CHECK 7. Runs the real SessionPrompt path with scripted
+// provider turns, real session metadata, real Python engagement/brief/task
+// storage and real collaboration discoveries. Verifies that ordinary chat does
+// not bind, a security request auto-binds and seeds brief/todos/tasks, and a
+// follow-up carrying a subagent discovery preserves the engagement while
+// refreshing the coordinator plan.
+it.instance("[M7] LIVE CHECK 7 — adaptive free-flow bind, brief, durable tasks and subagent discovery", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const scratch = mkdtempSync(path.join(tmpdir(), "argus-m7-live-"))
+    const workers = path.join(PROJECT_ROOT, "argus-workers")
+    const dbPath = path.join(scratch, "engagement.db")
+    const collabPath = path.join(scratch, "collab.db")
+    const target = "https://m7-live.example.test"
+    const baseEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([, value]) => value !== undefined) as [string, string][],
+    )
+    const env: Record<string, string> = {
+      ...baseEnv,
+      ARGUS_MODE: "1",
+      ARGUS_LOCAL_MODE: "1",
+      ARGUS_RUN_DB: dbPath,
+      ARGUS_SPEC_DB: dbPath,
+      ARGUS_CONTINUITY_DB: path.join(scratch, "journal.db"),
+      ARGUS_COLLABORATION_DB: collabPath,
+      ARGUS_DATA_DIR: path.join(scratch, "data"),
+      ARGUS_SKILL_LIBRARY: path.join(scratch, "skills"),
+      ARGUS_OBJECTIVE: "Investigate the authorized target",
+      ARGUS_AUTO_BRIEF: "1",
+      ARGUS_AUTO_BRIEF_CACHE_MS: "120000",
+    }
+    env.ARGUS_PYTHON = resolveTestPython(env, workers)
+    const modified = [
+      "ARGUS_MODE",
+      "ARGUS_PYTHON",
+      "ARGUS_LOCAL_MODE",
+      "ARGUS_RUN_DB",
+      "ARGUS_SPEC_DB",
+      "ARGUS_CONTINUITY_DB",
+      "ARGUS_COLLABORATION_DB",
+      "ARGUS_DATA_DIR",
+      "ARGUS_SKILL_LIBRARY",
+      "ARGUS_OBJECTIVE",
+      "ARGUS_AUTO_BRIEF",
+      "ARGUS_AUTO_BRIEF_CACHE_MS",
+    ]
+    const previous = new Map(modified.map((key) => [key, process.env[key]]))
+    for (const key of modified) process.env[key] = env[key]
+    let db: SqliteDatabase | undefined
+    try {
+      clearAutoBriefCache()
+      resetSessionBindingCache()
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const todo = yield* Todo.Service
+
+      // AC7.1: ordinary chat must not bind or inject the free-flow brief.
+      const chat = yield* sessions.create({
+        title: "M7 LIVE CHECK chat",
+        agent: "authority-coordinator",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const hitsBeforeChat = (yield* llm.hits).length
+      yield* llm.text("I am ready to help.")
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "authority-coordinator",
+        noReply: true,
+        parts: [{ type: "text", text: "Hello, how are you today?" }],
+      })
+      const chatLoop = yield* prompt.loop({ sessionID: chat.id })
+      expect(chatLoop.info.role).toBe("assistant")
+      const chatAfter = yield* sessions.get(chat.id)
+      expect(readEngagementBinding(chatAfter.metadata)).toBeUndefined()
+      const chatBody = JSON.stringify((yield* llm.hits)[hitsBeforeChat]?.body ?? {})
+      expect(chatBody).not.toContain("## Argus free-form assessment mode")
+      expect(chatBody).not.toContain("## Automatic pre-recon intelligence")
+
+      // AC7.2: free-flow security request binds, briefs, and seeds tasks.
+      const ff = yield* sessions.create({
+        title: "M7 LIVE CHECK freeflow",
+        agent: "authority-coordinator",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const hitsBeforeFf = (yield* llm.hits).length
+      yield* llm.text("I will investigate the authorized target and keep the todo list current.")
+      yield* prompt.prompt({
+        sessionID: ff.id,
+        agent: "authority-coordinator",
+        noReply: true,
+        parts: [{ type: "text", text: `Investigate ${target} for security weaknesses.` }],
+      })
+      const ffLoop = yield* prompt.loop({ sessionID: ff.id })
+      expect(ffLoop.info.role).toBe("assistant")
+      const ffBody = JSON.stringify((yield* llm.hits)[hitsBeforeFf]?.body ?? {})
+      expect(ffBody).toContain("## Argus free-form assessment mode")
+      expect(ffBody).toContain("## Automatic pre-recon intelligence")
+      expect(ffBody).toContain("### Plan influence")
+      expect(ffBody).toContain("### Persisted investigation tasks")
+      expect(ffBody).toContain("Available native Argus tools by phase")
+
+      const ffAfter = yield* sessions.get(ff.id)
+      const binding = readEngagementBinding(ffAfter.metadata)
+      expect(binding, "free-flow security session is bound").toBeDefined()
+      const engagementId = String(binding!.engagementId)
+      expect(engagementId.length).toBeGreaterThan(10)
+      expect(binding!.target.replace(/\/$/, "")).toBe(target)
+      db = new SqliteDatabase(dbPath)
+      const engagementRows = db.query("SELECT id, target FROM engagements WHERE id = ?").all(engagementId) as any[]
+      expect(engagementRows).toHaveLength(1)
+      const todos = yield* todo.get(ff.id)
+      expect(todos.length).toBeGreaterThan(0)
+      const taskRows = db
+        .query("SELECT task_id, content, status, session_id FROM freeflow_tasks WHERE engagement_id = ?")
+        .all(engagementId) as any[]
+      expect(taskRows.length).toBeGreaterThan(0)
+      expect(taskRows.every((row) => row.session_id === String(ff.id))).toBe(true)
+      expect(taskRows.some((row) => String(row.content).includes("SPEC ") || String(row.content).includes("skill"))).toBe(
+        true,
+      )
+
+      // AC7.5 + AC7.7: a subagent discovery published between user turns and a
+      // follow-up message refresh the plan without losing engagement or tasks.
+      const publishScript = `
+import sys
+sys.path.insert(0, ".")
+from agent.collaboration.authority import DelegationAuthority
+from agent.collaboration.store import CollaborationStore
+db, eng, target, sid = sys.argv[1:5]
+auth = DelegationAuthority(store=CollaborationStore(db))
+root = auth.create_root(eng, role="Authority Coordinator", objective="Investigate target", session_id=sid, scope=[target], target=target)
+child = auth.delegate(root["id"], objective="recon", reason="map the attack surface")
+d = auth.publish_discovery(child["id"], "endpoint", "Discovered hidden admin route /internal/m7-admin", payload={"method": "GET"}, evidence_refs=["ev-m7-live"])
+print(d["id"])
+`
+      const publishRun = Bun.spawnSync(
+        [env.ARGUS_PYTHON, "-c", publishScript, collabPath, engagementId, target, String(ff.id)],
+        { cwd: workers, env, stdout: "pipe", stderr: "pipe" },
+      )
+      if (publishRun.exitCode !== 0) {
+        throw new Error(`M7 live discovery publish failed: ${Buffer.from(publishRun.stderr).toString("utf8")}`)
+      }
+      const discoveryId = Buffer.from(publishRun.stdout).toString("utf8").trim().split("\n").at(-1) ?? ""
+      expect(discoveryId.length).toBeGreaterThan(3)
+
+      const hitsBeforeFollow = (yield* llm.hits).length
+      yield* llm.text("I incorporated the shared discovery and kept the engagement tasks.")
+      yield* prompt.prompt({
+        sessionID: ff.id,
+        agent: "authority-coordinator",
+        noReply: true,
+        parts: [
+          {
+            type: "text",
+            text: "A subagent found /internal/m7-admin. Update the plan and keep working on this engagement.",
+          },
+        ],
+      })
+      const followLoop = yield* prompt.loop({ sessionID: ff.id })
+      expect(followLoop.info.role).toBe("assistant")
+      const followAfter = yield* sessions.get(ff.id)
+      const followBinding = readEngagementBinding(followAfter.metadata)
+      expect(followBinding?.engagementId).toBe(engagementId)
+      const followBody = JSON.stringify((yield* llm.hits)[hitsBeforeFollow]?.body ?? {})
+      expect(followBody).toContain("### Shared discoveries")
+      expect(followBody).toContain("/internal/m7-admin")
+      const followTodos = yield* todo.get(ff.id)
+      expect(followTodos.some((item) => item.content.includes("/internal/m7-admin"))).toBe(true)
+      const followTasks = db
+        .query("SELECT content FROM freeflow_tasks WHERE engagement_id = ?")
+        .all(engagementId) as any[]
+      expect(followTasks.some((row) => String(row.content).includes("/internal/m7-admin"))).toBe(true)
+      expect(db.query("SELECT COUNT(*) AS n FROM engagements WHERE id = ?").get(engagementId)).toEqual({ n: 1 })
+
+      // AC7.4: an unavailable tool is recorded through the supervision bridge,
+      // and the next model step receives a replanned alternative TODO rather
+      // than blindly repeating the same failing call.
+      const savedPath = process.env.PATH
+      const savedExtraPath = process.env.ARGUS_EXTRA_PATH
+      process.env.PATH = ""
+      delete process.env.ARGUS_EXTRA_PATH
+      try {
+        const hitsBeforeFailure = (yield* llm.hits).length
+        yield* llm.tool("nmap", { target })
+        yield* llm.text("nmap is unavailable; I selected an available alternative.")
+        yield* prompt.prompt({
+          sessionID: ff.id,
+          agent: "authority-coordinator",
+          noReply: true,
+          parts: [{ type: "text", text: "Run nmap against the target to map exposed services." }],
+        })
+        const failureLoop = yield* prompt.loop({ sessionID: ff.id })
+        expect(failureLoop.info.role).toBe("assistant")
+        const failureHits = (yield* llm.hits).slice(hitsBeforeFailure)
+        const failureBodies = failureHits.map((hit) => JSON.stringify(hit.body ?? {})).join("\n")
+        expect(failureBodies).toContain("### Tool failures")
+        expect(failureBodies).toContain("nmap")
+        expect(failureBodies).toContain("### Investigation strategy")
+        const failureTodos = yield* todo.get(ff.id)
+        expect(
+          failureTodos.some(
+            (item) =>
+              /nmap|alternative|failure/i.test(item.content) ||
+              item.content.includes("Strategy:"),
+          ),
+        ).toBe(true)
+        const failureTasks = db
+          .query("SELECT content FROM freeflow_tasks WHERE engagement_id = ?")
+          .all(engagementId) as any[]
+        expect(
+          failureTasks.some((row) => {
+            const content = String(row.content)
+            return /nmap|alternative|failure/i.test(content) || content.includes("Strategy:")
+          }),
+        ).toBe(true)
+        const failureAfter = yield* sessions.get(ff.id)
+        expect(readEngagementBinding(failureAfter.metadata)?.engagementId).toBe(engagementId)
+      } finally {
+        if (savedPath === undefined) delete process.env.PATH
+        else process.env.PATH = savedPath
+        if (savedExtraPath === undefined) delete process.env.ARGUS_EXTRA_PATH
+        else process.env.ARGUS_EXTRA_PATH = savedExtraPath
+      }
+
+      console.log(
+        "LIVE-CHECK-7 " +
+          JSON.stringify({
+            chatSessionId: String(chat.id),
+            freeflowSessionId: String(ff.id),
+            engagementId,
+            target,
+            seededTodos: todos.length,
+            durableTasks: taskRows.length,
+            discoveryId,
+            followUpTodos: followTodos.length,
+            followUpTasks: followTasks.length,
+          }),
+      )
+    } finally {
+      try {
+        db?.close()
+      } catch {}
+      rmSync(scratch, { recursive: true, force: true })
+      clearAutoBriefCache()
+      resetSessionBindingCache()
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }),
+)
+
 // MILESTONE 6 — LIVE CHECK 6 (real model). Same real runtime path and seeded
 // engagement/SPEC/skill fixtures as LIVE CHECK 6, but the model turns are real
 // provider calls (no TestLLMServer responses). Gated like LIVE CHECK 4:
@@ -3964,6 +4217,239 @@ liveModel(
           db?.close()
         } catch {}
         library.cleanup()
+        rmSync(scratch, { recursive: true, force: true })
+        clearAutoBriefCache()
+        resetSessionBindingCache()
+        for (const [key, value] of previous) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      }
+    }),
+  600_000,
+)
+
+// MILESTONE 7 — LIVE CHECK 7 (real model). Same real free-flow runtime path as
+// LIVE CHECK 7, but the model turns are real provider calls. Gated like LIVE
+// CHECK 4/6: ARGUS_LIVE_MODEL=1 and ARGUS_TEST_ALLOW_LIVE_LLM=1. Outbound
+// provider request bodies are captured test-side to prove the free-flow prompt,
+// brief, persisted tasks and shared discovery reached the real model.
+liveModel(
+  "[M7] LIVE CHECK 7 (real model) — real inference through free-flow binding, automatic brief, durable tasks and subagent discovery",
+  () =>
+    Effect.gen(function* () {
+      const targetModel = LIVE_TARGET!
+      const { directory: testDir } = yield* TestInstance
+      const userCfg = JSON.parse(
+        readFileSync(path.join(homedir(), ".config", "opencode", "opencode.json"), "utf-8"),
+      ) as { provider?: Record<string, any> }
+      const providerBlock = userCfg.provider?.[targetModel.providerID]
+      if (!providerBlock) throw new Error(`no provider block for ${targetModel.providerID}`)
+      yield* writeConfig(testDir, { provider: { [targetModel.providerID]: providerBlock } } as any)
+
+      const scratch = mkdtempSync(path.join(tmpdir(), "argus-m7-real-"))
+      const workers = path.join(PROJECT_ROOT, "argus-workers")
+      const dbPath = path.join(scratch, "engagement.db")
+      const collabPath = path.join(scratch, "collab.db")
+      const target = "https://m7-real.example.test"
+      const baseEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([, value]) => value !== undefined) as [string, string][],
+      )
+      const env: Record<string, string> = {
+        ...baseEnv,
+        ARGUS_MODE: "1",
+        ARGUS_LOCAL_MODE: "1",
+        ARGUS_RUN_DB: dbPath,
+        ARGUS_SPEC_DB: dbPath,
+        ARGUS_CONTINUITY_DB: path.join(scratch, "journal.db"),
+        ARGUS_COLLABORATION_DB: collabPath,
+        ARGUS_DATA_DIR: path.join(scratch, "data"),
+        ARGUS_SKILL_LIBRARY: path.join(scratch, "skills"),
+        ARGUS_OBJECTIVE: "Investigate the authorized target",
+        ARGUS_AUTO_BRIEF: "1",
+        ARGUS_AUTO_BRIEF_CACHE_MS: "120000",
+      }
+      env.ARGUS_PYTHON = resolveTestPython(env, workers)
+      const modified = [
+        "ARGUS_MODE",
+        "ARGUS_PYTHON",
+        "ARGUS_LOCAL_MODE",
+        "ARGUS_RUN_DB",
+        "ARGUS_SPEC_DB",
+        "ARGUS_CONTINUITY_DB",
+        "ARGUS_COLLABORATION_DB",
+        "ARGUS_DATA_DIR",
+        "ARGUS_SKILL_LIBRARY",
+        "ARGUS_OBJECTIVE",
+        "ARGUS_AUTO_BRIEF",
+        "ARGUS_AUTO_BRIEF_CACHE_MS",
+      ]
+      const previous = new Map(modified.map((key) => [key, process.env[key]]))
+      for (const key of modified) process.env[key] = env[key]
+
+      const capturedRequests: string[] = []
+      const originalFetch = globalThis.fetch
+      const baseURL = String((providerBlock as any)?.options?.baseURL ?? "")
+      const providerHost = baseURL ? new URL(baseURL).hostname : ""
+      globalThis.fetch = (async (input: any, init?: any) => {
+        try {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
+          if (providerHost && typeof url === "string" && new URL(url).hostname === providerHost) {
+            if (typeof init?.body === "string") capturedRequests.push(init.body)
+          }
+        } catch {}
+        return originalFetch(input, init)
+      }) as typeof fetch
+
+      let db: SqliteDatabase | undefined
+      try {
+        clearAutoBriefCache()
+        resetSessionBindingCache()
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const todo = yield* Todo.Service
+
+        const send = (sessionID: SessionID, agent: string, text: string) =>
+          Effect.gen(function* () {
+            yield* prompt.prompt({
+              sessionID,
+              agent,
+              model: targetModel as any,
+              noReply: true,
+              parts: [{ type: "text", text }],
+            })
+            return yield* prompt.loop({ sessionID })
+          })
+
+        // AC7.1 (real model): ordinary chat stays unbound and has no brief.
+        const chat = yield* sessions.create({
+          title: "M7 LIVE CHECK 7 real-model chat",
+          agent: "authority-coordinator",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        const beforeChat = capturedRequests.length
+        const chatLoop = yield* send(
+          chat.id,
+          "authority-coordinator",
+          "Reply with exactly: Hello there. Do not call any tools.",
+        )
+        expect(chatLoop.info.role).toBe("assistant")
+        const chatBodies = capturedRequests.slice(beforeChat)
+        expect(chatBodies.length, "real model requests captured for chat").toBeGreaterThan(0)
+        expect(chatBodies[0]!).not.toContain("## Argus free-form assessment mode")
+        expect(chatBodies[0]!).not.toContain("## Automatic pre-recon intelligence")
+        const chatAfter = yield* sessions.get(chat.id)
+        expect(readEngagementBinding(chatAfter.metadata)).toBeUndefined()
+
+        // AC7.2 (real model): a free-flow security request auto-binds and the
+        // real model receives the free-flow prompt, brief and persisted tasks.
+        const ff = yield* sessions.create({
+          title: "M7 LIVE CHECK 7 real-model freeflow",
+          agent: "authority-coordinator",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        const beforeFf = capturedRequests.length
+        const ffLoop = yield* send(
+          ff.id,
+          "authority-coordinator",
+          `Investigate ${target} for security weaknesses. Reply in one short sentence with a plan. Do not call any tools.`,
+        )
+        expect(ffLoop.info.role).toBe("assistant")
+        const ffBodies = capturedRequests.slice(beforeFf)
+        expect(ffBodies.length, "real model requests captured for free-flow security").toBeGreaterThan(0)
+        const ffFirst = ffBodies[0]!
+        expect(ffFirst).toContain("## Argus free-form assessment mode")
+        expect(ffFirst).toContain("## Automatic pre-recon intelligence")
+        expect(ffFirst).toContain("### Plan influence")
+        expect(ffFirst).toContain("### Persisted investigation tasks")
+        expect(ffFirst).toContain("Available native Argus tools by phase")
+
+        const ffAfter = yield* sessions.get(ff.id)
+        const binding = readEngagementBinding(ffAfter.metadata)
+        expect(binding, "free-flow security session is bound").toBeDefined()
+        const engagementId = String(binding!.engagementId)
+        expect(engagementId.length).toBeGreaterThan(10)
+        expect(binding!.target.replace(/\/$/, "")).toBe(target)
+        db = new SqliteDatabase(dbPath)
+        const engagementRows = db.query("SELECT id, target FROM engagements WHERE id = ?").all(engagementId) as any[]
+        expect(engagementRows).toHaveLength(1)
+        const todos = yield* todo.get(ff.id)
+        expect(todos.length).toBeGreaterThan(0)
+        const taskRows = db
+          .query("SELECT task_id, content, session_id FROM freeflow_tasks WHERE engagement_id = ?")
+          .all(engagementId) as any[]
+        expect(taskRows.length).toBeGreaterThan(0)
+        expect(taskRows.every((row) => row.session_id === String(ff.id))).toBe(true)
+
+        // AC7.5 + AC7.7 (real model): publish a subagent discovery, then send a
+        // follow-up. The engagement is kept and the real model receives the
+        // refreshed shared-discovery brief and updated TODOs.
+        const publishScript = `
+import sys
+sys.path.insert(0, ".")
+from agent.collaboration.authority import DelegationAuthority
+from agent.collaboration.store import CollaborationStore
+db, eng, target, sid = sys.argv[1:5]
+auth = DelegationAuthority(store=CollaborationStore(db))
+root = auth.create_root(eng, role="Authority Coordinator", objective="Investigate target", session_id=sid, scope=[target], target=target)
+child = auth.delegate(root["id"], objective="recon", reason="map the attack surface")
+d = auth.publish_discovery(child["id"], "endpoint", "Discovered hidden admin route /internal/m7-real-admin", payload={"method": "GET"}, evidence_refs=["ev-m7-real"])
+print(d["id"])
+`
+        const publishRun = Bun.spawnSync(
+          [env.ARGUS_PYTHON, "-c", publishScript, collabPath, engagementId, target, String(ff.id)],
+          { cwd: workers, env, stdout: "pipe", stderr: "pipe" },
+        )
+        if (publishRun.exitCode !== 0) {
+          throw new Error(`M7 real discovery publish failed: ${Buffer.from(publishRun.stderr).toString("utf8")}`)
+        }
+        const discoveryId = Buffer.from(publishRun.stdout).toString("utf8").trim().split("\n").at(-1) ?? ""
+        expect(discoveryId.length).toBeGreaterThan(3)
+
+        const beforeFollow = capturedRequests.length
+        const followLoop = yield* send(
+          ff.id,
+          "authority-coordinator",
+          "A subagent found /internal/m7-real-admin. Update the plan and reply in one short sentence. Do not call any tools.",
+        )
+        expect(followLoop.info.role).toBe("assistant")
+        const followBodies = capturedRequests.slice(beforeFollow)
+        expect(followBodies.length, "real model requests captured for follow-up").toBeGreaterThan(0)
+        const followFirst = followBodies[0]!
+        expect(followFirst).toContain("### Shared discoveries")
+        expect(followFirst).toContain("/internal/m7-real-admin")
+        const followAfter = yield* sessions.get(ff.id)
+        expect(readEngagementBinding(followAfter.metadata)?.engagementId).toBe(engagementId)
+        const followTodos = yield* todo.get(ff.id)
+        expect(followTodos.some((item) => item.content.includes("/internal/m7-real-admin"))).toBe(true)
+        const followTasks = db
+          .query("SELECT content FROM freeflow_tasks WHERE engagement_id = ?")
+          .all(engagementId) as any[]
+        expect(followTasks.some((row) => String(row.content).includes("/internal/m7-real-admin"))).toBe(true)
+        expect(db.query("SELECT COUNT(*) AS n FROM engagements WHERE id = ?").get(engagementId)).toEqual({ n: 1 })
+
+        console.log(
+          "LIVE-CHECK-7-REAL-MODEL " +
+            JSON.stringify({
+              provider: targetModel.providerID,
+              model: targetModel.modelID,
+              chatSessionId: String(chat.id),
+              freeflowSessionId: String(ff.id),
+              engagementId,
+              target,
+              seededTodos: todos.length,
+              durableTasks: taskRows.length,
+              discoveryId,
+              followUpTodos: followTodos.length,
+              followUpTasks: followTasks.length,
+              capturedRequestCount: capturedRequests.length,
+            }),
+        )
+      } finally {
+        globalThis.fetch = originalFetch
+        try {
+          db?.close()
+        } catch {}
         rmSync(scratch, { recursive: true, force: true })
         clearAutoBriefCache()
         resetSessionBindingCache()

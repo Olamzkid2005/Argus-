@@ -73,8 +73,21 @@ import {
   effectiveSurface,
   promptFingerprint,
 } from "@/argus/prompt/contract"
-import { loadAutoArgusBrief } from "@/argus/prompt/auto-brief"
-import { readEngagementBinding } from "@/argus/engagement/session-binding"
+import { loadAutoArgusBriefWithData } from "@/argus/prompt/auto-brief"
+import {
+  ensureSessionBinding,
+  readEngagementBinding,
+  type EngagementBinding,
+  type SessionBindingStore,
+} from "@/argus/engagement/session-binding"
+import {
+  bindingFailureNotice,
+  classifyFreeflowIntent,
+  missingTargetNotice,
+} from "@/argus/investigation/freeflow"
+import { extractUrl } from "@/argus/intent-classifier"
+import { syncSuggestedTodos } from "@/tool/argus-intelligence"
+import { Todo } from "./todo"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
@@ -1296,9 +1309,13 @@ export const layer = Layer.effect(
         const slog = elog.with({ sessionID })
         let structured: unknown
         let step = 0
-        const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+        let session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         while (true) {
+          // Refresh session metadata on every step so an engagement bound in
+          // this turn (or a new follow-up message) is visible to tools and the
+          // prompt layers.
+          session = yield* sessions.get(sessionID).pipe(Effect.catchCause(() => Effect.succeed(session)))
           yield* status.set(sessionID, { type: "busy" })
           yield* slog.info("loop", { step })
 
@@ -1432,12 +1449,76 @@ export const layer = Layer.effect(
 
           const outcome: "break" | "continue" = yield* Effect.gen(function* () {
             const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
+            const lastUserText =
+              lastUserMsg?.parts
+                .filter((p) => p.type === "text" && !p.synthetic && !p.ignored)
+                .map((p) => (p.type === "text" ? p.text : ""))
+                .join("\n")
+                .trim() ?? ""
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
             const promptOps = yield* ops()
 
+            // Free-flow classification (Milestone 7): an ordinary conversation
+            // keeps the normal prompt. Authorized security work in Argus mode
+            // opens/binds an engagement in this session and activates the
+            // existing intelligence, SPEC, skill and TODO flow. Slash commands
+            // are handled by their dedicated paths and are never auto-bound.
+            // This runs before tool resolution so tools in this same turn see
+            // the new engagement in their context.
+            let briefBinding: EngagementBinding | undefined = (() => {
+              try {
+                return readEngagementBinding(session.metadata)
+              } catch {
+                return undefined
+              }
+            })()
+            let freeflowNotice: string | undefined
+            let sessionForTools = session
+            if (process.env.ARGUS_MODE === "1" && !briefBinding) {
+              const intent = classifyFreeflowIntent(lastUserText)
+              if (intent.kind === "security") {
+                let target = intent.target
+                if (!target) {
+                  // The user may refer to a target named earlier in this same
+                  // session ("investigate this authorized web application").
+                  for (const message of [...msgs].reverse().slice(0, 10)) {
+                    for (const part of message.parts) {
+                      if (part.type !== "text" || part.synthetic || part.ignored) continue
+                      const found = extractUrl(part.text)
+                      if (found) {
+                        target = found
+                        break
+                      }
+                    }
+                    if (target) break
+                  }
+                }
+                if (target) {
+                  const ensured = yield* ensureSessionBinding(
+                    sessions as unknown as SessionBindingStore,
+                    sessionID,
+                    target,
+                  ).pipe(
+                    Effect.map((value) => ({ ok: true as const, value })),
+                    Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+                  )
+                  if (ensured.ok) {
+                    briefBinding = ensured.value
+                    sessionForTools = yield* sessions.get(sessionID).pipe(
+                      Effect.catchCause(() => Effect.succeed(session)),
+                    )
+                  } else {
+                    freeflowNotice = bindingFailureNotice(ensured.error.message)
+                  }
+                } else {
+                  freeflowNotice = missingTargetNotice(intent.reason)
+                }
+              }
+            }
+
             const tools = yield* SessionTools.resolve({
               agent,
-              session,
+              session: sessionForTools,
               model,
               processor: handle,
               bypassAgentCheck,
@@ -1489,19 +1570,41 @@ export const layer = Layer.effect(
               instruction.system().pipe(Effect.orDie),
               MessageV2.toModelMessagesEffect(msgs, model),
             ])
-            const argus = argusFreeformPrompt()
+            const securityActive = Boolean(briefBinding)
+            const argus = securityActive ? argusFreeformPrompt() : undefined
             // The pre-recon brief belongs to the engagement this session is
             // bound to (Session.metadata), never a process-global pointer.
-            const briefBinding = (() => {
-              try {
-                return readEngagementBinding(session.metadata)
-              } catch {
-                return undefined
+            const initialUserText =
+              msgs
+                .find((m) => m.info.role === "user")
+                ?.parts.filter((p) => p.type === "text" && !p.synthetic && !p.ignored)
+                .map((p) => (p.type === "text" ? p.text : ""))
+                .join("\n")
+                .trim() ?? ""
+            const briefObjective = (process.env.ARGUS_OBJECTIVE ?? "").trim() || initialUserText || lastUserText
+            // A generic "continue" keeps the cached brief; a user message with
+            // concrete new evidence, a target/path, or a plan change refreshes
+            // it during the ongoing investigation (AC7.7).
+            const userChangesPlan =
+              /(?:\b(?:found|discovered|observed|evidence|finding|focus|pivot|prioriti[sz]e|scope|stop|cancel|wait|also|instead|actually|check|test|try|scan|enumerate|probe|investigate)\b|https?:\/\/|www\.|[\\/][A-Za-z0-9_.-]{2,})/i.test(
+                lastUserText,
+              )
+            const autoBriefResult = yield* Effect.promise(() =>
+              loadAutoArgusBriefWithData(briefBinding, agent.name, {
+                sessionID: String(sessionID),
+                objective: briefObjective,
+                userMessage: userChangesPlan ? lastUserText : "",
+              }),
+            ).pipe(Effect.catch(() => Effect.succeed({} as Awaited<ReturnType<typeof loadAutoArgusBriefWithData>>)))
+            const autoBrief = autoBriefResult.text
+            if (autoBriefResult.brief) {
+              const todoService = Option.getOrUndefined(yield* Effect.serviceOption(Todo.Service))
+              if (todoService) {
+                yield* syncSuggestedTodos(todoService, sessionID, autoBriefResult.brief, true).pipe(
+                  Effect.catch(() => Effect.succeed({ added: 0, updated: 0, total: 0 })),
+                )
               }
-            })()
-            const autoBrief = yield* Effect.promise(() =>
-              loadAutoArgusBrief(briefBinding, agent.name),
-            ).pipe(Effect.catch(() => Effect.succeed(undefined)))
+            }
             // Layered Argus operating contract (Milestone 4): Layer 1 core +
             // Layer 2 role contract (from effective permissions) + Layer 3
             // runtime context. Gated to Argus sessions so ordinary OpenCode
@@ -1632,6 +1735,7 @@ export const layer = Layer.effect(
               ...(argusContract ? [argusContract] : []),
               ...(argus ? [argus] : []),
               ...(autoBrief ? [autoBrief] : []),
+              ...(freeflowNotice ? [freeflowNotice] : []),
               ...(capabilityContext ? [capabilityContext] : []),
               ...(skills ? [skills] : []),
             ]

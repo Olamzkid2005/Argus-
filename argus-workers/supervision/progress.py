@@ -1944,7 +1944,12 @@ def replan_investigation(
             "blocker": None,
         }
 
-    trigger_reason = evaluation.get("reason") or "forced replan"
+    failed_tool_names = [str(item) for item in evaluation.get("failed_tools") or []][:4]
+    trigger_reason = evaluation.get("reason") or (
+        "tool failure: " + ", ".join(failed_tool_names)
+        if failed_tool_names
+        else "forced replan"
+    )
     if consecutive >= max_consecutive or total >= max_total:
         reason = "replan budget exhausted"
         detail = (

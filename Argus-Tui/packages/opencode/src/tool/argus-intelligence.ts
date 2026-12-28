@@ -233,6 +233,7 @@ export function runIntelligenceBrief(
     objective: string
     maxObjectives: number
     role?: string
+    sessionId?: string
     ctfObjective?: string
     flagFormat?: string
     flagsTotal?: number
@@ -255,6 +256,7 @@ export function runIntelligenceBrief(
     String(args.maxObjectives),
   ]
   if (args.role && args.role.trim()) argv.push("--role", args.role.trim())
+  if (args.sessionId && args.sessionId.trim()) argv.push("--session-id", args.sessionId.trim())
   if (args.ctfObjective) argv.push("--ctf-objective", args.ctfObjective)
   if (args.flagFormat) argv.push("--flag-format", args.flagFormat)
   if (typeof args.flagsTotal === "number" && Number.isFinite(args.flagsTotal)) {
@@ -649,6 +651,7 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
                   objective,
                   maxObjectives,
                   role: ctx.agent,
+                  sessionId: String(ctx.sessionID),
                   ctfObjective: ctfObjective || undefined,
                   flagFormat: flagFormat || undefined,
                   flagsTotal,

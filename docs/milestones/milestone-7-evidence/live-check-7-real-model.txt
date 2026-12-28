@@ -1,0 +1,12 @@
+$ ARGUS_LIVE_MODEL=1 ARGUS_TEST_ALLOW_LIVE_LLM=1 bun test --timeout 600000 test/session/prompt.test.ts -t "LIVE CHECK 7.*real model"
+bun test v1.3.14 (0d9b296a)
+
+test/session/prompt.test.ts:
+LIVE-CHECK-7-REAL-MODEL {"provider":"refuseless","model":"qwen4-35b-abliterated","chatSessionId":"ses_d41880618ffemVOVRZLc9BUzR5","freeflowSessionId":"ses_d4187e2d7ffe1XB2h7CqBfHUDi","engagementId":"bd22c380-7966-47f7-8ca0-509b51e6b324","target":"https://m7-real.example.test","seededTodos":6,"durableTasks":6,"discoveryId":"disc-ec0dbf455746426ab083cf62d8b2f1a7","followUpTodos":7,"followUpTasks":7,"capturedRequestCount":3}
+(pass) [M7] LIVE CHECK 7 (real model) — real inference through free-flow binding, automatic brief, durable tasks and subagent discovery [38840.97ms]
+
+ 1 pass
+ 66 filtered out
+ 0 fail
+ 28 expect() calls
+Ran 1 test across 1 file. [42.04s]

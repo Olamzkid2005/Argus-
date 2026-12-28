@@ -13,6 +13,7 @@ import {
   buildIntelligenceEnv,
   loadBriefSkillGuidance,
   runIntelligenceBrief,
+  type IntelBrief,
 } from "../../tool/argus-intelligence"
 import {
   autoBriefCacheTtlMs,
@@ -77,6 +78,16 @@ export function formatAutoBrief(
     }
     if (rows.length) lines.push("", "### Objectives", ...rows)
   }
+  const evaluation = (brief.evaluation ?? {}) as Record<string, unknown>
+  const failedTools = Array.isArray(evaluation.failed_tools) ? evaluation.failed_tools : []
+  if (failedTools.length) {
+    lines.push(
+      "",
+      "### Tool failures",
+      `- unavailable or failing tools: ${failedTools.slice(0, 6).map(String).join(", ")}`,
+      "- do not repeat the same failing call; select an available alternative from the replan strategy and update the TODO list",
+    )
+  }
   const strategy = (brief.strategy ?? {}) as Record<string, unknown>
   const replan = (brief.replan ?? {}) as Record<string, unknown>
   const active = (strategy.active ?? {}) as Record<string, unknown>
@@ -102,6 +113,25 @@ export function formatAutoBrief(
     strategyRows.push(`- BLOCKER: ${reason.slice(0, 300)}`)
   }
   if (strategyRows.length) lines.push("", "### Investigation strategy", ...strategyRows)
+  const discoveriesBlock = (brief.collaboration_discoveries ?? {}) as Record<string, unknown>
+  const discoveries = Array.isArray(discoveriesBlock.discoveries) ? discoveriesBlock.discoveries : []
+  if (discoveries.length) {
+    const rows = discoveries.slice(0, 6).map((item) => {
+      if (!item || typeof item !== "object") return ""
+      const row = item as Record<string, unknown>
+      return `- [${String(row.discovery_type || "finding")}] ${String(row.id || "")}: ${String(row.summary || "").slice(0, 220)}`
+    }).filter(Boolean)
+    if (rows.length) lines.push("", "### Shared discoveries", ...rows)
+  }
+  const taskBlock = (brief.freeflow_tasks ?? {}) as Record<string, unknown>
+  if (taskBlock.persisted === true) {
+    const counts = (taskBlock.counts ?? {}) as Record<string, unknown>
+    lines.push(
+      "",
+      "### Persisted investigation tasks",
+      `- engagement tasks: ${String(counts.total ?? taskBlock.count ?? 0)} total, ${String(counts.in_progress ?? 0)} in progress, ${String(counts.pending ?? 0)} pending, ${String(counts.completed ?? 0)} completed`,
+    )
+  }
   const activation = (brief.activation ?? {}) as Record<string, unknown>
   if (activation.skill_id) {
     const skillRows = [
@@ -222,24 +252,44 @@ export function formatAutoBrief(
   return lines.join("\n")
 }
 
-export async function loadAutoArgusBrief(
+export interface AutoBriefResult {
+  text?: string
+  brief?: IntelBrief
+  skills?: AutoBriefSkills
+}
+
+/** Load the brief and return its structured payload for TODO seeding.
+ *
+ * A cache hit returns only the formatted text: the first turn already seeded
+ * the session todos, and tool outcomes clear the cache before the next brief.
+ */
+export async function loadAutoArgusBriefWithData(
   binding?: EngagementBinding,
   role?: string,
-): Promise<string | undefined> {
-  if (process.env.ARGUS_MODE !== "1") return undefined
-  if ((process.env.ARGUS_AUTO_BRIEF ?? "").trim() === "0") return undefined
-  if (!binding?.engagementId) return undefined
+  options?: { sessionID?: string; objective?: string; userMessage?: string },
+): Promise<AutoBriefResult> {
+  if (process.env.ARGUS_MODE !== "1") return {}
+  if ((process.env.ARGUS_AUTO_BRIEF ?? "").trim() === "0") return {}
+  if (!binding?.engagementId) return {}
   const context = { engagementId: binding.engagementId, target: binding.target }
   const effectiveRole = (role ?? "").trim() || "authority-coordinator"
-  const key = `${context.engagementId}|${context.target}|${effectiveRole}`
+  const sessionSuffix = (options?.sessionID ?? "").trim()
+  const objective = (options?.objective ?? process.env.ARGUS_OBJECTIVE ?? "").trim()
+  // User turns can change the investigation without a tool call (AC7.7). The
+  // user message is part of the cache key, so a new user turn refreshes the
+  // brief while repeated model steps in the same turn reuse the cached text.
+  // It is not the goal objective: a follow-up message must not look like an
+  // attempt to replace the immutable original goal.
+  const userMessage = (options?.userMessage ?? "").trim()
+  const messageKey = userMessage.replace(/\s+/g, " ").slice(0, 180)
+  const key = `${context.engagementId}|${context.target}|${effectiveRole}${sessionSuffix ? `|${sessionSuffix}` : ""}${messageKey ? `|${messageKey}` : ""}`
   const ttl = autoBriefCacheTtlMs()
   const cached = readAutoBriefCache(key, { ttlMs: ttl })
-  if (cached) return cached
+  if (cached) return { text: cached }
   try {
     const workers = join(PROJECT_ROOT, "argus-workers")
     const env = buildIntelligenceEnv(process.env, workers)
     env.ARGUS_ENGAGEMENT_ID = context.engagementId
-    const objective = (process.env.ARGUS_OBJECTIVE ?? "").trim()
     const brief = await runIntelligenceBrief(
       {
         engagementId: context.engagementId,
@@ -247,10 +297,11 @@ export async function loadAutoArgusBrief(
         objective,
         maxObjectives: 5,
         role: effectiveRole,
+        sessionId: sessionSuffix || undefined,
       },
       { env, workers },
     )
-    if (brief.available === false) return undefined
+    if (brief.available === false) return {}
     const activation = brief.activation
     const preferredSkillId =
       activation && typeof activation === "object"
@@ -262,8 +313,16 @@ export async function loadAutoArgusBrief(
     const skills = loadBriefSkillGuidance(context.target, objective, effectiveRole, preferredSkillId)
     const text = formatAutoBrief(brief as Record<string, unknown>, skills)
     if (text) writeAutoBriefCache(key, text)
-    return text
+    return { text, brief, skills }
   } catch {
-    return undefined
+    return {}
   }
+}
+
+export async function loadAutoArgusBrief(
+  binding?: EngagementBinding,
+  role?: string,
+): Promise<string | undefined> {
+  const result = await loadAutoArgusBriefWithData(binding, role)
+  return result.text
 }

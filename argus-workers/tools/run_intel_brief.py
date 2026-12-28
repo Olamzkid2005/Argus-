@@ -1310,6 +1310,7 @@ def _suggested_todos(
     stagnation: dict[str, Any] | None = None,
     supervision: dict[str, Any] | None = None,
     offensive: dict[str, Any] | None = None,
+    discoveries: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1397,6 +1398,29 @@ def _suggested_todos(
         replan = supervision.get("replan") or {}
         strategy = supervision.get("strategy") or {}
         active = strategy.get("active") or {}
+        evaluation = supervision.get("evaluation") or {}
+        failed_tools = [str(item) for item in evaluation.get("failed_tools") or [] if str(item).strip()]
+        if failed_tools:
+            add(
+                "Tool failure fallback: "
+                + ", ".join(failed_tools[:4])
+                + " unavailable or failing — choose an available alternative instead of repeating the same call",
+                "high",
+            )
+        for alternative in replan.get("alternatives") or []:
+            if not isinstance(alternative, dict) or not alternative.get("viable"):
+                continue
+            name = str(alternative.get("name") or alternative.get("strategy_key") or "").strip()
+            if not name:
+                continue
+            alt_tools = [str(tool) for tool in alternative.get("tools") or [] if str(tool).strip()]
+            suffix = f" using {', '.join(alt_tools[:3])}" if alt_tools else ""
+            add(f"Alternative strategy: {name}{suffix}", "high")
+        for item in replan.get("todos") or []:
+            if isinstance(item, dict):
+                add(item.get("content"), item.get("priority") or "high", item.get("status") or "pending")
+            elif isinstance(item, str):
+                add(item, "high")
         selected = (
             replan.get("selected_strategy")
             or active.get("strategy")
@@ -1463,6 +1487,23 @@ def _suggested_todos(
                 f"{objectives_block.get('total')}); prepare the report from verified evidence",
                 "medium",
             )
+
+    for discovery in discoveries or []:
+        if not isinstance(discovery, dict):
+            continue
+        statement = str(
+            discovery.get("summary")
+            or discovery.get("statement")
+            or discovery.get("title")
+            or discovery.get("content")
+            or ""
+        ).strip()
+        if not statement:
+            continue
+        discovery_id = str(discovery.get("id") or discovery.get("discovery_id") or "").strip()
+        discovery_type = str(discovery.get("discovery_type") or discovery.get("type") or "finding").strip()
+        prefix = f"Review shared discovery {discovery_id} ({discovery_type}): " if discovery_id else f"Review shared discovery ({discovery_type}): "
+        add(prefix + statement, "high")
 
     for hypothesis in hypotheses:
         if not isinstance(hypothesis, dict):
@@ -1770,12 +1811,35 @@ def _supervision_block(
         replan_result: dict[str, Any] = {}
         role_value = cap_service.normalize_skill_role(role) if str(role or "").strip() else "authority-coordinator"
         skill_policy = cap_service.skill_policy_for_role(role_value)
-        if evaluation.get("detected"):
+        failed_tools = [
+            str(item).strip()
+            for item in evaluation.get("failed_tools") or []
+            if str(item).strip()
+        ]
+        force_failure_replan = False
+        if failed_tools and not evaluation.get("detected"):
+            # A single unavailable/failing tool should change the plan, but the
+            # same failure must not force a new replan on every brief.
+            latest = prog_service.list_replan_decisions(
+                engagement_id, limit=1, db_path=db_path
+            )
+            latest_failed = set()
+            if latest:
+                failed_strategy = latest[0].get("failed_strategy") or {}
+                if isinstance(failed_strategy, dict):
+                    latest_failed = {
+                        str(item).strip()
+                        for item in failed_strategy.get("failed_tools") or []
+                        if str(item).strip()
+                    }
+            force_failure_replan = bool(set(failed_tools) - latest_failed)
+        if evaluation.get("detected") or force_failure_replan:
             replan_result = prog_service.replan_investigation(
                 engagement_id,
                 objective=goal_objective,
                 target=target_value,
                 role=role_value,
+                force=force_failure_replan and not evaluation.get("detected"),
                 db_path=db_path,
             )
             replan_block = _sanitize_replan_skill_for_role(
@@ -2020,6 +2084,68 @@ def _offensive_investigation_block(
                 pass
 
 
+def _collaboration_discoveries_block(
+    engagement_id: str,
+    *,
+    db_path: Path | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Read engagement-scoped shared discoveries for coordinator planning."""
+    try:
+        from agent.collaboration.store import CollaborationStore
+    except Exception as exc:  # noqa: BLE001 - brief must survive
+        return {
+            "available": False,
+            "reason": f"collaboration store unavailable: {exc}"[:200],
+            "discoveries": [],
+            "count": 0,
+            "authorization": {"grants_execution": False},
+        }
+    db = os.getenv("ARGUS_COLLABORATION_DB") or None
+    try:
+        store = CollaborationStore(db or db_path)
+        rows = store.query_discoveries(
+            engagement_id, include_superseded=False, limit=limit
+        )
+        discoveries = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            discoveries.append(
+                {
+                    "id": str(row.get("id") or row.get("discovery_id") or ""),
+                    "discovery_type": str(row.get("discovery_type") or "finding"),
+                    "summary": str(
+                        row.get("summary")
+                        or row.get("statement")
+                        or row.get("title")
+                        or row.get("content")
+                        or ""
+                    )[:500],
+                    "status": str(row.get("status") or ""),
+                    "confidence": row.get("confidence"),
+                    "agent_id": str(row.get("agent_id") or row.get("agent_session_id") or ""),
+                    "evidence_refs": list(row.get("evidence_refs") or [])[:5],
+                    "created_at": str(row.get("created_at") or ""),
+                }
+            )
+        return {
+            "available": True,
+            "reason": "",
+            "count": len(discoveries),
+            "discoveries": discoveries,
+            "authorization": {"grants_execution": False},
+        }
+    except Exception as exc:  # noqa: BLE001 - brief must survive
+        return {
+            "available": False,
+            "reason": str(exc)[:200],
+            "discoveries": [],
+            "count": 0,
+            "authorization": {"grants_execution": False},
+        }
+
+
 def _coordination_block(
     engagement_id: str,
     *,
@@ -2180,6 +2306,8 @@ def build_brief(
     flag_updates: object = None,
     flag_format: str = "",
     role: str = "authority-coordinator",
+    session_id: str = "",
+    persist_tasks: bool = True,
 ) -> dict[str, Any]:
     """Build the bounded planning brief for one engagement."""
     role_value = str(role or "").strip().lower() or "authority-coordinator"
@@ -2449,6 +2577,9 @@ def build_brief(
         target=target_value,
         db_path=explicit_db_path,
     )
+    collaboration_discoveries = _collaboration_discoveries_block(
+        engagement_id, db_path=explicit_db_path
+    )
 
     planner_todos = _planner_todos(runtime, engagement_id)
     suggested = _suggested_todos(
@@ -2460,6 +2591,7 @@ def build_brief(
         stagnation=stagnation_block,
         supervision=supervision_block,
         offensive=offensive_block,
+        discoveries=collaboration_discoveries.get("discoveries") or [],
     )
     plan_influence = _plan_influence_block(
         role=role_value,
@@ -2470,6 +2602,48 @@ def build_brief(
         suggested=suggested,
         planner_todos=planner_todos,
     )
+    plan_influence["collaboration_discoveries"] = {
+        "available": bool(collaboration_discoveries.get("available")),
+        "count": int(collaboration_discoveries.get("count") or 0),
+        "used_in": (
+            ["suggested_todos"]
+            if collaboration_discoveries.get("discoveries")
+            else []
+        ),
+    }
+    freeflow_task_block: dict[str, Any] = {
+        "persisted": False,
+        "reason": "task persistence disabled",
+        "tasks": [],
+        "counts": {},
+    }
+    if persist_tasks:
+        try:
+            from supervision import freeflow_tasks as task_service
+
+            synced = task_service.sync_tasks(
+                engagement_id,
+                suggested,
+                session_id=str(session_id or ""),
+                source="brief",
+                db_path=explicit_db_path,
+            )
+            freeflow_task_block = {
+                "persisted": True,
+                "reason": "",
+                "added": int(synced.get("added") or 0),
+                "updated": int(synced.get("updated") or 0),
+                "count": int(synced.get("count") or 0),
+                "counts": task_service.counts(synced.get("tasks") or []),
+                "tasks": synced.get("tasks") or [],
+            }
+        except Exception as exc:  # noqa: BLE001 - brief must survive
+            freeflow_task_block = {
+                "persisted": False,
+                "reason": str(exc)[:200],
+                "tasks": [],
+                "counts": {},
+            }
 
     graph_block: dict[str, Any] = {
         "available": graph_available,
@@ -2544,6 +2718,8 @@ def build_brief(
             "reason": supervision_block.get("reason", ""),
         },
         "coordination": coordination_block,
+        "collaboration_discoveries": collaboration_discoveries,
+        "freeflow_tasks": freeflow_task_block,
         "planner_todos": planner_todos[:10],
         "suggested_todos": suggested,
         "plan_influence": plan_influence,
@@ -2577,6 +2753,8 @@ def main() -> int:
     parser.add_argument("--flag-updates", default="")
     parser.add_argument("--flag-format", default="")
     parser.add_argument("--role", default="authority-coordinator")
+    parser.add_argument("--session-id", default="")
+    parser.add_argument("--no-persist-tasks", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
@@ -2601,6 +2779,8 @@ def main() -> int:
         flag_updates=flag_updates,
         flag_format=args.flag_format,
         role=args.role,
+        session_id=args.session_id,
+        persist_tasks=not args.no_persist_tasks,
     )
     print(json.dumps(brief, indent=2, sort_keys=True, default=str))
     return 0 if brief.get("available") else 1
