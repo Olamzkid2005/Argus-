@@ -8,9 +8,7 @@ latest patch on 2026-12-28 (after `7055247a`, checkpoint `de5017bd`) enforces
 OS-level default-deny read confinement for repair/verifier shells, pins native
 reads to one validated file descriptor, and adds the corresponding
 production-path regressions. The real-agent LIVE CHECK 5 passed at `81324636`;
-run 10 at `de5017bd` passed (2 pass, 0 fail, 26 expect() calls); run 9 at
-`d54a6778` returned `INSUFFICIENT_EVIDENCE` and is preserved (see §5). **M5 is
-awaiting independent review, is not approved, and nothing was merged.**
+run 10 at `de5017bd` passed (2 pass, 0 fail, 26 expect() calls); run 9 at `d54a6778` returned `INSUFFICIENT_EVIDENCE` and is preserved (see §5). **Final integration status (2026-12-29): M5 is merged into `master` in PR #113 (`e9a23774`).** The earlier awaiting-review/not-merged state is historical. Final integration wired `installProductionRepairRunner()` into the TUI worker, resolved the repair model from env/project/repository/user config, added repair notices, persistence, `/repairs` approval and `argus-repair` failure reporting. Fresh independent live review was not run in this environment; see `docs/reports/final-acceptance-remediation.md`.
 
 > **LIVE CHECK 5 status:** Latest completed live run 10 (2026-12-28, at
 > checkpoint `de5017bd`) PASSED: 2 tests passed, 0 failed, 26 expect() calls;

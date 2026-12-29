@@ -27,13 +27,30 @@ import { navigateTo } from "./tui/navigator"
 import { MCP_WORKER_PATH } from "./shared/path"
 import { parseAssessmentArgs, type AssessmentRequest } from "./assessment/service"
 import type { ToolDefinition } from "./bridge/types"
+import type { HistoryProvider } from "./observability/history"
 
-type AssessmentLauncher = (request: AssessmentRequest) => Promise<import("./tui/assessment-run").TuiAssessmentOutcome>
+export interface TuiCommandContext {
+  /** Originating session, when the command runs inside one. */
+  sessionID?: string
+  /** Bind an engagement to the originating session through the server authority. */
+  bindEngagement?: (
+    engagementId: string,
+    target: string,
+    source?: "assess" | "recon" | "blitz",
+  ) => Promise<void>
+  /** Session/message reader for /history. */
+  history?: HistoryProvider
+}
+
+type AssessmentLauncher = (
+  request: AssessmentRequest,
+  options?: import("./tui/assessment-run").TuiAssessmentOptions,
+) => Promise<import("./tui/assessment-run").TuiAssessmentOutcome>
 
 // Kept lazy so CLI help does not load the whole workflow runner.
-const defaultAssessmentLauncher: AssessmentLauncher = async (request) => {
+const defaultAssessmentLauncher: AssessmentLauncher = async (request, options) => {
   const { runTuiAssessment } = await import("./tui/assessment-run")
-  return runTuiAssessment(request)
+  return runTuiAssessment(request, options ?? {})
 }
 
 /**
@@ -57,8 +74,8 @@ export interface ArgusTuiCommand {
   slashes: string[]
   /** Whether the command expects a target argument */
   needsTarget: boolean
-  /** The handler — receives the full argument string */
-  handler: (args: string) => Promise<string>
+  /** The handler — receives the full argument string and optional TUI context */
+  handler: (args: string, context?: TuiCommandContext) => Promise<string>
 }
 
 const commands: ArgusTuiCommand[] = [
@@ -68,10 +85,15 @@ const commands: ArgusTuiCommand[] = [
     description: "Run a full autonomous security assessment against a target URL",
     slashes: ["assess"],
     needsTarget: true,
-    handler: async (args: string) => {
+    handler: async (args: string, context?: TuiCommandContext) => {
       const { target, cacheMode } = parseAssessmentArgs(args)
       if (!target) return "Usage: /assess <target> [--no-cache] [--refresh-cache]"
-      const outcome = await assessmentLauncher({ target, mode: "assess", cacheMode })
+      const outcome = await assessmentLauncher(
+        { target, mode: "assess", cacheMode },
+        context?.bindEngagement
+          ? { onEngagement: (engagement) => context.bindEngagement!(engagement.id, engagement.target, "assess") }
+          : undefined,
+      )
       if (!outcome.result.success) throw new Error(outcome.result.error ?? "Assessment failed")
       return `Assessment completed against ${target}${cacheMode === "no_cache" ? " (no cache)" : cacheMode === "refresh" ? " (refresh cache)" : ""}`
     },
@@ -82,10 +104,15 @@ const commands: ArgusTuiCommand[] = [
     description: "Run a full assessment where the LLM decides how many specialist subagents each phase needs",
     slashes: ["blitz"],
     needsTarget: true,
-    handler: async (args: string) => {
+    handler: async (args: string, context?: TuiCommandContext) => {
       const { target, cacheMode } = parseAssessmentArgs(args)
       if (!target) return "Usage: /blitz <target> [--no-cache] [--refresh-cache]"
-      const outcome = await assessmentLauncher({ target, mode: "blitz", cacheMode })
+      const outcome = await assessmentLauncher(
+        { target, mode: "blitz", cacheMode },
+        context?.bindEngagement
+          ? { onEngagement: (engagement) => context.bindEngagement!(engagement.id, engagement.target, "blitz") }
+          : undefined,
+      )
       const degradations = outcome.result.degradations ?? []
       const suffix = cacheMode === "no_cache" ? " (no cache)" : cacheMode === "refresh" ? " (refresh cache)" : ""
       if (!outcome.result.success) {
@@ -128,10 +155,15 @@ const commands: ArgusTuiCommand[] = [
     description: "Run reconnaissance workflow against a target",
     slashes: ["recon"],
     needsTarget: true,
-    handler: async (args: string) => {
+    handler: async (args: string, context?: TuiCommandContext) => {
       const { target, cacheMode } = parseAssessmentArgs(args)
       if (!target) return "Usage: /recon <target> [--no-cache] [--refresh-cache]"
-      const outcome = await assessmentLauncher({ target, mode: "recon", cacheMode })
+      const outcome = await assessmentLauncher(
+        { target, mode: "recon", cacheMode },
+        context?.bindEngagement
+          ? { onEngagement: (engagement) => context.bindEngagement!(engagement.id, engagement.target, "recon") }
+          : undefined,
+      )
       if (!outcome.result.success) throw new Error(outcome.result.error ?? "Recon failed")
       return `Recon completed against ${target}${cacheMode === "no_cache" ? " (no cache)" : cacheMode === "refresh" ? " (refresh cache)" : ""}`
     },
@@ -436,6 +468,86 @@ const commands: ArgusTuiCommand[] = [
     },
   },
   {
+    name: "history",
+    title: "Show execution history",
+    description: "Browse/search/export engagement and session execution history (sessions, agents, tasks, tools, evidence, skills, repairs)",
+    slashes: ["history"],
+    needsTarget: false,
+    handler: async (args: string, context?: TuiCommandContext) => {
+      const { historyCommand } = await import("./commands/history")
+      return await historyCommand(args, context?.history)
+    },
+  },
+  {
+    name: "repairs",
+    title: "Show autonomous repairs",
+    description: "List repair activity/verifier verdicts; approve or reject an unmerged repair integration",
+    slashes: ["repairs"],
+    needsTarget: false,
+    handler: async (args: string) => {
+      const { listRepairActivity, getRepairActivity, recordRepairApproval } = await import(
+        "./repair/autonomous"
+      )
+      const tokens = args.trim().split(/\s+/).filter(Boolean)
+      const action = (tokens[0] ?? "list").toLowerCase()
+      if (action === "approve" || action === "reject") {
+        const id = tokens[1]
+        if (!id) return `Usage: /repairs ${action} <repair-id> [note]`
+        const activity = getRepairActivity(id)
+        if (!activity.record) return `Repair ${id} not found.`
+        if (activity.record.status !== "AWAITING_INTEGRATION" && activity.record.status !== "VERIFIED") {
+          return `Repair ${id} is ${activity.record.status}; only verified repairs awaiting integration can be ${action === "approve" ? "approved" : "rejected"}.`
+        }
+        const note = tokens.slice(2).join(" ")
+        const ok = recordRepairApproval(id, action === "approve" ? "approved" : "rejected", note)
+        if (!ok) return `Could not record the user decision for repair ${id}.`
+        return action === "approve"
+          ? `User approved integration of repair ${id}. Approval was recorded; no automatic merge or push was performed — integrate the branch manually after review.`
+          : `User rejected integration of repair ${id}.`
+      }
+      const showId = action !== "list" ? action : tokens[0]
+      if (showId && showId !== "list") {
+        const activity = getRepairActivity(showId)
+        if (!activity.record) return `Repair ${showId} not found.`
+        const record = activity.record
+        const verification = (record.verification ?? {}) as Record<string, unknown>
+        return [
+          `Repair ${record.id} — status=${record.status}`,
+          `  failure: ${record.failureId}`,
+          `  component: ${record.component ?? "unknown"}`,
+          `  decision: ${record.coordinatorDecision ?? "none"}`,
+          `  outcome: ${record.finalOutcome ?? "unknown"}`,
+          `  verdict: ${String(verification.verdict ?? "unrecorded")}`,
+          `  attempts: ${record.attempts}`,
+          `  branch: ${record.repairBranch ?? "none"}`,
+          `  commit: ${record.commitSha ?? "none"}`,
+          `  worktree: ${record.worktreePath ?? "none"}`,
+          `  autoMerged: false (user approval required; /repairs approve|reject ${record.id})`,
+          ...(record.lastError ? [`  error: ${record.lastError}`] : []),
+          ...(activity.events.length
+            ? [
+                "  Events:",
+                ...activity.events.map(
+                  (event) => `    - ${new Date(event.createdAt).toISOString()} ${event.kind}: ${event.detail}`,
+                ),
+              ]
+            : []),
+        ].join("\n")
+      }
+      const records = listRepairActivity({ limit: 20 })
+      if (records.length === 0) return "No repair activity recorded."
+      return [
+        `Repairs (${records.length}):`,
+        ...records.map((record) => {
+          const verification = (record.verification ?? {}) as Record<string, unknown>
+          return `  - ${record.id} [${record.status}] verdict=${String(verification.verdict ?? "-")} decision=${record.coordinatorDecision ?? "-"} branch=${record.repairBranch ?? "-"}`
+        }),
+        "",
+        "Verified repairs stay unmerged and await user approval: /repairs approve|reject <id>",
+      ].join("\n")
+    },
+  },
+  {
     name: "help",
     title: "Show help",
     description: "Show all Argus commands with descriptions",
@@ -470,6 +582,8 @@ const commands: ArgusTuiCommand[] = [
         `  /resume <id>       ${all.find((c) => c.name === "resume")?.description ?? "Resume a paused engagement"}`,
         `  /recommend <id>    ${all.find((c) => c.name === "recommend")?.description ?? "Submit a work recommendation"}`,
         `  /reconcile <id>    ${all.find((c) => c.name === "reconcile")?.description ?? "Reconcile an uncertain task execution"}`,
+        `  /history [id]      ${all.find((c) => c.name === "history")?.description ?? "Browse execution history"}`,
+        `  /repairs [id]      ${all.find((c) => c.name === "repairs")?.description ?? "Show autonomous repairs"}`,
         "",
         // Tools
         "**Tools**",

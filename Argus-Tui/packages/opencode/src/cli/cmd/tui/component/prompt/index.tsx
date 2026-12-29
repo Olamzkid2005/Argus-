@@ -45,40 +45,50 @@ const ARGUS_TUI_COMMANDS = new Set([
   "spec",
   "encryption",
   "encrypt",
+  "history",
+  "repairs",
 ])
 /**
  * The assessment verb typed at the prompt, if this input is one.
  *
- * Only `assess`/`scan`/`recon` start a run; the other Argus commands answer
- * through a session, so they keep the normal submit path.
+ * Only `assess`/`scan`/`recon`/`blitz` start a run; the other Argus commands
+ * answer through a session, so they keep the normal submit path.
  */
 async function argusAssessmentInput(
   input: string,
-): Promise<{ cmd: "assess" | "scan" | "recon"; arg: string } | null> {
+): Promise<{ cmd: "assess" | "scan" | "recon" | "blitz"; arg: string } | null> {
   if (process.env.ARGUS_MODE !== "1") return null
   const firstLine = input.split("\n")[0]
   const firstWord = firstLine.split(" ")[0]
   if (!firstWord.startsWith("/") || firstWord.length < 2) return null
   const name = firstWord.slice(1).toLowerCase()
-  if (name !== "assess" && name !== "scan" && name !== "recon") return null
+  if (name !== "assess" && name !== "scan" && name !== "recon" && name !== "blitz") return null
   const { findArgusTuiCommand } = await import("@/argus/tui-commands")
   if (!findArgusTuiCommand(name)) return null
   return { cmd: name, arg: firstLine.slice(firstWord.length).trim() }
 }
 
 /** Start an assessment at the prompt, the same way the CLI `assess` does. */
-async function runArgusAssessmentCommand(cmd: string, arg: string, model: string): Promise<void> {
+async function runArgusAssessmentCommand(
+  cmd: string,
+  arg: string,
+  model: string,
+  onEngagement?: (engagement: { id: string; target: string }) => void | Promise<void>,
+): Promise<void> {
   const { parseAssessmentArgs } = await import("@/argus/assessment/service")
   const parsed = parseAssessmentArgs(arg)
   if (!parsed.target) return
   const { runTuiAssessment } = await import("@/argus/tui/assessment-run")
-  await runTuiAssessment({
-    target: parsed.target,
-    mode: cmd === "recon" ? "recon" : "assess",
-    cacheMode: parsed.cacheMode,
-    verbose: parsed.verbose,
-    model,
-  })
+  await runTuiAssessment(
+    {
+      target: parsed.target,
+      mode: cmd === "recon" ? "recon" : cmd === "blitz" ? "blitz" : "assess",
+      cacheMode: parsed.cacheMode,
+      verbose: parsed.verbose,
+      model,
+    },
+    onEngagement ? { onEngagement } : {},
+  )
 }
 
 import { useSDK } from "@tui/context/sdk"
@@ -1169,8 +1179,60 @@ export function Prompt(props: PromptProps) {
     // completion with the screen showing an empty chat.
     const assessment = await argusAssessmentInput(inputText)
     if (assessment) {
+      const { parseAssessmentArgs } = await import("@/argus/assessment/service")
+      if (!parseAssessmentArgs(assessment.arg).target) {
+        toast.show({
+          variant: "error",
+          title: "Assessment Error",
+          message: "Usage: /assess <target> [--no-cache] [--refresh-cache]",
+        })
+        return false
+      }
+      // Create an explicit session and bind the engagement to it, so a
+      // slash-command assessment is never left without a session identity.
+      const created = await sdk.client.session.create({
+        agent: agent.name,
+        model: {
+          providerID: selectedModel.providerID,
+          id: selectedModel.modelID,
+          variant,
+        },
+      })
+      if (created.error || !created.data) {
+        toast.show({
+          variant: "error",
+          title: "Assessment Error",
+          message: `could not create a session for the assessment: ${JSON.stringify(created.error ?? "no session returned")}`,
+        })
+        return false
+      }
       argusHandled = true
-      const progress = runArgusAssessmentCommand(assessment.cmd, assessment.arg, `${selectedModel.providerID}/${selectedModel.modelID}`)
+      const boundSessionID = created.data.id
+      const bind = async (engagement: { id: string; target: string }) => {
+        const { ENGAGEMENT_METADATA_KEY } = await import("@/argus/engagement/session-binding")
+        const res = await sdk.client.session.update({
+          sessionID: boundSessionID,
+          metadata: {
+            [ENGAGEMENT_METADATA_KEY]: {
+              engagementId: engagement.id,
+              target: engagement.target,
+              boundAt: Date.now(),
+              source: assessment.cmd === "blitz" ? "blitz" : assessment.cmd === "recon" ? "recon" : "assess",
+            },
+          },
+        })
+        if (res.error) {
+          throw new Error(
+            `could not bind engagement ${engagement.id} to this session: ${JSON.stringify(res.error)}`,
+          )
+        }
+      }
+      const progress = runArgusAssessmentCommand(
+        assessment.cmd,
+        assessment.arg,
+        `${selectedModel.providerID}/${selectedModel.modelID}`,
+        bind,
+      )
       history.append({ ...store.prompt, mode: store.mode })
       input.extmarks.clear()
       setStore("prompt", { input: "", parts: [] })
@@ -1297,7 +1359,8 @@ export function Prompt(props: PromptProps) {
           if (argusCmd) {
             argusHandled = true
             const arg = firstLine.slice(firstWord.length).trim()
-            const isAssessment = cmdName === "assess" || cmdName === "scan" || cmdName === "recon"
+            const isAssessment =
+              cmdName === "assess" || cmdName === "scan" || cmdName === "recon" || cmdName === "blitz"
 
             if (isAssessment) {
               // One assessment service for the slash commands and the CLI.
@@ -1330,7 +1393,7 @@ export function Prompt(props: PromptProps) {
                           engagementId,
                           target,
                           boundAt: Date.now(),
-                          source: "assess",
+                          source: cmdName === "blitz" ? "blitz" : cmdName === "recon" ? "recon" : "assess",
                         },
                       },
                     })
@@ -1346,7 +1409,7 @@ export function Prompt(props: PromptProps) {
                   await runTuiAssessment(
                     {
                       target: parsed.target,
-                      mode: cmdName === "recon" ? "recon" : "assess",
+                      mode: cmdName === "recon" ? "recon" : cmdName === "blitz" ? "blitz" : "assess",
                       cacheMode: parsed.cacheMode,
                       verbose: parsed.verbose,
                       model: `${selectedModel.providerID}/${selectedModel.modelID}`,
@@ -1393,7 +1456,32 @@ export function Prompt(props: PromptProps) {
               })
               void (async () => {
                 try {
-                  const output = await argusCmd.handler(handlerArg)
+                  const output = await argusCmd.handler(handlerArg, {
+                    sessionID,
+                    history: {
+                      listSessions: async () => (await sdk.client.session.list({ limit: 200 })).data ?? [],
+                      messages: async (id) => (await sdk.client.session.messages({ sessionID: id })).data ?? [],
+                    },
+                    bindEngagement: async (engagementId, target, source = "assess") => {
+                      const { ENGAGEMENT_METADATA_KEY } = await import("@/argus/engagement/session-binding")
+                      const res = await sdk.client.session.update({
+                        sessionID,
+                        metadata: {
+                          [ENGAGEMENT_METADATA_KEY]: {
+                            engagementId,
+                            target,
+                            boundAt: Date.now(),
+                            source,
+                          },
+                        },
+                      })
+                      if (res.error) {
+                        throw new Error(
+                          `could not bind engagement ${engagementId} to this session: ${JSON.stringify(res.error)}`,
+                        )
+                      }
+                    },
+                  })
                   void sdk.client.session.prompt({
                     sessionID,
                     ...selectedModel,

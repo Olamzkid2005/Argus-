@@ -9,7 +9,10 @@
  */
 import { Effect, Exit } from "effect"
 import { homedir } from "node:os"
+import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
+import { parse as parseJsonc } from "jsonc-parser"
+import { PROJECT_ROOT } from "../shared/path"
 import { AppRuntime } from "../../effect/app-runtime"
 import { InstanceStore } from "../../project/instance-store"
 import { Session } from "../../session/session"
@@ -43,22 +46,57 @@ function notify(observer: RepairRunObserver | undefined, event: RepairTurnEvent)
   }
 }
 
-/** A model the runtime can actually call: config default, else the first provider model. */
-async function resolveModel(): Promise<{ providerID: string; modelID: string } | undefined> {
-  try {
-    const cfgPath = path.join(homedir(), ".config", "opencode", "opencode.json")
-    const fs = await import("node:fs")
-    if (fs.existsSync(cfgPath)) {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf-8")) as { model?: string }
-      if (typeof cfg.model === "string" && cfg.model.includes("/")) {
-        const slash = cfg.model.indexOf("/")
-        return { providerID: cfg.model.slice(0, slash), modelID: cfg.model.slice(slash + 1) }
-      }
+/** Parse a provider/model string. */
+function parseModelString(value: unknown): { providerID: string; modelID: string } | undefined {
+  if (typeof value !== "string" || !value.includes("/")) return undefined
+  const slash = value.indexOf("/")
+  const providerID = value.slice(0, slash).trim()
+  const modelID = value.slice(slash + 1).trim()
+  return providerID && modelID ? { providerID, modelID } : undefined
+}
+
+/**
+ * A model the runtime can actually call. Checked in order: explicit repair
+ * override, the project config (cwd and the repository root), then the user
+ * config. Previously only the user config was read, so a clean project config
+ * could not drive repair.
+ */
+export function resolveRepairModel(input: {
+  env?: Record<string, string | undefined>
+  cwd?: string
+  projectRoot?: string
+  home?: string
+} = {}): { providerID: string; modelID: string } | undefined {
+  const env = input.env ?? process.env
+  const fromEnv = parseModelString(env.ARGUS_REPAIR_MODEL ?? env.OPENCODE_MODEL)
+  if (fromEnv) return fromEnv
+  const cwd = input.cwd ?? process.cwd()
+  const projectRoot = input.projectRoot ?? PROJECT_ROOT
+  const home = input.home ?? homedir()
+  const candidates = [
+    path.join(cwd, "opencode.json"),
+    path.join(cwd, "opencode.jsonc"),
+    path.join(projectRoot, "opencode.json"),
+    path.join(projectRoot, "opencode.jsonc"),
+    path.join(projectRoot, ".opencode", "opencode.json"),
+    path.join(home, ".config", "opencode", "opencode.json"),
+    path.join(home, ".config", "opencode", "opencode.jsonc"),
+  ]
+  for (const cfgPath of candidates) {
+    try {
+      if (!existsSync(cfgPath)) continue
+      const parsed = parseJsonc(readFileSync(cfgPath, "utf-8")) as { model?: unknown } | undefined
+      const model = parseModelString(parsed?.model)
+      if (model) return model
+    } catch {
+      // try the next config
     }
-  } catch {
-    // fall through
   }
   return undefined
+}
+
+async function resolveModel(): Promise<{ providerID: string; modelID: string } | undefined> {
+  return resolveRepairModel()
 }
 
 /**

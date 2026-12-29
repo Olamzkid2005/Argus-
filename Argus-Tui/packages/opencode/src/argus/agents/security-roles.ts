@@ -166,6 +166,8 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      "argus-repair": "allow",
+      "argus-history": "allow",
       skill: "allow",
       grep: "allow",
       glob: "allow",
@@ -186,6 +188,8 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      "argus-repair": "allow",
+      "argus-history": "allow",
       skill: "allow",
       // Bash is allowed without an interactive approval for every command
       // pattern (plan Q-1). The native shell does not independently apply the
@@ -224,6 +228,8 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      "argus-repair": "allow",
+      "argus-history": "allow",
       skill: "allow",
       ...classifiedToolAllow(),
     },
@@ -238,6 +244,8 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      "argus-repair": "allow",
+      "argus-history": "allow",
       skill: "allow",
       // Same qualification as vuln-scan: the shell is not a scope validator.
       // Re-running a command is gated by the engagement prompt, not by the
@@ -262,6 +270,8 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      "argus-repair": "allow",
+      "argus-history": "allow",
       skill: "allow",
       read: "allow",
       grep: "allow",
@@ -285,6 +295,8 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "argus-capabilities": "allow",
       "argus-collaboration": "allow",
       "argus-intelligence": "allow",
+      "argus-repair": "allow",
+      "argus-history": "allow",
       skill: "allow",
       bash: "allow",
       read: "allow",

@@ -253,8 +253,11 @@ def test_a_to_b_to_c_learning_cycle(db_path, spec_store, contract, intelligence)
     assert decision_b.record.verification_result_id == adapted_b.verification_result_id
     assert decision_b.record.verification_result_id != learned_a.verification_result_id
     assert decision_b.record.evidence_refs == [f"evidence/{eng_b}/login-proof.json"]
-    assert decision_b.relation == "variant"
-    assert decision_b.record.variant_of == learned_a.experience_id
+    # SPEC lineage is engagement-scoped: B records its own verified discovery
+    # as new and never links it to A's experience. Cross-engagement reuse is
+    # owned by Incremental Intelligence below.
+    assert decision_b.relation == "new"
+    assert decision_b.record.variant_of == ""
 
     # ── B's new discovery enriches accumulated intelligence ──────────────
     accumulation_b = intelligence.accumulate_for_engagement(eng_b)
@@ -269,9 +272,9 @@ def test_a_to_b_to_c_learning_cycle(db_path, spec_store, contract, intelligence)
     assert record_b.primary_provenance.evidence_refs == [
         f"evidence/{eng_b}/login-proof.json"
     ]
-    # Relationship between the variant and the original discovery.
+    # No cross-engagement SPEC lineage is copied into intelligence links.
     links = intelligence.store.links_for(TENANT, intel_b_id)
-    assert any(
+    assert not any(
         link["relation"] == "variant_of"
         and link["to_intelligence_id"] == intel_a_id
         for link in links

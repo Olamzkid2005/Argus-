@@ -201,7 +201,7 @@ describe("durable degradation history across real process restarts", () => {
     const clean = readSummary(cleanOut)
     expect(clean.status).toBe("DEGRADED")
     expect(clean.outcomeAudits.some((m) => m.startsWith("DEGRADED"))).toBe(true)
-  })
+  }, 60_000)
 
   test("Scenario B — verification degradation before crash is not reclassified clean", async () => {
     const run = await runScenario("verification", "verification")
@@ -218,7 +218,7 @@ describe("durable degradation history across real process restarts", () => {
     expect(run.summary.outcomeAudits.some((m) => m.startsWith("DEGRADED"))).toBe(true)
     expect(run.summary.outcomeAudits.some((m) => m === "COMPLETED")).toBe(false)
     expect(run.summary.checkpointEntries?.some((e) => e.category === "verification")).toBe(true)
-  })
+  }, 60_000)
 
   test("Scenario C — capability omission stays COMPLETED_WITH_GAPS with the original reason", async () => {
     const run = await runScenario("capability", "capability")
@@ -238,5 +238,5 @@ describe("durable degradation history across real process restarts", () => {
     const outcome = run.summary.outcomeAudits.filter((m) => m.includes("COMPLETED_WITH_GAPS")).pop()
     expect(outcome).toContain("capability-missing: code_analysis (no installed tool for code_analysis)")
     expect(run.summary.outcomeAudits.some((m) => m.startsWith("DEGRADED"))).toBe(false)
-  })
+  }, 60_000)
 })

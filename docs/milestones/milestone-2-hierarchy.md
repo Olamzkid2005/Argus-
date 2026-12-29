@@ -5,6 +5,14 @@ Programme: ARGUS — Master Remediation, Agent Intelligence & Autonomous Executi
 Milestone: 2 (subagent hierarchy, autonomy and communication)
 Base: `remediation/programme-2026-12-26` @ `892a2f5a` (Milestone 1 third corrective pass)
 
+> **Final integration status (2026-12-29):** merged into `master` in PR #113
+> (`e9a23774`). Final integration fixed the clean-checkout default agent
+> (`authority-coordinator` in Argus mode) and the build role's delegation
+> contract, and added regression tests. A fresh independent Verifier live
+> review was not run in this environment; the historical BLOCKED notes below
+> are kept as evidence, not as the current integration state. See
+> `docs/reports/final-acceptance-remediation.md`.
+
 > Note: independent Verifier review was **not** performed. Launching the
 > Verifier subagent is gated by the harness credit restriction in this
 > environment (same limitation as Milestones 0 and 1). That review is

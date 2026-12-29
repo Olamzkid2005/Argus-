@@ -13,6 +13,8 @@ import { TodoWriteTool } from "./todo"
 import { ArgusIntelligenceTool } from "./argus-intelligence"
 import { ArgusCollaborationTool } from "./argus-collaboration"
 import { ArgusCapabilitiesTool } from "./argus-capabilities"
+import { ArgusRepairTool } from "./argus-repair"
+import { ArgusHistoryTool } from "./argus-history"
 import { WebFetchTool } from "./webfetch"
 import { WriteTool } from "./write"
 import { InvalidTool } from "./invalid"
@@ -204,6 +206,8 @@ export const layer: Layer.Layer<
     const argusIntelligence = yield* ArgusIntelligenceTool
     const argusCollaboration = yield* ArgusCollaborationTool
     const argusCapabilities = yield* ArgusCapabilitiesTool
+    const argusRepair = yield* ArgusRepairTool
+    const argusHistory = yield* ArgusHistoryTool
     const lsptool = yield* LspTool
     const plan = yield* PlanExitTool
     const webfetch = yield* WebFetchTool
@@ -344,6 +348,8 @@ export const layer: Layer.Layer<
           argusIntelligence: Tool.init(argusIntelligence),
           argusCollaboration: Tool.init(argusCollaboration),
           argusCapabilities: Tool.init(argusCapabilities),
+          argusRepair: Tool.init(argusRepair),
+          argusHistory: Tool.init(argusHistory),
           search: Tool.init(websearch),
           skill: Tool.init(skilltool),
           patch: Tool.init(patchtool),
@@ -371,7 +377,9 @@ export const layer: Layer.Layer<
             tool.task,
             tool.fetch,
             tool.todo,
-            ...(argusMode ? [tool.argusIntelligence, tool.argusCollaboration, tool.argusCapabilities] : []),
+            ...(argusMode
+              ? [tool.argusIntelligence, tool.argusCollaboration, tool.argusCapabilities, tool.argusRepair, tool.argusHistory]
+              : []),
             tool.search,
             tool.skill,
             tool.patch,

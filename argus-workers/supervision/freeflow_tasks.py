@@ -236,7 +236,7 @@ def list_tasks(
     engagement = str(engagement_id or "").strip()
     if not engagement:
         return []
-    store = store_for(db_path, create=False)
+    store = store_for(db_path, create=False, read_only=True)
     with store.tx() as db:
         if session_id:
             rows = db.execute(

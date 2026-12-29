@@ -1,5 +1,10 @@
 # Milestone 7 — adaptive free-flow investigation and dynamic TODO
 
+Final integration status (2026-12-29): merged into `master` in PR #113
+(`e9a23774`). Final integration added the read-only execution-history bridge
+for persisted free-flow tasks and collaboration records, and migration 079
+PostgreSQL verification in CI. See `docs/reports/final-acceptance-remediation.md`.
+
 Status: implemented and self-reviewed on `remediation/programme-2026-12-26`
 (commit `4acbd61a`). Independent review on 2026-12-28 fixed: local/IP target
 extraction (`localhost:8080`, `127.0.0.1:3000`, `[::1]:8443`), malformed-binding

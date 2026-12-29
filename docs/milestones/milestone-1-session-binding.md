@@ -4,6 +4,15 @@ Date: 2026-12-26
 Programme: ARGUS — Master Remediation, Agent Intelligence & Autonomous Execution Programme
 Milestone: 1 of the programme (only milestone authorised by the operator)
 
+> **Final integration status (2026-12-29):** merged into `master` in PR #113
+> (`e9a23774`). The final integration closed the remaining session-binding
+> gaps: `/blitz` now creates/binds a session through the assessment command
+> path, and scan retry binds the owning session through the same authority.
+> Unit tests cover the `/blitz` binding hook. A fresh independent Verifier live
+> review was not run in this environment; the historical review notes below
+> are kept as evidence, not as the current integration state. See
+> `docs/reports/final-acceptance-remediation.md`.
+
 > Note: independent Verifier review was **not** performed. Subagent launch is
 > gated by the harness credit restriction in this environment (the same
 > limitation recorded in Milestone 0). Independent review of the

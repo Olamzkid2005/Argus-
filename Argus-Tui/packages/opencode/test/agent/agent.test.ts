@@ -62,6 +62,27 @@ it.instance("returns default native agents when no config", () =>
   }),
 )
 
+it.instance("clean checkout in Argus mode defaults to authority-coordinator; build can delegate", () =>
+  Effect.gen(function* () {
+    const previous = process.env.ARGUS_MODE
+    process.env.ARGUS_MODE = "1"
+    try {
+      const defaultAgent = yield* load((svc) => svc.defaultAgent())
+      expect(defaultAgent).toBe("authority-coordinator")
+      const agents = yield* load((svc) => svc.list())
+      expect(agents[0]?.name).toBe("authority-coordinator")
+      const build = yield* load((svc) => svc.get("build"))
+      expect(evalPerm(build, "task")).toBe("allow")
+      const coordinator = yield* load((svc) => svc.get("authority-coordinator"))
+      expect(evalPerm(coordinator, "argus-history")).toBe("allow")
+      expect(evalPerm(coordinator, "argus-repair")).toBe("allow")
+    } finally {
+      if (previous === undefined) delete process.env.ARGUS_MODE
+      else process.env.ARGUS_MODE = previous
+    }
+  }),
+)
+
 it.instance("registers the in-repo authority-coordinator root agent with delegation", () =>
   Effect.gen(function* () {
     const agent = yield* load((svc) => svc.get("authority-coordinator"))

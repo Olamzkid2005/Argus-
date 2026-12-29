@@ -44,6 +44,8 @@ export const BUILTIN_TOOL_IDS: readonly string[] = [
   "argus-capabilities",
   "argus-intelligence",
   "argus-collaboration",
+  "argus-repair",
+  "argus-history",
   "websearch",
   "skill",
   "apply_patch",

@@ -1328,6 +1328,23 @@ def test_09_spec_and_incremental_intelligence_influence_strategy(tmp_path, monke
         )
         accumulation = intelligence.accumulate_for_engagement(engagement_a)
         assert accumulation.available and accumulation.authorized and accumulation.created == 1
+        # SPEC recall is engagement-scoped. Seed B with its own verified
+        # experience for this objective so the strategy exercises both SPEC
+        # recall and cross-engagement Incremental Intelligence retrieval.
+        learned_b = incremental_support.learn_verified(
+            spec_service,
+            tenant_id=tenant,
+            engagement_id=engagement_b,
+            contract=contract,
+            action_id="b-spec-seed",
+            category="broken-access-control",
+            objective=objective_text,
+            objective_tool="http_request",
+            tool_sequence=["http_request", "login"],
+            environment=incremental_support.default_environment(),
+            steps=None,
+        )
+        assert learned_b.is_reusable
 
         # Two tools with equivalent capability metadata; SPEC/Incremental
         # preferences must change which one the strategy resolves.

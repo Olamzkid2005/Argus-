@@ -295,7 +295,7 @@ def list_activity(
     if not engagement_id:
         return []
     try:
-        store = store_for(db_path, create=False)
+        store = store_for(db_path, create=False, read_only=True)
     except Exception:
         return []
     with store.tx() as db:
@@ -2463,7 +2463,7 @@ def list_replan_decisions(
     if not engagement_id:
         return []
     try:
-        store = store_for(db_path, create=False)
+        store = store_for(db_path, create=False, read_only=True)
     except Exception:
         return []
     with store.tx() as db:

@@ -598,7 +598,7 @@ export class RepairCoordinator {
     this.schedulePersistenceInit()
 
     const timestamp = raw.timestamp ?? this.now()
-    const failureId = `fail-${randomUUID().slice(0, 12)}`
+    const failureId = raw.failureId?.trim() || `fail-${randomUUID().slice(0, 12)}`
     const fingerprint = fingerprintFailure({
       component: raw.component,
       errorType: captured.errorType,
@@ -608,6 +608,26 @@ export class RepairCoordinator {
       tool: raw.tool,
     })
     const engagementId = raw.engagementId?.trim() || currentRunContext()?.engagementId
+    const evidence = redactValue({
+      ...(raw.evidence ?? {}),
+      ...(raw.sessionId ? { sessionId: raw.sessionId } : {}),
+      ...(raw.parentTaskId ? { parentTaskId: raw.parentTaskId } : {}),
+      ...(raw.childTaskId ? { childTaskId: raw.childTaskId } : {}),
+      ...(raw.failureCategory ? { failureCategory: raw.failureCategory } : {}),
+      ...(raw.input !== undefined ? { input: raw.input } : {}),
+      ...(raw.output !== undefined ? { output: raw.output } : {}),
+      ...(raw.reproductionSteps ? { reproductionSteps: raw.reproductionSteps } : {}),
+      ...(raw.expected ? { expected: raw.expected } : {}),
+      ...(raw.actual ? { actual: raw.actual } : {}),
+      ...(raw.logs ? { logs: raw.logs } : {}),
+      ...(raw.blocking !== undefined ? { blocking: raw.blocking } : {}),
+    }) as Record<string, unknown>
+    // `sessionId` is an identity link, not a secret; preserve it even though the
+    // redaction key pattern treats generic session-id fields as sensitive.
+    const rawEvidenceSessionId =
+      raw.evidence && typeof raw.evidence.sessionId === "string" ? raw.evidence.sessionId.trim() : ""
+    const sessionId = raw.sessionId?.trim() || rawEvidenceSessionId
+    if (sessionId) evidence.sessionId = sessionId
     const failure: FailureEvent = {
       failureId,
       timestamp,
@@ -622,8 +642,8 @@ export class RepairCoordinator {
       agent: raw.agent,
       phase: raw.phase,
       operation: raw.operation,
-      sourceLocation: firstSourceLocation(stack),
-      evidence: raw.evidence ? (redactValue(raw.evidence) as Record<string, unknown>) : undefined,
+      sourceLocation: raw.sourceLocation?.trim() || firstSourceLocation(stack),
+      evidence,
       classification,
     }
 
@@ -670,6 +690,13 @@ export class RepairCoordinator {
 
     record.status = "CLASSIFIED"
     this.save(record, { kind: "classified", detail: `internal_defect: ${classification.reason}` })
+
+    // When the production repair workflow is enabled it owns dispatch for this
+    // record; the coordinator still classifies, deduplicates and persists it so
+    // the workflow can update the same record without running a second fixer.
+    if (process.env.ARGUS_AUTONOMOUS_REPAIR === "1" && process.env.ARGUS_SELF_REPAIR_WORKER !== "1") {
+      return { repairId: record.id, category: classification.category }
+    }
 
     if (this.activeCount >= this.maxConcurrent || this.pending.length > 0) {
       if (this.pending.length >= this.maxPending) {

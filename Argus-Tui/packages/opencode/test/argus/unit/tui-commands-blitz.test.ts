@@ -85,4 +85,22 @@ describe("/blitz command registration and dispatch", () => {
     const help = await findArgusTuiCommand("help")!.handler("")
     expect(help).toContain("/blitz <target>")
   })
+
+  it("/blitz passes the engagement-binding hook to the assessment launcher", async () => {
+    const bound: Array<{ id: string; target: string; source?: string }> = []
+    let receivedOnEngagement: ((engagement: { id: string; target: string }) => void | Promise<void>) | undefined
+    setAssessmentLauncher(async (_request, options) => {
+      receivedOnEngagement = options?.onEngagement as typeof receivedOnEngagement
+      return outcome()
+    })
+    await findArgusTuiCommand("blitz")!.handler("https://lab.example", {
+      sessionID: "ses_1",
+      bindEngagement: async (engagementId, target, source) => {
+        bound.push({ id: engagementId, target, source })
+      },
+    })
+    expect(receivedOnEngagement).toBeDefined()
+    await receivedOnEngagement!({ id: "ENG-1-1", target: "https://lab.example" })
+    expect(bound).toEqual([{ id: "ENG-1-1", target: "https://lab.example", source: "blitz" }])
+  })
 })

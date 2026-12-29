@@ -5,8 +5,7 @@ Status: implemented on `remediation/programme-2026-12-26` (starting from
 commit `030f3212`, review fix commit `3a649a15`, an engagement-boundary fix
 commit, a proof-ingestion boundary fix commit, a legacy-provenance read
 guard commit, and query-paging, stale-projection plus accumulator-consistency
-fix commits on the same branch. **M6 is awaiting independent re-review, is not approved, and has not
-progressed to M7.**
+fix commits on the same branch. **Final integration status (2026-12-29): M6 is merged into `master` in PR #113 (`e9a23774`); M7 followed and is also merged.** The earlier awaiting-re-review/not-approved state is historical. Final integration added persisted discovery/replan/skill-invocation receipts to execution history. Fresh independent live review was not run in this environment; see `docs/reports/final-acceptance-remediation.md`.
 
 > **LIVE CHECK 6 status:** PASSED on 2026-12-28 through the real
 > `SessionPrompt` / tool / Python / SQLite runtime path with an isolated
@@ -24,9 +23,10 @@ progressed to M7.**
 > found one remaining proof-ingestion gap: a verified submission for
 > engagement B could cite valid verification from engagement A in the same
 > tenant. The proof-ingestion fix commit binds proof to the submitting
-> engagement centrally and adds regression tests. Re-review is still
-> required, so the milestone verdict remains
-> **IMPLEMENTED — AWAITING INDEPENDENT REVIEW**, not `ACCEPTED`.
+> engagement centrally and adds regression tests. The milestone is merged into
+> `master`; a fresh independent live re-review was not run in final
+> integration, so the historical review status remains recorded here. See
+> `docs/reports/final-acceptance-remediation.md`.
 
 ## 1. Implementation summary
 

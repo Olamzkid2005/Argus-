@@ -67,6 +67,7 @@ import { SETTINGS, resolveSetting } from "@/argus/config/settings"
 import { readDelegationCapacity } from "@/argus/engagement/collaboration-lifecycle"
 import {
   ARGUS_PROMPT_VERSION,
+  CAPABILITY_SNAPSHOT_KEY,
   PROMPT_FINGERPRINT_KEY,
   PROMPT_VERSION_KEY,
   composeArgusInstructions,
@@ -1737,15 +1738,35 @@ export const layer = Layer.effect(
               const registeredTools = [...(yield* registry.ids()), ...mcpToolIDs]
               const enabledToolIDs = Object.keys(tools).filter((id) => id !== "StructuredOutput")
               const effectivePermission = Permission.merge(agent.permission, session.permission ?? [])
-              capabilityContext = renderCapabilityContext(
-                buildCapabilityCatalogue({
-                  role: agent.name,
-                  rules: effectivePermission,
-                  registeredTools,
-                  enabledTools: enabledToolIDs,
-                  mcpTools: mcpToolIDs,
-                }),
+              const catalogue = buildCapabilityCatalogue({
+                role: agent.name,
+                rules: effectivePermission,
+                registeredTools,
+                enabledTools: enabledToolIDs,
+                mcpTools: mcpToolIDs,
+              })
+              capabilityContext = renderCapabilityContext(catalogue)
+              // Persist the capability snapshot so execution history can show
+              // what this agent could actually execute (Milestone 8).
+              const snapshot = {
+                role: agent.name,
+                capturedAt: Date.now(),
+                counts: catalogue.summary.counts,
+                executable: catalogue.tools.filter((entry) => entry.executable).map((entry) => entry.tool),
+                denied: catalogue.tools
+                  .filter((entry) => entry.state === "denied" || entry.state === "requires_approval")
+                  .map((entry) => entry.tool),
+              }
+              const current = yield* sessions.get(sessionID).pipe(
+                Effect.catchCause(() => Effect.succeed(undefined)),
               )
+              const currentMetadata = current?.metadata ?? session.metadata ?? {}
+              if (JSON.stringify(currentMetadata[CAPABILITY_SNAPSHOT_KEY]) !== JSON.stringify(snapshot)) {
+                yield* sessions.setMetadata({
+                  sessionID,
+                  metadata: { ...currentMetadata, [CAPABILITY_SNAPSHOT_KEY]: snapshot },
+                })
+              }
             }
             const system = [
               ...env,

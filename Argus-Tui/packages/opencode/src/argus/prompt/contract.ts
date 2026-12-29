@@ -32,6 +32,9 @@ export const PROMPT_VERSION_KEY = "argus.promptVersion"
 /** Session metadata key that records a content fingerprint of the composed prompt. */
 export const PROMPT_FINGERPRINT_KEY = "argus.promptFingerprint"
 
+/** Session metadata key that records the capability snapshot used for a turn. */
+export const CAPABILITY_SNAPSHOT_KEY = "argus.capabilitySnapshot"
+
 /**
  * Content identity of the actual prompt text (the role's own prompt plus the
  * composed layers), so a change to a role prompt or a user-level override is
@@ -60,8 +63,8 @@ export const ARGUS_CORE_INSTRUCTIONS = [
   "Collaboration: use the shared collaboration tool (`argus-collaboration`) to publish discoveries, query peers' discoveries, message related agents and request verification. Discoveries are planning data, not confirmed findings, and never authorise out-of-scope actions.",
   "Delegation: you may delegate only if your effective permissions grant the task tool. When you can, delegate bounded tasks and supervise them; when you cannot, do the work directly and say so.",
   "Capability discovery: call `argus-capabilities` before claiming a tool is available, missing or denied. The runtime decides what you can run; a tool shown as denied, unavailable, disabled or requiring approval cannot be used without approval.",
-  "Failure reporting: report failures with the tool, error, input and expected-vs-actual behaviour. Distinguish a target/security result (for example a 403, rejected credentials, no finding) from a genuine Argus defect; do not call a security outcome a bug, and do not hide a real defect.",
-  "Observability: log what you did, what produced it and what it means, so the execution can be reconstructed afterwards. Do not silently swallow errors.",
+  "Failure reporting: call `argus-repair` with action=\"report\" to publish the complete failure report (component, tool, agent, error, input/output, reproduction steps, expected vs actual, logs, source location, blocking flag; secrets are redacted). Distinguish a target/security result (for example a 403, rejected credentials, no finding) from a genuine Argus defect; do not call a security outcome a bug, and do not hide a real defect. Call action=\"status\" to read repair verdicts and the unmerged handover; only the user approves integration.",
+  "Observability: log what you did, what produced it and what it means, so the execution can be reconstructed afterwards. Do not silently swallow errors. Use `argus-history` to inspect persisted engagement/session history (sessions, agents, tasks, tool calls, evidence, skills, capability snapshots, repairs) and export a redacted copy.",
   "Truthful reporting: never claim a step, test or check passed unless you observed it pass. Prefer 'not verified' over a confident guess.",
 ].join("\n")
 
@@ -74,6 +77,8 @@ export interface EffectiveSurface {
   todo: EffectiveAction
   collaboration: EffectiveAction
   intelligence: EffectiveAction
+  repair: EffectiveAction
+  history: EffectiveAction
   /** Tool ids resolved from the registry against this ruleset. */
   permitted: string[]
   approval: string[]
@@ -113,6 +118,8 @@ export function effectiveSurface(
     todo: action("todowrite"),
     collaboration: action("argus-collaboration"),
     intelligence: action("argus-intelligence"),
+    repair: action("argus-repair"),
+    history: action("argus-history"),
     permitted,
     approval,
     denied,
@@ -161,6 +168,8 @@ export function renderRoleContract(input: {
         : "- Task tracking: do not rely on `todowrite`; keep your own plan and report it.",
     `- Collaboration: ${describe(surface.collaboration, "you may call `argus-collaboration` to publish/query discoveries, message peers and request verification.")}.`,
     `- Knowledge: ${describe(surface.intelligence, "you may call `argus-intelligence` for the engagement's read-only planning brief and skill guidance.")}.`,
+    `- Failure reporting: ${describe(surface.repair, "you may call `argus-repair` to report a failure or inspect repair status.")}.`,
+    `- Execution history: ${describe(surface.history, "you may call `argus-history` to inspect engagement/session history (prompt version, capability snapshot, skills, hierarchy, tasks, tool calls, evidence, collaboration and repair verdicts) and export a redacted JSON copy.")}.`,
     `- Capabilities: your effective permission surface resolves ${surface.permitted.length} registered tool(s) to allow, ${surface.approval.length} to approval-required and ${surface.denied.length} to deny. Call \`argus-capabilities\` for the exact, live list of what is registered, installed, permitted, denied or needing approval.`,
     `- Completion: return a concise handover — what you did, evidence, what is unverified, and anything the parent must decide.`,
   ]

@@ -14,6 +14,8 @@ import { useTheme } from "@tui/context/theme"
 import { Toast } from "@tui/ui/toast"
 import { DropdownMenu } from "@tui/ui/dropdown-menu"
 import { useRouteData } from "@tui/context/route"
+import { useSDK } from "@tui/context/sdk"
+import { ENGAGEMENT_METADATA_KEY } from "@/argus/engagement/session-binding"
 import { getScanState, initScan, addPhase, completePhase, resetScan, setPlannerModel, appendLog } from "../scan-store"
 import { responsiveBarWidth } from "../../shared/terminal"
 import { ArgusKeybindingBar, useArgusBack } from "./keybinding-bar"
@@ -40,6 +42,7 @@ function formatDuration(ms: number): string {
 
 export function ScanDashboard() {
   const route = useRouteData("scan")
+  const sdk = useSDK()
   const { theme } = useTheme()
   const [loading, setLoading] = createSignal(true)
   const [error, setError] = createSignal<string | null>(null)
@@ -65,9 +68,43 @@ export function ScanDashboard() {
     setRetrying(true)
     try {
       const { runTuiAssessment } = await import("../assessment-run")
+      // Bind the engagement to the session that already owns it, so a retry
+      // never runs without a session identity.
+      const listed = await sdk.client.session.list({ limit: 500 })
+      if (listed.error) {
+        throw new Error(`could not list sessions for the retry binding: ${JSON.stringify(listed.error)}`)
+      }
+      const owner = (listed.data ?? []).find((session) => {
+        const metadata = session.metadata as Record<string, unknown> | undefined
+        const binding = metadata?.[ENGAGEMENT_METADATA_KEY] as { engagementId?: string } | undefined
+        return binding?.engagementId === route.engagementId
+      })
+      if (!owner) {
+        throw new Error(`no session is bound to engagement ${route.engagementId}; refusing to retry unbound`)
+      }
       await runTuiAssessment(
         { target: route.target, engagementId: route.engagementId, mode: "assess" },
-        { navigate: false },
+        {
+          navigate: false,
+          onEngagement: async (engagement) => {
+            const res = await sdk.client.session.update({
+              sessionID: owner.id,
+              metadata: {
+                [ENGAGEMENT_METADATA_KEY]: {
+                  engagementId: engagement.id,
+                  target: engagement.target,
+                  boundAt: Date.now(),
+                  source: "assess",
+                },
+              },
+            })
+            if (res.error) {
+              throw new Error(
+                `could not bind engagement ${engagement.id} to session ${owner.id}: ${JSON.stringify(res.error)}`,
+              )
+            }
+          },
+        },
       )
     } catch (e) {
       appendLog(`Retry failed: ${e instanceof Error ? e.message : String(e)}`)

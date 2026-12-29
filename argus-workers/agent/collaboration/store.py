@@ -208,10 +208,11 @@ class CollaborationStore:
 
     backend = "sqlite"
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *, read_only: bool = False) -> None:
         self._explicit_path = str(db_path) if db_path is not None else None
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._read_only = read_only
 
     @property
     def path(self) -> str:
@@ -221,14 +222,26 @@ class CollaborationStore:
         if self._conn is not None:
             return self._conn
         raw = self.path
-        if raw != ":memory:":
-            Path(raw).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            raw, timeout=15.0, check_same_thread=False, isolation_level=None
-        )
+        if self._read_only:
+            if raw == ":memory:" or not Path(raw).exists():
+                raise FileNotFoundError(f"collaboration store not found: {raw}")
+            conn = sqlite3.connect(
+                f"{Path(raw).resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=15.0,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+        else:
+            if raw != ":memory:":
+                Path(raw).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(
+                raw, timeout=15.0, check_same_thread=False, isolation_level=None
+            )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 15000")
-        conn.executescript(TABLES_SQL)
+        if not self._read_only:
+            conn.executescript(TABLES_SQL)
         self._conn = conn
         return conn
 
@@ -236,7 +249,7 @@ class CollaborationStore:
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             conn = self._connect()
-            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN" if self._read_only else "BEGIN IMMEDIATE")
             try:
                 yield conn
                 conn.execute("COMMIT")

@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **731**
+- Test modules on disk: **735**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,17 +23,17 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 130 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 106 | `make test-agent` | `group_agent` |
+| `orchestrator` | 131 | `make test-orchestrator` | `group_orchestrator` |
+| `agent` | 108 | `make test-agent` | `group_agent` |
 | `swarm` | 14 | `make test-swarm` | `group_swarm` |
-| `workers` | 103 | `make test-workers` | `group_workers` |
-| `tools` | 160 | `make test-tools` | `group_tools` |
+| `workers` | 104 | `make test-workers` | `group_workers` |
+| `tools` | 162 | `make test-tools` | `group_tools` |
 | `mcp` | 29 | `make test-mcp` | `group_mcp` |
 | `database` | 93 | `make test-database` | `group_database` |
-| `intelligence` | 114 | `make test-intelligence` | `group_intelligence` |
+| `intelligence` | 115 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 89 | `make test-scanning` | `group_scanning` |
-| `security` | 115 | `make test-security` | `group_security` |
+| `security` | 116 | `make test-security` | `group_security` |
 | `reporting` | 39 | `make test-reporting` | `group_reporting` |
 | `continuity` | 69 | `make test-continuity` | `group_continuity` |
 | `integration` | 44 | `make test-integration` | `group_integration` |
@@ -121,6 +121,7 @@ to the module total.
 - `tests/test_llm_batch_service.py`
 - `tests/test_llm_exploration_planner.py`
 - `tests/test_loop_budget_manager.py`
+- `tests/test_m7_adaptive_freeflow.py`
 - `tests/test_mcp_replan.py`
 - `tests/test_metrics_attribution.py`
 - `tests/test_metrics_feedback.py`
@@ -242,6 +243,8 @@ to the module total.
 - `tests/test_llm_service.py`
 - `tests/test_login.py`
 - `tests/test_login_tool.py`
+- `tests/test_m7_adaptive_freeflow.py`
+- `tests/test_m8_execution_history.py`
 - `tests/test_mcp_agent_methods.py`
 - `tests/test_mcp_agentic_plan.py`
 - `tests/test_memory.py`
@@ -340,6 +343,7 @@ to the module total.
 - `tests/test_egress_crash_recovery.py`
 - `tests/test_emit_events.py`
 - `tests/test_engagement_closeout.py`
+- `tests/test_engagement_id_formats.py`
 - `tests/test_event_stream.py`
 - `tests/test_exceptions.py`
 - `tests/test_execution_boundary_integration.py`
@@ -471,6 +475,8 @@ to the module total.
 - `tests/test_llm_detector.py`
 - `tests/test_llms_txt.py`
 - `tests/test_login.py`
+- `tests/test_m7_adaptive_freeflow.py`
+- `tests/test_m8_execution_history.py`
 - `tests/test_mcp_tool_heads_up.py`
 - `tests/test_model_independence.py`
 - `tests/test_naabu.py`
@@ -650,6 +656,7 @@ to the module total.
 - `tests/test_investigation_objectives.py`
 - `tests/test_investigation_prioritization.py`
 - `tests/test_investigation_runtime.py`
+- `tests/test_m7_adaptive_freeflow.py`
 - `tests/test_metric_counters.py`
 - `tests/test_metrics_attribution.py`
 - `tests/test_migration.py`
@@ -674,7 +681,6 @@ to the module total.
 - `tests/test_spec_cli.py`
 - `tests/test_spec_cross_engagement.py`
 - `tests/test_spec_deterministic.py`
-- `tests/test_spec_experience.py`
 - `tests/test_spec_graph_activation.py`
 - `tests/test_spec_intent.py`
 - `tests/test_spec_multi_step_procedure.py`
@@ -758,6 +764,7 @@ to the module total.
 - `tests/test_investigation_runtime.py`
 - `tests/test_llm_synthesizer.py`
 - `tests/test_login_tool_verification.py`
+- `tests/test_m6_skills_spec_intelligence.py`
 - `tests/test_model_independence.py`
 - `tests/test_models.py` — needs PostgreSQL
 - `tests/test_models_confidence_scorer.py`
@@ -986,6 +993,7 @@ to the module total.
 - `tests/test_egress_authority_audit.py`
 - `tests/test_egress_crash_recovery.py`
 - `tests/test_egress_policy.py`
+- `tests/test_engagement_id_formats.py`
 - `tests/test_engagement_policy.py`
 - `tests/test_engagement_policy_enforcement.py`
 - `tests/test_engagement_policy_mcp.py`
@@ -1328,6 +1336,8 @@ in `tests/grouping.py` to pin it.
 - `tests/test_llm_review_task.py` — workers
 - `tests/test_login.py` — agent, tools
 - `tests/test_login_tool.py` — agent
+- `tests/test_m7_adaptive_freeflow.py` — agent, database, orchestrator, tools
+- `tests/test_m8_execution_history.py` — agent, tools
 - `tests/test_maintenance.py` — workers
 - `tests/test_metric_counters.py` — database
 - `tests/test_narrative_generator.py` — tools
@@ -1374,7 +1384,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_spec_cli.py` — continuity, database, intelligence, tools
 - `tests/test_spec_cross_engagement.py` — continuity, database, intelligence, tools
 - `tests/test_spec_deterministic.py` — continuity, database, intelligence
-- `tests/test_spec_experience.py` — continuity, database, intelligence, tools
+- `tests/test_spec_experience.py` — continuity, intelligence, tools
 - `tests/test_spec_graph_activation.py` — database, orchestrator
 - `tests/test_spec_identity.py` — continuity, intelligence
 - `tests/test_spec_intent.py` — continuity, database, intelligence

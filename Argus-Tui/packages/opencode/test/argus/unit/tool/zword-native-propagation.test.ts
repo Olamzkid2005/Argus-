@@ -91,7 +91,7 @@ function useScratchEnv(extra: Record<string, string | undefined> = {}): string {
   mkdirSync(data, { recursive: true })
   const env: Record<string, string | undefined> = {
     ARGUS_DATA_DIR: data,
-    ARGUS_ENGAGEMENT_ID: "ENG-NATIVE",
+    ARGUS_ENGAGEMENT_ID: "ENG-NATIVE-1",
     ARGUS_ZWORD_BIN: undefined,
     ARGUS_ZWORD_MCP_BIN: undefined,
     ARGUS_ZWORD_DISABLED: undefined,
@@ -249,10 +249,14 @@ describe("native child environment forwards the Zword configuration", () => {
     })
     const sample = stagedSample()
 
-    const result = await runRegistryInvocationAsync(IMPORT_SPEC, {
-      target: sample,
-      engagement_id: "ENG-NATIVE",
-    })
+    const result = await runRegistryInvocationAsync(
+      IMPORT_SPEC,
+      {
+        target: sample,
+        engagement_id: "ENG-NATIVE-1",
+      },
+      { engagementId: "ENG-NATIVE-1", target: "" },
+    )
 
     expect(result.error ?? "").toBe("")
     expect(result.success).toBe(true)
@@ -265,7 +269,7 @@ describe("native child environment forwards the Zword configuration", () => {
     // resolved paths rather than the raw strings the child printed.
     const dataReal = realpathSync(data)
     expect(realpathSync(payload.artifact.path).startsWith(dataReal)).toBe(true)
-    expect(payload.artifact.path).toContain("ENG-NATIVE")
+    expect(payload.artifact.path).toContain("ENG-NATIVE-1")
     expect(evidence.length).toBeGreaterThan(0)
     for (const ref of evidence) {
       expect(realpathSync(ref.path).startsWith(dataReal)).toBe(true)
@@ -277,7 +281,7 @@ describe("native child environment forwards the Zword configuration", () => {
       engagement_id: string
       binary: { sha256: string }
     }
-    expect(record.engagement_id).toBe("ENG-NATIVE")
+    expect(record.engagement_id).toBe("ENG-NATIVE-1")
     expect(record.binary.sha256).toBe(payload.artifact.sha256)
   })
 })
@@ -515,10 +519,14 @@ describe("a relative path resolves inside the approved Zword roots, never the cw
     })
     stagedSample()
 
-    const result = await runRegistryInvocationAsync(IMPORT_SPEC, {
-      target: "sample.bin",
-      engagement_id: "ENG-RELATIVE",
-    })
+    const result = await runRegistryInvocationAsync(
+      IMPORT_SPEC,
+      {
+        target: "sample.bin",
+        engagement_id: "ENG-RELATIVE-1",
+      },
+      { engagementId: "ENG-RELATIVE-1", target: "" },
+    )
 
     expect(result.error ?? "").toBe("")
     expect(result.success).toBe(true)
@@ -538,10 +546,14 @@ describe("a relative path resolves inside the approved Zword roots, never the cw
     const previous = process.cwd()
     process.chdir(cwd)
     try {
-      const result = await runRegistryInvocationAsync(IMPORT_SPEC, {
-        target: "loose.bin",
-        engagement_id: "ENG-RELATIVE",
-      })
+      const result = await runRegistryInvocationAsync(
+        IMPORT_SPEC,
+        {
+          target: "loose.bin",
+          engagement_id: "ENG-RELATIVE-1",
+        },
+        { engagementId: "ENG-RELATIVE-1", target: "" },
+      )
       expect(result.success).toBe(false)
       expect(result.error).toContain("does not exist in any approved Zword directory")
     } finally {

@@ -14,7 +14,7 @@ _WORKERS_DIR = str(Path(__file__).resolve().parent.parent)
 if _WORKERS_DIR not in sys.path:
     sys.path.insert(0, _WORKERS_DIR)
 
-from supervision import capabilities, freeflow_tasks, objectives, progress  # noqa: E402
+from supervision import capabilities, discoveries, freeflow_tasks, objectives, progress  # noqa: E402
 
 
 def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -332,6 +332,83 @@ def dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             "counts": freeflow_tasks.counts(tasks),
             "tasks": tasks,
         }
+    if command == "execution-history":
+        # Read-only aggregate for Milestone 8 observability: persisted free-flow
+        # tasks plus the engagement's collaboration agents, discoveries,
+        # messages, verification assignments and events. Missing stores degrade
+        # to an explicit error field, never a silent empty success.
+        result: dict[str, Any] = {
+            "engagement_id": engagement_id,
+            "session_id": str(payload.get("session_id") or ""),
+        }
+        try:
+            tasks = freeflow_tasks.list_tasks(
+                engagement_id,
+                session_id=str(payload.get("session_id") or ""),
+                db_path=db_path,
+                include_cancelled=True,
+            )
+            result["freeflow_tasks"] = tasks
+            result["freeflow_task_counts"] = freeflow_tasks.counts(tasks)
+        except Exception as exc:  # noqa: BLE001 - report the failed store explicitly
+            result["freeflow_tasks_error"] = str(exc)[:500]
+        try:
+            result["activity"] = progress.list_activity(
+                engagement_id, limit=200, db_path=db_path
+            )
+            result["replan_decisions"] = progress.list_replan_decisions(
+                engagement_id, limit=100, db_path=db_path
+            )
+            result["skill_invocations"] = capabilities.list_skill_invocations(
+                engagement_id, db_path=db_path
+            )
+            result["tool_invocations"] = capabilities.list_tool_invocations(
+                engagement_id, db_path=db_path
+            )
+            if db_path is None or Path(db_path).exists():
+                result["plan_decisions"] = discoveries.list_plan_decisions(
+                    engagement_id, db_path=db_path
+                )
+            else:
+                result["plan_decisions"] = []
+        except Exception as exc:  # noqa: BLE001 - report the failed store explicitly
+            result["supervision_history_error"] = str(exc)[:500]
+        try:
+            from agent.collaboration.store import (
+                CollaborationStore,
+            )
+            from agent.collaboration.store import (
+                default_db_path as collaboration_db_path,
+            )
+
+            collab_path = Path(
+                os.environ.get("ARGUS_COLLABORATION_DB") or collaboration_db_path()
+            )
+            if not collab_path.exists():
+                result["collaboration"] = {
+                    "available": False,
+                    "reason": f"collaboration store not found: {collab_path}",
+                }
+            else:
+                store = CollaborationStore(collab_path, read_only=True)
+                result["collaboration"] = {
+                    "available": True,
+                    "agents": store.list_agents(engagement_id=engagement_id),
+                    "discoveries": store.query_discoveries(
+                        engagement_id, include_superseded=True, limit=500
+                    ),
+                    "messages": store.all_messages(engagement_id, limit=500),
+                    "verification_assignments": store.list_verification_assignments(
+                        engagement_id
+                    ),
+                    "events": store.list_events(engagement_id, limit=500),
+                }
+        except Exception as exc:  # noqa: BLE001 - report the failed store explicitly
+            result["collaboration"] = {
+                "available": False,
+                "error": str(exc)[:500],
+            }
+        return result
     raise ValueError(f"unknown investigation supervision command: {command}")
 
 

@@ -1,5 +1,7 @@
 # Milestone 3 — capability discovery and role-specific tool access
 
+Final integration status (2026-12-29): merged into `master` in PR #113 (`e9a23774`). Final integration added `argus-history` and `argus-repair` to the built-in capability catalogue and role permissions. See `docs/reports/final-acceptance-remediation.md`.
+
 Status: implemented on `remediation/programme-2026-12-26`; corrective rounds 2-6
 address the independent review findings. The re-review of `38ac4cee` accepted
 the union-shadowing correction, the re-review of `c4f02d0e` accepted the

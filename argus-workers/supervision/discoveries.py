@@ -549,7 +549,10 @@ def list_plan_decisions(
 ) -> list[dict[str, Any]]:
     if not engagement_id:
         return []
-    store = store_for(db_path, create=True)
+    try:
+        store = store_for(db_path, create=False, read_only=True)
+    except Exception:
+        return []
     with store.tx() as db:
         clauses = ["engagement_id = ?"]
         params: list[Any] = [str(engagement_id)]

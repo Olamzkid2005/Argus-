@@ -100,6 +100,47 @@ export interface RawFailure {
   phase?: string
   evidence?: Record<string, unknown>
   timestamp?: number
+  /** Optional caller-supplied failure id (agent failure-report contract). */
+  failureId?: string
+  /** Agent failure-report contract fields (programme Part 4.2). */
+  sessionId?: string
+  parentTaskId?: string
+  childTaskId?: string
+  failureCategory?: FailureCategory
+  input?: unknown
+  output?: unknown
+  reproductionSteps?: string
+  expected?: string
+  actual?: string
+  logs?: string
+  sourceLocation?: string
+  blocking?: boolean
+}
+
+/** The complete, redacted agent-facing failure report (programme Part 4.2). */
+export interface AgentFailureReport {
+  failureId: string
+  engagementId?: string
+  sessionId?: string
+  parentTaskId?: string
+  childTaskId?: string
+  agent?: string
+  tool?: string
+  component: string
+  operation?: string
+  failureCategory?: FailureCategory
+  classification: FailureClassification
+  errorType: string
+  errorMessage: string
+  timestamp: number
+  input?: unknown
+  output?: unknown
+  reproductionSteps?: string
+  expected?: string
+  actual?: string
+  logs?: string
+  sourceLocation?: string
+  blocking: boolean
 }
 
 export interface RepairVerification {
@@ -116,6 +157,10 @@ export interface RepairVerification {
     passed: boolean
   }>
   rejectedReason?: string
+  verdict?: "VERIFIED" | "VERIFIED_WITH_LIMITATIONS" | "REJECTED" | "INSUFFICIENT_EVIDENCE"
+  reasons?: string[]
+  candidateCommit?: string
+  checkedCommit?: string
 }
 
 /** The durable repair record. Persisted in the root argus.db. */

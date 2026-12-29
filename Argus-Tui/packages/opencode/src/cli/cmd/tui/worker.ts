@@ -14,8 +14,18 @@ import { ensureProcessMetadata } from "@opencode-ai/core/util/opencode-process"
 import { Effect } from "effect"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
 import { reportInternalFailure, shutdownSelfMaintenance } from "@/argus/self-maintenance"
+import { installProductionRepairRunner } from "@/argus/repair/production-runner"
 
 ensureProcessMetadata("worker")
+
+// Milestone 5: the TUI worker runs sessions and tools, so the repair runner
+// must be registered in this process too (not only in the parent CLI).
+try {
+  installProductionRepairRunner()
+} catch {
+  // Registration is cheap and must not stop the worker; a repair will report
+  // "runner unavailable" instead of silently pretending to succeed.
+}
 
 const selfMaintenanceExitHook = Symbol.for("@argus/self-maintenance/exit-hook")
 const exitHookFlags = process as unknown as Record<symbol, boolean>

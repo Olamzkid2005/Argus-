@@ -1218,7 +1218,7 @@ def list_skill_invocations(engagement_id: str, *, db_path: Any = None) -> list[d
     if not str(engagement_id or "").strip():
         return []
     try:
-        store = store_for(db_path, create=False)
+        store = store_for(db_path, create=False, read_only=True)
     except Exception:
         return []
     with store.tx() as db:
@@ -1233,7 +1233,7 @@ def list_tool_invocations(engagement_id: str, *, db_path: Any = None) -> list[di
     if not str(engagement_id or "").strip():
         return []
     try:
-        store = store_for(db_path, create=False)
+        store = store_for(db_path, create=False, read_only=True)
     except Exception:
         return []
     with store.tx() as db:

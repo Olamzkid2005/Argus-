@@ -64,7 +64,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           return agents()
         },
         current() {
-          return agents().find((x) => x.name === agentStore.current) ?? agents().at(0)
+          const selected = agents().find((x) => x.name === agentStore.current)
+          if (selected) return selected
+          if (process.env.ARGUS_MODE === "1") {
+            const coordinator = agents().find((x) => x.name === "authority-coordinator")
+            if (coordinator) return coordinator
+          }
+          return agents().at(0)
         },
         set(name: string) {
           if (!agents().some((x) => x.name === name))

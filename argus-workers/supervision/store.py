@@ -232,13 +232,20 @@ class Store:
     raises ``StoreUnavailable`` instead of creating an empty database.
     """
 
-    def __init__(self, db_path: Path | str | None = None, *, create: bool = True) -> None:
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        *,
+        create: bool = True,
+        read_only: bool = False,
+    ) -> None:
         self.explicit = Path(db_path) if db_path else None
         self.backend = "postgres" if (db_path is None and postgres_mode()) else "sqlite"
         self.path: Path | None = None
+        self.read_only = read_only
         if self.backend == "sqlite":
             path = self.explicit or default_db_path()
-            if not create and not path.exists():
+            if (not create or read_only) and not path.exists():
                 raise StoreUnavailable(f"engagement store not found: {path}")
             self.path = path
 
@@ -247,10 +254,23 @@ class Store:
         if self.backend == "postgres":
             from database.connection import db_cursor
 
-            with db_cursor(commit=True) as cursor:
+            with db_cursor(commit=not self.read_only) as cursor:
                 yield _Session("postgres", cursor.connection, cursor)
             return
         assert self.path is not None
+        if self.read_only:
+            conn = sqlite3.connect(
+                f"{self.path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=10.0,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 10000")
+            try:
+                yield _Session("sqlite", conn)
+            finally:
+                conn.close()
+            return
         from database.sqlite_backend import _ensure_tables
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -268,8 +288,13 @@ class Store:
             conn.close()
 
 
-def store_for(db_path: Path | str | None = None, *, create: bool = True) -> Store:
-    return Store(db_path, create=create)
+def store_for(
+    db_path: Path | str | None = None,
+    *,
+    create: bool = True,
+    read_only: bool = False,
+) -> Store:
+    return Store(db_path, create=create, read_only=read_only)
 
 
 def emit_event(

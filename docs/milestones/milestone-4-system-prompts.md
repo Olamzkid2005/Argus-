@@ -1,7 +1,7 @@
 # Milestone 4 — agent system prompts and operating contracts
 
-Status: implemented on `remediation/programme-2026-12-26`; awaiting independent
-review. Built on the existing `agent/prompt/*.txt` role files, the existing
+Status: implemented on `remediation/programme-2026-12-26`, merged into `master` in PR #113 (`e9a23774`). Final integration on 2026-12-29 added `argus-history`, wired `argus-repair` failure reporting, and persists prompt version/fingerprint plus capability snapshots. Fresh independent live review was not run in this environment; see `docs/reports/final-acceptance-remediation.md`.
+Built on the existing `agent/prompt/*.txt` role files, the existing
 Agent layer and the existing permission evaluator; no prompt framework was
 replaced.
 
@@ -155,7 +155,7 @@ Milestone 5.
 
 ## 10. Milestone verdict
 
-**IMPLEMENTED — AWAITING INDEPENDENT REVIEW.** All six acceptance criteria are
+**IMPLEMENTED — MERGED INTO MASTER; FRESH INDEPENDENT LIVE REVIEW NOT RUN IN FINAL INTEGRATION.** All six acceptance criteria are
 met at the level of prompt composition and runtime permission agreement, with the
 live-turn limitation stated above. Milestone 5 has not been started.
 

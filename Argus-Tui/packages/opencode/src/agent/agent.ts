@@ -170,6 +170,9 @@ export const layer = Layer.effect(
               Permission.fromConfig({
                 question: "allow",
                 plan_enter: "allow",
+                // Explicit so the role contract and runtime agree: build may
+                // delegate, just as the default ruleset already allowed.
+                task: "allow",
               }),
               user,
             ),
@@ -309,6 +312,8 @@ export const layer = Layer.effect(
               "argus-capabilities": "allow",
               "argus-collaboration": "allow",
               "argus-intelligence": "allow",
+              "argus-repair": "allow",
+              "argus-history": "allow",
               skill: "allow",
             }),
             user,
@@ -398,21 +403,26 @@ export const layer = Layer.effect(
           return agents[agent]
         })
 
+        // In Argus mode the root coordinator is the default: clean checkouts
+        // must not fall back to build (programme Part 3 / Milestone 4/7).
+        const fallbackDefault = () => (process.env.ARGUS_MODE === "1" ? "authority-coordinator" : "build")
+
         const list = Effect.fnUntraced(function* () {
           const cfg = yield* config.get()
-          // In Argus mode the Tab cycle starts on build and reaches the
-          // security roles before any generic/custom agent, so the harness
+          // In Argus mode the Tab cycle starts on the coordinator and reaches
+          // the security roles before any generic/custom agent, so the harness
           // opens on its own roles instead of coding ones.
           const securityRank = (name: string) => {
             if (process.env.ARGUS_MODE !== "1") return 0
             const index = SECURITY_ROLES.findIndex((role) => role.name === name)
             return index === -1 ? SECURITY_ROLES.length : index
           }
+          const fallback = fallbackDefault()
           return pipe(
             agents,
             values(),
             sortBy(
-              [(x) => (cfg.default_agent ? x.name === cfg.default_agent : x.name === "build"), "desc"],
+              [(x) => (cfg.default_agent ? x.name === cfg.default_agent : x.name === fallback), "desc"],
               [(x) => securityRank(x.name), "asc"],
               [(x) => x.name, "asc"],
             ),
@@ -428,6 +438,8 @@ export const layer = Layer.effect(
             if (agent.hidden === true) throw new Error(`default agent "${c.default_agent}" is hidden`)
             return agent
           }
+          const preferred = agents[fallbackDefault()]
+          if (preferred && preferred.mode !== "subagent" && preferred.hidden !== true) return preferred
           const visible = Object.values(agents).find((a) => a.mode !== "subagent" && a.hidden !== true)
           if (!visible) throw new Error("no primary visible agent found")
           return visible

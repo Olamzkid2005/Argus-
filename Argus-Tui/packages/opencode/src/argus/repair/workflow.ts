@@ -32,6 +32,8 @@ export interface RepairFailureReport {
   stack?: string
   expected?: string
   observed?: string
+  reproductionSteps?: string
+  blocking?: boolean
 }
 
 export type RepairClass = "argus_defect" | "security_result" | "environment" | "agent_execution" | "unresolved"
