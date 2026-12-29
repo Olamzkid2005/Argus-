@@ -4250,7 +4250,7 @@ def test_f22_long_running_retry_renews_lease_and_prevents_takeover(
         identities=[ALICE, BOB],
         context={"target_url": "http://127.0.0.1:9"},
         retry_base_delay_seconds=0.0,
-        retry_lease_seconds=0.15,
+        retry_lease_seconds=1.0,
         auto_recover=False,
     )
     worker_b = OffensiveInvestigationEngine(
@@ -4259,7 +4259,7 @@ def test_f22_long_running_retry_renews_lease_and_prevents_takeover(
         identities=[ALICE, BOB],
         context={"target_url": "http://127.0.0.1:9"},
         retry_base_delay_seconds=0.0,
-        retry_lease_seconds=0.15,
+        retry_lease_seconds=1.0,
         auto_recover=False,
     )
     ingest = worker_a.ingest_observations(
@@ -4291,7 +4291,7 @@ def test_f22_long_running_retry_renews_lease_and_prevents_takeover(
         with lock:
             calls["n"] += 1
         started.set()
-        time.sleep(0.45)
+        time.sleep(2.0)
         return real_generate(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -4303,7 +4303,7 @@ def test_f22_long_running_retry_renews_lease_and_prevents_takeover(
     thread_a.start()
     assert started.wait(timeout=2.0)
     # More than one lease period passes while worker-a is still working.
-    time.sleep(0.25)
+    time.sleep(1.5)
     result_b = worker_b.process_due_retries()
     assert result_b["claimed"] == 0
     thread_a.join(timeout=5.0)

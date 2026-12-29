@@ -598,7 +598,12 @@ class ProgressEvaluator:
             return False
 
     def consume_intervention(self, agent_id: str) -> bool:
-        """Return True once per intervention threshold crossing."""
+        """Return True once per intervention threshold crossing.
+
+        Recording the stop under the same lock closes the race where the
+        supervisor and worker both call this and the non-consumer dispatches
+        another tool before the consumer records the stop.
+        """
         with self._lock:
             agent = self._agents.get(agent_id)
             if agent is None:
@@ -606,6 +611,8 @@ class ProgressEvaluator:
             state = self._evaluate_locked(agent, self.now())
             if state is ProgressState.STALLED and not agent.intervention_announced:
                 agent.intervention_announced = True
+                if not agent.stop_reason:
+                    agent.stop_reason = "stagnation"
                 return True
             if state in (ProgressState.PROGRESSING, ProgressState.COMPLETED, ProgressState.BLOCKED):
                 agent.intervention_announced = False

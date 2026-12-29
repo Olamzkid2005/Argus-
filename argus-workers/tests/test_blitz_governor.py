@@ -427,6 +427,7 @@ def test_thresholds_are_configurable_and_review_intervention_fire_once():
     clock.advance(15)
     assert evaluator.evaluate("a1") == ProgressState.STALLED
     assert evaluator.consume_intervention("a1") is True
+    assert evaluator.stop_reason("a1") == "stagnation"
     assert evaluator.consume_intervention("a1") is False
     # New factual progress reopens the review window.
     evaluator.record_fact("a1", "new_endpoint", "https://t.test/new", now=clock())
