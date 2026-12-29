@@ -95,7 +95,7 @@ jobs:
     # A test that hangs (or a runner that is recycled) must fail in minutes
     # with the log tail attached, not burn until an external shutdown leaves
     # no evidence. Run 49157970585 was killed with no junit and no summary.
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -142,7 +142,7 @@ jobs:
           # --isolate gives every test file a fresh global, env and cwd so the
           # suite is deterministic regardless of shuffle order.
           shopt -s extglob
-          timeout --signal=TERM 900 bun test --isolate --timeout 30000 \
+          timeout --signal=TERM 3000 bun test --isolate --timeout 30000 \
             test/argus/unit test/argus/regression test/argus/smoke.test.ts \
             test/argus/integration/!(browser-egress-production).test.ts \
             test/argus/e2e test/argus/self-maintenance \

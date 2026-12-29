@@ -80,6 +80,10 @@ acceptance as complete.
   lint workflow Python non-DB suite with PostgreSQL service jobs, and the
   separate Python full-suite workflow with Redis and E2E enabled. Check the
   commit's Actions status for final hosted confirmation.
+- The hosted `unit (linux)` command reached the old 900-second command timeout
+  during `capabilities.test.ts`, so the workflow command timeout was raised to
+  3000 seconds and the job timeout to 60 minutes; the suite is allowed to
+  finish instead of being killed mid-test.
 
 ## 5. Remaining limitations
 
