@@ -83,7 +83,10 @@ acceptance as complete.
 - The hosted `unit (linux)` command reached the old 900-second command timeout
   during `capabilities.test.ts`, so the workflow command timeout was raised to
   3000 seconds and the job timeout to 60 minutes; the suite is allowed to
-  finish instead of being killed mid-test.
+  finish instead of being killed mid-test. Its remaining failure was a
+  test-only assertion that required `nmap` to be executable on a runner without
+  the binary; the test now accepts the correct `unavailable` state while still
+  requiring `nmap` to be allowed by policy.
 
 ## 5. Remaining limitations
 

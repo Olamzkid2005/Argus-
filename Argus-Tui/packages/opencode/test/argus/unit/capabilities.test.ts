@@ -949,7 +949,13 @@ describe("runtime capability tool and generated permission enforcement", () => {
       expect(summary.summary.total_registered).toBe(ALL_REGISTERED.length)
       expect(summary.tools_by_state.denied).toContain("bash")
       expect(summary.tools_by_state.denied).not.toContain("nmap")
-      expect(summary.tools_by_state.executable).toContain("nmap")
+      // nmap is allowed by policy, but is executable only when the host has
+      // the binary; on a clean runner it is correctly reported unavailable.
+      expect([
+        ...summary.tools_by_state.executable,
+        ...summary.tools_by_state.unavailable,
+        ...summary.tools_by_state.temporarily_unavailable,
+      ]).toContain("nmap")
       expect(summary.tools_by_state.executable).toContain("argus-capabilities")
 
       const bash = JSON.parse((yield* run("recon", { action: "inspect", tool: "bash" }, reconExtra)).output)
