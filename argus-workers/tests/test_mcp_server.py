@@ -2448,8 +2448,6 @@ class TestIntentClaimAttribution:
     def test_call_tool_forwards_the_claimed_goal_to_run_agent_tool(
         self, monkeypatch
     ):
-        import subprocess
-
         server = self._server_with_claim(monkeypatch)
         self._agent_tool(server)
 
@@ -2477,8 +2475,6 @@ class TestIntentClaimAttribution:
         assert cmd[cmd.index("--intent-node-id") + 1] == "intent-1"
 
     def test_completing_the_intent_stops_the_attribution(self, monkeypatch):
-        import subprocess
-
         server = self._server_with_claim(monkeypatch)
         self._agent_tool(server)
         server.handle_graph_complete_intent(
@@ -2727,7 +2723,6 @@ class TestMCPWorkerPythonInterpreter:
     """
 
     def test_call_tool_runs_python3_definition_under_sys_executable(self, monkeypatch):
-        import subprocess
         import sys
 
         from mcp_server import MCPServer, ToolDefinition

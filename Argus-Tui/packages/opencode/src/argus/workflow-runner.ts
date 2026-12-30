@@ -17,7 +17,7 @@ import { WorkersBridge } from "./bridge/mcp-client"
 import type { ToolResult } from "./bridge/types"
 import {
   parseVerificationResult,
-  type VerificationResult,
+  type VerificationResult as ContractVerificationResult,
 } from "./bridge/verification-contract"
 import { EngagementStore } from "./engagement/store"
 import type { IEngagementStore } from "./engagement/types"
@@ -1257,7 +1257,7 @@ export class WorkflowRunner {
           // F-10: read the typed verification contract. Legacy/mocked results
           // and text-only JSON are parsed strictly; malformed output is never
           // treated as a genuine negative result.
-          let verification: VerificationResult | undefined = result?.verification
+          let verification: ContractVerificationResult | undefined = result?.verification
           if (result && !verification) {
             const fallback =
               result.structured && result.structured.length > 0

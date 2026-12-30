@@ -218,9 +218,7 @@ def unscoped_override_allowed() -> bool:
         or os.environ.get("ENVIRONMENT")
         or ""
     ).strip().lower()
-    if environment in ("prod", "production"):
-        return False
-    return True
+    return environment not in ("prod", "production")
 
 
 def parse_environment_allowlist() -> dict:

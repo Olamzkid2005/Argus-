@@ -72,10 +72,7 @@ def build_result(
             state = "inconclusive"
     if state not in VALID_STATES:
         state = "malformed"
-    if state in _STATE_TO_VERIFIED:
-        verified = _STATE_TO_VERIFIED[state]
-    else:
-        verified = None
+    verified = _STATE_TO_VERIFIED.get(state)
     try:
         duration = max(0, int(duration_ms or 0))
     except (TypeError, ValueError):

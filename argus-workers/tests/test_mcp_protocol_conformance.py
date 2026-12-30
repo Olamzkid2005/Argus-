@@ -12,12 +12,12 @@ import pytest
 
 from mcp_server import _collect_scope_targets
 from mcp_transport import (
+    ERROR_TYPE_BY_CODE,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
-    ERROR_TYPE_BY_CODE,
     JSONRPCError,
     MCPTransport,
 )

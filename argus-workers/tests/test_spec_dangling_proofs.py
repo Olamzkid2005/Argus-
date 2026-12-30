@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
-
 from spec.service import SpecService
 from spec.verification_authority import VerificationRecordUnavailable
 
@@ -35,22 +33,22 @@ class _Store:
 
 
 def _record(**overrides):
-    values = dict(
-        experience_id="exp-1",
-        verification_result_id="vr-1",
-        source_engagement_id="eng-1",
-        evidence_engagement_id="eng-1",
-        proof_status="reproduced",
-        verification_contract_id="contract-1",
-        verification_contract_version="1.0",
-        verifier_id="verifier-1",
-        verifier_version="1.0",
-        evidence_refs=["evidence/proof.json"],
-        verified_at="2026-12-01T00:00:00+00:00",
-        state="verified",
-        independently_verified=True,
-        error="",
-    )
+    values = {
+        "experience_id": "exp-1",
+        "verification_result_id": "vr-1",
+        "source_engagement_id": "eng-1",
+        "evidence_engagement_id": "eng-1",
+        "proof_status": "reproduced",
+        "verification_contract_id": "contract-1",
+        "verification_contract_version": "1.0",
+        "verifier_id": "verifier-1",
+        "verifier_version": "1.0",
+        "evidence_refs": ["evidence/proof.json"],
+        "verified_at": "2026-12-01T00:00:00+00:00",
+        "state": "verified",
+        "independently_verified": True,
+        "error": "",
+    }
     values.update(overrides)
     return SimpleNamespace(**values)
 

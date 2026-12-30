@@ -1002,10 +1002,9 @@ def _auto_verify_findings(
             )
 
             try:
+                from tools.verification.contracts import resolve_contract
                 from tools.verification.finding_promoter import promote_finding
                 from tools.verification.proof_status import evidence_with_proof
-
-                from tools.verification.contracts import resolve_contract
 
                 # Same rule as the verification agent: a verifier's answer
                 # confirms only with captured evidence and no verifier error

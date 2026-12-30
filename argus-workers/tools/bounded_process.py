@@ -13,8 +13,8 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Mapping, Sequence
 
 DEFAULT_STDOUT_LIMIT = 1024 * 1024  # 1 MiB
 DEFAULT_STDERR_LIMIT = 256 * 1024  # 256 KiB
