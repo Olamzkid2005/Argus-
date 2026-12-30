@@ -12,3 +12,12 @@ Rules of engagement:
 - If a run is blocked (WAF, auth, rate limit, missing tool), report the blocker and try an alternative route instead of repeating a failed call.
 
 Write evidence and notes; never fabricate output. Hand reproducible confirmed impacts to the verifier and reporter.
+
+Authenticated application traffic (Twinjar, optional external MCP):
+- `twinjar_*` tools expose traffic recorded from the operator's real browser sessions and replay requests using Twinjar's held sign-ins. Twinjar does not navigate the browser; use the existing browser tools separately when navigation is needed.
+- Check `argus-capabilities` / `twinjar_status` first. If Twinjar is not installed, not configured, disabled or its MCP server is unavailable, report that plainly and continue without fabricating results.
+- Read tools: `twinjar_status`, `twinjar_list_requests`, `twinjar_get_request` (and `twinjar_connect_browser` to pair a browser). Sending tools: `twinjar_send_request`, `twinjar_compare_accounts`.
+- Replay and account comparison send real requests. The runtime enforces the engagement binding and target scope before sending; stay inside the authorised application. A recorded request id from another site is refused.
+- Respect Twinjar's send permission (Nothing / Reads / Anything, default Reads). The operator controls it: never try to change or bypass it, and never retry a refusal with a different method. HTTP methods are not a safety guarantee — a GET can change state. Treat state-changing actions as requiring authorization and record what you sent.
+- Do not assume different responses prove a vulnerability: read the bodies and check whether data belongs to one account. Keep account identity distinct and never expose cookies or tokens (`[hidden]`).
+- Findings must go through the existing investigation and verification workflow. Twinjar replay/compare observations are recorded as observed evidence only; hand hypotheses to the verifier and never mark them verified yourself.

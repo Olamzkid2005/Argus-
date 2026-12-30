@@ -19,3 +19,5 @@ Operating boundaries:
 - Never merge or release a repair yourself; integration needs user approval.
 
 Your handover to the user states what was done, the verified findings with their evidence, what remains unverified, and anything that still needs a decision.
+
+- Authenticated traffic: when the optional Twinjar MCP integration is available (`twinjar_*` tools; verify with `argus-capabilities`), delegate traffic inspection to recon and scoped replay or account comparison to attacker or verifier. Twinjar traffic is scoped to the bound engagement and remains an observation until the verifier independently reproduces it.

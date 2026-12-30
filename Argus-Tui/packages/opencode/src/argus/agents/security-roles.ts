@@ -175,6 +175,13 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       read: "allow",
       webfetch: "allow",
       websearch: "allow",
+      // Twinjar (external MCP): authenticated traffic inspection only. Recon
+      // may check availability, pair a browser and read recorded requests; it
+      // cannot replay or compare (that belongs to attacker/verifier).
+      twinjar_status: "allow",
+      twinjar_connect_browser: "allow",
+      twinjar_list_requests: "allow",
+      twinjar_get_request: "allow",
       ...reconToolAllow(),
     },
   },
@@ -203,6 +210,11 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       list: "allow",
       webfetch: "allow",
       websearch: "allow",
+      // Twinjar (external MCP): read recorded authenticated traffic while
+      // scanning. Replay/compare stay with attacker and verifier.
+      twinjar_status: "allow",
+      twinjar_list_requests: "allow",
+      twinjar_get_request: "allow",
       ...classifiedToolAllow(),
     },
   },
@@ -231,6 +243,15 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "argus-repair": "allow",
       "argus-history": "allow",
       skill: "allow",
+      // Twinjar (external MCP): explicit entries keep the allow surface
+      // self-documenting alongside the `*` wildcard. Twinjar's own send
+      // permission (Nothing / Reads / Anything) is still the hard gate.
+      twinjar_status: "allow",
+      twinjar_connect_browser: "allow",
+      twinjar_list_requests: "allow",
+      twinjar_get_request: "allow",
+      twinjar_send_request: "allow",
+      twinjar_compare_accounts: "allow",
       ...classifiedToolAllow(),
     },
   },
@@ -257,6 +278,14 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       list: "allow",
       webfetch: "allow",
       websearch: "allow",
+      // Twinjar (external MCP): independent reproduction can read recorded
+      // traffic and replay/compare, but every send is approval-gated here and
+      // remains subject to Twinjar's own send permission.
+      twinjar_status: "allow",
+      twinjar_list_requests: "allow",
+      twinjar_get_request: "allow",
+      twinjar_send_request: "ask",
+      twinjar_compare_accounts: "ask",
       ...verifierToolAllow(),
     },
   },
