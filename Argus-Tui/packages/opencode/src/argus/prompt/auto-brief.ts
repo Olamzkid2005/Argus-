@@ -125,6 +125,52 @@ export function formatAutoBrief(
     }
     lines.push("", "### Supervision", ...rows)
   }
+  const verification = (brief.verification ?? {}) as Record<string, unknown>
+  if (verification.available === true) {
+    const rows: string[] = [
+      `- findings: ${String(verification.total ?? 0)} total, ${String(verification.verified ?? 0)} verified, ${String(verification.unverified ?? 0)} unverified`,
+    ]
+    if (Number(verification.confirmed_claims ?? 0) > 0) {
+      rows.push(
+        `- confirmed claims without persisted proof: ${String(verification.confirmed_claims)}`,
+      )
+    }
+    if (Number(verification.failed ?? 0) > 0) {
+      rows.push(`- latest verification attempt did not reproduce: ${String(verification.failed)}`)
+    }
+    const unverified = Array.isArray(verification.unverified_findings)
+      ? verification.unverified_findings
+      : []
+    for (const item of unverified.slice(0, 4)) {
+      if (!item || typeof item !== "object") continue
+      const row = item as Record<string, unknown>
+      rows.push(
+        `- unverified: ${String(row.id || "finding")} ${String(row.title || row.type || "").slice(0, 120)} (${String(row.severity || "UNKNOWN")})`,
+      )
+    }
+    if (unverified.length > 0) {
+      rows.push(
+        "- next step: verify each unverified finding with verification_agent or finding_verifier (pass finding_id); a persisted reproduced verification result is required before confirmation",
+      )
+    }
+    lines.push("", "### Verification status", ...rows)
+  }
+  const completion = (brief.completion ?? {}) as Record<string, unknown>
+  if (completion && Object.keys(completion).length > 0) {
+    const complete = completion.complete === true
+    const rows: string[] = [
+      `- status: ${String(completion.status || (complete ? "COMPLETED" : "INCOMPLETE"))}`,
+    ]
+    if (completion.outcome) rows.push(`- engagement outcome: ${String(completion.outcome)}`)
+    const gaps = Array.isArray(completion.gaps) ? completion.gaps.map(String) : []
+    for (const gap of gaps.slice(0, 5)) rows.push(`- gap: ${gap.slice(0, 240)}`)
+    if (!complete) {
+      rows.push(
+        "- do not claim the engagement is complete while gaps remain; resolve them or report each as an explicit limitation",
+      )
+    }
+    lines.push("", "### Completion gate", ...rows)
+  }
   const strategy = (brief.strategy ?? {}) as Record<string, unknown>
   const replan = (brief.replan ?? {}) as Record<string, unknown>
   const active = (strategy.active ?? {}) as Record<string, unknown>

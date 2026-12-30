@@ -1312,6 +1312,383 @@ def _planner_todos(runtime: Any, engagement_id: str) -> list[dict[str, str]]:
     return todos
 
 
+def _verification_ref_list(verification: dict[str, Any], *keys: str) -> list[str]:
+    """Normalise persisted evidence/control/artifact references."""
+    refs: list[str] = []
+    for key in keys:
+        value = verification.get(key)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                continue
+            try:
+                value = json.loads(text)
+            except (TypeError, ValueError):
+                value = [text]
+        if isinstance(value, dict):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            continue
+        for item in value:
+            if isinstance(item, dict):
+                item = item.get("path") or item.get("ref") or item.get("id")
+            if item in (None, ""):
+                continue
+            text = str(item).strip()
+            if text and text not in refs:
+                refs.append(text)
+    return refs
+
+
+def _verification_proof_row(verification: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate a persisted verification_results row against the proof contract.
+
+    Mirrors `agent/blitz/objectives.py::apply_verification_result` and the
+    assessment-side proof predicate: a reproduced status, a persisted result
+    id, a contract id and at least one captured evidence or control reference.
+    A finding's own status string is never proof.
+    """
+    if not isinstance(verification, dict) or not verification:
+        return {
+            "verified": False,
+            "proof_status": "",
+            "result_id": "",
+            "contract_id": "",
+            "evidence_refs": [],
+            "control_refs": [],
+            "reason": "no persisted verification result",
+            "real_http": False,
+        }
+    proof_status = str(verification.get("proof_status") or "").strip().lower()
+    result_id = str(
+        verification.get("id") or verification.get("verification_result_id") or ""
+    ).strip()
+    contract_id = str(verification.get("contract_id") or "").strip()
+    evidence_block = verification.get("evidence")
+    if isinstance(evidence_block, str):
+        try:
+            evidence_block = json.loads(evidence_block)
+        except (TypeError, ValueError):
+            evidence_block = {}
+    if not isinstance(evidence_block, dict):
+        evidence_block = {}
+    evidence_refs = _verification_ref_list(
+        verification, "evidence_refs", "artifacts"
+    )
+    if not evidence_refs:
+        evidence_refs = _verification_ref_list(
+            evidence_block, "evidence_refs", "artifacts"
+        )
+    control_refs = _verification_ref_list(verification, "control_refs")
+    if not control_refs:
+        control_refs = _verification_ref_list(evidence_block, "control_refs")
+    verified = bool(
+        proof_status == "reproduced"
+        and result_id
+        and contract_id
+        and (evidence_refs or control_refs)
+    )
+    if verified:
+        reason = "reproduced with persisted proof"
+    elif proof_status == "reproduced":
+        reason = "reproduced claim missing persisted result id, contract id, or proof references"
+    elif proof_status:
+        reason = f"latest attempt was {proof_status}"
+    else:
+        reason = "no persisted verification result"
+    real_http = evidence_block.get("real_http")
+    if real_http is None:
+        proof_reference = verification.get("proof_reference")
+        if isinstance(proof_reference, dict):
+            real_http = proof_reference.get("real_http")
+    return {
+        "verified": verified,
+        "proof_status": proof_status,
+        "result_id": result_id,
+        "contract_id": contract_id,
+        "evidence_refs": evidence_refs,
+        "control_refs": control_refs,
+        "reason": reason,
+        "real_http": real_http is True,
+    }
+
+
+def _verification_block(
+    engagement_id: str, findings: list[dict[str, Any]], db_path: Path | None = None
+) -> dict[str, Any]:
+    """Account for persisted proof on every finding; never trust claimed status."""
+    terminal_closed = {"REJECTED", "DISMISSED"}
+    verified_claim_statuses = {"CONFIRMED", "VERIFIED", "FINALIZED"}
+    failed_statuses = {
+        "not_reproduced",
+        "inconclusive",
+        "unsupported",
+        "blocked",
+        "failed",
+        "error",
+    }
+    rows: list[dict[str, Any]] = []
+    unverified_rows: list[dict[str, Any]] = []
+    verified_ids: list[str] = []
+    counts = {
+        "total": 0,
+        "attempted": 0,
+        "verified": 0,
+        "confirmed": 0,
+        "unverified": 0,
+        "failed": 0,
+        "reproduced": 0,
+        "confirmed_claims": 0,
+    }
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        finding_id = str(finding.get("id") or finding.get("finding_id") or "").strip()
+        if not finding_id:
+            continue
+        counts["total"] += 1
+        verification = _load_verification_row(engagement_id, finding_id, db_path)
+        proof = _verification_proof_row(verification)
+        raw_status = str(
+            finding.get("status") or finding.get("verification_status") or ""
+        ).strip().upper()
+        closed = raw_status in terminal_closed
+        claims_confirmed = raw_status in verified_claim_statuses or (
+            finding.get("verified") is True
+        )
+        has_row = isinstance(verification, dict) and bool(verification)
+        if has_row:
+            counts["attempted"] += 1
+        if proof["proof_status"] == "reproduced":
+            counts["reproduced"] += 1
+        if proof["verified"]:
+            counts["verified"] += 1
+            verified_ids.append(finding_id)
+            if not closed:
+                counts["confirmed"] += 1
+        else:
+            if not closed:
+                counts["unverified"] += 1
+                if proof["proof_status"] in failed_statuses:
+                    counts["failed"] += 1
+                if claims_confirmed:
+                    counts["confirmed_claims"] += 1
+        row = {
+            "id": finding_id,
+            "title": str(
+                finding.get("title")
+                or finding.get("type")
+                or finding.get("finding_type")
+                or ""
+            ).strip()[:160],
+            "type": str(
+                finding.get("type") or finding.get("finding_type") or ""
+            ).strip()[:80],
+            "severity": str(finding.get("severity") or "").strip().upper()
+            or "UNKNOWN",
+            "endpoint": str(
+                finding.get("endpoint") or finding.get("url") or finding.get("target") or ""
+            ).strip()[:300],
+            "status": raw_status or "UNKNOWN",
+            "verified": bool(proof["verified"]),
+            "proof_status": proof["proof_status"],
+            "verification_result_id": proof["result_id"],
+            "contract_id": proof["contract_id"],
+            "reason": proof["reason"],
+        }
+        if not closed and not proof["verified"]:
+            unverified_rows.append(row)
+        rows.append(row)
+    priority = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+    unverified_rows.sort(
+        key=lambda item: (priority.get(item["severity"], 9), item["id"])
+    )
+    next_actions: list[str] = []
+    if unverified_rows:
+        next_actions.append(
+            "Verify unverified findings with verification_agent or finding_verifier "
+            "(pass finding_id) and persist matching evidence/control references "
+            "before claiming confirmation."
+        )
+    if counts["confirmed_claims"]:
+        next_actions.append(
+            "Replace unsupported confirmed claims with a persisted reproduced "
+            "verification result or mark the finding pending/rejected."
+        )
+    return {
+        "available": True,
+        "total": counts["total"],
+        "attempted": counts["attempted"],
+        "verified": counts["verified"],
+        "confirmed": counts["confirmed"],
+        "unverified": counts["unverified"],
+        "failed": counts["failed"],
+        "reproduced": counts["reproduced"],
+        "confirmed_claims": counts["confirmed_claims"],
+        "verified_finding_ids": verified_ids[:200],
+        "findings": rows[:30],
+        "unverified_findings": unverified_rows[:10],
+        "next_actions": next_actions,
+    }
+
+
+def _completion_block(
+    *,
+    verification: dict[str, Any],
+    findings: list[dict[str, Any]],
+    objectives: dict[str, Any] | None = None,
+    replan: dict[str, Any] | None = None,
+    strategy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Finding-level completion gate with the same proof rules as Blitz/TS.
+
+    Completion is blocked while findings are not terminal, while any active
+    finding lacks a persisted reproduced verification result, while a confirmed
+    claim has no proof, or while a high-severity goal is unproven. Objective
+    blockers are surfaced for visibility; unresolved CTF flag objectives also
+    block completion.
+    """
+    gaps: list[str] = []
+    terminal = {"CONFIRMED", "REJECTED", "FINALIZED", "DISMISSED"}
+    closed = {"REJECTED", "DISMISSED"}
+    verified_ids = {
+        str(item) for item in verification.get("verified_finding_ids") or [] if str(item)
+    }
+    active_statuses: dict[str, int] = {}
+    eligible_goals = 0
+    proven_goals = 0
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        finding_id = str(finding.get("id") or finding.get("finding_id") or "").strip()
+        if not finding_id:
+            continue
+        status = str(finding.get("status") or "PENDING").strip().upper() or "PENDING"
+        if status not in terminal:
+            active_statuses[status] = active_statuses.get(status, 0) + 1
+        if status in closed:
+            continue
+        severity = str(finding.get("severity") or "").strip().upper()
+        if severity in {"HIGH", "CRITICAL"}:
+            eligible_goals += 1
+            if finding_id in verified_ids:
+                proven_goals += 1
+    pending = sum(active_statuses.values())
+    if pending:
+        gaps.append(
+            f"unverified candidates: {pending} finding(s) remain "
+            + "/".join(sorted(active_statuses))
+        )
+    total = int(verification.get("total") or 0)
+    attempted = int(verification.get("attempted") or 0)
+    confirmed = int(verification.get("confirmed") or 0)
+    claims = int(verification.get("confirmed_claims") or 0)
+    active_findings = sum(
+        1
+        for finding in findings
+        if isinstance(finding, dict)
+        and str(finding.get("status") or "PENDING").strip().upper() not in closed
+    )
+    if active_findings > 0 and attempted == 0:
+        gaps.append(
+            f"verification not attempted: 0 of {total} finding(s) tested"
+        )
+    elif attempted > 0 and confirmed == 0 and claims > 0:
+        gaps.append(
+            f"verification inconclusive: 0 of {attempted} attempt(s) confirmed"
+        )
+    if claims > 0:
+        gaps.append(
+            f"verification inconclusive: {claims} confirmed claim(s) have no "
+            "persisted reproduced verification result"
+        )
+    if eligible_goals > 0 and proven_goals < eligible_goals:
+        gaps.append(
+            f"goal unproven: {eligible_goals - proven_goals} of {eligible_goals} "
+            "finding goal(s) not proven"
+        )
+    unresolved_objectives = [
+        item
+        for item in (objectives or {}).get("unresolved") or []
+        if isinstance(item, dict)
+    ]
+    ctf_unresolved = [
+        item for item in unresolved_objectives if item.get("kind") == "ctf_flag"
+    ]
+    if ctf_unresolved:
+        gaps.append(
+            f"goal unproven: {len(ctf_unresolved)} CTF flag objective(s) unresolved"
+        )
+    objectives_complete = bool(
+        (objectives or {}).get("tracked") and (objectives or {}).get("complete")
+    )
+    if total == 0 and not objectives_complete:
+        gaps.append(
+            "no candidate outcomes: no findings recorded as confirmed or rejected"
+        )
+    assessment_goal_proven = (
+        pending == 0
+        and proven_goals == eligible_goals
+        and claims == 0
+        and not ctf_unresolved
+        and (total > 0 or objectives_complete)
+    )
+    if not assessment_goal_proven:
+        gaps.append("assessment goal still open")
+    blockers: list[str] = []
+    for source in (replan or {}, strategy or {}):
+        if not isinstance(source, dict) or not source.get("blocker"):
+            continue
+        blocker = source.get("blocker")
+        if isinstance(blocker, dict):
+            blockers.append(
+                str(
+                    blocker.get("reason")
+                    or blocker.get("detail")
+                    or "operator decision required"
+                )[:300]
+            )
+        else:
+            blockers.append(str(blocker)[:300])
+        break
+    for blocker in blockers:
+        gaps.append(f"blocker: {blocker}")
+    complete = not gaps
+    if complete:
+        status = "COMPLETED"
+    elif blockers:
+        status = "BLOCKED"
+    else:
+        status = "COMPLETED_WITH_GAPS"
+    return {
+        "available": True,
+        "complete": complete,
+        "status": status,
+        "gaps": gaps,
+        "blockers": blockers,
+        "reasons": [] if complete else ["explicit limitations recorded"],
+        "verification": {
+            "total": total,
+            "attempted": attempted,
+            "verified": int(verification.get("verified") or 0),
+            "confirmed": confirmed,
+            "unverified": int(verification.get("unverified") or 0),
+        },
+        "objectives": {
+            "tracked": bool((objectives or {}).get("tracked")),
+            "complete": bool((objectives or {}).get("complete")),
+            "unresolved": [
+                {
+                    "id": item.get("id"),
+                    "kind": item.get("kind"),
+                    "description": str(item.get("description") or "")[:160],
+                }
+                for item in unresolved_objectives[:10]
+            ],
+        },
+    }
+
+
 def _suggested_todos(
     *,
     hypotheses: list[dict[str, Any]],
@@ -1323,6 +1700,7 @@ def _suggested_todos(
     supervision: dict[str, Any] | None = None,
     offensive: dict[str, Any] | None = None,
     discoveries: list[dict[str, Any]] | None = None,
+    verification: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1357,6 +1735,33 @@ def _suggested_todos(
             add(
                 "Record the CTF flag format (for example prefix{...}) and each flag objective",
                 "medium",
+            )
+
+    if isinstance(verification, dict) and verification.get("available"):
+        unverified_items = [
+            item
+            for item in verification.get("unverified_findings") or []
+            if isinstance(item, dict)
+        ]
+        for item in unverified_items[:3]:
+            finding_id = str(item.get("id") or "").strip()
+            if not finding_id:
+                continue
+            label = str(item.get("title") or item.get("type") or finding_id).strip()
+            severity = str(item.get("severity") or "").upper()
+            reason = str(item.get("reason") or "no persisted reproduced verification result")
+            priority = "high" if severity in {"CRITICAL", "HIGH"} else "medium"
+            add(
+                f"Verify finding {finding_id} ({label}) via verification_agent or "
+                f"finding_verifier with finding_id={finding_id}: {reason}",
+                priority,
+            )
+        claims = int(verification.get("confirmed_claims") or 0)
+        if claims > 0 and not unverified_items:
+            add(
+                f"Replace {claims} unsupported confirmed claim(s) with a persisted "
+                "reproduced verification result or mark them pending",
+                "high",
             )
 
     if isinstance(spec_recall, dict):
@@ -2569,6 +2974,16 @@ def build_brief(
         db_path=explicit_db_path,
         role=role_value,
     )
+    verification_block = _verification_block(
+        engagement_id, findings, explicit_db_path
+    )
+    completion_block = _completion_block(
+        verification=verification_block,
+        findings=findings,
+        objectives=supervision_block.get("objectives") or {},
+        replan=supervision_block.get("replan") or {},
+        strategy=supervision_block.get("strategy") or {},
+    )
     # Supervision may have created a fresh replan decision in this brief; learn
     # it immediately instead of waiting for the next one.
     fresh_replan_decisions = _load_replan_decisions(
@@ -2607,6 +3022,7 @@ def build_brief(
         supervision=supervision_block,
         offensive=offensive_block,
         discoveries=collaboration_discoveries.get("discoveries") or [],
+        verification=verification_block,
     )
     plan_influence = _plan_influence_block(
         role=role_value,
@@ -2625,6 +3041,23 @@ def build_brief(
             if collaboration_discoveries.get("discoveries")
             else []
         ),
+    }
+    plan_influence["verification"] = {
+        "available": bool(verification_block.get("available")),
+        "unverified": int(verification_block.get("unverified") or 0),
+        "confirmed_claims": int(verification_block.get("confirmed_claims") or 0),
+        "used_in": (
+            ["suggested_todos"]
+            if verification_block.get("unverified_findings")
+            or verification_block.get("confirmed_claims")
+            else []
+        ),
+    }
+    plan_influence["completion"] = {
+        "complete": bool(completion_block.get("complete")),
+        "status": completion_block.get("status"),
+        "gap_count": len(completion_block.get("gaps") or []),
+        "used_in": ["guidance"],
     }
     freeflow_task_block: dict[str, Any] = {
         "persisted": False,
@@ -2721,6 +3154,8 @@ def build_brief(
         "offensive_investigation": offensive_block,
         "application_model": application_model,
         "stagnation": stagnation_block,
+        "verification": verification_block,
+        "completion": completion_block,
         "objectives": supervision_block.get("objectives", {}),
         "goal": supervision_block.get("goal", {}),
         "evaluation": supervision_block.get("evaluation", {}),
@@ -2748,7 +3183,11 @@ def build_brief(
             "only seeds them). This brief sweeps persisted verified findings "
             "into SPEC automatically (spec_learning); still persist a confirmed "
             "finding (verification_agent + submit_deterministic_outcome) so it "
-            "has a canonical verification record to learn from."
+            "has a canonical verification record to learn from. A finding is "
+            "confirmed only with a persisted reproduced verification result "
+            "linked to its finding_id; check completion.complete and "
+            "completion.gaps before claiming the engagement is complete, and "
+            "report remaining gaps as explicit limitations."
         ),
         "authorization": {"grants_execution": False},
     }
