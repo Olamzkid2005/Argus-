@@ -7,6 +7,17 @@ and ensuring error/timeout results are never cached.
 """
 
 from mcp_server import MCPServer, ToolDefinition, _mcp_cache_key
+from tools.bounded_process import BoundedProcessResult
+
+
+def _bounded_result(returncode: int = 0, stdout: str = "", stderr: str = "", *, timed_out: bool = False, cancelled: bool = False):
+    return BoundedProcessResult(
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+        timed_out=timed_out,
+        cancelled=cancelled,
+    )
 
 
 def _make_server():
@@ -118,7 +129,7 @@ class TestCallToolNormalMode:
         server = _make_server()
         mock_get = mocker.patch("mcp_server._mcp_cache.get", return_value=None)
         # Force execution to proceed
-        mocker.patch("mcp_server.subprocess.run")
+        mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "unique"}, cache_mode="normal")
 
@@ -133,11 +144,11 @@ class TestCallToolNormalMode:
         # Mock cache miss then verify set is called
         mocker.patch("mcp_server._mcp_cache.get", return_value=None)
         mock_set = mocker.patch("mcp_server._mcp_cache.set")
-        mock_result = mocker.MagicMock()
+        mock_result = mocker.MagicMock(timed_out=False, cancelled=False, stdout_truncated=False, stderr_truncated=False)
         mock_result.returncode = 0
         mock_result.stdout = "ok"
         mock_result.stderr = ""
-        mocker.patch("mcp_server.subprocess.run", return_value=mock_result)
+        mocker.patch("tools.bounded_process.run_bounded", return_value=mock_result)
 
         result = server.call_tool("echo", {"msg": "fresh"}, cache_mode="normal")
 
@@ -155,7 +166,7 @@ class TestCallToolNormalMode:
             "isError": False,
             "meta": {"tool": "echo", "duration_ms": 0, "success": True},
         })
-        mock_run = mocker.patch("mcp_server.subprocess.run")
+        mock_run = mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "hit"}, cache_mode="normal")
 
@@ -169,7 +180,7 @@ class TestCallToolNoCacheMode:
         """In NO_CACHE mode, cache.get should NOT be called."""
         server = _make_server()
         mock_get = mocker.patch("mcp_server._mcp_cache.get")
-        mocker.patch("mcp_server.subprocess.run")
+        mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "fresh"}, cache_mode="no_cache")
 
@@ -180,7 +191,7 @@ class TestCallToolNoCacheMode:
         server = _make_server()
         mocker.patch("mcp_server._mcp_cache.get")
         mock_set = mocker.patch("mcp_server._mcp_cache.set")
-        mocker.patch("mcp_server.subprocess.run")
+        mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "fresh"}, cache_mode="no_cache")
 
@@ -194,7 +205,7 @@ class TestCallToolNoCacheMode:
             "isError": False,
             "meta": {"tool": "echo", "duration_ms": 0, "success": True},
         })
-        mock_run = mocker.patch("mcp_server.subprocess.run")
+        mock_run = mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "execute"}, cache_mode="no_cache")
 
@@ -205,7 +216,7 @@ class TestCallToolNoCacheMode:
         """NO_CACHE mode should work with the CacheMode enum string value."""
         server = _make_server()
         mock_get = mocker.patch("mcp_server._mcp_cache.get")
-        mocker.patch("mcp_server.subprocess.run")
+        mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "test"}, cache_mode="no_cache")
 
@@ -219,7 +230,7 @@ class TestCallToolRefreshMode:
         """In REFRESH mode, cache.get should NOT be called."""
         server = _make_server()
         mock_get = mocker.patch("mcp_server._mcp_cache.get")
-        mocker.patch("mcp_server.subprocess.run")
+        mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "refresh"}, cache_mode="refresh")
 
@@ -234,11 +245,11 @@ class TestCallToolRefreshMode:
             "meta": {"tool": "echo", "duration_ms": 0, "success": True},
         })
         mock_set = mocker.patch("mcp_server._mcp_cache.set")
-        mock_result = mocker.MagicMock()
+        mock_result = mocker.MagicMock(timed_out=False, cancelled=False, stdout_truncated=False, stderr_truncated=False)
         mock_result.returncode = 0
         mock_result.stdout = "refreshed"
         mock_result.stderr = ""
-        mocker.patch("mcp_server.subprocess.run", return_value=mock_result)
+        mocker.patch("tools.bounded_process.run_bounded", return_value=mock_result)
 
         server.call_tool("echo", {"msg": "refresh"}, cache_mode="refresh")
 
@@ -252,7 +263,7 @@ class TestCallToolRefreshMode:
             "isError": False,
             "meta": {"tool": "echo", "duration_ms": 0, "success": True},
         })
-        mock_run = mocker.patch("mcp_server.subprocess.run")
+        mock_run = mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "execute"}, cache_mode="refresh")
 
@@ -266,7 +277,7 @@ class TestCallToolDefaultMode:
         """When cache_mode is None, cache.get should be called."""
         server = _make_server()
         mock_get = mocker.patch("mcp_server._mcp_cache.get", return_value=None)
-        mocker.patch("mcp_server.subprocess.run")
+        mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         server.call_tool("echo", {"msg": "default"})
 
@@ -277,11 +288,11 @@ class TestCallToolDefaultMode:
         server = _make_server()
         mocker.patch("mcp_server._mcp_cache.get", return_value=None)
         mock_set = mocker.patch("mcp_server._mcp_cache.set")
-        mock_result = mocker.MagicMock()
+        mock_result = mocker.MagicMock(timed_out=False, cancelled=False, stdout_truncated=False, stderr_truncated=False)
         mock_result.returncode = 0
         mock_result.stdout = "default"
         mock_result.stderr = ""
-        mocker.patch("mcp_server.subprocess.run", return_value=mock_result)
+        mocker.patch("tools.bounded_process.run_bounded", return_value=mock_result)
 
         server.call_tool("echo", {"msg": "default"})
 
@@ -296,7 +307,7 @@ class TestCallToolDefaultMode:
             "meta": {"tool": "echo", "duration_ms": 100, "success": True},
         }
         mocker.patch("mcp_server._mcp_cache.get", return_value=cached)
-        mock_run = mocker.patch("mcp_server.subprocess.run")
+        mock_run = mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result())
 
         result = server.call_tool("echo", {"msg": "hit"})
 
@@ -312,7 +323,7 @@ class TestCallToolErrorNotCached:
         server = _make_server()
         mocker.patch("mcp_server._mcp_cache.get", return_value=None)
         mock_set = mocker.patch("mcp_server._mcp_cache.set")
-        mocker.patch("mcp_server.subprocess.run", side_effect=TimeoutError("timed out"))
+        mocker.patch("tools.bounded_process.run_bounded", return_value=_bounded_result(returncode=124, timed_out=True))
 
         server.call_tool("echo", {"msg": "timeout"}, cache_mode="normal")
 
@@ -337,13 +348,13 @@ class TestCallToolErrorNotCached:
         server = _make_server()
         mocker.patch("mcp_server._mcp_cache.get", return_value=None)
         mock_set = mocker.patch("mcp_server._mcp_cache.set")
-        mock_result = mocker.MagicMock()
+        mock_result = mocker.MagicMock(timed_out=False, cancelled=False, stdout_truncated=False, stderr_truncated=False)
         mock_result.returncode = 2
         mock_result.stdout = ""
         mock_result.stderr = (
             "run_agent_tool.py: error: unrecognized arguments: {\"email\":\"a\"}"
         )
-        mocker.patch("mcp_server.subprocess.run", return_value=mock_result)
+        mocker.patch("tools.bounded_process.run_bounded", return_value=mock_result)
 
         result = server.call_tool("echo", {"msg": "fail"}, cache_mode="normal")
 
@@ -378,12 +389,12 @@ class TestCallToolCacheIntegration:
         mocker.patch("mcp_server._mcp_cache.get", side_effect=mock_get)
         mocker.patch("mcp_server._mcp_cache.set", side_effect=mock_set)
 
-        # Mock subprocess.run to return consistent output
-        mock_result = mocker.MagicMock()
+        # Mock the bounded runner to return consistent output
+        mock_result = mocker.MagicMock(timed_out=False, cancelled=False, stdout_truncated=False, stderr_truncated=False)
         mock_result.returncode = 0
         mock_result.stdout = "hello from echo"
         mock_result.stderr = ""
-        mocker.patch("mcp_server.subprocess.run", return_value=mock_result)
+        mocker.patch("tools.bounded_process.run_bounded", return_value=mock_result)
 
         # First call: cache miss → executes
         result1 = server.call_tool("echo", {"msg": "test"}, cache_mode="normal")
@@ -412,11 +423,11 @@ class TestCallToolCacheIntegration:
         mocker.patch("mcp_server._mcp_cache.get", side_effect=mock_get)
         mocker.patch("mcp_server._mcp_cache.set", side_effect=mock_set)
 
-        mock_result = mocker.MagicMock()
+        mock_result = mocker.MagicMock(timed_out=False, cancelled=False, stdout_truncated=False, stderr_truncated=False)
         mock_result.returncode = 0
         mock_result.stdout = "hello"
         mock_result.stderr = ""
-        mocker.patch("mcp_server.subprocess.run", return_value=mock_result)
+        mocker.patch("tools.bounded_process.run_bounded", return_value=mock_result)
 
         # First call with NO_CACHE
         server.call_tool("echo", {"msg": "nocache"}, cache_mode="no_cache")

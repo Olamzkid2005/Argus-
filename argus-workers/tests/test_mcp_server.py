@@ -1794,7 +1794,7 @@ class TestRequiredEnvDisablesATool:
                 required_env=("ARGUS_TEST_UNSET_KEY",),
             )
         )
-        spawn = mocker.patch("mcp_server.subprocess.run")
+        spawn = mocker.patch("tools.bounded_process.run_bounded")
 
         result = server.call_tool("needs-key")
 
@@ -2519,8 +2519,6 @@ class TestIntentClaimAttribution:
         assert server._claim_for_tool_call("e-1", "w-1")["goal_node_id"] == "goal-1"
 
     def test_structured_findings_from_native_tools_are_stamped(self, monkeypatch):
-        import subprocess
-
         server = self._server_with_claim(monkeypatch)
         server.register_tool(
             ToolDefinition(
@@ -2530,10 +2528,12 @@ class TestIntentClaimAttribution:
                 parameters=[{"name": "target", "type": "string"}],
             )
         )
+        from tools.bounded_process import BoundedProcessResult
+
         monkeypatch.setattr(
-            "mcp_server.subprocess.run",
-            lambda cmd, **_kw: subprocess.CompletedProcess(
-                cmd, 0, stdout="finding", stderr=""
+            "tools.bounded_process.run_bounded",
+            lambda cmd, **_kw: BoundedProcessResult(
+                returncode=0, stdout="finding", stderr=""
             ),
         )
         monkeypatch.setattr(

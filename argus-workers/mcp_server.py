@@ -2392,7 +2392,12 @@ class MCPServer:
             # Cache the result (NO_CACHE mode skips writes). Failures are never
             # cached: a transient or already-fixed failure must not be replayed
             # for the next 5 minutes in place of a real attempt.
-            if _cache_mode != CacheMode.NO_CACHE.value and success:
+            if (
+                _cache_mode != CacheMode.NO_CACHE.value
+                and success
+                and not result.timed_out
+                and not result.cancelled
+            ):
                 _mcp_cache.set(_cache_key, mcp_result.to_dict(), ttl=300)
             return mcp_result.to_dict()
 

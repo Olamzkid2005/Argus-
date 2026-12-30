@@ -361,18 +361,18 @@ class _PolicyScope:
 
 def _dispatch_real_server(monkeypatch):
     """A real MCPServer whose tool handler only records that it ran."""
-    import subprocess
     import sys
 
     import mcp_server as ms
+    from tools.bounded_process import BoundedProcessResult
 
     calls: list[list[str]] = []
 
     def fake_run(cmd, **_kwargs):
         calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return BoundedProcessResult(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(ms.subprocess, "run", fake_run)
+    monkeypatch.setattr("tools.bounded_process.run_bounded", fake_run)
     server = ms.MCPServer(tools_dir="/tmp/argus_no_such_tools_dir")
     server.register_tool(
         ms.ToolDefinition(
