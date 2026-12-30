@@ -307,7 +307,7 @@ def _normalize_legacy(
         if verified is False
         else "inconclusive"
     )
-    if raw.get("error") and verified is not True:
+    if (raw.get("error") or source.get("error")) and verified is not True:
         state = "execution_failed"
     return build_result(
         verified=verified,
