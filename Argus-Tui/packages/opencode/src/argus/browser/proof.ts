@@ -56,7 +56,12 @@ export function proofSupportsVerifiedClaim(
   if (verification.proofStatus !== ProofStatus.REPRODUCED) return false
   const controls = verification.controls?.length ?? 0
   const evidenceArtifacts = artifacts.evidenceArtifacts ?? 0
-  return controls > 0 || evidenceArtifacts > 0
+  // Persisted verifier evidence references (for example Blitz proof artifacts)
+  // are captured evidence just like an evidence package artifact.
+  const evidenceRefs = (verification.evidenceRefs ?? []).filter(
+    (ref) => typeof ref === "string" && ref.trim().length > 0,
+  ).length
+  return controls > 0 || evidenceArtifacts > 0 || evidenceRefs > 0
 }
 
 /** The status a verifier result claims, or the honest default for its outcome. */

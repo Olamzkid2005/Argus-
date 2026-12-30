@@ -215,6 +215,7 @@ export class ReportGenerator {
         ...finding.verificationResult.cleanup,
         detail: redactSecrets(finding.verificationResult.cleanup.detail),
       } : undefined,
+      evidenceRefs: finding.verificationResult.evidenceRefs?.map((ref) => redactSecrets(ref)),
     } : undefined
     return {
       ...finding,

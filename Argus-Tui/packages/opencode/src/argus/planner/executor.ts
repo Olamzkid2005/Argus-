@@ -18,6 +18,8 @@ import { renderPlanningSkillGuidance } from "../skills/sanitize"
 import type { LoadedSkill, SkillReference } from "../skills/types"
 import { runBlitzPhase, type BlitzObserver } from "./blitz-phase"
 import { reportInternalFailure } from "../self-maintenance"
+import { verificationResultFromBlitzProof } from "../engagement/blitz-proof"
+import { proofSupportsVerifiedClaim } from "../browser/proof"
 
 /** Shape of the LLM block sent to the worker in `agent_init`. */
 type AgentInitLlm = WorkerLlmConfig
@@ -442,12 +444,23 @@ export function normalizeParsedFinding(raw: unknown, tool: string, phaseId: stri
   const now = new Date().toISOString()
   const str = (key: string): string | undefined =>
     typeof r[key] === "string" && (r[key] as string).length > 0 ? (r[key] as string) : undefined
+  // Preserve only the complete, supervisor-persisted proof record. Raw
+  // camelCase proof fields or a bare `confirmed` status are never trusted.
+  const verificationResult = verificationResultFromBlitzProof(r)
+  const proofBacked = proofSupportsVerifiedClaim(verificationResult)
+  const rawStatus = (str("status") ?? "PENDING").trim().toUpperCase()
+  const status: NormalizedFinding["status"] =
+    rawStatus === "REJECTED" || rawStatus === "DISMISSED"
+      ? rawStatus
+      : proofBacked
+        ? "CONFIRMED"
+        : "PENDING"
   return {
     id: str("id") ?? `find-${tool}-${crypto.randomUUID()}`,
     title: str("title") ?? `${tool} finding`,
     severity: coerceSeverity(r.severity),
     confidence: coerceConfidence(r.confidence),
-    status: (str("status") ?? "PENDING") as NormalizedFinding["status"],
+    status,
     description: str("description") ?? "",
     subtype: str("subtype"),
     cve: str("cve"),
@@ -461,6 +474,7 @@ export function normalizeParsedFinding(raw: unknown, tool: string, phaseId: stri
     // why the report could only repeat the severity label.
     evidence: (r.evidence as NormalizedFinding["evidence"]) ?? undefined,
     responseEvidence: responseEvidenceFrom(r),
+    ...(verificationResult ? { verificationResult } : {}),
     created_at: str("created_at") ?? now,
     updated_at: str("updated_at") ?? now,
   }
