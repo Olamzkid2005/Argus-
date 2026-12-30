@@ -18,8 +18,6 @@ import { existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { currentRunContext } from "../engagement/run-context"
-
 function projectRoot(): string {
   let dir = dirname(fileURLToPath(import.meta.url))
   for (let i = 0; i < 12; i++) {
@@ -32,6 +30,8 @@ function projectRoot(): string {
 }
 
 export interface NativeToolActivity {
+  /** Session-bound engagement id that owns and authorizes this tool run. */
+  engagementId: string
   tool: string
   target?: unknown
   success: boolean
@@ -45,8 +45,10 @@ export interface NativeToolActivity {
 
 /** Build the supervision activity payload for one native tool run. */
 export function buildNativeActivityPayload(activity: NativeToolActivity): Record<string, unknown> | undefined {
-  const context = currentRunContext()
-  const engagementId = context?.engagementId ?? ""
+  const engagementId = typeof activity.engagementId === "string" ? activity.engagementId.trim() : ""
+  // No fallback to the process-global run context, `ARGUS_ENGAGEMENT_ID` or the
+  // on-disk pointer: those are shared between sessions. An unattributed call
+  // records nothing instead of attaching a stale engagement.
   if (!engagementId) return undefined
   const target = typeof activity.target === "string" ? activity.target : ""
   const kind = activity.kind ?? "tool_call"

@@ -1583,12 +1583,20 @@ export function runRegistryInvocation(
 ): RegistryToolResult {
   const result = runRegistryInvocationInner(spec, params, engagement)
   recordNativeToolActivity({
+    engagementId: engagement?.engagementId ?? "",
     tool: spec.toolName,
     target: params["target"],
     success: result.success,
     error: result.error,
+    kind: isPolicyRefusal(result) ? "blocked" : undefined,
   })
   return result
+}
+
+/** A preflight refusal is a policy denial, not a tool crash. */
+function isPolicyRefusal(result: RegistryToolResult): boolean {
+  if (result.success) return false
+  return /^(?:refusing to run|network access refused)\b/.test(result.error ?? "")
 }
 
 /**
@@ -1716,10 +1724,12 @@ export function runRegistryInvocationAsync(
 ): Promise<RegistryToolResult> {
   return runRegistryInvocationAsyncInner(spec, params, engagement).then((result) => {
     recordNativeToolActivity({
+      engagementId: engagement?.engagementId ?? "",
       tool: spec.toolName,
       target: params["target"],
       success: result.success,
       error: result.error,
+      kind: isPolicyRefusal(result) ? "blocked" : undefined,
     })
     return result
   })
