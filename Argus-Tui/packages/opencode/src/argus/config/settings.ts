@@ -109,8 +109,8 @@ const ENABLED_DISABLED: SettingChoice[] = [
 ]
 
 const SCOPE_MODES: SettingChoice[] = [
-  { value: "allowlist", label: "ALLOWLIST (default, fail-closed)" },
   { value: "warn", label: "WARN (legacy; does not authorize)" },
+  { value: "allowlist", label: "ALLOWLIST (default, fail-closed)" },
   { value: "open", label: "OPEN (legacy; does not authorize)" },
 ]
 

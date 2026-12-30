@@ -30,14 +30,23 @@ const mockBridge = {
 // hangs on a network-less runner or throws. The stub below is restored in
 // afterAll because bun shares one process across test files.
 const realSuggestReplan = LLMPlannerService.prototype.suggestReplan
+const savedScopeMode = process.env.ARGUS_SCOPE_MODE
+const savedAllowedTargets = process.env.ARGUS_ALLOWED_TARGETS
 
 beforeAll(() => {
   dbDir = mkdtempSync(join(tmpdir(), "argus-flow-test-"))
   LLMPlannerService.prototype.suggestReplan = async () => null
+  process.env.ARGUS_SCOPE_MODE = "allowlist"
+  process.env.ARGUS_ALLOWED_TARGETS =
+    "pipeline-test.com,error-test.com,progress-test.com,lifecycle-test.com,test-target.com,example.com"
 })
 
 afterAll(() => {
   LLMPlannerService.prototype.suggestReplan = realSuggestReplan
+  if (savedScopeMode === undefined) delete process.env.ARGUS_SCOPE_MODE
+  else process.env.ARGUS_SCOPE_MODE = savedScopeMode
+  if (savedAllowedTargets === undefined) delete process.env.ARGUS_ALLOWED_TARGETS
+  else process.env.ARGUS_ALLOWED_TARGETS = savedAllowedTargets
   try { rmSync(dbDir, { recursive: true, force: true }) } catch {}
 })
 

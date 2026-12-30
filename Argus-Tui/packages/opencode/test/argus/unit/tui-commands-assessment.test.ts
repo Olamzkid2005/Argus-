@@ -28,8 +28,11 @@ describe("assess/recon command handlers", () => {
     expect(output).toContain("Assessment completed")
   })
 
-  it("/scan is not a registered pipeline starter", () => {
-    expect(findArgusTuiCommand("scan")).toBeUndefined()
+  it("/scan resolves to the assess pipeline starter", () => {
+    const scan = findArgusTuiCommand("scan")
+    expect(scan).toBeDefined()
+    expect(scan!.name).toBe("assess")
+    expect(scan!.slashes).toContain("scan")
   })
 
   it("/recon launches recon mode", async () => {

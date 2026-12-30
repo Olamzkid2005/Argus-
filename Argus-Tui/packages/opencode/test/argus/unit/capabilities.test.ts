@@ -753,8 +753,8 @@ describe("runtime capability catalogue", () => {
     const oldBlocked = process.env.ARGUS_BLOCKED_TARGETS
     try {
       process.env.PATH = `${dir}:${oldPath ?? ""}`
-      process.env.ARGUS_SCOPE_MODE = "warn"
-      delete process.env.ARGUS_ALLOWED_TARGETS
+      process.env.ARGUS_SCOPE_MODE = "allowlist"
+      process.env.ARGUS_ALLOWED_TARGETS = "probe.example"
       delete process.env.ARGUS_BLOCKED_TARGETS
       for (let i = 0; i < 8; i++) nativeToolHealth.recordFailure(id, "simulated native failure", undefined, 1)
       const record = nativeToolHealth.getToolStatus(id)!
