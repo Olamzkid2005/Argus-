@@ -23,6 +23,11 @@ import {
   suggestRegisteredTools,
   type CapabilityCatalogue,
 } from "../argus/capabilities/catalog"
+import {
+  describeTwinjarIntegration,
+  twinjarSnapshotFromExtra,
+  twinjarToolName,
+} from "../argus/integrations/twinjar"
 
 const DESCRIPTION = `Inspect what this agent can actually do in the current runtime.
 
@@ -72,6 +77,8 @@ type Extra = {
   enabledToolIDs?: unknown
   mcpToolIDs?: unknown
   effectivePermission?: unknown
+  /** Snapshot of the `twinjar` MCP server state supplied by SessionTools. */
+  twinjar?: unknown
 }
 
 function stringList(value: unknown): string[] | undefined {
@@ -158,6 +165,10 @@ export const ArgusCapabilitiesTool = Tool.define<typeof Parameters, Metadata, Ag
             : (agent?.permission ?? [])
           const catalogue = catalogueFrom(ctx.agent, rules, extra)
           const summary = catalogue.summary
+          // Optional external integrations are reported from live MCP state and
+          // local prerequisite probes, never presented as executable unless the
+          // server is actually connected and the role permits the tool.
+          const twinjar = describeTwinjarIntegration(twinjarSnapshotFromExtra(extra.twinjar))
 
           const result = (payload: Record<string, unknown>, success = true) => ({
             title: success
@@ -169,6 +180,7 @@ export const ArgusCapabilitiesTool = Tool.define<typeof Parameters, Metadata, Ag
                 role: ctx.agent,
                 source: "runtime",
                 authorization: { grants_execution: false },
+                integrations: { twinjar },
                 ...payload,
               },
               null,
@@ -219,12 +231,21 @@ export const ArgusCapabilitiesTool = Tool.define<typeof Parameters, Metadata, Ag
             }
             const entry = capabilityForTool(catalogue, tool)
             const found = entry.registered
+            const twinjarTool = twinjarToolName(tool) !== undefined
+            const twinjarNote = !found && twinjarTool ? { twinjar } : {}
             return result({
               found,
               tool,
               capability: compact(entry),
               ...(found ? {} : { suggestions: suggestRegisteredTools(catalogue, tool) }),
-              ...(found ? {} : { error: `Tool '${tool}' is not registered.` }),
+              ...(found
+                ? {}
+                : {
+                    error: twinjarTool
+                      ? `Tool '${tool}' is not registered: Twinjar state is '${twinjar.state}' (${twinjar.reason})`
+                      : `Tool '${tool}' is not registered.`,
+                  }),
+              ...twinjarNote,
             })
           }
 

@@ -15,6 +15,7 @@ import { PROJECT_ROOT } from "../shared/path"
 import { ToolRegistry } from "../workflows/tool-registry"
 import { LLMPlannerService } from "../planner/llm-service"
 import { SECURITY_ROLES, describePermissionSurface } from "../agents/security-roles"
+import { TWINJAR_MIN_NODE_MAJOR, probeTwinjarPrerequisites } from "../integrations/twinjar"
 import {
   ALLOW_AMBIENT_ENV_VAR,
   ignoredAmbientLlmEnvVars,
@@ -108,6 +109,7 @@ export async function doctorCommand(options?: {
     configValidationCheck(),
     securityAgentsCheck(),
     dnsCheck(),
+    twinjarCheck(),
   ])
   const phase2: CheckResult[] = await Promise.all([
     mcpCheck(options?.workersPath, options?.pythonPath, {
@@ -143,6 +145,7 @@ export async function doctorCommand(options?: {
     "Toolchain",
     "Zword (optional)",
     "Security Agents",
+    "Twinjar (optional)",
   ]
   const results: CheckResult[] = order.map((name) => byName.get(name)!)
 
@@ -152,6 +155,39 @@ export async function doctorCommand(options?: {
   }
 
   return results
+}
+
+function twinjarCheck(): CheckResult {
+  // Optional external MCP capability: a missing prerequisite is a WARN, never a
+  // FAIL, because Argus must remain fully usable without Twinjar.
+  const prereq = probeTwinjarPrerequisites()
+  const issues: string[] = []
+  if (!prereq.node.ok) {
+    issues.push(
+      prereq.node.version
+        ? `Node.js ${prereq.node.version} is older than Twinjar's required v${TWINJAR_MIN_NODE_MAJOR}`
+        : `Node.js v${TWINJAR_MIN_NODE_MAJOR}+ was not found on PATH`,
+    )
+  }
+  if (!prereq.npx.ok) issues.push("npx was not found on PATH")
+  if (issues.length > 0) {
+    return {
+      name: "Twinjar (optional)",
+      status: "WARN",
+      message:
+        `${issues.join("; ")}. Twinjar is optional — Argus works without it. ` +
+        "Install Node.js 22+ with npx to enable authenticated traffic recording/replay.",
+    }
+  }
+  return {
+    name: "Twinjar (optional)",
+    status: "PASS",
+    message:
+      `Node.js ${prereq.node.version} and npx (${prereq.npx.path ?? "npx"}) available. ` +
+      "MCP server 'twinjar' is enabled by default in Argus sessions " +
+      "(disable with mcp.twinjar.enabled=false). Browser pairing and recorded traffic are " +
+      "reported by the twinjar_status tool inside a session; the /mcps dialog shows server status.",
+  }
 }
 
 export function securityAgentsCheck(): CheckResult {

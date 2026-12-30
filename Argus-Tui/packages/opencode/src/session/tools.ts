@@ -10,10 +10,32 @@ import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 
 import { Plugin } from "@/plugin"
-import { readEngagementBinding, type EngagementBinding } from "@/argus/engagement/session-binding"
+import {
+  readEngagementBinding,
+  resolveSessionBinding,
+  type EngagementBinding,
+  type SessionBindingStore,
+} from "@/argus/engagement/session-binding"
 import { enforceRepairBoundary, readRepairBinding } from "@/argus/repair/boundary"
 import { clearAutoBriefCache } from "@/argus/prompt/auto-brief-cache"
 import { recordFreeflowToolFailure } from "@/argus/investigation/supervision-bridge"
+import { recordNativeToolActivity } from "@/argus/security/runtime-telemetry"
+import {
+  TWINJAR_SERVER_NAME,
+  TWINJAR_SETUP_TOOLS,
+  twinjarSnapshotFromMcpStatus,
+  twinjarToolName,
+  type TwinjarToolName,
+} from "@/argus/integrations/twinjar"
+import {
+  captureTwinjarObservation,
+  resolveTwinjarRecordContext,
+  twinjarResultText,
+  validateTwinjarCall,
+  validateTwinjarOutputScope,
+  type TwinjarCallDecision,
+  type TwinjarRecordedResult,
+} from "@/argus/integrations/twinjar-runtime"
 
 function readRepairBindingSafe(metadata: unknown) {
   try {
@@ -27,16 +49,24 @@ function readRepairBindingSafe(metadata: unknown) {
 }
 import type { TaskPromptOps } from "@/tool/task"
 import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { MessageV2 } from "./message-v2"
 import { Session } from "./session"
 import { SessionProcessor } from "./processor"
-import { PartID } from "./schema"
+import { PartID, type SessionID } from "./schema"
 import { Log } from "@opencode-ai/core/util/log"
 import { EffectBridge } from "@/effect/bridge"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 
 const log = Log.create({ service: "session.tools" })
+
+function mcpTextResult(text: string, isError: boolean) {
+  return {
+    content: [{ type: "text" as const, text }],
+    isError,
+    metadata: { success: !isError, ...(isError ? { error: text } : {}) },
+  }
+}
 
 export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
@@ -73,6 +103,63 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // registry itself, so the ids travel in the tool context.
   const mcpTools = yield* mcp.tools()
   const mcpToolIDs = Object.keys(mcpTools)
+  const mcpStatuses = yield* mcp.status()
+  const twinjarSnapshot = twinjarSnapshotFromMcpStatus(mcpStatuses[TWINJAR_SERVER_NAME])
+
+  // Resolve the validated engagement binding for a Twinjar call. Identity is
+  // always the session's own validated binding (never model input or env).
+  const resolveTwinjarBinding = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const maybeService = yield* Effect.serviceOption(Session.Service)
+    if (Option.isNone(maybeService)) {
+      return {
+        ok: false as const,
+        error: "no session context is available to resolve a validated engagement",
+      }
+    }
+    return yield* resolveSessionBinding(maybeService.value as unknown as SessionBindingStore, sessionID).pipe(
+      Effect.map((binding) => ({ ok: true as const, binding: binding ?? undefined })),
+      Effect.catch((error) =>
+        Effect.succeed({
+          ok: false as const,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      ),
+    )
+  })
+
+  const preflightTwinjar = Effect.fnUntraced(function* (
+    tool: TwinjarToolName,
+    args: Record<string, unknown>,
+    sessionID: SessionID,
+  ) {
+    // Setup tools (`status`, `connect_browser`) neither read recorded traffic
+    // nor send a request, so they need no engagement binding and must work even
+    // when no session store is available.
+    let binding: EngagementBinding | undefined
+    if (!TWINJAR_SETUP_TOOLS.has(tool)) {
+      const bindingResult = yield* resolveTwinjarBinding(sessionID)
+      if (!bindingResult.ok) {
+        return { ok: false as const, error: `refusing twinjar_${tool}: ${bindingResult.error}` }
+      }
+      binding = bindingResult.binding
+    }
+    const needsRecorded = tool === "send_request" || tool === "compare_accounts"
+    const requestId = typeof args.request === "string" ? args.request.trim() : ""
+    let recorded: TwinjarRecordedResult | undefined
+    if (needsRecorded && requestId) {
+      const clients = yield* mcp.clients()
+      recorded = yield* Effect.promise(() =>
+        resolveTwinjarRecordContext(clients[TWINJAR_SERVER_NAME], requestId),
+      )
+    }
+    const decision: TwinjarCallDecision = validateTwinjarCall({
+      binding,
+      tool,
+      args,
+      recorded,
+    })
+    return decision
+  })
   const toolIDs = [...(yield* registry.ids()), ...mcpToolIDs]
   const registryTools = yield* registry.tools({
     modelID: ProviderV2.ModelID.make(input.model.api.id),
@@ -100,6 +187,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       effectivePermission,
       engagementId: engagement?.engagementId,
       engagementTarget: engagement?.target,
+      twinjar: twinjarSnapshot,
       repairBinding: readRepairBindingSafe(input.session.metadata),
     },
     agent: input.agent.name,
@@ -221,6 +309,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   for (const [key, item] of Object.entries(mcpTools)) {
     const execute = item.execute
     if (!execute) continue
+    // Twinjar is an external MCP server named `twinjar`; its tools are the six
+    // `twinjar_*` ids. Governance only applies to those ids, leaving every
+    // other MCP tool on the unchanged path.
+    const twinjarName = twinjarToolName(key)
 
     const schema = yield* Effect.promise(() => Promise.resolve(asSchema(item.inputSchema).jsonSchema))
     const transformed = ProviderTransform.schema(input.model, schema)
@@ -243,7 +335,73 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           )
           const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.gen(function* () {
             yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
-            return yield* Effect.promise(() => execute(args, opts))
+            if (!twinjarName) return yield* Effect.promise(() => execute(args, opts))
+
+            const callArgs = (args ?? {}) as Record<string, unknown>
+            const decision = yield* preflightTwinjar(twinjarName, callArgs, input.session.id)
+            if (!decision.ok) {
+              recordNativeToolActivity({
+                tool: key,
+                target: engagement?.target,
+                success: false,
+                error: decision.error,
+                kind: "blocked",
+              })
+              return mcpTextResult(decision.error, true) as any
+            }
+
+            const raw = (yield* Effect.promise(() => execute(decision.args, opts))) as any
+            const rawText = twinjarResultText(raw)
+            if (decision.context.postcheck) {
+              const scope = validateTwinjarOutputScope({
+                tool: twinjarName,
+                output: rawText,
+                binding: decision.context.binding,
+              })
+              if (!scope.ok) {
+                recordNativeToolActivity({
+                  tool: key,
+                  target: decision.context.url ?? decision.context.engagementTarget,
+                  success: false,
+                  error: scope.error,
+                  kind: "blocked",
+                })
+                return mcpTextResult(scope.error, true) as any
+              }
+            }
+
+            if (!raw.isError && decision.context.evidence && decision.context.engagementId) {
+              const captured = yield* Effect.promise(() =>
+                captureTwinjarObservation({
+                  engagementId: decision.context.engagementId as string,
+                  agent: ctx.agent,
+                  sessionID: ctx.sessionID,
+                  tool: twinjarName,
+                  args: decision.args,
+                  context: decision.context,
+                  output: rawText,
+                }),
+              )
+              raw.metadata = {
+                ...(raw.metadata ?? {}),
+                twinjar_evidence: captured.ok
+                  ? {
+                      package_id: captured.packageId,
+                      artifact: captured.artifactPath,
+                      manifest: captured.manifestPath,
+                    }
+                  : { error: captured.error },
+              }
+            }
+
+            const failed = Boolean(raw.isError)
+            recordNativeToolActivity({
+              tool: key,
+              target: decision.context.url ?? decision.context.engagementTarget,
+              success: !failed,
+              error: failed ? rawText.slice(0, 300) : undefined,
+            })
+            return raw
           }).pipe(
             Effect.withSpan("Tool.execute", {
               attributes: {

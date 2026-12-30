@@ -24,6 +24,7 @@ import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { containsPath, type InstanceContext } from "../project/instance-context"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
+import { applyArgusDefaultMcpServers } from "../argus/integrations/twinjar"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 import { ConfigAgent } from "./agent"
@@ -783,6 +784,13 @@ export const layer = Layer.effect(
         if (Flag.OPENCODE_DISABLE_PRUNE) {
           result.compaction = { ...result.compaction, prune: false }
         }
+
+        // Argus's optional external capabilities are registered through the
+        // same MCP map as any user-configured server. Twinjar is enabled by
+        // default in Argus mode; an explicit entry or `{ enabled: false }`
+        // toggle still wins, and a missing binary/server never blocks startup
+        // (the MCP layer isolates per-server failures).
+        result.mcp = applyArgusDefaultMcpServers(result.mcp as any, process.env.ARGUS_MODE === "1") as any
 
         return {
           config: result,
