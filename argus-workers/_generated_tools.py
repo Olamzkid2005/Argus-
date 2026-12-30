@@ -493,6 +493,7 @@ _register(ToolDefinition(
     ToolParameter(name="payload", description="Payload used in the original finding (for sqli and xss verification)", flag="--payload"),
     ToolParameter(name="endpoint", description="Specific endpoint URL where the finding was detected (defaults to target)", flag="--endpoint"),
     ToolParameter(name="engagement_id", description="Engagement ID for logging", flag="--engagement-id"),
+    ToolParameter(name="finding_id", description="Finding ID this verification result belongs to", flag="--finding-id"),
 ],
     timeout=60,
     signal_quality=SignalQuality.CONFIRMED,

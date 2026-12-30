@@ -37,6 +37,14 @@ export interface ToolResult {
   success: boolean
   data: unknown
   /**
+   * Typed verification envelope for the finding_verifier tool (F-10).
+   * Present whenever the worker returned a verification result, including a
+   * malformed one, so callers never infer a verdict from raw text.
+   */
+  verification?: import("./verification-contract").VerificationResult
+  /** Stable structured error class from JSON-RPC error.data.error_type. */
+  errorType?: string
+  /**
    * Findings parsed by the worker's parser for this tool (`meta.data.structured`
    * on the MCP response). These — not `data` — are the findings; `data` is the
    * raw tool text, which is frequently just a CLI error.

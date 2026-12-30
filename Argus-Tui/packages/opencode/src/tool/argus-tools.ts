@@ -429,7 +429,17 @@ export function checkNativeScope(target: unknown): { ok: true } | { ok: false; r
     }
   }
   const mode = scope.mode
-  if (mode !== "allowlist" && mode !== "enforce") return { ok: true }
+  // F-01: legacy warn/open/unset modes never authorize a native target.
+  // Every network-capable native tool is allowlist-only, matching the shell
+  // and worker gates.
+  if (mode !== "allowlist" && mode !== "enforce") {
+    return {
+      ok: false,
+      reason:
+        `refusing to run: no explicit allowlist scope is active (scope mode '${mode || "unset"}'). ` +
+        `Set security.scope.mode: allowlist and add the target to security.scope.allowed_targets.`,
+    }
+  }
   // Fail closed: an enforcement mode with no usable allowlist authorizes nothing.
   if (scope.allowed.length === 0) {
     return {
@@ -920,10 +930,9 @@ const OPERATIONAL_ENV_VARS: readonly string[] = [
   ALLOWED_TARGETS_ENV_VAR,
   BLOCKED_TARGETS_ENV_VAR,
   "ARGUS_ALLOW_INTERNAL_TARGETS",
-  // The documented unscoped opt-in: when the native gate allowed a target only
-  // because ARGUS_ALLOW_UNSCOPED was set, the child guard sees no allowlist and
-  // would otherwise fail closed on the very target the gate just approved.
-  "ARGUS_ALLOW_UNSCOPED",
+  // ARGUS_ALLOW_UNSCOPED is deliberately NOT forwarded: F-01 requires that a
+  // child agent cannot inherit or expand a parent's unscoped bypass. Oracle
+  // children stay allowlist-scoped like the parent gate.
 ]
 
 /**

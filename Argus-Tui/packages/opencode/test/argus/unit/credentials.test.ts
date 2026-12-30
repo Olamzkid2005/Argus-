@@ -213,5 +213,75 @@ describe("CredentialStore warning hygiene", () => {
   })
 })
 
+describe("CredentialStore.inspect (F-09)", () => {
+  const makePath = (name: string): string =>
+    join(mkdtempSync(join(tmpdir(), "argus-creds-inspect-")), name)
+
+  function withKey<T>(key: Buffer | null, fn: () => T): T {
+    const original = EncryptionManager.loadKeySync
+    ;(EncryptionManager as any).loadKeySync = () => key
+    try {
+      return fn()
+    } finally {
+      ;(EncryptionManager as any).loadKeySync = original
+    }
+  }
+
+  test("absent file is reported as absent, not a load error", () => {
+    const path = makePath("missing.json")
+    const inspection = new CredentialStore(path).inspect()
+    expect(inspection.state).toBe("absent")
+    expect(inspection.path).toBe(path)
+  })
+
+  test("plaintext file reports role count, not secret values", () => {
+    const path = makePath("plaintext.json")
+    writeFileSync(
+      path,
+      JSON.stringify({ roles: { admin: { username: "a", password: "super-secret-value" } } }),
+    )
+    const inspection = new CredentialStore(path).inspect()
+    expect(inspection.state).toBe("plaintext")
+    expect(inspection.roleCount).toBe(1)
+    expect(JSON.stringify(inspection)).not.toContain("super-secret-value")
+  })
+
+  test("corrupt JSON is reported as corrupt with an error, never absent", () => {
+    const path = makePath("corrupt.json")
+    writeFileSync(path, "{not valid json")
+    const inspection = new CredentialStore(path).inspect()
+    expect(inspection.state).toBe("corrupt")
+    expect(inspection.error).toBeTruthy()
+  })
+
+  test("encrypted file without the master key is distinguished from absent/corrupt", () => {
+    const path = makePath("encrypted.json")
+    const key = Buffer.alloc(32, 5)
+    writeFileSync(
+      path,
+      EncryptionManager.encryptCredentials(
+        Buffer.from(JSON.stringify({ roles: { admin: { username: "a", password: "p" } } })),
+        key,
+      ),
+    )
+    expect(withKey(null, () => new CredentialStore(path).inspect()).state).toBe("encrypted_no_key")
+  })
+
+  test("encrypted file with the master key reports role count", () => {
+    const path = makePath("encrypted-ok.json")
+    const key = Buffer.alloc(32, 6)
+    writeFileSync(
+      path,
+      EncryptionManager.encryptCredentials(
+        Buffer.from(JSON.stringify({ roles: { admin: { username: "a", password: "p" } } })),
+        key,
+      ),
+    )
+    const inspection = withKey(key, () => new CredentialStore(path).inspect())
+    expect(inspection.state).toBe("encrypted")
+    expect(inspection.roleCount).toBe(1)
+  })
+})
+
 import { afterAll } from "bun:test"
 afterAll(() => { delete process.env.ARGUS_ALLOW_PLAINTEXT_FALLBACK })

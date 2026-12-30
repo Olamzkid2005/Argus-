@@ -2456,10 +2456,12 @@ class TestIntentClaimAttribution:
         captured = {}
 
         def fake_run(cmd, **_kwargs):
-            captured["cmd"] = cmd
-            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+            from tools.bounded_process import BoundedProcessResult
 
-        monkeypatch.setattr("mcp_server.subprocess.run", fake_run)
+            captured["cmd"] = cmd
+            return BoundedProcessResult(0, stdout="ok", stderr="")
+
+        monkeypatch.setattr("tools.bounded_process.run_bounded", fake_run)
 
         result = server.call_tool(
             "fake_agent_tool",
@@ -2489,13 +2491,14 @@ class TestIntentClaimAttribution:
         )
 
         captured = {}
-        monkeypatch.setattr(
-            "mcp_server.subprocess.run",
-            lambda cmd, **_kw: (
-                captured.setdefault("cmd", cmd),
-                subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr=""),
-            )[1],
-        )
+
+        def fake_run(cmd, **_kw):
+            from tools.bounded_process import BoundedProcessResult
+
+            captured.setdefault("cmd", cmd)
+            return BoundedProcessResult(0, stdout="ok", stderr="")
+
+        monkeypatch.setattr("tools.bounded_process.run_bounded", fake_run)
 
         server.call_tool(
             "fake_agent_tool",
@@ -2750,10 +2753,12 @@ class TestMCPWorkerPythonInterpreter:
         captured = {}
 
         def fake_run(cmd, **_kwargs):
-            captured["cmd"] = cmd
-            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+            from tools.bounded_process import BoundedProcessResult
 
-        monkeypatch.setattr("mcp_server.subprocess.run", fake_run)
+            captured["cmd"] = cmd
+            return BoundedProcessResult(0, stdout="ok", stderr="")
+
+        monkeypatch.setattr("tools.bounded_process.run_bounded", fake_run)
 
         result = server.call_tool("python-probe", {}, cache_mode="no_cache")
 

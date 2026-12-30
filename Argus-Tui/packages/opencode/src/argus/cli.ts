@@ -8,6 +8,7 @@ import { verifyCommand } from "./commands/verify"
 import { evidenceCommand } from "./commands/evidence"
 import { configCommand } from "./commands/config"
 import { encryptionCommand } from "./commands/encryption"
+import { specCommand } from "./commands/spec"
 import { Feature, getFeatureFlags } from "./config/feature-flags"
 import { MCP_WORKER_PATH } from "./shared/path"
 
@@ -453,29 +454,40 @@ export const ArgusEncryptionCommand = {
   },
 }
 
-export const ArgusDecryptCommand = {
-  command: "decrypt",
-  describe: "Emergency plaintext export of an encrypted engagement database",
+export const ArgusSpecCommand = {
+  command: "spec [action] [argument]",
+  describe: "Inspect the SPEC experience catalogue (list, show, stats, recall, audit)",
   builder: (yargs: Argv) =>
     yargs
-      .option("engagement", {
-        alias: "e",
-        describe: "Engagement ID to decrypt",
+      .positional("action", {
+        describe: "Action: list, show, stats, recall, audit",
         type: "string",
-        demandOption: true,
+        default: "list",
+        choices: ["list", "show", "stats", "recall", "audit"] as const,
       })
-      .option("output", {
-        alias: "o",
-        describe: "Output directory for the decrypted SQLite file",
+      .positional("argument", {
+        describe: "Experience id (show) or objective (recall)",
         type: "string",
-        demandOption: true,
-      }),
+      })
+      .option("json", { describe: "Request JSON output", type: "boolean", default: false })
+      .option("engagement-id", { describe: "Tenant engagement id", type: "string" })
+      .option("limit", { describe: "Maximum records", type: "number" })
+      .option("category", { describe: "Recall category filter", type: "string" })
+      .option("local", { describe: "Use the local SQLite catalogue", type: "boolean", default: false }),
   handler: async (argv: Record<string, unknown>) => {
-    const engagement = argv.engagement as string
-    const output = argv.output as string
-    const result = await encryptionCommand("decrypt", { engagement, output })
-      .catch((e: Error) => `[Argus] decrypt error: ${e.message}`)
-    process.stdout.write(result + "\n")
+    const parts: string[] = [String(argv.action ?? "list")]
+    if (argv.argument !== undefined) {
+      const argument = String(argv.argument)
+      // A recall objective with spaces must reach Python as one positional.
+      parts.push(argv.action === "recall" ? JSON.stringify(argument) : argument)
+    }
+    if (argv.json) parts.push("--json")
+    if (argv.engagementId) parts.push("--engagement-id", String(argv.engagementId))
+    if (argv.limit !== undefined) parts.push("--limit", String(argv.limit))
+    if (argv.category) parts.push("--category", String(argv.category))
+    if (argv.local) parts.push("--local")
+    const output = await specCommand(parts.join(" "))
+    process.stdout.write(output + "\n")
   },
 }
 

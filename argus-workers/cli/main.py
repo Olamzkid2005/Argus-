@@ -774,10 +774,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     spec_audit = spec_sub.add_parser(
         "audit",
-        help="List stored rows whose evidence engagement differs from their source",
+        help=(
+            "List provenance mismatches, or with --reconcile audit/quarantine "
+            "records citing dangling verification proofs"
+        ),
     )
     spec_audit.add_argument("--json", action="store_true")
     spec_audit.add_argument("--local", action="store_true")
+    spec_audit.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="Audit records citing missing/invalid verification results (dry-run unless --apply)",
+    )
+    spec_audit.add_argument(
+        "--apply",
+        action="store_true",
+        help="With --reconcile, quarantine dangling-proof records instead of only reporting them",
+    )
 
     spec_remember = spec_sub.add_parser(
         "remember",

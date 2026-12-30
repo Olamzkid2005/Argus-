@@ -381,6 +381,21 @@ class FindingNormalizer:
             # Estimate false positive likelihood
             fp_likelihood = self._estimate_fp_likelihood(raw_finding, source_tool)
 
+            # Framework-grounded classification fields (MITRE CWE, OWASP
+            # Top 10 2021, CVSS v3.1 reference score).
+            classification = {}
+            try:
+                from tools.framework_classifier import classify_finding
+
+                classification = classify_finding(
+                    {
+                        **raw_finding,
+                        "type": normalized_type,
+                    }
+                )
+            except Exception as cls_err:  # noqa: BLE001 - classification is additive
+                logger.debug("Framework classification skipped for %s: %s", normalized_type, cls_err)
+
             # Create VulnerabilityFinding
             finding = VulnerabilityFinding(
                 type=normalized_type,
@@ -392,9 +407,9 @@ class FindingNormalizer:
                 evidence_strength=evidence_strength,
                 fp_likelihood=fp_likelihood,
                 repro_steps=None,
-                cvss_score=None,
-                owasp_category=None,
-                cwe_id=None,
+                cvss_score=classification.get("cvss_score"),
+                owasp_category=classification.get("owasp_category") or None,
+                cwe_id=classification.get("cwe_id") or None,
                 tool_agreement_level=None,
                 discovered_at=None,
                 engagement_id=None,

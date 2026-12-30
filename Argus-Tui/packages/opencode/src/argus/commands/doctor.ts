@@ -8,6 +8,7 @@ import { connect as tcpConnect } from "net"
 import { xdgData } from "xdg-basedir"
 import { EngagementStore } from "../engagement/store"
 import { CredentialStore } from "../engagement/credentials"
+import { TargetValidator } from "../shared/target-validator"
 import { WorkersBridge, resolveDefaultPython } from "../bridge/mcp-client"
 import { acquireSharedWorker } from "../bridge/shared-worker"
 import { PROJECT_ROOT } from "../shared/path"
@@ -518,18 +519,59 @@ async function dnsCheck(): Promise<CheckResult> {
 }
 
 function scopeCheck(): CheckResult {
-  const mode = process.env.ARGUS_SCOPE_MODE || "warn"
-  if (mode === "open") {
+  try {
+    const validator = new TargetValidator()
+    const cfg = validator.load()
+    const scope = cfg.scope
+    const state = validator.scopeConfigurationState
+    const mode = String(scope?.mode ?? "allowlist").toLowerCase()
+    const allowed = scope?.allowed_targets ?? []
+    if (state === "fail_closed") {
+      return {
+        name: "Scope Protection",
+        status: "FAIL",
+        message:
+          "Scope configuration is unreadable or invalid — failing closed (all targets denied). Fix the YAML/JSON error in argus.config.yaml or ~/.argus/config.yaml.",
+      }
+    }
+    if (mode === "warn" || mode === "open") {
+      return {
+        name: "Scope Protection",
+        status: "WARN",
+        message:
+          `Legacy unsafe scope mode '${mode}' is not authorization; Argus enforces allowlist and fails closed. ` +
+          `Set security.scope.mode: allowlist and add authorized hosts to security.scope.allowed_targets.`,
+      }
+    }
+    if (allowed.length === 0) {
+      return {
+        name: "Scope Protection",
+        status: "WARN",
+        message:
+          `Scope mode is '${mode}' but security.scope.allowed_targets is empty — all network operations will be refused (fail-closed). ` +
+          `Add authorized target host(s) in argus.config.yaml.`,
+      }
+    }
+    if ((process.env.ARGUS_ALLOW_UNSCOPED ?? "").toLowerCase() in (["1", "true", "yes"])) {
+      return {
+        name: "Scope Protection",
+        status: "WARN",
+        message:
+          `Scope allowlist has ${allowed.length} target(s), but ARGUS_ALLOW_UNSCOPED is set; the override is ignored under ` +
+          `allowlist/enforce scope, autonomous runs and production. Unset it to avoid confusion.`,
+      }
+    }
     return {
       name: "Scope Protection",
-      status: "WARN",
-      message: "Scope mode is 'open' — all targets can be scanned. Set scope.allowed_targets in argus.config.yaml for protection.",
+      status: "PASS",
+      message: `Scope mode is '${mode}' with ${allowed.length} allowed target pattern(s)`,
     }
-  }
-  return {
-    name: "Scope Protection",
-    status: "PASS",
-    message: `Scope mode is '${mode}' with target restrictions`,
+  } catch (error) {
+    return {
+      name: "Scope Protection",
+      status: "FAIL",
+      message: `Scope configuration could not be inspected: ${(error as Error).message}`,
+    }
   }
 }
 
@@ -703,21 +745,50 @@ function configValidationCheck(): CheckResult {
 
 function credCheck(): CheckResult {
   const credStore = new CredentialStore()
-  credStore.load()
-  const roles = credStore.listRoles()
-
-  if (roles.length > 0) {
-    return {
-      name: "Credentials",
-      status: "PASS",
-      message: `${roles.length} role(s) loaded: ${roles.join(", ")}`,
+  const inspection = credStore.inspect()
+  const path = inspection.path
+  switch (inspection.state) {
+    case "absent":
+      return {
+        name: "Credentials",
+        status: "WARN",
+        message: `No credentials file found at ${path}. Browser verifiers may fail for authenticated targets.`,
+      }
+    case "encrypted":
+    case "plaintext": {
+      const count = inspection.roleCount ?? 0
+      if (count > 0) {
+        return {
+          name: "Credentials",
+          status: "PASS",
+          message: `${count} role(s) available in ${inspection.state} credentials file at ${path}`,
+        }
+      }
+      return {
+        name: "Credentials",
+        status: "WARN",
+        message: `${inspection.state === "encrypted" ? "Encrypted" : "Plaintext"} credentials file exists at ${path} but has no role entries.`,
+      }
     }
-  }
-
-  return {
-    name: "Credentials",
-    status: "WARN",
-    message: "No credentials file found at " + CredentialStore.defaultPath() + ". Browser verifiers may fail for authenticated targets.",
+    case "encrypted_no_key":
+      return {
+        name: "Credentials",
+        status: "WARN",
+        message: `Encrypted credentials file exists at ${path}, but the master key is unavailable. Load the key (argus encryption init/import) or credentials cannot be used.`,
+      }
+    case "unreadable":
+      return {
+        name: "Credentials",
+        status: "WARN",
+        message: `Credentials file at ${path} is unreadable${inspection.error ? `: ${inspection.error}` : ""}.`,
+      }
+    case "corrupt":
+    default:
+      return {
+        name: "Credentials",
+        status: "WARN",
+        message: `Credentials file at ${path} is corrupt or has an invalid format${inspection.error ? `: ${inspection.error}` : ""}; it was not loaded.`,
+      }
   }
 }
 

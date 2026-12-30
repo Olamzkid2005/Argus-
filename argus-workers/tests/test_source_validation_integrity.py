@@ -373,6 +373,109 @@ class TestNoPathBypassesTheGate:
         )
         assert repo.written[0]["evidence"]["proof_status"] == "blocked"
 
+    def test_local_auto_verify_requires_the_authoritative_persisted_row(self, monkeypatch):
+        """F-03: verify_finding persists first; CONFIRMED requires that row."""
+        from cli._local_mode import _auto_verify_findings
+        from tools.verification.contracts import resolve_contract
+
+        contract = resolve_contract("sqli", implementation="python")
+        assert contract is not None
+
+        class _Repo:
+            def __init__(self):
+                self.written: list[dict] = []
+                self.finding = {
+                    "id": "f-local-proof",
+                    "type": "sqli",
+                    "severity": "HIGH",
+                    "endpoint": "http://example.test/x?id=1",
+                    "confidence": 0.3,
+                    "evidence": {},
+                    "source_tool": "nuclei",
+                }
+
+            def get_findings_by_engagement(self, engagement_id, limit=1000):
+                return [self.finding], 1
+
+            def create_finding(self, **kwargs):
+                self.written.append(kwargs)
+
+        payload = {
+            "verified": True,
+            "confidence": "high",
+            "proof_status": "reproduced",
+            "completed": True,
+            "real_http": True,
+            "reproduced": True,
+            "evidence_refs": ["evidence/local/poc.json"],
+            "control_refs": ["evidence/local/control.json"],
+            "verifier_version": contract.verifier_version,
+            "verification_result_id": "vr-local-1",
+        }
+
+        async def _verified(_finding, engagement_id=""):
+            finding = dict(_finding)
+            finding["verification"] = dict(payload)
+            return finding
+
+        import tools.finding_verifier as verifier_module
+
+        original = verifier_module.verify_finding
+        verifier_module.verify_finding = _verified
+        authoritative_row = {
+            "id": "vr-local-1",
+            "engagement_id": "eng-local",
+            "finding_id": "f-local-proof",
+            "proof_status": "reproduced",
+            "reproduced": True,
+            "supported": True,
+            "completed": True,
+            "blocked_reason": "",
+            "contract_id": contract.contract_id,
+            "contract_version": contract.version,
+            "verifier_id": contract.verifier_id,
+            "verifier_version": contract.verifier_version,
+            "evidence": {
+                "real_http": True,
+                "proof_status": "reproduced",
+                "contract_id": contract.contract_id,
+                "contract_version": contract.version,
+                "verifier_id": contract.verifier_id,
+                "verifier_version": contract.verifier_version,
+                "reproduced": True,
+            },
+            "authorization_context": {"authorized": True},
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "evidence_refs": ["evidence/local/poc.json"],
+            "control_refs": ["evidence/local/control.json"],
+            "artifacts": [],
+        }
+        monkeypatch.setattr(
+            "spec.verification_authority.load_verification_record",
+            lambda _result_id: authoritative_row,
+        )
+        try:
+            _auto_verify_findings(_Repo(), "eng-local")
+            # Without a persisted row id the same payload must stay PENDING.
+            repo_missing = _Repo()
+            payload.pop("verification_result_id")
+            _auto_verify_findings(repo_missing, "eng-local")
+        finally:
+            verifier_module.verify_finding = original
+
+        # Re-run the success case with the id restored for the CONFIRMED check.
+        payload["verification_result_id"] = "vr-local-1"
+        repo_ok = _Repo()
+        verifier_module.verify_finding = _verified
+        try:
+            _auto_verify_findings(repo_ok, "eng-local")
+        finally:
+            verifier_module.verify_finding = original
+
+        assert repo_ok.written[0]["status"] == "CONFIRMED"
+        assert repo_ok.written[0]["evidence"]["verification_result_id"] == "vr-local-1"
+        assert repo_missing.written[0]["status"] == "PENDING"
+
 
 # ── 4 & 5. Source interactions: caller controls and downstream mitigation ──
 

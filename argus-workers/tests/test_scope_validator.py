@@ -153,23 +153,23 @@ class TestValidateTargetScope:
         )
         assert result is False
 
-    def test_warn_mode_allows_even_mismatched_target(self):
-        """warn mode allows target even when not in allowed_targets (with warning)"""
+    def test_warn_mode_denies_mismatched_target(self):
+        """F-01: legacy warn mode never authorizes an out-of-scope target"""
         result = validate_target_scope(
             target="https://evil.com",
             mode="warn",
             allowed_targets=["*example.com*"],
         )
-        assert result is True
+        assert result is False
 
-    def test_open_mode_allows_all_targets(self):
-        """open mode allows any target regardless of allowed_targets"""
+    def test_open_mode_denies_targets_outside_allowlist(self):
+        """F-01: legacy open mode is parsed but still fail-closed"""
         result = validate_target_scope(
             target="https://anything.com",
             mode="open",
             allowed_targets=["*example.com*"],
         )
-        assert result is True
+        assert result is False
 
     def test_blocked_targets_always_block(self):
         """blocked_targets are checked before mode — always block if matched"""
@@ -510,30 +510,30 @@ class TestCheckAllowed:
         result = _check_allowed("https://example.com", [], "allowlist")
         assert result is False
 
-    def test_no_allowed_targets_in_warn_returns_true(self):
+    def test_no_allowed_targets_in_warn_returns_false(self):
         from tools.scope_validator import _check_allowed
         result = _check_allowed("https://example.com", [], "warn")
-        assert result is True
+        assert result is False
 
     def test_non_matching_target_in_allowlist_returns_false(self):
         from tools.scope_validator import _check_allowed
         result = _check_allowed("https://evil.com", ["*example.com*"], "allowlist")
         assert result is False
 
-    def test_non_matching_target_in_warn_returns_true(self):
+    def test_non_matching_target_in_warn_returns_false(self):
         from tools.scope_validator import _check_allowed
         result = _check_allowed("https://evil.com", ["*example.com*"], "warn")
-        assert result is True
+        assert result is False
 
     def test_none_allowed_targets_in_allowlist_returns_false(self):
         from tools.scope_validator import _check_allowed
         result = _check_allowed("https://example.com", None, "allowlist")
         assert result is False
 
-    def test_none_allowed_targets_in_warn_returns_true(self):
+    def test_none_allowed_targets_in_warn_returns_false(self):
         from tools.scope_validator import _check_allowed
         result = _check_allowed("https://example.com", None, "warn")
-        assert result is True
+        assert result is False
 
 
 class TestEnvironmentScopeFallback:

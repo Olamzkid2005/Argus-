@@ -20,6 +20,7 @@ import {
   ArgusEvidenceCommand,
   ArgusConfigCommand,
   ArgusEncryptionCommand,
+  ArgusSpecCommand,
   ArgusEngagementsCommand,
   ArgusFindingsCommand,
   ArgusWorkflowsCommand,
@@ -45,6 +46,7 @@ const cli = yargs(hideBin(process.argv))
   .command(ArgusEvidenceCommand)
   .command(ArgusConfigCommand)
   .command(ArgusEncryptionCommand)
+  .command(ArgusSpecCommand)
   .command(ArgusEngagementsCommand)
   .command(ArgusFindingsCommand)
   .command(ArgusWorkflowsCommand)

@@ -784,6 +784,7 @@ const FindingVerifierToolParameters = Schema.Struct({
     "target": Schema.String.annotate({ description: "Target URL to verify" }),
     "finding_type": Schema.String.annotate({ description: "Type of finding to verify (sqli, xss, open_redirect)" }),
     "payload": Schema.optional(Schema.String.annotate({ description: "Payload used in the original finding" })),
+    "finding_id": Schema.optional(Schema.String.annotate({ description: "Finding ID this verification result belongs to" })),
     "endpoint": Schema.optional(Schema.String.annotate({ description: "Specific endpoint URL where the finding was detected" })),
     "engagement_id": Schema.optional(Schema.String.annotate({ description: "Engagement ID for logging" })),
   })

@@ -500,6 +500,108 @@ class SpecService:
             offset += len(page)
         return mismatched
 
+    def audit_dangling_proofs(self, tenant_id: str) -> list[dict[str, Any]]:
+        """Return records citing a verification result that cannot back them (F-04).
+
+        A record may name a ``verification_result_id`` that was deleted, belongs
+        to another engagement, or contradicts its own contract/proof fields.
+        Reads already fail closed at recall, but operators need a complete
+        audit and a safe dry-run reconciliation path. Every record that cites a
+        proof is checked against the authoritative verification store; records
+        without a cited result are not dangling (they are metadata-only and
+        already non-reusable).
+        """
+        if not tenant_id:
+            return []
+        from spec.verification_authority import (
+            load_verification_record,
+            validate_record,
+        )
+
+        dangling: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            page = self.store.list_all(
+                tenant_id, limit=_AUDIT_PAGE_SIZE, offset=offset
+            )
+            if not page:
+                break
+            for record in page:
+                result_id = str(record.verification_result_id or "").strip()
+                if not result_id:
+                    continue
+                try:
+                    authoritative = load_verification_record(result_id)
+                except Exception as exc:  # noqa: BLE001 - unresolved is an audit finding
+                    dangling.append(
+                        {
+                            "experience_id": record.experience_id,
+                            "verification_result_id": result_id,
+                            "issue": f"verification result unavailable: {exc}",
+                        }
+                    )
+                    continue
+                engagement_id = str(
+                    record.evidence_engagement_id
+                    or record.source_engagement_id
+                    or ""
+                ).strip()
+                error = validate_record(
+                    authoritative,
+                    engagement_id=engagement_id,
+                    finding_id=None,
+                    proof_status=record.proof_status,
+                    contract_id=record.verification_contract_id,
+                    contract_version=record.verification_contract_version,
+                    verifier_id=record.verifier_id,
+                    verifier_version=record.verifier_version,
+                    evidence_refs=list(record.evidence_refs or []),
+                    verification_timestamp=record.verified_at,
+                )
+                if error:
+                    dangling.append(
+                        {
+                            "experience_id": record.experience_id,
+                            "verification_result_id": result_id,
+                            "issue": error,
+                        }
+                    )
+            if len(page) < _AUDIT_PAGE_SIZE:
+                break
+            offset += len(page)
+        return dangling
+
+    def reconcile_dangling_proofs(
+        self, tenant_id: str, *, apply: bool = False
+    ) -> list[dict[str, Any]]:
+        """Audit dangling proofs, and with ``apply=True`` quarantine them (F-04).
+
+        Dry-run is the default. Applying never deletes a row: it moves the
+        record to the non-reusable ``quarantined`` state, clears its
+        independent-verification flag and stores the reason, preserving the
+        record for operator review. Returns the issues with ``quarantined`` set
+        to whether this call changed the row.
+        """
+        issues = self.audit_dangling_proofs(tenant_id)
+        if not apply:
+            for issue in issues:
+                issue["quarantined"] = False
+                issue["dry_run"] = True
+            return issues
+        for issue in issues:
+            record = self.store.get(tenant_id, issue["experience_id"])
+            if record is None:
+                issue["quarantined"] = False
+                issue["dry_run"] = False
+                continue
+            record.state = "quarantined"
+            record.independently_verified = False
+            record.error = f"dangling verification proof: {issue['issue']}"
+            self.store.update(record)
+            issue["quarantined"] = True
+            issue["dry_run"] = False
+        return issues
+
     def stats(self, tenant_id: str) -> dict:
         """Aggregate view of one tenant's catalogue."""
         backend_for = getattr(self.store, "backend_for", None)

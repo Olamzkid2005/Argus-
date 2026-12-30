@@ -985,6 +985,149 @@ describe("callTool response mapping", () => {
     expect(result.data).toBe("unknown flag: --json")
     expect(result.structured).toBeUndefined()
   })
+
+  test("parses the typed verification result from meta.data.verification", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py")
+    ;(bridge as any).sendRequest = async () => ({
+      content: [{ type: "text", text: "verified" }],
+      isError: false,
+      meta: {
+        success: true,
+        duration_ms: 10,
+        data: {
+          verification: {
+            contractVersion: 1,
+            state: "verified",
+            verified: true,
+            findingId: "f-1",
+            engagementId: "e-1",
+            verifier: "finding_verifier",
+            reason: "reflected",
+            evidenceRefs: ["evidence/poc.json"],
+          },
+        },
+      },
+    })
+
+    const result = await bridge.callTool("finding_verifier", { finding_id: "f-1" }, 1000, undefined, "e-1")
+    expect(result.verification?.state).toBe("verified")
+    expect(result.verification?.verified).toBe(true)
+    expect(result.verification?.findingId).toBe("f-1")
+    expect(result.verification?.evidenceRefs).toEqual(["evidence/poc.json"])
+  })
+
+  test("treats a mismatched or broken verification payload as malformed, not negative", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py")
+    ;(bridge as any).sendRequest = async () => ({
+      content: [{ type: "text", text: "not json" }],
+      isError: false,
+      meta: {
+        success: true,
+        duration_ms: 3,
+        data: { verification: { contractVersion: 1, state: "verified", verified: true, findingId: "other-finding" } },
+      },
+    })
+
+    const result = await bridge.callTool("finding_verifier", { finding_id: "f-1" }, 1000, undefined, "e-1")
+    expect(result.verification?.state).toBe("malformed")
+    expect(result.verification?.verified).toBeNull()
+    expect(result.verification?.reason).toContain("finding_id")
+  })
+
+  test("falls back to text-only canonical JSON when no typed field is present", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py")
+    const envelope = {
+      contractVersion: 1,
+      state: "negative",
+      verified: false,
+      findingId: "f-1",
+      engagementId: "e-1",
+      reason: "payload not reflected",
+    }
+    ;(bridge as any).sendRequest = async () => ({
+      content: [{ type: "text", text: JSON.stringify(envelope) }],
+      isError: false,
+      meta: { success: true, duration_ms: 5 },
+    })
+
+    const result = await bridge.callTool("finding_verifier", { finding_id: "f-1" }, 1000, undefined, "e-1")
+    expect(result.verification?.state).toBe("negative")
+    expect(result.verification?.verified).toBe(false)
+  })
+})
+
+describe("MCP request queue and worker lifecycle (F-12/F-15)", () => {
+  test("a queued request times out with QUEUE_TIMEOUT and abort cancels the running request", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py") as any
+    bridge.queueTimeoutMs = 20
+    const writes: string[] = []
+    bridge.process = {
+      exitCode: null,
+      killed: false,
+      stdin: { write: (chunk: string) => writes.push(chunk) },
+    }
+
+    const controller = new AbortController()
+    const first = bridge.sendRequest("tool_one", {}, 5000, controller.signal).catch((error: any) => error)
+    const second = bridge.sendRequest("tool_two", {}, 5000).catch((error: any) => error)
+
+    const secondError = await second
+    expect(secondError.code).toBe("QUEUE_TIMEOUT")
+    expect(secondError.message).toContain("in queue")
+    expect(writes.some((line) => line.includes("tool_one"))).toBe(true)
+    expect(writes.some((line) => line.includes("tool_two"))).toBe(false)
+
+    controller.abort()
+    const firstError = await first
+    expect(firstError.code).toBe("CANCELLED")
+    expect(writes.some((line) => line.includes("notifications/cancelled"))).toBe(true)
+  })
+
+  test("unexpected clean exit (code 0) still restarts the worker", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py") as any
+    const child = { stderr: { removeAllListeners: () => {} }, killed: false }
+    bridge.process = child
+    let restarts = 0
+    bridge.supervisor.notifyExit = async () => { restarts++ }
+
+    bridge.handleChildExit(child, 0, [])
+
+    expect(bridge.process).toBeNull()
+    expect(restarts).toBe(1)
+  })
+
+  test("intentional shutdown does not restart the worker", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py") as any
+    const child = { stderr: { removeAllListeners: () => {} }, killed: false }
+    bridge.process = child
+    bridge._disconnecting = true
+    let restarts = 0
+    bridge.supervisor.notifyExit = async () => { restarts++ }
+
+    bridge.handleChildExit(child, 0, [])
+
+    expect(bridge.process).toBeNull()
+    expect(restarts).toBe(0)
+  })
+
+  test("structured error_type=llm_error trips the LLM circuit breaker without keyword guessing", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py") as any
+    bridge.circuitThreshold = 1
+    bridge.sendRequest = async () => {
+      const error = new Error("boom") as any
+      error.data = { error_type: "llm_error" }
+      throw error
+    }
+    await expect(bridge.callTool("llm_analyze", {})).rejects.toThrow("LLM UNAVAILABLE")
+    expect(bridge.circuitOpenUntil).toBeGreaterThan(Date.now())
+  })
 })
 
 describe("agent RPC deadline follows the worker's own plan budget", () => {

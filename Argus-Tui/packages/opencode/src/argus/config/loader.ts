@@ -75,7 +75,7 @@ const DelegationConfigSchema = z.object({
 })
 
 const ScopeConfigSchema = z.object({
-  mode: z.enum(["warn", "allowlist", "open"]).default("warn"),
+  mode: z.enum(["warn", "allowlist", "open"]).default("allowlist"),
   allowed_targets: z.array(z.string()).default([]),
   blocked_targets: z.array(z.string()).default([]),
   git_host_policy: z.enum(["allowlist", "allow_all"]).default("allowlist"),

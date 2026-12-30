@@ -83,7 +83,7 @@ const commands: ArgusTuiCommand[] = [
     name: "assess",
     title: "Run security assessment",
     description: "Run a full autonomous security assessment against a target URL",
-    slashes: ["assess"],
+    slashes: ["assess", "scan"],
     needsTarget: true,
     handler: async (args: string, context?: TuiCommandContext) => {
       const { target, cacheMode } = parseAssessmentArgs(args)

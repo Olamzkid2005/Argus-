@@ -37,7 +37,7 @@ function runEngagementId(): string {
 }
 
 const USAGE =
-  "Usage: /spec [list|stats] [--json] [--engagement-id <id>]  " +
+  "Usage: /spec [list|show <id>|stats|recall <objective>|audit] [--json] [--engagement-id <id>]  " +
   "(read-only; learning happens during assessments)"
 
 type Exec = (python: string, args: string[]) => Promise<string>
@@ -81,9 +81,15 @@ export async function specCommand(
   args: string,
   python: string = resolveDefaultPython()
 ): Promise<string> {
-  const tokens = args.trim().split(/\s+/).filter(Boolean)
+  // Quote-aware tokenization: a recall objective is one CLI argument even
+  // when it contains spaces (the Python parser takes it as a single positional).
+  const tokens = (args.match(/"[^"]*"|\S+/g) ?? []).map((token) =>
+    token.length >= 2 && token.startsWith('"') && token.endsWith('"')
+      ? token.slice(1, -1)
+      : token,
+  )
   const action = tokens[0] || "list"
-  if (!["list", "stats"].includes(action)) {
+  if (!["list", "show", "stats", "recall", "audit"].includes(action)) {
     return USAGE
   }
 
@@ -112,6 +118,9 @@ export async function specCommand(
       }
       lines.push(`  reusable verified procedures: ${rows.reusable ?? 0}`)
       return lines.join("\n")
+    }
+    if (action === "show" || action === "recall" || action === "audit") {
+      return JSON.stringify(rows, null, 2)
     }
     if (!Array.isArray(rows) || rows.length === 0) {
       return "No experiences recorded yet."

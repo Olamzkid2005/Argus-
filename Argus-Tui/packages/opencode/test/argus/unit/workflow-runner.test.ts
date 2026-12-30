@@ -1,6 +1,30 @@
-import { describe, expect, test, mock } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test, mock } from "bun:test"
 import { ConfidenceEngine } from "@argus/engagement/confidence"
 import { ProofStatus } from "@argus/shared/types"
+import { resetTargetValidator } from "../../../src/argus/shared/target-validator"
+
+// F-01: scope fails closed by default. Most workflow tests exercise the run
+// pipeline against https://example.com, so authorize exactly that host in this
+// suite; scope-specific tests still override or clear these variables.
+const ORIGINAL_ALLOWED_TARGETS = process.env["ARGUS_ALLOWED_TARGETS"]
+const ORIGINAL_SCOPE_MODE = process.env["ARGUS_SCOPE_MODE"]
+const ORIGINAL_AUTO_PROVISION = process.env["ARGUS_AUTO_PROVISION_CREDENTIALS"]
+beforeEach(() => {
+  process.env["ARGUS_SCOPE_MODE"] = "allowlist"
+  process.env["ARGUS_ALLOWED_TARGETS"] = "example.com"
+  // Keep the unit suite offline: auto-provisioning probes the target over HTTP.
+  process.env["ARGUS_AUTO_PROVISION_CREDENTIALS"] = "0"
+  resetTargetValidator()
+})
+afterEach(() => {
+  resetTargetValidator()
+  if (ORIGINAL_ALLOWED_TARGETS === undefined) delete process.env["ARGUS_ALLOWED_TARGETS"]
+  else process.env["ARGUS_ALLOWED_TARGETS"] = ORIGINAL_ALLOWED_TARGETS
+  if (ORIGINAL_SCOPE_MODE === undefined) delete process.env["ARGUS_SCOPE_MODE"]
+  else process.env["ARGUS_SCOPE_MODE"] = ORIGINAL_SCOPE_MODE
+  if (ORIGINAL_AUTO_PROVISION === undefined) process.env.ARGUS_AUTO_PROVISION_CREDENTIALS = "0"
+  else process.env["ARGUS_AUTO_PROVISION_CREDENTIALS"] = ORIGINAL_AUTO_PROVISION
+})
 
 // ── Pure function tests ──
 
@@ -492,16 +516,23 @@ describe("formatFindingsSummary", () => {
   test("autonomous scope refusal marks the engagement FAILED and runs no phase", async () => {
     const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
     const { resetTargetValidator } = await import("../../../src/argus/shared/target-validator")
+    const { setConfigPaths } = await import("../../../src/argus/config/paths")
     const { mockEngagementStore, mockExecutor, deps } = makeDeps()
     const { mkdtempSync, rmSync, writeFileSync } = await import("fs")
     const { tmpdir } = await import("os")
     const { join } = await import("path")
 
     const dir = mkdtempSync(join(tmpdir(), "argus-autonomous-refusal-"))
-    writeFileSync(join(dir, "argus.config.yaml"), "security:\n  scope:\n    mode: warn\n", "utf-8")
+    writeFileSync(join(dir, "argus.config.yaml"), "security:\n  scope:\n    mode: warn\n    allowed_targets:\n      - example.com\n", "utf-8")
+    setConfigPaths({ project: join(dir, "argus.config.yaml"), user: join(dir, "no-user.yaml") })
     const prevCwd = process.cwd()
     const prevAutonomous = process.env.ARGUS_AUTONOMOUS
+    const prevMode = process.env.ARGUS_SCOPE_MODE
+    const prevTargets = process.env.ARGUS_ALLOWED_TARGETS
     process.env.ARGUS_AUTONOMOUS = "1"
+    // Let the config file decide the mode so the legacy warn refusal is tested.
+    delete process.env.ARGUS_SCOPE_MODE
+    delete process.env.ARGUS_ALLOWED_TARGETS
     process.chdir(dir)
     resetTargetValidator()
     try {
@@ -514,9 +545,14 @@ describe("formatFindingsSummary", () => {
       expect(mockEngagementStore.saveFindings).not.toHaveBeenCalled()
     } finally {
       process.chdir(prevCwd)
+      setConfigPaths({})
       resetTargetValidator()
       if (prevAutonomous === undefined) delete process.env.ARGUS_AUTONOMOUS
       else process.env.ARGUS_AUTONOMOUS = prevAutonomous
+      if (prevMode === undefined) process.env.ARGUS_SCOPE_MODE = "allowlist"
+      else process.env.ARGUS_SCOPE_MODE = prevMode
+      if (prevTargets === undefined) process.env.ARGUS_ALLOWED_TARGETS = "example.com"
+      else process.env.ARGUS_ALLOWED_TARGETS = prevTargets
       rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -1825,11 +1861,11 @@ describe("validateAutonomousScopeMode", () => {
     )
   })
 
-  test("rejects undefined (defaults to warn) in autonomous mode", async () => {
+  test("rejects undefined (defaults fail-closed) in autonomous mode", async () => {
     const { validateAutonomousScopeMode } =
       await import("../../../src/argus/workflow-runner")
     expect(() => validateAutonomousScopeMode(true, undefined)).toThrow(
-      "Current mode is 'warn'"
+      "no authorized targets are configured"
     )
   })
 

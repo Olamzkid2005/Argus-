@@ -370,6 +370,107 @@ def _resolve_timeout_binary() -> str | None:
     return None
 
 
+#: Argument keys whose value is a network destination (F-02). Names are
+#: matched on the final path segment, so nested payloads and secondary
+#: parameters (spec_url, js_url, blind, login_path, callback_url) are covered.
+_URLISH_KEY_TOKENS = (
+    "url",
+    "uri",
+    "target",
+    "host",
+    "domain",
+    "endpoint",
+    "callback",
+    "webhook",
+    "redirect",
+    "return_to",
+    "returnurl",
+    "destination",
+    "dest",
+    "location",
+    "login_path",
+    "spec",
+    "js",
+    "blind",
+)
+_ABSOLUTE_URL_RE = re.compile(r"(?:https?|ftp)://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def _collect_scope_targets(
+    arguments: Any, default_target: str = ""
+) -> list[tuple[str, str]]:
+    """Collect every URL-bearing value from tool arguments, recursively.
+
+    Covers primary targets, secondary URLs (``spec_url``/``js_url``),
+    callback/redirect destinations, nested objects/lists and relative paths
+    resolved against the primary target. Values are normalized only enough to
+    be parseable; the scope validator makes the authorization decision.
+    """
+    from urllib.parse import urljoin
+
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(path: str, candidate: str) -> None:
+        text = candidate.strip()
+        if not text or len(text) > 4096:
+            return
+        if text.startswith("//"):
+            text = "https:" + text
+        key = (path, text)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append((path, text))
+
+    def _walk(value: Any, prefix: str, depth: int) -> None:
+        if depth > 8:
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                child = f"{prefix}.{key}" if prefix else str(key)
+                _walk(item, child, depth + 1)
+            return
+        if isinstance(value, (list, tuple)):
+            for index, item in enumerate(value):
+                _walk(item, f"{prefix}[{index}]", depth + 1)
+            return
+        if isinstance(value, bool) or not isinstance(value, str):
+            return
+        text = value.strip()
+        if not text:
+            return
+        final_key = prefix.split(".")[-1].split("[")[0].lower()
+        lowered = text.lower()
+        if lowered.startswith(("http://", "https://", "ftp://", "//")):
+            _add(prefix, text)
+            return
+        # A string may embed a URL (payload, redirect target, callback body).
+        embedded = _ABSOLUTE_URL_RE.findall(text)
+        for url in embedded:
+            _add(prefix, url)
+        if embedded:
+            return
+        url_key = final_key == "blind" or any(
+            token in final_key for token in _URLISH_KEY_TOKENS
+        )
+        if not url_key:
+            return
+        if final_key in ("login_path", "path") or text.startswith("/"):
+            if default_target and text.startswith("/"):
+                resolved = urljoin(default_target, text)
+                if resolved.lower().startswith(("http://", "https://")):
+                    _add(prefix, resolved)
+            return
+        if " " in text or "/" in text or "\\" in text:
+            return
+        # Bare host / host:port / IP target for a target-like parameter.
+        _add(prefix, "http://" + text.lstrip("/"))
+
+    _walk(arguments or {}, "", 0)
+    return found
+
+
 def _run_with_wall_limit(
     cmd: list[str],
     wall_seconds: int,
@@ -1704,28 +1805,53 @@ class MCPServer:
         if scope_validator is not None and not _path_input:
             arguments = arguments or {}
             _scope_violations: list[str] = []
-            for _scope_param in ("target", "url", "host", "domain"):
-                _raw_target = arguments.get(_scope_param)
-                if _raw_target and isinstance(_raw_target, str):
-                    try:
-                        scope_validator.validate_target(_raw_target)
-                    except ScopeViolationError as _e:
-                        _scope_violations.append(str(_e))
+            _default_target = str(
+                arguments.get("target") or arguments.get("url") or ""
+            )
+            for _scope_param, _raw_target in _collect_scope_targets(
+                arguments, default_target=_default_target
+            ):
+                try:
+                    scope_validator.validate_target(_raw_target)
+                except ScopeViolationError as _e:
+                    _scope_violations.append(f"{_scope_param}: {_e}")
             if _scope_violations:
                 _error_msg = "; ".join(_scope_violations)
                 self._execution_stats[name]["calls"] += 1
                 self._execution_stats[name]["failures"] += 1
                 logger.warning(
-                    "Scope violation for tool '%s' on engagement %s: %s",
+                    "Scope violation for tool '%s' on engagement %s session %s worker %s: %s",
                     name,
-                    engagement_id,
+                    engagement_id or "",
+                    getattr(scope_validator, "engagement_id", "") or "",
+                    worker_id or "",
                     _error_msg,
                 )
+                try:
+                    from runtime.engagement_policy import (
+                        PolicyDecision,
+                        record_policy_decision,
+                    )
+
+                    if engagement_id:
+                        record_policy_decision(
+                            engagement_id,
+                            PolicyDecision(
+                                False,
+                                "scope.violation",
+                                f"scope violation: {_error_msg}",
+                            ),
+                            scope="mcp_server.call_tool",
+                            target=name,
+                        )
+                except Exception:  # noqa: BLE001 - audit is best-effort
+                    logger.debug("Could not record scope policy decision", exc_info=True)
                 return MCPToolResult(
                     success=False,
                     error=f"Scope violation: {_error_msg}",
                     tool=name,
                     signal_quality=tool_signal_quality,
+                    data={"error_type": "authorization_denied", "violations": _scope_violations},
                 ).to_dict()
 
         # Reject a target whose kind contradicts the definition before any
@@ -2104,24 +2230,27 @@ class MCPServer:
                             _wall,
                         )
 
-            if _wall and not _timeout_bin:
-                result = _run_with_wall_limit(
-                    cmd, _wall, _env, timeout or tool.timeout
-                )
-            else:
-                result = subprocess.run(  # noqa: S603 — safe: cmd is list form, validated by _validate_args_safe()
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout or tool.timeout,
-                    env=_env,
-                    # Never hand the worker's stdin to a scanner: tools like alterx
-                    # switch to stdin input mode when stdin is any pipe (even at
-                    # EOF) and then report "no input found" instead of using their
-                    # flags. The MCP path never feeds stdin deliberately, so
-                    # /dev/null is both deterministic and correct.
-                    stdin=subprocess.DEVNULL,
-                )
+            # F-13: one bounded runner for every tool subprocess. Output is
+            # streamed into capped buffers and the whole process group gets a
+            # graceful signal then SIGKILL on timeout, so grandchildren cannot
+            # hold pipes open or outlive the call.
+            from tools.bounded_process import run_bounded
+
+            _limit_stdout = int(os.environ.get("ARGUS_MCP_OUTPUT_LIMIT_BYTES", str(1024 * 1024)))
+            _limit_stderr = int(os.environ.get("ARGUS_MCP_STDERR_LIMIT_BYTES", str(256 * 1024)))
+            _effective_timeout = float(_wall or timeout or tool.timeout or 300)
+            result = run_bounded(
+                cmd,
+                timeout=_effective_timeout,
+                env=_env,
+                stdout_limit=max(1024, _limit_stdout),
+                stderr_limit=max(1024, _limit_stderr),
+                grace_seconds=float(os.environ.get("ARGUS_MCP_KILL_GRACE_SECONDS", "5")),
+                terminate_signal=(
+                    signal.SIGINT if _wall and not _timeout_bin else signal.SIGTERM
+                ),
+                timeout_returncode=124 if _wall and not _timeout_bin else None,
+            )
             duration_ms = int((time.time() - start) * 1000)
 
             # Always dispatch findings parsing — even on non-zero exit if
@@ -2133,6 +2262,25 @@ class MCPServer:
                 output_to_parse = result.stderr
             structured = dispatch(name, output_to_parse)
 
+            # F-10: the finding_verifier prints a typed JSON envelope. Parse it
+            # strictly and surface it under meta.data.verification so the bridge
+            # never has to guess from raw text.
+            _verification_result = None
+            if name == "finding_verifier":
+                from tools.verification.result_contract import parse_verification_result
+
+                _expected_finding = str((arguments or {}).get("finding_id") or "")
+                _expected_engagement = (
+                    str(engagement_id or "")
+                    or str((arguments or {}).get("engagement_id") or "")
+                )
+                _verification_result = parse_verification_result(
+                    output_to_parse,
+                    finding_id=_expected_finding or None,
+                    engagement_id=_expected_engagement or None,
+                )
+                structured = [_verification_result]
+
             # Determine success: exit code 0 = success. Some security tools
             # exit non-zero when they FIND vulnerabilities (semgrep, bandit,
             # gitleaks, trivy, etc.) — treat those as successes too, but only
@@ -2143,6 +2291,11 @@ class MCPServer:
             # finding downstream.
             findings_exit = self.FINDINGS_EXIT_CODES.get(name, set())
             success = result.returncode == 0 or result.returncode in findings_exit
+            if name == "finding_verifier" and _verification_result is not None:
+                success = (
+                    result.returncode == 0
+                    and _verification_result.get("state") == "verified"
+                )
             # 124 is our own wall clock (see WALL_LIMITED_TOOLS), not a scanner
             # failure: the tool ran and was stopped on purpose, so having no
             # findings yet is coverage, not an error.
@@ -2192,15 +2345,36 @@ class MCPServer:
                 self._execution_stats[name]["failures"] += 1
             self._execution_stats[name]["total_duration_ms"] += duration_ms
 
+            _result_error = result.stderr
+            if result.timed_out:
+                _result_error = (
+                    f"Tool execution timed out after {int(_effective_timeout)}s"
+                    + (f" (stderr: {result.stderr[:500]})" if result.stderr else "")
+                )
+            elif name == "finding_verifier" and _verification_result is not None and not success:
+                _result_error = (
+                    str(_verification_result.get("reason") or _verification_result.get("error") or "")
+                    or result.stderr
+                )
             mcp_result = MCPToolResult(
                 success=success,
                 # On findings-bearing exit codes, include stderr as part of
                 # the output so downstream parsers can extract all content.
                 output=result.stdout,
-                error=result.stderr,
+                error=_result_error,
                 duration_ms=duration_ms,
                 tool=name,
                 signal_quality=tool_signal_quality,
+                data=(
+                    {
+                        "verification": _verification_result,
+                        "status": "timed_out" if result.timed_out else "completed",
+                        "stdout_truncated": result.stdout_truncated,
+                        "stderr_truncated": result.stderr_truncated,
+                    }
+                    if _verification_result is not None or result.timed_out
+                    else None
+                ),
             )
             if structured and success:
                 # ``getattr`` keeps a parser that returns plain dicts from
@@ -2212,6 +2386,8 @@ class MCPServer:
                     {"data": {"structured": structured_dicts}}, claim
                 )
                 mcp_result.data["structured"] = structured_dicts
+            if _verification_result is not None:
+                mcp_result.data["verification"] = _verification_result
 
             # Cache the result (NO_CACHE mode skips writes). Failures are never
             # cached: a transient or already-fixed failure must not be replayed
@@ -5043,6 +5219,129 @@ def main():
 
     transport.register("list_tools", handle_list_tools)
     transport.register("call_tool", handle_call_tool)
+
+    # ── Standard MCP protocol surface (F-11) ───────────────────────────────
+    # Third-party MCP clients speak the standard lifecycle (initialize,
+    # notifications/initialized, tools/list, tools/call). The custom bridge
+    # methods above stay registered as an explicit compatibility adapter so
+    # existing Argus clients keep working unchanged.
+    from mcp_transport import INVALID_PARAMS, JSONRPCError
+
+    SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+    def handle_mcp_initialize(params):
+        params = params if isinstance(params, dict) else {}
+        requested = str(params.get("protocolVersion") or "").strip()
+        version = (
+            requested
+            if requested in SUPPORTED_PROTOCOL_VERSIONS
+            else SUPPORTED_PROTOCOL_VERSIONS[0]
+        )
+        return {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "argus", "version": "1.0.0"},
+        }
+
+    def _standard_input_schema(entry):
+        if isinstance(entry, dict):
+            for key in ("inputSchema", "input_schema"):
+                schema = entry.get(key)
+                if isinstance(schema, dict) and schema.get("type") == "object":
+                    return schema
+            params = entry.get("parameters") or []
+        else:
+            for key in ("input_schema", "inputSchema"):
+                schema = getattr(entry, key, None)
+                if isinstance(schema, dict):
+                    return schema
+            params = getattr(entry, "parameters", None) or []
+        properties = {}
+        required = []
+        for param in params:
+            if isinstance(param, dict):
+                pname = str(param.get("name") or "")
+                ptype = str(param.get("type") or "string")
+                pdesc = str(param.get("description") or "")
+                is_required = bool(param.get("required"))
+                penum = param.get("enum")
+            else:
+                pname = str(getattr(param, "name", "") or "")
+                raw_type = getattr(param, "type", "string")
+                ptype = str(getattr(raw_type, "value", raw_type) or "string")
+                pdesc = str(getattr(param, "description", "") or "")
+                is_required = bool(getattr(param, "required", False))
+                penum = getattr(param, "enum", None)
+            if not pname:
+                continue
+            prop = {"type": ptype if ptype in ("string", "number", "integer", "boolean", "array", "object") else "string"}
+            if pdesc:
+                prop["description"] = pdesc
+            if penum:
+                prop["enum"] = list(penum)
+            properties[pname] = prop
+            if is_required:
+                required.append(pname)
+        return {"type": "object", "properties": properties, "required": required}
+
+    def handle_mcp_list_tools(params):
+        del params
+        standard = []
+        for entry in server.get_tools():
+            name = entry.get("name") if isinstance(entry, dict) else getattr(entry, "name", "")
+            description = (
+                entry.get("description", "")
+                if isinstance(entry, dict)
+                else getattr(entry, "description", "")
+            )
+            standard.append(
+                {
+                    "name": name,
+                    "description": str(description or ""),
+                    "inputSchema": _standard_input_schema(entry),
+                }
+            )
+        return {"tools": standard}
+
+    def handle_mcp_call_tool(params):
+        payload = dict(params or {})
+        name = payload.get("name")
+        arguments = payload.get("arguments", {})
+        if not isinstance(name, str) or not name.strip():
+            raise JSONRPCError(INVALID_PARAMS, "tools/call requires a tool name")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise JSONRPCError(INVALID_PARAMS, "tools/call arguments must be an object")
+        payload["arguments"] = arguments
+        result = handle_call_tool(payload)
+        if isinstance(result, dict):
+            # MCP 2025-06-18 structured content: mirror the bridge's structured
+            # data so standard clients can read it without parsing text.
+            meta = result.get("meta")
+            if isinstance(meta, dict) and isinstance(meta.get("data"), dict) and meta["data"]:
+                result = dict(result)
+                result["structuredContent"] = meta["data"]
+            return result
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": result if isinstance(result, str) else json.dumps(result, default=str),
+                }
+            ],
+            "isError": False,
+        }
+
+    def handle_mcp_initialized_notification(params):
+        del params
+        logger.debug("MCP client initialized notification received")
+        return None
+
+    transport.register("initialize", handle_mcp_initialize)
+    transport.register("notifications/initialized", handle_mcp_initialized_notification)
+    transport.register("tools/list", handle_mcp_list_tools)
+    transport.register("tools/call", handle_mcp_call_tool)
 
     # Structured AEE capabilities: request/execute/inspect/collect/finalize.
     # Registered as first-class methods in addition to the call_tool route.

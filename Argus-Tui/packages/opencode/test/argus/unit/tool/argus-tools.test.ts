@@ -34,14 +34,18 @@ import { resetTargetValidator } from "../../../../src/argus/shared/target-valida
 import { engagementForRun, resetRunEngagement } from "../../../../src/argus/engagement/run-context"
 
 const ORIGINAL_ENGAGEMENT_ID = process.env["ARGUS_ENGAGEMENT_ID"]
+const ORIGINAL_SCOPE_MODE = process.env["ARGUS_SCOPE_MODE"]
+const ORIGINAL_ALLOWED_TARGETS = process.env["ARGUS_ALLOWED_TARGETS"]
 
 // The scope gate reads the process-wide validator singleton, which caches the
-// first scope it loads. These tests assert against the *default* unconfigured
-// scope (warn, no allowlist), so they start from a freshly loaded one instead
-// of inheriting whatever an earlier test file cached and forgot to reset.
+// first scope it loads. F-01 made scope fail-closed by default, so unrelated
+// tests in this file run under an explicit allowlist; the scope-specific
+// tests override or clear it to assert the boundary itself.
 beforeEach(() => {
   resetTargetValidator()
   resetRunEngagement()
+  process.env["ARGUS_SCOPE_MODE"] = "allowlist"
+  process.env["ARGUS_ALLOWED_TARGETS"] = "*"
   // Bound native calls: tests that need an unbound call delete this var.
   process.env["ARGUS_ENGAGEMENT_ID"] = "ENG-native-test"
 })
@@ -50,6 +54,10 @@ afterEach(() => {
   resetRunEngagement()
   if (ORIGINAL_ENGAGEMENT_ID === undefined) delete process.env["ARGUS_ENGAGEMENT_ID"]
   else process.env["ARGUS_ENGAGEMENT_ID"] = ORIGINAL_ENGAGEMENT_ID
+  if (ORIGINAL_SCOPE_MODE === undefined) delete process.env["ARGUS_SCOPE_MODE"]
+  else process.env["ARGUS_SCOPE_MODE"] = ORIGINAL_SCOPE_MODE
+  if (ORIGINAL_ALLOWED_TARGETS === undefined) delete process.env["ARGUS_ALLOWED_TARGETS"]
+  else process.env["ARGUS_ALLOWED_TARGETS"] = ORIGINAL_ALLOWED_TARGETS
 })
 
 const KATANA_LIKE: RegistryToolSpec = {
@@ -454,15 +462,28 @@ describe("checkNativeScope", () => {
     }
   })
 
-  test("an LLM-supplied target never authorizes itself", () => {
-    // No allowlist configured: the gate stays fail-open like the TUI
-    // validator's default warn mode — but a metadata target still refuses.
+  test("an unset or legacy scope mode never authorizes a target (F-01)", () => {
+    // No allowlist configured: fail closed. Legacy warn/open values are parsed
+    // but are not authorization either.
     const mode = process.env["ARGUS_SCOPE_MODE"]
-    delete process.env["ARGUS_SCOPE_MODE"]
+    const targets = process.env["ARGUS_ALLOWED_TARGETS"]
     try {
-      expect(checkNativeScope("https://anything.example").ok).toBe(true)
+      delete process.env["ARGUS_SCOPE_MODE"]
+      delete process.env["ARGUS_ALLOWED_TARGETS"]
+      resetTargetValidator()
+      expect(checkNativeScope("https://anything.example").ok).toBe(false)
+      process.env["ARGUS_SCOPE_MODE"] = "warn"
+      resetTargetValidator()
+      expect(checkNativeScope("https://anything.example").ok).toBe(false)
+      process.env["ARGUS_SCOPE_MODE"] = "open"
+      resetTargetValidator()
+      expect(checkNativeScope("https://anything.example").ok).toBe(false)
     } finally {
-      if (mode !== undefined) process.env["ARGUS_SCOPE_MODE"] = mode
+      if (mode === undefined) delete process.env["ARGUS_SCOPE_MODE"]
+      else process.env["ARGUS_SCOPE_MODE"] = mode
+      if (targets === undefined) delete process.env["ARGUS_ALLOWED_TARGETS"]
+      else process.env["ARGUS_ALLOWED_TARGETS"] = targets
+      resetTargetValidator()
     }
   })
 })

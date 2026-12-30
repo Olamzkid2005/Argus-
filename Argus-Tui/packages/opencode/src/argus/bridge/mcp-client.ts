@@ -12,11 +12,18 @@ import { scopeEnvironment } from "../shared/target-validator"
 import { workerFeatureEnvironment } from "../config/worker-env"
 import { StderrLineSplitter, stderrLevel } from "../shared/stderr-lines"
 import { browserProofPayload, type BrowserProof } from "../browser/proof"
+import { parseVerificationResult } from "./verification-contract"
 
 interface PendingRequest {
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
   timer: ReturnType<typeof setTimeout>
+  method: string
+  params?: unknown
+  timeoutMs: number
+  state: "queued" | "running"
+  signal?: AbortSignal
+  onAbort?: () => void
 }
 
 interface RPCRequest {
@@ -172,6 +179,9 @@ export class WorkersBridge {
   private startupExit?: { code: number | null; stderr: string }
   private rl: ReturnType<typeof createInterface> | null = null
   private pending = new Map<string, PendingRequest>()
+  /** FIFO of queued request ids; the worker executes one request at a time. */
+  private dispatchQueue: string[] = []
+  private runningRequestId: string | null = null
   private requestId = 0
   public supervisor: WorkerSupervisor
   private toolsCache: ToolDefinition[] = []     // Registry tools (set by setRegistryTools)
@@ -225,6 +235,13 @@ export class WorkersBridge {
 
   private pendingCount = 0
   private readonly maxPending: number
+  /** How long a request may wait for the worker before it starts executing. */
+  private readonly queueTimeoutMs: number = (() => {
+    const raw = process.env.ARGUS_MCP_QUEUE_TIMEOUT_MS
+    if (raw === undefined || raw === "") return 60_000
+    const n = Number(raw)
+    return Number.isFinite(n) && n > 0 ? n : 60_000
+  })()
 
   // Circuit breaker state (Gap 9.2: must track failures across calls)
   private circuitFailures = 0
@@ -417,11 +434,17 @@ export class WorkersBridge {
     if (this.process) {
       this.process.removeAllListeners()
     }
-    for (const { timer } of this.pending.values()) {
-      clearTimeout(timer)
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer)
+      if (pending.signal && pending.onAbort) {
+        pending.signal.removeEventListener("abort", pending.onAbort)
+      }
     }
     this.pending.clear()
+    this.dispatchQueue = []
+    this.runningRequestId = null
     this.pendingCount = 0
+    this._activeOperation = null
     this.process = null
   }
 
@@ -477,13 +500,21 @@ export class WorkersBridge {
         if (pending) {
           clearTimeout(pending.timer)
           this.pending.delete(response.id)
+          if (pending.signal && pending.onAbort) {
+            pending.signal.removeEventListener("abort", pending.onAbort)
+          }
+          this.finishPendingRequest(response.id)
           if (response.error) {
-            const err = new Error(response.error.message);
-            (err as any).code = response.error.code
+            const err = new Error(response.error.message) as Error & { code?: number; data?: unknown }
+            err.code = response.error.code
+            err.data = response.error.data
             pending.reject(err)
           } else {
             pending.resolve(response.result)
           }
+        } else {
+          // Late response for a timed-out/cancelled request: discard safely.
+          Log.Default.debug("mcp", { lateResponseId: response.id })
         }
       } catch {
         malformedLineCount++
@@ -558,12 +589,17 @@ export class WorkersBridge {
     }
     if (this.process !== child) return
 
-    // Reject all pending requests — process is gone
+    // Reject all pending and queued requests — process is gone.
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)
+      if (pending.signal && pending.onAbort) {
+        pending.signal.removeEventListener("abort", pending.onAbort)
+      }
       pending.reject(new Error(`Process exited with code ${code}`))
+      this.pending.delete(id)
     }
-    this.pending.clear()
+    this.dispatchQueue = []
+    this.runningRequestId = null
     this.pendingCount = 0
     this._activeOperation = null
     this._activity = "stopped"
@@ -573,19 +609,19 @@ export class WorkersBridge {
     // Stop tracking the dead child so killChild() cannot act on it and a
     // later exit check sees "no worker", not "this worker".
     this.process = null
-    if (code !== 0) {
-      if (stderrBuffer.length > 0) {
-        console.error(`[MCP Worker stderr]:\n${stderrBuffer.join("")}`)
-      }
-      console.warn(`[MCP] Worker exited with code ${code} — setting UNAVAILABLE`)
+    if (stderrBuffer.length > 0 && !this._disconnecting) {
+      console.error(`[MCP Worker stderr]:\n${stderrBuffer.join("")}`)
+    }
+    // F-15: an unexpected exit is unhealthy even when the exit code is zero.
+    // Restart in every unexpected case; skip only an intentional shutdown.
+    if (!this._disconnecting) {
+      console.warn(`[MCP] Worker exited unexpectedly with code ${code} — setting UNAVAILABLE`)
       this.setLLMStatus("UNAVAILABLE")
-      if (!this._disconnecting) {
-        // One recovery entry point: the supervisor counts attempts, bounds them
-        // and never starts a second restart for this worker.
-        this.supervisor.notifyExit(WORKER_KEY, code).catch((err) => {
-          console.error(`[MCP] Worker restart failed after exit code ${code}:`, err)
-        })
-      }
+      // One recovery entry point: the supervisor counts attempts, bounds them
+      // and never starts a second restart for this worker.
+      this.supervisor.notifyExit(WORKER_KEY, code).catch((err) => {
+        console.error(`[MCP] Worker restart failed after exit code ${code}:`, err)
+      })
     }
   }
 
@@ -838,9 +874,90 @@ export class WorkersBridge {
     }
   }
 
-  private async sendRequest(method: string, params?: unknown, timeoutMs = 30000): Promise<unknown> {
+  /** Decrement the in-flight count and start the next queued request. */
+  private finishPendingRequest(id: string): void {
+    this.pendingCount = Math.max(0, this.pendingCount - 1)
+    if (this.runningRequestId === id) {
+      this.runningRequestId = null
+    }
+    if (this.pendingCount === 0) this._activeOperation = null
+    this.dispatchNextQueued()
+  }
+
+  /** Reject and remove one request (queued or running). */
+  private rejectPendingRequest(id: string, error: Error): void {
+    const pending = this.pending.get(id)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    if (pending.signal && pending.onAbort) {
+      pending.signal.removeEventListener("abort", pending.onAbort)
+    }
+    this.pending.delete(id)
+    this.dispatchQueue = this.dispatchQueue.filter((queuedId) => queuedId !== id)
+    this.finishPendingRequest(id)
+    pending.reject(error)
+  }
+
+  private canDispatchToWorker(): boolean {
+    return !!this.process && this.process.exitCode === null && !this.process.killed
+  }
+
+  /** Send the oldest queued request when the worker is free (capacity = 1). */
+  private dispatchNextQueued(): void {
+    if (this.runningRequestId !== null) return
+    while (this.dispatchQueue.length > 0) {
+      const id = this.dispatchQueue.shift()!
+      const pending = this.pending.get(id)
+      if (!pending || pending.state !== "queued") continue
+      if (!this.canDispatchToWorker()) {
+        this.rejectPendingRequest(id, new Error("Process not running"))
+        continue
+      }
+      clearTimeout(pending.timer)
+      pending.state = "running"
+      this.runningRequestId = id
+      if (pending.method !== "ping") this._activeOperation = pending.method
+      // F-12: the execution deadline starts only now, when the worker starts
+      // the request — queued wait has its own deadline below.
+      pending.timer = setTimeout(() => {
+        const err = new Error(`Request ${pending.method} timed out after ${pending.timeoutMs}ms`)
+        ;(err as any).code = "EXECUTION_TIMEOUT"
+        this.rejectPendingRequest(id, err)
+      }, pending.timeoutMs)
+      const request: RPCRequest = {
+        jsonrpc: "2.0",
+        id,
+        method: pending.method,
+        params: pending.params,
+      }
+      try {
+        this.process!.stdin!.write(JSON.stringify(request) + "\n")
+      } catch (err) {
+        this.rejectPendingRequest(
+          id,
+          new Error(`Failed to write to process stdin: ${err}`),
+        )
+      }
+      return
+    }
+  }
+
+  private async sendRequest(
+    method: string,
+    params?: unknown,
+    timeoutMs = 30000,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     if (this.pendingCount >= this.maxPending) {
       throw new Error(`Too many pending requests (max ${this.maxPending})`)
+    }
+    if (!this.canDispatchToWorker()) {
+      throw new Error("Process not running")
+    }
+    if (signal?.aborted) {
+      const error = new Error(`Request ${method} cancelled`) as Error & { code?: string }
+      error.code = "CANCELLED"
+      throw error
     }
     this.pendingCount++
     // A health probe is our own liveness question, not evidence that the worker
@@ -850,40 +967,71 @@ export class WorkersBridge {
     if (method !== "ping") this._activeOperation = method
 
     const id = String(++this.requestId)
-    const request: RPCRequest = {
-      jsonrpc: "2.0",
-      id,
-      method,
-      params,
-    }
-
     try {
       return await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.pending.delete(id)
-          reject(new Error(`Request ${method} timed out after ${timeoutMs}ms`))
-        }, timeoutMs)
-
-        this.pending.set(id, { resolve, reject, timer })
-
-        if (!this.process || this.process.exitCode !== null || this.process.killed) {
-          clearTimeout(timer)
-          this.pending.delete(id)
-          reject(new Error("Process not running"))
-          return
+        const pending: PendingRequest = {
+          resolve,
+          reject,
+          // Replaced by the execution deadline once dispatch begins.
+          timer: setTimeout(() => undefined, 0),
+          method,
+          params,
+          timeoutMs,
+          state: "queued",
+          signal,
         }
-        try {
-          this.process.stdin!.write(JSON.stringify(request) + "\n")
-        } catch (err) {
-          clearTimeout(timer)
-          this.pending.delete(id)
-          reject(new Error(`Failed to write to process stdin: ${err}`))
-          return
+        clearTimeout(pending.timer)
+        const onAbort = () => {
+          const error = new Error(`Request ${method} cancelled`) as Error & { code?: string }
+          error.code = "CANCELLED"
+          // Notify the worker so it can stop work for this id, without naming
+          // any other request (one cancellation never cancels unrelated calls).
+          if (this.canDispatchToWorker()) {
+            try {
+              this.process!.stdin!.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "notifications/cancelled",
+                  params: { requestId: id },
+                }) + "\n",
+              )
+            } catch {
+              // process likely closing; local cleanup still runs
+            }
+          }
+          this.rejectPendingRequest(id, error)
+        }
+        pending.onAbort = onAbort
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true })
+        }
+        // Queue deadline is separate from the execution deadline. If the
+        // request cannot start before this, it fails with a queue timeout.
+        pending.timer = setTimeout(() => {
+          const error = new Error(
+            `Request ${method} timed out after ${this.queueTimeoutMs}ms in queue (worker busy)`,
+          ) as Error & { code?: string }
+          error.code = "QUEUE_TIMEOUT"
+          this.rejectPendingRequest(id, error)
+        }, this.queueTimeoutMs)
+        this.pending.set(id, pending)
+        // Always enqueue before dispatching: dispatchNextQueued() shifts from
+        // this queue, so a fast-path call that skipped the push would leave the
+        // request pending (and stuck on the queue timeout) forever.
+        this.dispatchQueue.push(id)
+        if (this.runningRequestId === null) {
+          // Fast path: open slot. dispatchNextQueued clears the queue timer and
+          // starts the execution deadline before writing.
+          this.dispatchNextQueued()
         }
       })
-    } finally {
-      this.pendingCount--
-      if (this.pendingCount === 0) this._activeOperation = null
+    } catch (error) {
+      // Pre-dispatch failures (dead process, aborted signal) already cleaned
+      // up; guard against a double decrement.
+      if (!this.pending.has(id)) {
+        // count was decremented in rejectPendingRequest
+      }
+      throw error
     }
   }
 
@@ -951,12 +1099,13 @@ export class WorkersBridge {
       const mcpResponse = raw as {
         content?: Array<{ type: string; text: string }>
         isError?: boolean
+        structuredContent?: { structured?: unknown; verification?: unknown; error_type?: string }
         meta?: {
           success?: boolean
           duration_ms?: number
           tool?: string
           signal_quality?: string
-          data?: { structured?: unknown }
+          data?: { structured?: unknown; verification?: unknown; error_type?: string }
         }
       }
       const text = mcpResponse.content?.[0]?.text ?? ""
@@ -964,15 +1113,53 @@ export class WorkersBridge {
       // findings under meta.data.structured. They — not the raw text — are the
       // findings: the text is stdout/stderr and is often just a CLI error
       // (e.g. "unknown flag: --json"), which must never be promoted downstream.
-      const structuredRaw = mcpResponse.meta?.data?.structured
+      const structuredRaw = mcpResponse.meta?.data?.structured ?? mcpResponse.structuredContent?.structured
       const structured = Array.isArray(structuredRaw)
         ? structuredRaw.filter((f): f is Record<string, unknown> => !!f && typeof f === "object")
         : []
+      // F-10: verification results come from the typed field, with a strict
+      // text-only JSON fallback when a worker omits the structured field.
+      let verification: ToolResult["verification"]
+      if (name === "finding_verifier") {
+        const argsRecord = (args && typeof args === "object" ? args : {}) as Record<string, unknown>
+        const expected = {
+          findingId: typeof argsRecord.finding_id === "string" ? argsRecord.finding_id : undefined,
+          engagementId,
+        }
+        const typed =
+          mcpResponse.meta?.data?.verification ??
+          mcpResponse.structuredContent?.verification
+        if (typed !== undefined) {
+          verification = parseVerificationResult(typed, expected)
+        } else if (
+          structured.length > 0 &&
+          ("state" in structured[0] || "contract_version" in structured[0] || "verified" in structured[0] || "data" in structured[0])
+        ) {
+          verification = parseVerificationResult(structured[0], expected)
+        } else {
+          verification = parseVerificationResult(text, expected)
+        }
+        if (verification.state === "malformed") {
+          Log.Default.warn("mcp", {
+            event: "verification_result_malformed",
+            tool: name,
+            findingId: expected.findingId,
+            engagementId,
+            reason: verification.reason,
+          })
+        }
+      }
       const result: ToolResult = {
         success: mcpResponse.meta?.success ?? (mcpResponse.isError !== undefined ? !mcpResponse.isError : false),
         data: text,
         structured: structured.length > 0 ? structured : undefined,
-        error: mcpResponse.isError ? text : undefined,
+        verification,
+        errorType:
+          mcpResponse.meta?.data?.error_type ??
+          mcpResponse.structuredContent?.error_type,
+        error: mcpResponse.isError
+          ? (text || verification?.reason || verification?.error || "tool execution failed")
+          : undefined,
         durationMs: mcpResponse.meta?.duration_ms ?? 0,
         signalQuality: mcpResponse.meta?.signal_quality as ToolResult["signalQuality"],
       }

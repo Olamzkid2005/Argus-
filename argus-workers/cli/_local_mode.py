@@ -1005,17 +1005,38 @@ def _auto_verify_findings(
                 from tools.verification.finding_promoter import promote_finding
                 from tools.verification.proof_status import evidence_with_proof
 
+                from tools.verification.contracts import resolve_contract
+
                 # Same rule as the verification agent: a verifier's answer
                 # confirms only with captured evidence and no verifier error
                 # (Stage 4.1). Otherwise the finding stays PENDING rather than
                 # being promoted by its score.
                 proof_refs = [
                     ref
-                    for ref in (verification.get("evidence") or [])
+                    for ref in (
+                        verification.get("evidence_refs")
+                        or verification.get("evidence")
+                        or []
+                    )
+                    if isinstance(ref, str)
+                ]
+                control_refs = [
+                    ref
+                    for ref in (verification.get("control_refs") or [])
                     if isinstance(ref, str)
                 ]
                 verifier_error = verification.get("error")
                 proof_status = str(verification.get("proof_status") or "").lower()
+                contract = resolve_contract(
+                    original.get("type") or original.get("subtype"),
+                    implementation="python",
+                )
+                # F-03: verify_finding() persists the authoritative row before
+                # returning; require that row for any CONFIRMED promotion.
+                # A mocked/unpersisted payload has no id and stays PENDING.
+                verification_result_id = str(
+                    verification.get("verification_result_id") or ""
+                ).strip()
                 # The verifier's own status decides what was established. A
                 # blocked or unsupported check is not a negative, and an
                 # inconclusive one is not either: passing only `reproduced`
@@ -1029,9 +1050,14 @@ def _auto_verify_findings(
                     blocked=bool(verification.get("blocked", False)),
                     inconclusive=bool(verification.get("inconclusive", False)),
                     evidence_refs=proof_refs,
+                    control_refs=control_refs,
                     error=verifier_error,
                     blocked_reason=str(verification.get("blocked_reason") or ""),
+                    contract=contract,
+                    verifier_version=str(verification.get("verifier_version") or ""),
                     real_http=verification.get("real_http") is True,
+                    verification_result_id=verification_result_id,
+                    engagement_id=engagement_id,
                 )
 
                 if promoted.get("status") == "CONFIRMED":

@@ -588,7 +588,7 @@ export const FindingVerifierToolSpec: RegistryToolSpec = {
     toolName: "finding_verifier",
     command: "python3",
     args: ["argus-workers/tools/scripts/run_finding_verifier.py"],
-    params: [{ name: "target", flag: "--target" }, { name: "finding_type", flag: "--finding-type" }, { name: "payload", flag: "--payload" }, { name: "endpoint", flag: "--endpoint" }, { name: "engagement_id", flag: "--engagement-id" }],
+    params: [{ name: "target", flag: "--target" }, { name: "finding_type", flag: "--finding-type" }, { name: "payload", flag: "--payload" }, { name: "finding_id", flag: "--finding-id" }, { name: "endpoint", flag: "--endpoint" }, { name: "engagement_id", flag: "--engagement-id" }],
     timeoutMs: 60000,
     requiredEnv: [],
     optionalEnv: [],

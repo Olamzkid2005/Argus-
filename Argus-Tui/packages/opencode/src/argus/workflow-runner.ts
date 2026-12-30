@@ -14,6 +14,11 @@ import { WorkflowPlanner, MAX_REPLANS, LLM_MAX_REPLANS } from "./planner/planner
 import { InProcessExecutor } from "./planner/executor"
 import * as Log from "@opencode-ai/core/util/log"
 import { WorkersBridge } from "./bridge/mcp-client"
+import type { ToolResult } from "./bridge/types"
+import {
+  parseVerificationResult,
+  type VerificationResult,
+} from "./bridge/verification-contract"
 import { EngagementStore } from "./engagement/store"
 import type { IEngagementStore } from "./engagement/types"
 import { CredentialStore, type CredentialEntry } from "./engagement/credentials"
@@ -497,7 +502,8 @@ export function validateAutonomousScopeMode(
 ): void {
   if (!isAutonomous) return
 
-  const mode = scopeMode ?? "warn"
+  // F-01: missing mode is fail-closed allowlist, not the legacy warn mode.
+  const mode = scopeMode ?? "allowlist"
   if (mode === "warn" || mode === "open") {
     throw new Error(
       "[Argus] ARGUS_AUTONOMOUS=1: security.scope.mode must be explicitly set to 'allowlist' " +
@@ -1219,8 +1225,8 @@ export class WorkflowRunner {
               ? finding.evidence[0]?.artifacts?.[0]?.path ?? ""
               : ""
 
-          // The bridge must be available — if not, skip MCP verification silently
-          let result: { success: boolean; data?: { verified?: boolean; confidence?: string; reason?: string } } | null = null
+          // The bridge must be available — if not, skip MCP verification.
+          let result: ToolResult | null = null
           try {
             // Use the properly-typed private field set during run().
             // If it's null, the bridge was never assigned (run() failed early
@@ -1236,17 +1242,43 @@ export class WorkflowRunner {
                   payload,
                   endpoint,
                   engagement_id: engagementId,
+                  finding_id: finding.id,
                 },
                 60000,  // 60s timeout
                 undefined,
                 engagementId,
-              ) as { success: boolean; data?: { verified?: boolean; confidence?: string; reason?: string } }
+              )
             }
           } catch (bridgeErr) {
+            console.warn(`[MCP] verification bridge call failed for ${finding.id}: ${(bridgeErr as Error).message}`)
             emit(`⚠ MCP bridge call failed for ${finding.subtype} finding: ${(bridgeErr as Error).message}`)
           }
 
-          if (result?.success && result.data?.verified) {
+          // F-10: read the typed verification contract. Legacy/mocked results
+          // and text-only JSON are parsed strictly; malformed output is never
+          // treated as a genuine negative result.
+          let verification: VerificationResult | undefined = result?.verification
+          if (result && !verification) {
+            const fallback =
+              result.structured && result.structured.length > 0
+                ? result.structured[0]
+                : result.data
+            verification = parseVerificationResult(fallback, {
+              findingId: finding.id,
+              engagementId,
+            })
+          }
+          if (verification?.state === "malformed") {
+            console.warn(
+              `[MCP] malformed verification result for ${finding.id} (${finding.subtype}) in engagement ${engagementId}: ${verification.reason}`,
+            )
+            emit(
+              `⚠ MCP verification output was malformed for ${finding.title}: ${verification.reason}`,
+            )
+            return
+          }
+
+          if (result?.success && verification?.state === "verified" && verification.verified === true) {
             finderResult.verifiedCount++
             finding.verificationResult = {
               passed: true,
@@ -1255,17 +1287,24 @@ export class WorkflowRunner {
               // the strength of this answer alone.
               proofStatus: ProofStatus.SUSPECTED,
               confidence: 0.8,  // MCP HTTP verification — reasonable confidence
-              summary: `MCP verified: ${result.data.reason ?? "HTTP probe confirmed"}`,
-              verifier: "finding_verifier",
+              summary: `MCP verified: ${verification.reason || "HTTP probe confirmed"}`,
+              verifier: verification.verifier || "finding_verifier",
               verifiedAt: new Date().toISOString(),
               controls: [],
             }
             emit(`✓ MCP verification passed for ${finding.title}`)
           } else if (result) {
-            emit(`⚠ MCP verification did not confirm for ${finding.title}: ${result.data?.reason ?? "no reason"}`)
+            const stateLabel = verification?.state ?? "unknown"
+            const reason = verification?.reason || verification?.error || result.error || "no reason"
+            emit(`⚠ MCP verification did not confirm for ${finding.title} (${stateLabel}): ${reason}`)
           }
-        } catch {
-          // MCP verification failures are best-effort — don't block
+        } catch (verificationErr) {
+          // Best-effort: a single finding's verification failure must not abort
+          // the run, but it must be observable.
+          console.warn(
+            `[MCP] verification failed for ${finding.id}: ${(verificationErr as Error).message}`,
+          )
+          emit(`⚠ MCP verification failed for ${finding.title}: ${(verificationErr as Error).message}`)
         }
       }),
     )

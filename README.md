@@ -58,7 +58,6 @@ make test-v5
 | `argus verify <finding-id>` | Re-run browser verification |
 | `argus evidence <action>` | Browse and manage evidence |
 | `argus encryption <action>` | Manage encryption at rest (init, status, on, off, export, import, decrypt) |
-| `argus encryption decrypt --engagement <id> --output <dir>` | Emergency plaintext export of an encrypted engagement database (`ArgusDecryptCommand` in `cli.ts` exists but is **not** registered on the `argus` entry point, so the `encryption decrypt` action is the working path) |
 | `argus engagements` | List saved engagements (`--id`, `--status`, `--json`) |
 | `argus findings [id]` | List findings, latest engagement by default (`--severity`, `--status`, `--json`) |
 | `argus workflows` | List loaded workflow definitions (`--json`) |
@@ -136,13 +135,13 @@ argus                         # CLI + TUI entry point
             └── Findings (browser)
 
 argus-workers/               # Python MCP server
-  ├── mcp_server.py           # MCP protocol server
-  ├── tools/definitions/      # 74 YAML tool definitions
+  ├── mcp_server.py           # MCP stdio server (standard MCP methods + Argus bridge methods)
+  ├── tools/definitions/      # 88 YAML tool definitions
   │   ├── nuclei.yaml         #  with capabilities,
   │   ├── sqlmap.yaml         #  signal_quality,
   │   ├── nmap.yaml           #  requires gates,
   │   └── ...                 #  priority, cost
-  └── tool_definitions.py     # Authoritative Python registry (82 ToolDefinitions)
+  └── tool_definitions.py     # Authoritative Python registry (96 ToolDefinitions)
 ```
 
 ## Project Structure
@@ -173,8 +172,8 @@ argus-workers/               # Python MCP server
 │       └── package.json
 │
 ├── argus-workers/            # Python MCP server
-│   ├── mcp_server.py              # Tool execution server
-│   └── tools/definitions/         # 74 tool YAML definitions
+│   ├── mcp_server.py              # Tool execution server (standard MCP + bridge adapter)
+│   └── tools/definitions/         # 88 tool YAML definitions
 │
 ├── start-argus.sh             # Interactive TUI/CLI launcher
 ├── stop-argus.sh              # Cleanup script
@@ -189,7 +188,7 @@ argus-workers/               # Python MCP server
 # .test.ts / .test.tsx / .spec.ts files)
 make test-v5
 
-# Python: the worker and MCP server suite (8,462 test functions in 593 modules)
+# Python: the worker and MCP server suite
 # Expects the DATABASE_URL / REDIS_URL from .env; without them the tests that
 # need PostgreSQL skip themselves rather than fail.
 cd argus-workers && ./venv/bin/python -m pytest tests -q

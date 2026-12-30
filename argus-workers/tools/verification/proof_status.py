@@ -120,6 +120,9 @@ PROOF_EVIDENCE_KEYS = (
     "verifier_id",
     "verifier_version",
     "verification_timestamp",
+    # F-03: the authoritative verification_results row this finding's proof
+    # cites must survive into persisted evidence, or SPEC cannot validate it.
+    "verification_result_id",
     # Whether the verifier contacted the target (True) or a client a test
     # injected (False). Persistence and the graph require it to be True before
     # a row may claim proof.

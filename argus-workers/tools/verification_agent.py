@@ -107,6 +107,32 @@ class VerificationAgent(AbstractTool):
                 if artifact.get("type") not in ("error_log", "blocked_log")
                 and artifact.get("path")
             ]
+            # F-03: persist before promotion and require the authoritative row
+            # to exist. A reproduced claim without a persisted, matching
+            # verification_results row stays PENDING; promotion never trusts a
+            # caller-supplied object on its own.
+            verification_result_id = self._persist_result(
+                ctx=ctx,
+                finding=finding,
+                contract=contract,
+                reproduction=reproduction,
+                proof_status=proof_status,
+                evidence=evidence,
+                # The same canonical references the promoter gives SPEC:
+                # persisting a different set (the reproduction engine's
+                # internal refs) left the authoritative row unable to own the
+                # artifacts the submission cites.
+                evidence_refs=proof_artifacts,
+            )
+            injected_repo = getattr(ctx, "_verification_repo", None)
+            verification_lookup = None
+            if injected_repo is not None:
+                def verification_lookup(*, verification_result_id: str):
+                    loader = getattr(injected_repo, "load_by_id", None)
+                    if not callable(loader):
+                        return None
+                    return loader(verification_result_id)
+
             promoted = promote_finding(
                 finding,
                 confidence,
@@ -123,6 +149,9 @@ class VerificationAgent(AbstractTool):
                 verifier_version=reproduction.get("verifier_version", ""),
                 repo_proof=repo_proof,
                 real_http=engine.real_http,
+                verification_result_id=verification_result_id,
+                engagement_id=ctx.engagement_id,
+                verification_lookup=verification_lookup,
             )
 
             # Attribution comes from the finding itself when its producer knew
@@ -137,23 +166,6 @@ class VerificationAgent(AbstractTool):
                 ctx_goal = getattr(ctx, "goal_node_id", "")
                 if ctx_goal:
                     attribution["goal_node_id"] = ctx_goal
-
-            # Persist first so the authoritative row id can travel with the
-            # finding to SPEC. Persistence is best-effort: an unavailable
-            # database leaves the id empty, which SPEC treats as no proof.
-            verification_result_id = self._persist_result(
-                ctx=ctx,
-                finding=finding,
-                contract=contract,
-                reproduction=reproduction,
-                proof_status=proof_status,
-                evidence=evidence,
-                # The same canonical references the promoter gives SPEC:
-                # persisting a different set (the reproduction engine's
-                # internal refs) left the authoritative row unable to own the
-                # artifacts the submission cites.
-                evidence_refs=proof_artifacts,
-            )
 
             promoted_status = canonical_finding_status(promoted.get("status"))
             normalized = {

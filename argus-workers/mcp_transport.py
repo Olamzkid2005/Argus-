@@ -21,6 +21,17 @@ Protocol:
     Notification (no id): no response sent.
 
 Handlers take ``params: dict | None`` and return a JSON-serializable dict.
+
+Two protocol surfaces share this transport:
+
+* **Standard MCP** (JSON-RPC methods ``initialize``, ``notifications/initialized``,
+  ``tools/list`` and ``tools/call``) registered in :func:`mcp_server.main`.
+* **Argus bridge adapter** — the historical custom methods (``ping``,
+  ``list_tools``, ``call_tool``, agent/graph/task RPCs) kept for existing
+  internal clients without changing their wire shape.
+
+Every JSON-RPC error carries a stable ``error.data.error_type`` so clients can
+classify failures without parsing message text.
 """
 
 from __future__ import annotations
@@ -46,6 +57,33 @@ INVALID_REQUEST = -32600   # The JSON sent is not a valid Request object
 METHOD_NOT_FOUND = -32601  # The method does not exist / is not available
 INVALID_PARAMS = -32602    # Invalid method parameter(s)
 INTERNAL_ERROR = -32603    # Internal JSON-RPC error
+
+#: Stable error classes exposed in ``error.data.error_type`` (F-14).
+ERROR_TYPE_BY_CODE: dict[int, str] = {
+    PARSE_ERROR: "parse_error",
+    INVALID_REQUEST: "invalid_request",
+    METHOD_NOT_FOUND: "method_not_found",
+    INVALID_PARAMS: "invalid_params",
+    INTERNAL_ERROR: "internal_error",
+}
+
+
+class JSONRPCError(Exception):
+    """Typed JSON-RPC error a handler can raise for structured failures."""
+
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        *,
+        error_type: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.error_type = error_type or ERROR_TYPE_BY_CODE.get(code, "error")
+        self.data = dict(data or {})
 
 # ── Message size limits (blocker 39) ──
 # Cap inbound request lines and outbound responses so a runaway tool output
@@ -359,6 +397,14 @@ class MCPTransport:
                 "id": request_id,
                 "result": result,
             }
+        except JSONRPCError as e:
+            return self._make_error(
+                request_id,
+                e.code,
+                e.message,
+                data=e.data,
+                error_type=e.error_type,
+            )
         except Exception as e:
             logger.error(
                 "Handler '%s' raised: %s\n%s",
@@ -394,14 +440,26 @@ class MCPTransport:
         request_id: Any,
         code: int,
         message: str,
+        *,
+        data: dict[str, Any] | None = None,
+        error_type: str | None = None,
     ) -> dict:
-        """Build a JSON-RPC error response dict."""
+        """Build a JSON-RPC error response with structured error data."""
+        payload: dict[str, Any] = dict(data or {})
+        payload.setdefault(
+            "error_type", error_type or ERROR_TYPE_BY_CODE.get(code, "error")
+        )
+        payload.setdefault("code", code)
+        payload.setdefault(
+            "retryable", code == INTERNAL_ERROR or payload.get("error_type") == "worker_unavailable"
+        )
         return {
             "jsonrpc": "2.0",
             "id": request_id,
             "error": {
                 "code": code,
-                "message": message,
+                "message": str(message)[:2000],
+                "data": payload,
             },
         }
 
@@ -411,9 +469,14 @@ class MCPTransport:
         request_id: Any,
         code: int,
         message: str,
+        *,
+        data: dict[str, Any] | None = None,
+        error_type: str | None = None,
     ) -> None:
         """Build and write a JSON-RPC error response."""
-        resp = self._make_error(request_id, code, message)
+        resp = self._make_error(
+            request_id, code, message, data=data, error_type=error_type
+        )
         self._write_json(stdout, resp)
 
     def _read_raw(self, size: int) -> bytes:
