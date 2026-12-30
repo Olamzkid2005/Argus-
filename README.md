@@ -375,6 +375,10 @@ The `vendor/` directory is `COPY`ed into the image and its contents should inclu
   cross-references and binary diffing for REA. Not required: without it REA
   keeps using angr/Ghidra/radare2/Qiling. See
   [docs/ZWORD_INTEGRATION.md](docs/ZWORD_INTEGRATION.md)
+- **Twinjar** (optional) — authenticated browser traffic inspection, request
+  replay and account comparison for authorised testing, exposed as an external
+  MCP server (Node.js 22+). Not required: Argus works without it. See
+  [docs/TWINJAR_INTEGRATION.md](docs/TWINJAR_INTEGRATION.md)
 - **Docker** — Containerized deployment (optional, for docker-compose)
 - **PostgreSQL** — Database for engagement/finding storage (docker-compose or local)
 - **Redis** — Cache and Celery message broker (docker-compose or local)
