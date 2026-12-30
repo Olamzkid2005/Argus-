@@ -105,7 +105,7 @@ function prepareEngagement(dbPath: string): string {
   const store = new EngagementStore(dbPath)
   const engagement = store.createEngagement(TARGET, "test-workflow")
   store.updateStatus(engagement.id, "RUNNING")
-  const started = new Date(Date.parse(engagement.createdAt) + 1000).toISOString()
+  const started = engagement.createdAt
   const planValue = plan()
   const phases: PhaseRecord[] = planValue.phases.map((p) => ({
     id: p.phaseId,
