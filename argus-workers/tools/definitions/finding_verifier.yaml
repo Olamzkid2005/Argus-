@@ -29,6 +29,11 @@ parameters:
     description: "Engagement ID for logging"
     required: false
     flag: "--engagement-id"
+  - name: finding_id
+    type: string
+    description: "Finding ID this verification result belongs to"
+    required: false
+    flag: "--finding-id"
 capabilities:
   - finding_verification
 signal_quality: CONFIRMED

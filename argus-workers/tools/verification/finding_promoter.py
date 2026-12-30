@@ -126,6 +126,9 @@ def promote_finding(
     verifier_version: str = "",
     repo_proof: dict | None = None,
     real_http: bool | None = None,
+    verification_result_id: str | None = None,
+    engagement_id: str | None = None,
+    verification_lookup=None,
 ) -> dict:
     """Update a finding's status based on a contract-backed verification.
 
@@ -161,6 +164,15 @@ def promote_finding(
             target. ``False`` (an injected/mocked client) can never confirm;
             ``None`` means the caller did not report it and the existing
             contract checks decide.
+        verification_result_id: The authoritative persisted verification
+            row that must exist before a finding can become CONFIRMED. When
+            ``engagement_id`` is supplied the row is loaded and validated
+            through :mod:`spec.verification_authority`; a missing, stale or
+            mismatched row leaves the finding at PENDING.
+        engagement_id: Engagement the finding and verification belong to.
+        verification_lookup: Optional callable returning the persisted row
+            (used by callers with an injected repository). Defaults to the
+            authoritative loader.
 
     Returns:
         The updated finding dict (a copy; the input is not mutated).
@@ -228,6 +240,18 @@ def promote_finding(
         if isinstance(updated.get("evidence"), dict)
         else None
     )
+    authority_error = None
+    if engagement_id is not None or verification_result_id is not None:
+        authority_error = _authoritative_verification_error(
+            finding=finding,
+            proof=proof,
+            engagement_id=engagement_id,
+            verification_result_id=verification_result_id,
+            verification_timestamp=str(updated.get("verification_timestamp") or ""),
+            lookup=verification_lookup,
+        )
+        if authority_error is None and verification_result_id:
+            updated["verification_result_id"] = str(verification_result_id).strip()
     mocked_error = None
     if real_http is False or evidence_real_http is False:
         mocked_error = (
@@ -260,6 +284,7 @@ def promote_finding(
         and has_auditable_proof
         and repo_error is None
         and mocked_error is None
+        and authority_error is None
     ):
         updated["status"] = "CONFIRMED"
         updated["verification"] = "REPRODUCED"
@@ -317,14 +342,19 @@ def promote_finding(
         updated["verification"] = "NEEDS_REVIEW"
         logger.info(
             "Finding %s PENDING (confidence %.2f, proof %s, contract=%s, "
-            "source=%s, mocked=%s)",
+            "source=%s, mocked=%s, authority=%s)",
             finding.get("id", "unknown"),
             confidence,
             proof.status,
             "yes" if contract is not None else "no",
             repo_error or "n/a",
             "yes" if mocked_error else "no",
+            authority_error or "ok",
         )
+        if authority_error:
+            updated["verification_authority_error"] = authority_error
+        elif "verification_authority_error" in updated:
+            updated.pop("verification_authority_error", None)
     else:
         updated["status"] = "REJECTED"
         updated["verification"] = "LOW_CONFIDENCE"
@@ -335,6 +365,65 @@ def promote_finding(
         )
 
     return updated
+
+
+def _authoritative_verification_error(
+    *,
+    finding: dict,
+    proof: ProofResult,
+    engagement_id: str | None,
+    verification_result_id: str | None,
+    verification_timestamp: str,
+    lookup=None,
+) -> str | None:
+    """Explain why no authoritative persisted verification row backs a confirmation.
+
+    Called only when the caller declared an engagement or result id. Pure
+    function callers without persistence context keep their historical
+    behaviour; every production promotion path passes both.
+    """
+    engagement = str(engagement_id or "").strip()
+    if not engagement:
+        return "no engagement id was supplied for the authoritative verification lookup"
+    identifier = str(verification_result_id or "").strip()
+    if not identifier:
+        return "no persisted verification result id was supplied"
+    try:
+        if lookup is not None:
+            record = lookup(verification_result_id=identifier)
+        else:
+            from spec.verification_authority import load_verification_record
+
+            record = load_verification_record(identifier)
+    except Exception as exc:  # noqa: BLE001 - unreadable authority is a refusal
+        return f"authoritative verification record {identifier!r} is unavailable: {exc}"
+    if not isinstance(record, dict):
+        return f"authoritative verification record {identifier!r} was not found"
+    persisted_id = str(record.get("id") or "").strip()
+    if not persisted_id or persisted_id != identifier:
+        return (
+            f"authoritative verification record id {persisted_id!r} does not "
+            f"match the submitted {identifier!r}"
+        )
+    finding_id = str(
+        finding.get("id") or finding.get("_saved_id") or finding.get("finding_id") or ""
+    )
+    from spec.verification_authority import validate_record
+
+    if proof.contract_id and proof.verifier_id:
+        return validate_record(
+            record,
+            engagement_id=engagement,
+            finding_id=finding_id,
+            proof_status=str(proof.status),
+            contract_id=proof.contract_id,
+            contract_version=proof.contract_version,
+            verifier_id=proof.verifier_id,
+            verifier_version=proof.verifier_version,
+            evidence_refs=list(proof.evidence_refs),
+            verification_timestamp=verification_timestamp,
+        )
+    return "no verification contract provenance was supplied for the authoritative row check"
 
 
 def _repo_proof_error(repo_proof: dict | None) -> str | None:

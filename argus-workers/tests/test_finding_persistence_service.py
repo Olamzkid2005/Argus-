@@ -243,21 +243,36 @@ class TestPreprocess:
         assert result[0]["bugbounty_source"] is True
         assert result[0]["source"] == "bugbounty"
 
-    @patch("cvss_calculator.estimate_cvss", return_value=8.5)
-    def test_cvss_estimation_when_missing(self, mock_estimate):
+    def test_framework_classification_when_cvss_missing(self):
+        """Severity and CVSS come from the CVSS v3.1 reference score, not a
+        scanner's label guess (F-15/severity framework requirement)."""
         from orchestrator_pkg.persistence.finding_persistence_service import (
             FindingPersistenceService,
         )
 
         svc = FindingPersistenceService(engagement_id="e1", finding_repo=None)
-        findings = [{"type": "XSS", "severity": "HIGH", "evidence_strength": "strong"}]
+        findings = [{"type": "SQL_INJECTION", "severity": "LOW"}]
         result = svc._preprocess(findings)
-        assert result[0]["cvss_score"] == 8.5
-        mock_estimate.assert_called_once_with(
-            finding_type="XSS",
-            severity="HIGH",
-            evidence_strength="strong",
+        # SQL_INJECTION reference CVSS v3.1 base score is 9.8 -> CRITICAL.
+        assert result[0]["cvss_score"] == 9.8
+        assert result[0]["severity"] == "CRITICAL"
+        assert result[0]["severity_source"] == "cvss_v3.1_reference_type"
+        assert result[0]["severity_framework"].startswith("CVSS v3.1")
+        assert result[0]["cwe_id"] == "CWE-89"
+        assert result[0]["owasp_category"] == "A03:2021-Injection"
+        assert result[0]["cvss_reference"] is True
+
+    def test_unknown_type_keeps_reported_severity(self):
+        from orchestrator_pkg.persistence.finding_persistence_service import (
+            FindingPersistenceService,
         )
+
+        svc = FindingPersistenceService(engagement_id="e1", finding_repo=None)
+        findings = [{"type": "UNCLASSIFIED_CUSTOM_CHECK", "severity": "HIGH"}]
+        result = svc._preprocess(findings)
+        assert result[0]["severity"] == "HIGH"
+        assert result[0]["severity_source"] == "reported"
+        assert result[0].get("cvss_score") is None
 
     def test_owasp_cwe_classification(self):
         from orchestrator_pkg.persistence.finding_persistence_service import (
@@ -733,7 +748,9 @@ class TestOptInThreatIntelEnrichment:
         saved = svc.finding_repo.batch_create_or_update_findings.call_args[0][1]
         block = saved[0]["evidence"]["threat_intel"]
         assert block["latest"]["epss"]["score"] == 0.97
-        assert saved[0]["severity"] == "HIGH"
+        # Explicit CVSS 9.0 maps to the FIRST CVSS v3.1 Critical band.
+        assert saved[0]["severity"] == "CRITICAL"
+        assert saved[0]["severity_source"] == "cvss_score"
 
     @patch("streaming.StreamingFindingEmitter")
     @patch("database.services.embedding_service.EmbeddingService")

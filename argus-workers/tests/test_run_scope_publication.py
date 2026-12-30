@@ -78,12 +78,12 @@ class TestPublishedScope:
 
         assert validate_target_scope(TARGET, "eng-1") is False
 
-    def test_published_open_mode_allows(self):
-        # The published mode is honored, so an operator's explicit "open" run is
-        # not silently downgraded to allowlist-with-no-rules (= deny).
+    def test_published_open_mode_does_not_authorize(self):
+        # Legacy "open" is parsed for compatibility but fail-closed: it never
+        # authorizes a target without an allowlist.
         set_process_scope("eng-1", "open", [], [])
 
-        assert validate_target_scope("http://anywhere.test", "eng-1") is True
+        assert validate_target_scope("http://anywhere.test", "eng-1") is False
 
     def test_a_published_allowlist_with_no_rules_denies(self):
         set_process_scope("eng-1", "allowlist", [], [])

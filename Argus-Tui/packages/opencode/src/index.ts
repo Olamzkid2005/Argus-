@@ -33,6 +33,7 @@ import {
   ArgusRecommendCommand,
   ArgusReconcileCommand,
   ArgusSkillCommand,
+  ArgusSpecCommand,
 } from "./argus/cli"
 import { EOL } from "os"
 import { WebCommand } from "./cli/cmd/web"
@@ -189,6 +190,7 @@ const cli = yargs(args)
   .command(ArgusRecommendCommand)
   .command(ArgusReconcileCommand)
   .command(ArgusSkillCommand)
+  .command(ArgusSpecCommand)
   .fail((msg, err) => {
     if (
       msg?.startsWith("Unknown argument") ||

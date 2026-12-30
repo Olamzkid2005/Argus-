@@ -33,9 +33,13 @@ type Scenario =
 
 let workRoot: string
 const cleanup: string[] = []
+const savedScopeMode = process.env.ARGUS_SCOPE_MODE
+const savedAllowedTargets = process.env.ARGUS_ALLOWED_TARGETS
 
 beforeAll(() => {
   workRoot = mkdtempSync(join(tmpdir(), "argus-degradation-crash-window-"))
+  process.env.ARGUS_SCOPE_MODE = "allowlist"
+  process.env.ARGUS_ALLOWED_TARGETS = "example.com"
 })
 
 afterAll(() => {
@@ -43,6 +47,10 @@ afterAll(() => {
     try { rmSync(path, { force: true }) } catch {}
   }
   try { rmSync(workRoot, { recursive: true, force: true }) } catch {}
+  if (savedScopeMode === undefined) delete process.env.ARGUS_SCOPE_MODE
+  else process.env.ARGUS_SCOPE_MODE = savedScopeMode
+  if (savedAllowedTargets === undefined) delete process.env.ARGUS_ALLOWED_TARGETS
+  else process.env.ARGUS_ALLOWED_TARGETS = savedAllowedTargets
 })
 
 function forgetEngagement(engagementId: string): void {

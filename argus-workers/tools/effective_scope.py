@@ -115,7 +115,9 @@ def scope_fingerprint(policy: str, scope: dict) -> str:
 
 
 def _unscoped_allowed() -> bool:
-    return os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
+    from tools.scope_config import unscoped_override_allowed
+
+    return unscoped_override_allowed()
 
 
 def _read_recorded_scope(engagement_id: str) -> PersistedScope:

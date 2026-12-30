@@ -45,10 +45,67 @@ function warnOnce(key: string, message: string): void {
   console.warn(message)
 }
 
+export type CredentialFileState =
+  | "absent"
+  | "plaintext"
+  | "encrypted"
+  | "encrypted_no_key"
+  | "corrupt"
+  | "unreadable"
+
+export interface CredentialFileInspection {
+  state: CredentialFileState
+  path: string
+  roleCount?: number
+  /** Error detail only; never secret content. */
+  error?: string
+}
+
 export class CredentialStore {
   private data: CredentialFile = { roles: {} }
 
   constructor(private path?: string) {}
+
+  /**
+   * Inspect the credentials file without exposing secret values (F-09).
+   *
+   * Doctor used to call load() and treat an empty role map as "file absent",
+   * which misreported encrypted files with no key and corrupt/unreadable
+   * files as missing. This method distinguishes every state explicitly.
+   */
+  inspect(filePath?: string): CredentialFileInspection {
+    const resolved = filePath ?? this.path ?? DEFAULT_CREDS_PATH
+    if (!existsSync(resolved)) return { state: "absent", path: resolved }
+    let raw: Buffer
+    try {
+      raw = readFileSync(resolved)
+    } catch (error) {
+      return { state: "unreadable", path: resolved, error: (error as Error).message }
+    }
+    if (_isEncryptedPayload(raw)) {
+      const masterKey = EncryptionManager.loadKeySync()
+      if (!masterKey) return { state: "encrypted_no_key", path: resolved }
+      try {
+        const decrypted = EncryptionManager.decryptCredentials(raw, masterKey)
+        const parsed = JSON.parse(decrypted.toString("utf-8")) as CredentialFile
+        if (!parsed || typeof parsed !== "object" || !parsed.roles || typeof parsed.roles !== "object") {
+          return { state: "corrupt", path: resolved, error: "decrypted payload has no roles map" }
+        }
+        return { state: "encrypted", path: resolved, roleCount: Object.keys(parsed.roles).length }
+      } catch (error) {
+        return { state: "corrupt", path: resolved, error: (error as Error).message }
+      }
+    }
+    try {
+      const parsed = JSON.parse(raw.toString("utf-8")) as CredentialFile
+      if (!parsed || typeof parsed !== "object" || !parsed.roles || typeof parsed.roles !== "object") {
+        return { state: "corrupt", path: resolved, error: "credentials JSON has no roles map" }
+      }
+      return { state: "plaintext", path: resolved, roleCount: Object.keys(parsed.roles).length }
+    } catch (error) {
+      return { state: "corrupt", path: resolved, error: (error as Error).message }
+    }
+  }
 
   load(filePath?: string): CredentialFile {
     const resolved = filePath ?? this.path ?? DEFAULT_CREDS_PATH

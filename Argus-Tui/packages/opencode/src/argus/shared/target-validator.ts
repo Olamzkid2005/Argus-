@@ -7,8 +7,10 @@
  *   3. allowed_git_hosts enforcement for git-related tools
  *
  * Configuration is read from argus.config.yaml's security.scope section.
- * The validator is fail-open when no scope is configured (backward compatible)
- * and fail-closed when scope IS configured but validation errors occur.
+ * F-01: the validator is fail-closed by default. No target is authorized
+ * without an explicit allowlist entry. Legacy `warn`/`open` modes never
+ * authorize an out-of-scope target; doctor reports them as unsafe legacy
+ * configuration.
  *
  * This is the TS/TUI-side equivalent of the Python workers' ScopeValidator.
  * The Python side already has comprehensive scope validation in the orchestrator
@@ -55,9 +57,8 @@ export type ScopeConfigurationState = "unconfigured" | "configured" | "fail_clos
 export interface ScopeConfig {
   /**
    * Enforcement mode.
-   *   "warn"      — evaluate scope but only report violations (default)
-   *   "allowlist" — only targets matching allowed_targets may run
-   *   "open"      — no allowlist enforcement
+   *   "allowlist" — only targets matching allowed_targets may run (default)
+   *   "warn" / "open" — legacy values retained for parsing; never authorize
    *
    * Autonomous runs (ARGUS_AUTONOMOUS=1) must use "allowlist" — see
    * validateAutonomousScopeMode() in workflow-runner.ts.
@@ -127,7 +128,7 @@ export function isGitHostAllowed(host: string, config?: GitHostPolicy): boolean 
 const DEFAULT_CONFIG: SecurityConfig = {
   allowed_git_hosts: [],
   scope: {
-    mode: "warn",
+    mode: "allowlist",
     allowed_targets: [],
     blocked_targets: [],
     require_confirmation: false,
@@ -302,7 +303,7 @@ export class TargetValidator {
       this.config = {
         allowed_git_hosts: merged.git_hosts ?? [],
         scope: {
-          mode: merged.mode ?? "warn",
+          mode: merged.mode ?? "allowlist",
           allowed_targets: merged.allowed_targets ?? [],
           blocked_targets: merged.blocked_targets ?? [],
           require_confirmation: merged.require_confirmation ?? false,
@@ -408,38 +409,30 @@ export class TargetValidator {
       }
     }
 
-    // 2. Allowed targets check. Empty means different things by lifecycle:
-    // - unconfigured: legacy fail-open compatibility
-    // - configured + allowlist: intentionally empty, deny all
-    // - configured + warn/open: no allowlist restriction
-    if (scope?.mode === "allowlist" && state === "configured") {
-      const allowed = scope.allowed_targets ?? []
-      const isAllowed = allowed.some((pattern) => this.matchesTargetOrHost(target, pattern))
-      if (!isAllowed) {
-        return {
-          valid: false,
-          reason: "not_in_allowed_targets",
-          message:
-            allowed.length > 0
-              ? `Target "${target}" is not in the allowed targets list. Add a matching pattern to security.scope.allowed_targets in argus.config.yaml or remove it to allow all targets.`
-              : `Target "${target}" was denied because scope.mode is allowlist with an intentionally empty allowed_targets list. Add an authorized target pattern or change the mode explicitly.`,
-        }
+    // 2. Allowed targets check — fail closed in every lifecycle and mode.
+    // F-01: absence of scope, an empty allowlist, a legacy warn/open mode and
+    // an out-of-scope host all deny. Legacy modes are never authorization.
+    const allowed = scope?.allowed_targets ?? []
+    const mode = String(scope?.mode ?? "allowlist").toLowerCase()
+    if (allowed.length === 0) {
+      return {
+        valid: false,
+        reason: state === "unconfigured" ? "no_scope_configured" : "not_in_allowed_targets",
+        message:
+          state === "unconfigured"
+            ? `Target "${target}" denied: no authorized scope is configured. Set security.scope.mode: allowlist and add the target to security.scope.allowed_targets in argus.config.yaml.`
+            : `Target "${target}" denied: the allowlist is empty (mode '${mode}'). An empty allowlist authorizes nothing.`,
       }
-    } else if (scope?.allowed_targets && scope.allowed_targets.length > 0) {
-      // Preserve the existing non-empty-list denial in warn/open modes; this
-      // remains an enforcement mismatch between modes, but changing it is
-      // outside this fix and existing behavior documents it as configured.
-      // In practice allowlist mode is handled above; warn/open with a list
-      // historically still rejects non-matches in validateTarget.
-      const isAllowed = scope.allowed_targets.some((pattern) =>
-        this.matchesTargetOrHost(target, pattern),
-      )
-      if (!isAllowed) {
-        return {
-          valid: false,
-          reason: "not_in_allowed_targets",
-          message: `Target "${target}" is not in the allowed targets list. Add a matching pattern to security.scope.allowed_targets in argus.config.yaml or remove it to allow all targets.`,
-        }
+    }
+    const isAllowed = allowed.some((pattern) => this.matchesTargetOrHost(target, pattern))
+    if (!isAllowed) {
+      return {
+        valid: false,
+        reason: "not_in_allowed_targets",
+        message:
+          mode === "warn" || mode === "open"
+            ? `Target "${target}" is not in the allowed targets list (legacy mode '${mode}' does not authorize out-of-scope targets). Add a matching pattern to security.scope.allowed_targets.`
+            : `Target "${target}" is not in the allowed targets list. Add a matching pattern to security.scope.allowed_targets in argus.config.yaml.`,
       }
     }
 
@@ -710,7 +703,10 @@ export function scopeEnvironment(target?: string): Record<string, string> {
   const { scope } = loaded
   if (!scope?.mode) return {}
   const failClosed = validator.scopeConfigurationState === "fail_closed"
-  const mode = failClosed ? "allowlist" : scope.mode
+  const rawMode = failClosed ? "allowlist" : scope.mode
+  // Legacy warn/open modes are normalized to allowlist for the worker as
+  // well: a child must enforce the same deny-by-default boundary (F-01).
+  const mode = rawMode === "allowlist" || rawMode === "enforce" ? rawMode : "allowlist"
   const allowed = failClosed ? [] : (scope.allowed_targets ?? [])
   const blocked = failClosed ? [] : (scope.blocked_targets ?? [])
   // Forward the configured mode in every mode, not just allowlist: the

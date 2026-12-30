@@ -208,33 +208,34 @@ class TestEmptyRunAllowlist:
         assert validator.validate_target("https://example.com") is True
         assert _denies(validator, "https://evil.test")
 
-    def test_open_run_scope_still_allows_every_target(self):
+    def test_legacy_open_run_scope_denies_unscoped_target(self):
         validator = build_execution_scope_validator(
             ENGAGEMENT,
             run_scope={"mode": "open", "allowed_targets": [], "blocked_targets": []},
         )
 
-        assert validator.validate_target("https://anything.test") is True
+        assert _denies(validator, "https://anything.test")
 
-    def test_warn_run_scope_still_allows_an_unlisted_target(self):
+    def test_legacy_warn_run_scope_denies_unscoped_target(self):
         validator = build_execution_scope_validator(
             ENGAGEMENT,
             run_scope={"mode": "warn", "allowed_targets": [], "blocked_targets": []},
         )
 
-        assert validator.validate_target("https://anything.test") is True
+        assert _denies(validator, "https://anything.test")
 
-    def test_warn_run_scope_still_enforces_blocked_targets(self):
+    def test_legacy_warn_run_scope_enforces_allowlist_and_blocked_targets(self):
         validator = build_execution_scope_validator(
             ENGAGEMENT,
             run_scope={
                 "mode": "warn",
-                "allowed_targets": [],
+                "allowed_targets": ["example.com"],
                 "blocked_targets": ["*admin.example.com*"],
             },
         )
 
         assert validator.validate_target("https://example.com") is True
+        assert _denies(validator, "https://evil.example.com")
         assert _denies(validator, "https://admin.example.com")
 
     def test_empty_run_allowlist_changes_the_cache_key(self):
@@ -315,7 +316,7 @@ class TestRunScopeModes:
         assert validator.validate_target("https://example.com") is True
         assert _denies(validator, "https://admin.example.com")
 
-    def test_warn_mode_still_warns_and_allows_an_unlisted_target(self):
+    def test_warn_mode_denies_an_unlisted_target(self):
         validator = build_execution_scope_validator(
             ENGAGEMENT,
             run_scope={
@@ -325,15 +326,15 @@ class TestRunScopeModes:
             },
         )
 
-        assert validator.validate_target("https://evil.test") is True
+        assert _denies(validator, "https://evil.test")
 
-    def test_open_mode_still_allows_every_target(self):
+    def test_open_mode_denies_unscoped_targets(self):
         validator = build_execution_scope_validator(
             ENGAGEMENT,
             run_scope={"mode": "open", "allowed_targets": [], "blocked_targets": []},
         )
 
-        assert validator.validate_target("https://anything.test") is True
+        assert _denies(validator, "https://anything.test")
 
     def test_unsupported_mode_fails_closed(self):
         validator = build_execution_scope_validator(

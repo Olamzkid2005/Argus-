@@ -26,6 +26,7 @@ beforeEach(async () => {
     engagements: cli.ArgusEngagementsCommand,
     workflows: cli.ArgusWorkflowsCommand,
     tools: cli.ArgusToolsCommand,
+    spec: cli.ArgusSpecCommand,
   }
 })
 
@@ -88,6 +89,16 @@ describe("command definition strings", () => {
 
   test("tools", () => {
     expect(cmdDefs.tools.command).toBe("tools")
+  })
+
+  test("spec [action] [argument]", () => {
+    expect(cmdDefs.spec.command).toBe("spec [action] [argument]")
+    expect(typeof cmdDefs.spec.handler).toBe("function")
+  })
+
+  test("removed dead ArgusDecryptCommand is not exported (F-06)", async () => {
+    const cli = await import("../../../src/argus/cli")
+    expect((cli as any).ArgusDecryptCommand).toBeUndefined()
   })
 })
 

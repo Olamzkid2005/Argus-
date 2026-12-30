@@ -216,7 +216,26 @@ def cmd_spec(args: argparse.Namespace) -> int:
             return 0
 
         if action == "audit":
-            records = service.audit_provenance(_require_tenant(args))
+            tenant = _require_tenant(args)
+            if getattr(args, "reconcile", False):
+                issues = service.reconcile_dangling_proofs(
+                    tenant, apply=bool(getattr(args, "apply", False))
+                )
+                if getattr(args, "json", False):
+                    print(json.dumps(issues, indent=2, default=str))
+                    return 0
+                if not issues:
+                    print("No dangling verification proofs.")
+                    return 0
+                mode = "quarantined" if getattr(args, "apply", False) else "dry-run"
+                print(f"{len(issues)} dangling verification proof(s) ({mode}):")
+                for issue in issues:
+                    print(
+                        f"{issue['experience_id']}  result={issue['verification_result_id']}  "
+                        f"{issue['issue']}"
+                    )
+                return 0
+            records = service.audit_provenance(tenant)
             if getattr(args, "json", False):
                 print(json.dumps([r.to_dict() for r in records], indent=2, default=str))
                 return 0

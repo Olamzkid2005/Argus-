@@ -136,10 +136,9 @@ class ScopeValidator:
 
             self._unscoped_allowed = policy == POLICY_UNSCOPED
         else:
-            self._unscoped_allowed = os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in (
-                "1",
-                "true",
-            )
+            from tools.scope_config import unscoped_override_allowed
+
+            self._unscoped_allowed = unscoped_override_allowed()
         self._slog = ScanLogger("scope_validator", engagement_id=engagement_id)
         if self._scope["domains"] or self._scope["ipRanges"]:
             self._slog.info(
@@ -1015,18 +1014,23 @@ def _check_allowed(target: str, allowed_targets: list[str] | None, mode: str) ->
     False if denied, None if no decision (delegate to caller)."""
     allowed = allowed_targets or []
 
+    # F-01: a legacy ``warn`` or ``open`` mode can no longer authorize an
+    # out-of-scope target. Every mode is fail-closed; the mode only affects the
+    # diagnostic wording. ``allowlist`` is the only supported authorization.
     if not allowed:
         if mode == "allowlist":
             logger.warning(
                 "Target %s denied: allowlist mode with no allowed_targets configured",
                 target,
             )
-            return False
-        logger.warning(
-            "Target %s: no allowed_targets configured (mode=warn) -- allowing with warning",
-            target,
-        )
-        return True
+        else:
+            logger.warning(
+                "Target %s denied: no authorized scope configured "
+                "(legacy mode=%s cannot authorize an unscoped target)",
+                target,
+                mode,
+            )
+        return False
 
     for pattern in allowed:
         if _target_authorized_by(pattern, target):
@@ -1038,14 +1042,14 @@ def _check_allowed(target: str, allowed_targets: list[str] | None, mode: str) ->
             target,
             allowed,
         )
-        return False
-
-    logger.warning(
-        "Target %s not in allowed_targets (mode=warn) -- allowing with warning. "
-        "Set scope.mode=allowlist to block unauthorized targets.",
-        target,
-    )
-    return True
+    else:
+        logger.warning(
+            "Target %s denied: not in allowed_targets (legacy mode=%s does not "
+            "authorize out-of-scope targets)",
+            target,
+            mode,
+        )
+    return False
 
 
 # ── Run scope published by the orchestrator ──────────────────────────
@@ -1124,10 +1128,10 @@ def validate_target_scope(
 ) -> bool:
     """Standalone convenience wrapper around ScopeValidator.
 
-    Supports deny-by-default scope enforcement with three modes:
-    - allowlist (default): only allow targets matching ``allowed_targets``
-    - warn: same as allowlist but log warning instead of blocking
-    - open: allow all targets (no protection)
+    Supports deny-by-default scope enforcement. ``allowlist`` is the only
+    authorization mode. Legacy ``warn`` and ``open`` values are still parsed for
+    compatibility but never authorize a target outside the allowlist; they are
+    reported by ``doctor`` as unsafe legacy configuration.
 
     ``blocked_targets`` are always checked regardless of mode -- if a target
     matches a blocked pattern it is denied immediately.
@@ -1236,10 +1240,12 @@ def validate_target_scope(
     if _check_blocked(target, blocked_targets):
         return False
 
+    from tools.scope_config import unscoped_override_allowed
+
     if (
         allowed_targets is None
         and blocked_targets is None
-        and os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
+        and unscoped_override_allowed()
     ):
         logger.warning(
             "No scope configured — allowing %s (ARGUS_ALLOW_UNSCOPED=1). "
@@ -1248,11 +1254,9 @@ def validate_target_scope(
         )
         return True
 
-    if mode == "open":
-        return True
-
+    # Legacy open/warn modes are not authorization (F-01).
     result = _check_allowed(target, allowed_targets, mode)
-    return result if result is not None else True
+    return bool(result)
 
 
 @dataclass(frozen=True)

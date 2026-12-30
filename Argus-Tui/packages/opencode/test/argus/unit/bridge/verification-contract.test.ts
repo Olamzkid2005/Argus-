@@ -1,0 +1,98 @@
+import { describe, expect, test } from "bun:test"
+import { parseVerificationResult } from "../../../../src/argus/bridge/verification-contract"
+
+describe("verification result contract (F-10)", () => {
+  test("parses the canonical worker envelope", () => {
+    const result = parseVerificationResult(
+      {
+        contractVersion: 1,
+        state: "verified",
+        verified: true,
+        findingId: "f-1",
+        engagementId: "e-1",
+        verifier: "finding_verifier",
+        verifierVersion: "2.0",
+        confidence: "high",
+        reason: "reflected payload",
+        durationMs: 12.9,
+        evidenceRefs: ["evidence/a.json"],
+      },
+      { findingId: "f-1", engagementId: "e-1" },
+    )
+    expect(result.state).toBe("verified")
+    expect(result.verified).toBe(true)
+    expect(result.findingId).toBe("f-1")
+    expect(result.engagementId).toBe("e-1")
+    expect(result.evidenceRefs).toEqual(["evidence/a.json"])
+    expect(result.durationMs).toBe(12)
+  })
+
+  test("keeps a genuine negative distinct from execution failure", () => {
+    const negative = parseVerificationResult(
+      { contractVersion: 1, state: "negative", verified: false, reason: "not reflected" },
+      { findingId: "f-1" },
+    )
+    expect(negative.state).toBe("negative")
+    expect(negative.verified).toBe(false)
+    const failed = parseVerificationResult({
+      contractVersion: 1,
+      state: "execution_failed",
+      verified: null,
+      error: "timeout",
+    })
+    expect(failed.state).toBe("execution_failed")
+    expect(failed.verified).toBeNull()
+    expect(failed.error).toBe("timeout")
+  })
+
+  test("rejects contradictory state/verified pairs as malformed", () => {
+    const result = parseVerificationResult({
+      contractVersion: 1,
+      state: "verified",
+      verified: false,
+    })
+    expect(result.state).toBe("malformed")
+    expect(result.verified).toBeNull()
+    expect(result.reason).toContain("contradicts")
+  })
+
+  test("rejects a response about a different finding or engagement", () => {
+    const wrongFinding = parseVerificationResult(
+      { contractVersion: 1, state: "verified", verified: true, findingId: "other" },
+      { findingId: "f-1", engagementId: "e-1" },
+    )
+    expect(wrongFinding.state).toBe("malformed")
+    expect(wrongFinding.reason).toContain("finding_id")
+    const wrongEngagement = parseVerificationResult(
+      { contractVersion: 1, state: "verified", verified: true, engagementId: "other" },
+      { findingId: "f-1", engagementId: "e-1" },
+    )
+    expect(wrongEngagement.state).toBe("malformed")
+    expect(wrongEngagement.reason).toContain("engagement_id")
+  })
+
+  test("rejects unsupported contract versions and never throws", () => {
+    expect(
+      parseVerificationResult({ contractVersion: 2, state: "verified", verified: true }).state,
+    ).toBe("malformed")
+    expect(parseVerificationResult("{not json").state).toBe("malformed")
+    expect(parseVerificationResult("").state).toBe("malformed")
+    expect(parseVerificationResult(null).state).toBe("malformed")
+    expect(parseVerificationResult([1, 2]).state).toBe("malformed")
+  })
+
+  test("accepts the legacy envelope only when unambiguous", () => {
+    const legacy = parseVerificationResult(
+      { success: true, data: { verified: true, confidence: "HIGH", reason: "legacy ok" } },
+      { findingId: "f-1", engagementId: "e-1" },
+    )
+    expect(legacy.state).toBe("verified")
+    expect(legacy.reason).toBe("legacy ok")
+    expect(legacy.findingId).toBe("f-1")
+    const contradictory = parseVerificationResult({
+      verified: true,
+      data: { verified: false },
+    })
+    expect(contradictory.state).toBe("malformed")
+  })
+})

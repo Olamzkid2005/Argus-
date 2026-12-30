@@ -193,4 +193,29 @@ describe("/spec command", () => {
     await specCommand("list", "/usr/bin/python3")
     expect(calls[0].args).toEqual(["-m", "cli.main", "spec", "list", "--json"])
   })
+
+  it("delegates show and audit actions to the Python CLI (F-08)", async () => {
+    const showCalls: Call[] = []
+    setSpecExecutor(fakeExecutor(JSON.stringify({ experience_id: "exp-1" }), showCalls))
+    const shown = await specCommand("show exp-1", "/usr/bin/python3")
+    expect(shown).toContain("exp-1")
+    expect(showCalls[0].args).toContain("show")
+    expect(showCalls[0].args).toContain("exp-1")
+
+    const auditCalls: Call[] = []
+    setSpecExecutor(fakeExecutor(JSON.stringify([{ experience_id: "exp-1", issue: "missing" }]), auditCalls))
+    const audited = await specCommand("audit --reconcile", "/usr/bin/python3")
+    expect(audited).toContain("missing")
+    expect(auditCalls[0].args).toContain("audit")
+    expect(auditCalls[0].args).toContain("--reconcile")
+  })
+
+  it("keeps a quoted recall objective as one argument (F-08)", async () => {
+    const calls: Call[] = []
+    setSpecExecutor(fakeExecutor(JSON.stringify({ reason: "match", packet: "" }), calls))
+    await specCommand('recall "exposed debug endpoint reveals stack traces"', "/usr/bin/python3")
+    expect(calls[0].args).toContain("recall")
+    expect(calls[0].args).toContain("exposed debug endpoint reveals stack traces")
+    expect(calls[0].args.filter((arg) => arg === "recall")).toHaveLength(1)
+  })
 })

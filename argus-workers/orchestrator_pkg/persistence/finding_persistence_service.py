@@ -230,25 +230,34 @@ class FindingPersistenceService:
                 if "source" not in finding or finding["source"] == "bugbounty":
                     finding["source"] = "bugbounty"
 
-            if finding.get("cvss_score") is None:
-                try:
-                    from cvss_calculator import estimate_cvss
-
-                    finding["cvss_score"] = estimate_cvss(
-                        finding_type=finding.get("type", ""),
-                        severity=finding.get("severity", "MEDIUM"),
-                        evidence_strength=finding.get("evidence_strength", "moderate"),
-                    )
-                except Exception as cvss_err:
-                    logger.warning("CVSS estimation failed (non-fatal): %s", cvss_err)
-
+            # Framework-grounded classification: MITRE CWE + OWASP Top 10
+            # 2021 identifiers, and severity from the CVSS v3.1 base score
+            # (NVD score/vector when present, else the reference vector for
+            # the weakness class). Scanner severity labels are no longer used
+            # as a free-form guess when a framework value exists.
             if not finding.get("owasp_category") or not finding.get("cwe_id"):
                 ftype = finding.get("type", "")
                 classification = self._classify_finding_type(ftype)
-                if not finding.get("owasp_category"):
+                if not finding.get("owasp_category") and classification.get(
+                    "owasp_category"
+                ) not in (None, "", "N/A"):
                     finding["owasp_category"] = classification.get("owasp_category")
-                if not finding.get("cwe_id"):
+                if not finding.get("cwe_id") and classification.get("cwe_id") not in (
+                    None,
+                    "",
+                    "N/A",
+                ):
                     finding["cwe_id"] = classification.get("cwe_id")
+            try:
+                from tools.framework_classifier import enrich_finding_classification
+
+                enrich_finding_classification(
+                    finding, type_classifier=self._classify_finding_type
+                )
+            except Exception as cls_err:
+                logger.warning(
+                    "Framework classification failed (non-fatal): %s", cls_err
+                )
 
             st = finding.get("tool") or finding.get("source_tool") or "unknown"
             if not finding.get("source_tool"):

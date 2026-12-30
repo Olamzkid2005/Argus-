@@ -1,11 +1,10 @@
 /**
  * Scope resolution tests.
  *
- * `argus.config.yaml` ships mode: warn with an empty allowed_targets list, so an
- * authorized run needs a way to declare its scope without editing committed
- * config — and `doctor` plus the autonomous-mode guard must read exactly the
- * values the enforcer uses. These tests pin ARGUS_SCOPE_MODE /
- * ARGUS_ALLOWED_TARGETS and their precedence over the file.
+ * F-01: scope is fail-closed by default (`allowlist` with an empty allowlist
+ * denies every target), and legacy `warn`/`open` modes never authorize an
+ * out-of-scope target. These tests pin the default, env/file precedence and
+ * worker forwarding.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
@@ -67,9 +66,9 @@ async function loadScope() {
 }
 
 describe("scope configuration resolution", () => {
-  test("defaults to warn with no targets when nothing is configured", async () => {
+  test("defaults to fail-closed allowlist with no targets when nothing is configured", async () => {
     const scope = await loadScope()
-    expect(scope.mode).toBe("warn")
+    expect(scope.mode).toBe("allowlist")
     expect(scope.allowed_targets).toEqual([])
   })
 
@@ -80,11 +79,12 @@ describe("scope configuration resolution", () => {
     expect(scope.allowed_targets).toEqual(["file.example.com"])
   })
 
-  test("the committed project config resolves as warn", async () => {
+  test("the committed project config resolves as fail-closed allowlist", async () => {
     setConfigPaths({ project: join(PROJECT_ROOT, "argus.config.yaml") })
     const scope = await loadScope()
-    // The committed config is intentionally conservative.
-    expect(scope.mode).toBe("warn")
+    // The committed config ships allowlist with an empty list: nothing runs.
+    expect(scope.mode).toBe("allowlist")
+    expect(scope.allowed_targets).toEqual([])
   })
 
   test("ARGUS_SCOPE_MODE overrides the file", async () => {
@@ -146,11 +146,28 @@ describe("scopeEnvironment worker forwarding", () => {
     return mod.scopeEnvironment()
   }
 
-  test("warn mode is forwarded even with an empty allowlist", async () => {
-    setConfigPaths({ project: join(PROJECT_ROOT, "argus.config.yaml") })
+  test("legacy warn mode is forwarded normalized to allowlist with the empty-list sentinel", async () => {
+    writeFileSync(projectConfig, "security:\n  scope:\n    mode: warn\n")
     const env = await forwardedEnv()
-    expect(env[ENV_MODE]).toBe("warn")
-    expect(ENV_TARGETS in env).toBe(false)
+    expect(env[ENV_MODE]).toBe("allowlist")
+    expect(env[ENV_TARGETS]).toBe(" ")
+  })
+
+  test("legacy warn/open modes and unconfigured scope never authorize targets", async () => {
+    const { TargetValidator } = await import("../../../../src/argus/shared/target-validator")
+    // Unconfigured (no file, no env) denies.
+    const unconfigured = await new TargetValidator().validateTarget("https://example.org")
+    expect(unconfigured.valid).toBe(false)
+    // Legacy warn with a non-empty allowlist allows only listed targets.
+    resetTargetValidator()
+    writeFileSync(projectConfig, "security:\n  scope:\n    mode: warn\n    allowed_targets:\n      - allowed.example\n")
+    const warnValidator = new TargetValidator()
+    expect((await warnValidator.validateTarget("https://allowed.example")).valid).toBe(true)
+    expect((await warnValidator.validateTarget("https://evil.example")).valid).toBe(false)
+    // Legacy open with an empty list denies everything.
+    resetTargetValidator()
+    writeFileSync(projectConfig, "security:\n  scope:\n    mode: open\n    allowed_targets: []\n")
+    expect((await new TargetValidator().validateTarget("https://example.org")).valid).toBe(false)
   })
 
   test("allowlist with targets forwards mode and targets", async () => {

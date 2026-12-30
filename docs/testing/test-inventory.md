@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **735**
+- Test modules on disk: **740**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -27,15 +27,15 @@ to the module total.
 | `agent` | 108 | `make test-agent` | `group_agent` |
 | `swarm` | 14 | `make test-swarm` | `group_swarm` |
 | `workers` | 104 | `make test-workers` | `group_workers` |
-| `tools` | 162 | `make test-tools` | `group_tools` |
-| `mcp` | 29 | `make test-mcp` | `group_mcp` |
+| `tools` | 166 | `make test-tools` | `group_tools` |
+| `mcp` | 30 | `make test-mcp` | `group_mcp` |
 | `database` | 93 | `make test-database` | `group_database` |
-| `intelligence` | 115 | `make test-intelligence` | `group_intelligence` |
+| `intelligence` | 116 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 89 | `make test-scanning` | `group_scanning` |
 | `security` | 116 | `make test-security` | `group_security` |
 | `reporting` | 39 | `make test-reporting` | `group_reporting` |
-| `continuity` | 69 | `make test-continuity` | `group_continuity` |
+| `continuity` | 70 | `make test-continuity` | `group_continuity` |
 | `integration` | 44 | `make test-integration` | `group_integration` |
 | `e2e` | 15 | `make test-e2e` | `group_e2e` |
 
@@ -427,6 +427,8 @@ to the module total.
 - `tests/test_args.py`
 - `tests/test_autonomous_supervision.py` — needs PostgreSQL
 - `tests/test_blitz_governor.py`
+- `tests/test_blitz_service.py`
+- `tests/test_bounded_process.py`
 - `tests/test_browser_proof_submission.py`
 - `tests/test_browser_security_operator.py`
 - `tests/test_chain_sandbox_network.py`
@@ -456,6 +458,7 @@ to the module total.
 - `tests/test_finding_promoter.py`
 - `tests/test_fix_gate.py`
 - `tests/test_flows_cli.py`
+- `tests/test_framework_classifier.py`
 - `tests/test_gau.py`
 - `tests/test_generic.py`
 - `tests/test_gospider.py`
@@ -512,6 +515,7 @@ to the module total.
 - `tests/test_regression_matrix.py`
 - `tests/test_reproduction_engine.py`
 - `tests/test_response_check.py`
+- `tests/test_result_contract.py`
 - `tests/test_run_intel_brief.py`
 - `tests/test_runtime.py` — needs Redis
 - `tests/test_runtime_integrity_governance.py`
@@ -590,6 +594,7 @@ to the module total.
 - `tests/test_mcp_bridge_e2e.py`
 - `tests/test_mcp_cache.py`
 - `tests/test_mcp_lifecycle_methods.py`
+- `tests/test_mcp_protocol_conformance.py`
 - `tests/test_mcp_replan.py`
 - `tests/test_mcp_server.py`
 - `tests/test_mcp_server_e2e.py`
@@ -787,6 +792,7 @@ to the module total.
 - `tests/test_shared_intelligence_pg.py` — needs PostgreSQL
 - `tests/test_spec_cli.py`
 - `tests/test_spec_cross_engagement.py`
+- `tests/test_spec_dangling_proofs.py`
 - `tests/test_spec_deterministic.py`
 - `tests/test_spec_experience.py`
 - `tests/test_spec_identity.py`
@@ -1168,6 +1174,7 @@ to the module total.
 - `tests/test_snapshot_service.py`
 - `tests/test_spec_cli.py`
 - `tests/test_spec_cross_engagement.py`
+- `tests/test_spec_dangling_proofs.py`
 - `tests/test_spec_deterministic.py`
 - `tests/test_spec_experience.py`
 - `tests/test_spec_identity.py`
@@ -1274,8 +1281,9 @@ in `tests/grouping.py` to pin it.
 - `tests/test_autonomous_supervision.py` — database, tools
 - `tests/test_blitz_governor.py` — agent, tools
 - `tests/test_blitz_observability.py` — agent
-- `tests/test_blitz_service.py` — agent, mcp
+- `tests/test_blitz_service.py` — agent, mcp, tools
 - `tests/test_blitz_tool_selection_objectives.py` — agent
+- `tests/test_bounded_process.py` — tools
 - `tests/test_browser_proof_submission.py` — tools
 - `tests/test_browser_security_operator.py` — tools
 - `tests/test_budget_persistence_service.py` — orchestrator
@@ -1317,6 +1325,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_finding_promoter.py` — database, tools
 - `tests/test_fixture_comprehensive.py` — reporting
 - `tests/test_fleet_pivot.py` — workers
+- `tests/test_framework_classifier.py` — tools
 - `tests/test_generic.py` — tools
 - `tests/test_graph_claims.py` — database
 - `tests/test_graph_ingestion.py` — database, workers
@@ -1371,6 +1380,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_replay.py` — workers
 - `tests/test_reproduction_engine.py` — tools
 - `tests/test_response_check.py` — tools
+- `tests/test_result_contract.py` — tools
 - `tests/test_run_engagement.py` — continuity, database, intelligence
 - `tests/test_run_intel_brief.py` — continuity, database, intelligence, orchestrator, tools
 - `tests/test_runner.py` — database
@@ -1383,6 +1393,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_source_validation_integrity.py` — database, orchestrator, tools
 - `tests/test_spec_cli.py` — continuity, database, intelligence, tools
 - `tests/test_spec_cross_engagement.py` — continuity, database, intelligence, tools
+- `tests/test_spec_dangling_proofs.py` — continuity, intelligence
 - `tests/test_spec_deterministic.py` — continuity, database, intelligence
 - `tests/test_spec_experience.py` — continuity, intelligence, tools
 - `tests/test_spec_graph_activation.py` — database, orchestrator

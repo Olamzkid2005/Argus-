@@ -8,7 +8,6 @@ is only correct inside the evaluator is not enforcement.
 
 from __future__ import annotations
 
-import subprocess
 import sys
 
 import pytest
@@ -68,16 +67,16 @@ def _server():
 
 
 def _record_handler(monkeypatch) -> list[list[str]]:
-    """Replace the subprocess with a recorder: an empty list means no handler."""
-    import mcp_server
+    """Replace the bounded runner with a recorder: an empty list means no handler."""
+    from tools.bounded_process import BoundedProcessResult
 
     calls: list[list[str]] = []
 
     def fake_run(cmd, **_kwargs):
         calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return BoundedProcessResult(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(mcp_server.subprocess, "run", fake_run)
+    monkeypatch.setattr("tools.bounded_process.run_bounded", fake_run)
     return calls
 
 

@@ -109,9 +109,9 @@ const ENABLED_DISABLED: SettingChoice[] = [
 ]
 
 const SCOPE_MODES: SettingChoice[] = [
-  { value: "warn", label: "WARN" },
-  { value: "allowlist", label: "ALLOWLIST" },
-  { value: "open", label: "OPEN" },
+  { value: "warn", label: "WARN (legacy; does not authorize)" },
+  { value: "allowlist", label: "ALLOWLIST (default, fail-closed)" },
+  { value: "open", label: "OPEN (legacy; does not authorize)" },
 ]
 
 const GIT_HOST_POLICIES: SettingChoice[] = [
@@ -315,9 +315,9 @@ export const SETTINGS: SettingDefinition[] = [
     id: "security.scope.mode",
     category: "SECURITY",
     label: "Scope enforcement",
-    description: "How targets outside the allowlist are treated",
+    description: "Scope enforcement mode. Only 'allowlist' is an authorization mode; legacy warn/open values are parsed but still fail closed.",
     choices: SCOPE_MODES,
-    defaultValue: "warn",
+    defaultValue: "allowlist",
     env: scopeModeEnv,
     securitySensitive: true,
     effect: "next-engagement",

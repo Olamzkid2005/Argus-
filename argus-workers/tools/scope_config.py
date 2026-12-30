@@ -194,6 +194,33 @@ def normalize_scope(scope: Any) -> dict:
     return {"domains": domains, "ipRanges": sorted(set(ip_ranges))}
 
 
+def unscoped_override_allowed() -> bool:
+    """Whether ``ARGUS_ALLOW_UNSCOPED=1`` may authorize an empty scope.
+
+    F-01: the development override is honoured only when no mandatory
+    enforcement applies. An explicit allowlist/enforce scope mode, autonomous
+    execution, or a production environment always wins: the override can never
+    reopen a deny-all policy in those cases.
+    """
+    raw = os.environ.get("ARGUS_ALLOW_UNSCOPED", "").strip().lower()
+    if raw not in ("1", "true", "yes"):
+        return False
+    mode = os.environ.get("ARGUS_SCOPE_MODE", "").strip().lower()
+    if mode in ALLOWLIST_MODES:
+        return False
+    if os.environ.get("ARGUS_ENFORCE_SCOPE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if os.environ.get("ARGUS_AUTONOMOUS", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    environment = (
+        os.environ.get("ARGUS_ENV")
+        or os.environ.get("ARGUS_ENVIRONMENT")
+        or os.environ.get("ENVIRONMENT")
+        or ""
+    ).strip().lower()
+    return environment not in ("prod", "production")
+
+
 def parse_environment_allowlist() -> dict:
     """The declared ``ARGUS_ALLOWED_TARGETS`` allowlist, normalized.
 

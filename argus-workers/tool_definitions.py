@@ -13,10 +13,11 @@ This separation is intentional — different schema, different purpose:
     - TS side (tool-registry.ts): planning metadata (capabilities, scoring, consumes/provides, auth gating)
 
 ARCHITECTURE (Python side):
-    - _generated_tools.py populates the TOOLS dict FIRST, mirroring
-      tools/definitions/*.yaml (hand-kept; there is no generator)
-    - Delegated tools skip that mirror: _delegate_tools.py builds them straight
-      from their YAML, so the definition and its invocation cannot disagree
+    - tools/definitions/*.yaml is the single source of truth. Run
+      ``scripts/generate_tool_defs.py`` to regenerate ``_generated_tools.py``
+      (CI runs ``--check``) and ``scripts/generate_argus_tools_ts.py`` to
+      regenerate the TypeScript native-tool wrappers. There is no separate
+      hand-kept delegate registry.
     - Inline _register() calls below intentionally OVERRIDE YAML execution policy
       (phases, args, timeout, requires — e.g. the playwright-* gates). An
       override may add information, but it must not lose it: parameters, flags,
@@ -25,7 +26,7 @@ ARCHITECTURE (Python side):
 
 When adding a new tool:
     1. Create a .yaml file in tools/definitions/
-    2. Mirror it in _generated_tools.py (delegates are loaded from YAML instead)
+    2. Run scripts/generate_tool_defs.py and scripts/generate_argus_tools_ts.py
     3. Optionally add an inline _register() override here with richer metadata
     4. If the TS planner needs to know about this tool, also update tool-definitions.yaml
 
@@ -1195,6 +1196,11 @@ _register(
                 name="payload",
                 description="Payload used in the original finding",
                 flag="--payload",
+            ),
+            ToolParameter(
+                name="finding_id",
+                description="Finding ID this verification result belongs to",
+                flag="--finding-id",
             ),
             ToolParameter(
                 name="endpoint",

@@ -1,0 +1,198 @@
+/**
+ * Typed verification-result contract shared with argus-workers (F-10).
+ *
+ * The Python worker, MCP server and this bridge all speak one envelope:
+ *   { contractVersion: 1, state, verified, reason, verifier, evidenceRefs, ... }
+ *
+ * Parsing is strict and never throws. A parse failure returns state
+ * "malformed" so callers can distinguish a broken bridge response from a
+ * genuine negative verifier result.
+ */
+
+export type VerificationState =
+  | "verified"
+  | "negative"
+  | "inconclusive"
+  | "execution_failed"
+  | "malformed"
+
+export interface VerificationResult {
+  contractVersion: number
+  findingId: string
+  engagementId: string
+  verifier: string
+  verifierVersion: string
+  state: VerificationState
+  verified: boolean | null
+  confidence: string
+  reason: string
+  durationMs: number
+  evidenceRefs: string[]
+  error: string
+  data: Record<string, unknown>
+}
+
+const VALID_STATES = new Set<VerificationState>([
+  "verified",
+  "negative",
+  "inconclusive",
+  "execution_failed",
+  "malformed",
+])
+
+function asString(value: unknown): string {
+  return value === null || value === undefined ? "" : String(value)
+}
+
+function asRefs(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : []
+}
+
+function malformed(reason: string, expected?: { findingId?: string; engagementId?: string }): VerificationResult {
+  return {
+    contractVersion: 1,
+    findingId: asString(expected?.findingId),
+    engagementId: asString(expected?.engagementId),
+    verifier: "",
+    verifierVersion: "",
+    state: "malformed",
+    verified: null,
+    confidence: "unknown",
+    reason,
+    durationMs: 0,
+    evidenceRefs: [],
+    error: reason,
+    data: {},
+  }
+}
+
+export function parseVerificationResult(
+  raw: unknown,
+  expected?: { findingId?: string; engagementId?: string },
+): VerificationResult {
+  let value: unknown = raw
+  if (typeof value === "string") {
+    const text = value.trim()
+    if (!text) return malformed("verification output was empty", expected)
+    try {
+      value = JSON.parse(text)
+    } catch (error) {
+      return malformed(`verification output was not valid JSON: ${(error as Error).message}`, expected)
+    }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return malformed("verification output must be a JSON object", expected)
+  }
+  const obj = value as Record<string, unknown>
+
+  // Canonical envelope (contractVersion 1).
+  if ("contractVersion" in obj || "contract_version" in obj || "state" in obj) {
+    const version = obj.contractVersion ?? obj.contract_version
+    if (version !== 1) {
+      return malformed(`unsupported verification contract version: ${asString(version)}`, expected)
+    }
+    const state = asString(obj.state) as VerificationState
+    if (!VALID_STATES.has(state) || state === "malformed") {
+      return malformed(`invalid verification state: ${asString(obj.state)}`, expected)
+    }
+    if (!("verified" in obj)) {
+      return malformed("verification result has no 'verified' field", expected)
+    }
+    const verified = obj.verified
+    if (verified !== null && typeof verified !== "boolean") {
+      return malformed("'verified' must be true, false or null", expected)
+    }
+    if (typeof obj.reason !== "undefined" && obj.reason !== null && typeof obj.reason !== "string") {
+      return malformed("'reason' must be a string", expected)
+    }
+    if (state === "verified" && verified !== true) {
+      return malformed("verification state 'verified' contradicts verified value", expected)
+    }
+    if (state === "negative" && verified !== false) {
+      return malformed("verification state 'negative' contradicts verified value", expected)
+    }
+    if (state === "inconclusive" && verified !== null) {
+      return malformed("verification state 'inconclusive' contradicts verified value", expected)
+    }
+    const findingId = asString(obj.findingId ?? obj.finding_id)
+    const engagementId = asString(obj.engagementId ?? obj.engagement_id)
+    if (expected?.findingId && findingId && findingId !== expected.findingId) {
+      return malformed("verification response finding_id does not match the request", expected)
+    }
+    if (expected?.engagementId && engagementId && engagementId !== expected.engagementId) {
+      return malformed("verification response engagement_id does not match the request", expected)
+    }
+    const payload = obj.data
+    if (payload !== undefined && payload !== null && (typeof payload !== "object" || Array.isArray(payload))) {
+      return malformed("'data' must be an object", expected)
+    }
+    return {
+      contractVersion: 1,
+      findingId: findingId || asString(expected?.findingId),
+      engagementId: engagementId || asString(expected?.engagementId),
+      verifier: asString(obj.verifier),
+      verifierVersion: asString(obj.verifierVersion ?? obj.verifier_version),
+      state,
+      verified: verified as boolean | null,
+      confidence: asString(obj.confidence || "low"),
+      reason: asString(obj.reason),
+      durationMs: Number.isFinite(Number(obj.durationMs ?? obj.duration_ms))
+        ? Math.max(0, Math.trunc(Number(obj.durationMs ?? obj.duration_ms)))
+        : 0,
+      evidenceRefs: asRefs(obj.evidenceRefs ?? obj.evidence_refs ?? (payload as Record<string, unknown> | undefined)?.evidence_refs),
+      error: asString(obj.error),
+      data: (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>,
+    }
+  }
+
+  // Legacy envelope { success, data: { verified, reason, ... } } or a bare
+  // top-level verified field. Only accepted when unambiguous.
+  const data = obj.data
+  let source: Record<string, unknown>
+  let verified: unknown
+  if (data && typeof data === "object" && !Array.isArray(data) && "verified" in (data as Record<string, unknown>)) {
+    source = data as Record<string, unknown>
+    verified = source.verified
+    const top = obj.verified
+    if (typeof top === "boolean" && typeof verified === "boolean" && top !== verified) {
+      return malformed("legacy verification envelope has contradictory verified values", expected)
+    }
+  } else if ("verified" in obj && (data === undefined || data === null || data === "")) {
+    source = obj
+    verified = obj.verified
+  } else {
+    return malformed("verification result has no recognized verified payload", expected)
+  }
+  if (verified !== null && typeof verified !== "boolean") {
+    return malformed("'verified' must be true, false or null", expected)
+  }
+  const findingId = asString(obj.findingId ?? obj.finding_id ?? source.finding_id ?? source.findingId)
+  const engagementId = asString(obj.engagementId ?? obj.engagement_id ?? source.engagement_id ?? source.engagementId)
+  if (expected?.findingId && findingId && findingId !== expected.findingId) {
+    return malformed("verification response finding_id does not match the request", expected)
+  }
+  if (expected?.engagementId && engagementId && engagementId !== expected.engagementId) {
+    return malformed("verification response engagement_id does not match the request", expected)
+  }
+  const state: VerificationState =
+    verified === true ? "verified" : verified === false ? "negative" : "inconclusive"
+  return {
+    contractVersion: 1,
+    findingId: findingId || asString(expected?.findingId),
+    engagementId: engagementId || asString(expected?.engagementId),
+    verifier: asString(obj.verifier ?? source.verifier),
+    verifierVersion: asString(obj.verifierVersion ?? source.verifier_version),
+    state,
+    verified: verified as boolean | null,
+    confidence: asString(source.confidence ?? obj.confidence ?? "low"),
+    reason: asString(obj.reason ?? source.reason),
+    durationMs: Number.isFinite(Number(obj.durationMs ?? source.duration_ms ?? source.durationMs))
+      ? Math.max(0, Math.trunc(Number(obj.durationMs ?? source.duration_ms ?? source.durationMs)))
+      : 0,
+    evidenceRefs: asRefs(obj.evidenceRefs ?? source.evidence_refs ?? source.evidenceRefs),
+    error: asString(obj.error ?? source.error),
+    data: source,
+  }
+}
