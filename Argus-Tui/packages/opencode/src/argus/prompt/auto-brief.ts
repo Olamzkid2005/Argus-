@@ -88,6 +88,43 @@ export function formatAutoBrief(
       "- do not repeat the same failing call; select an available alternative from the replan strategy and update the TODO list",
     )
   }
+  const supervisionReasons = Array.isArray(evaluation.reasons)
+    ? evaluation.reasons.map(String).filter(Boolean)
+    : []
+  const supervisionDetected = evaluation.detected === true
+  const supervisionWaiting = evaluation.waiting === true
+  if (
+    supervisionDetected ||
+    supervisionWaiting ||
+    supervisionReasons.length > 0 ||
+    typeof evaluation.activity_count === "number"
+  ) {
+    const rows: string[] = []
+    if (supervisionDetected) {
+      rows.push(
+        `- stagnation detected: ${supervisionReasons.slice(0, 3).join("; ") || String(evaluation.reason || "investigation is not making material progress")}`,
+      )
+    } else if (supervisionWaiting) {
+      rows.push(`- status: waiting (${String(evaluation.wait_reason || "long-running operation in progress")})`)
+    } else if (supervisionReasons.length > 0) {
+      rows.push(`- status: ${supervisionReasons.slice(0, 3).join("; ")}`)
+    } else {
+      rows.push("- status: active")
+    }
+    if (typeof evaluation.activity_count === "number" || typeof evaluation.material_progress_count === "number") {
+      rows.push(
+        `- activity: ${String(evaluation.activity_count ?? 0)} event(s), ${String(evaluation.material_progress_count ?? 0)} material progress event(s)`,
+      )
+    }
+    if (
+      evaluation.recommended_action &&
+      String(evaluation.recommended_action) !== "none" &&
+      !supervisionWaiting
+    ) {
+      rows.push(`- recommended action: ${String(evaluation.recommended_action)}`)
+    }
+    lines.push("", "### Supervision", ...rows)
+  }
   const strategy = (brief.strategy ?? {}) as Record<string, unknown>
   const replan = (brief.replan ?? {}) as Record<string, unknown>
   const active = (strategy.active ?? {}) as Record<string, unknown>
@@ -96,6 +133,8 @@ export function formatAutoBrief(
   if (replan.replanned) {
     strategyRows.push(`- automatic replan: ${String(replan.reason || "strategy changed")}`)
     if (replan.trigger_reason) strategyRows.push(`- trigger: ${String(replan.trigger_reason).slice(0, 300)}`)
+  } else if (replan.reason && String(replan.reason) !== "not_stagnant") {
+    strategyRows.push(`- replan not applied: ${String(replan.reason).slice(0, 200)}`)
   }
   if (selected && Object.keys(selected).length) {
     strategyRows.push(`- current strategy: ${String(selected.name || selected.strategy_key || "selected strategy")}`)

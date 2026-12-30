@@ -12,9 +12,9 @@
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { spawn } from "node:child_process"
 
-import { checkShellDestination, findProjectRoot } from "../../tool/argus-tools"
+import { checkShellDestination } from "../../tool/argus-tools"
+import { dispatchSupervisionActivity } from "./runtime-telemetry"
 import type { ToolEgressIdentity } from "../engagement/tool-context"
 import {
   checkFetchEgress,
@@ -67,22 +67,7 @@ function writeAudit(record: Record<string, unknown>): boolean {
 
 /** Best-effort activity event in the Python supervision store. */
 export function recordEgressActivity(payload: Record<string, unknown>): void {
-  try {
-    const root = findProjectRoot()
-    if (!root) return
-    const script = join(root, "argus-workers", "tools", "investigation_supervision.py")
-    const python = (process.env.ARGUS_PYTHON ?? "").trim() || "python3"
-    const child = spawn(python, [script, "activity", "--json"], {
-      cwd: join(root, "argus-workers"),
-      env: process.env,
-      stdio: ["pipe", "ignore", "ignore"],
-    })
-    child.on("error", () => {})
-    child.stdin?.end(JSON.stringify(payload))
-    child.unref()
-  } catch {
-    // Telemetry must never break the tool path.
-  }
+  dispatchSupervisionActivity(payload)
 }
 
 function auditAndRecord(

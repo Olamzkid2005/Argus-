@@ -111,4 +111,25 @@ describe("automatic pre-recon intelligence brief", () => {
     expect(text).toBeDefined()
     expect(text).toContain("not selected: reporting-demo--write-report")
   })
+
+  test("shows supervision activity and stagnation reasons", () => {
+    const text = formatAutoBrief({
+      evaluation: {
+        detected: true,
+        reasons: ["no material progress", "repeated failed tool"],
+        activity_count: 4,
+        material_progress_count: 0,
+        recommended_action: "replan",
+      },
+      spec_recall: {},
+      ctf: { tracked: false },
+      hypotheses: [],
+    })
+    expect(text).toBeDefined()
+    expect(text).toContain("### Supervision")
+    expect(text).toContain("stagnation detected: no material progress; repeated failed tool")
+    expect(text).toContain("activity: 4 event(s), 0 material progress event(s)")
+    expect(text).toContain("recommended action: replan")
+  })
+
 })

@@ -18,8 +18,9 @@ import {
 } from "@/argus/engagement/session-binding"
 import { enforceRepairBoundary, readRepairBinding } from "@/argus/repair/boundary"
 import { clearAutoBriefCache } from "@/argus/prompt/auto-brief-cache"
-import { recordFreeflowToolFailure } from "@/argus/investigation/supervision-bridge"
+import { recordFreeflowToolFailure, recordFreeflowToolOutcome } from "@/argus/investigation/supervision-bridge"
 import { recordNativeToolActivity } from "@/argus/security/runtime-telemetry"
+import { REGISTRY_TOOL_SPECS } from "@/tool/argus-tools.specs.generated"
 import {
   TWINJAR_SERVER_NAME,
   TWINJAR_SETUP_TOOLS,
@@ -71,6 +72,16 @@ import {
   validatePentesterCall,
   type PentesterCallDecision,
 } from "@/argus/integrations/pentester-runtime"
+
+/** Tools whose execution already writes its own supervision/egress activity. */
+const SELF_RECORDED_TOOL_IDS = new Set<string>([
+  ...REGISTRY_TOOL_SPECS.map((spec) => spec.id),
+  "shell",
+  "webfetch",
+  "argus-intelligence",
+  "argus-history",
+  "todowrite",
+])
 
 function readRepairBindingSafe(metadata: unknown) {
   try {
@@ -338,40 +349,57 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { args },
             )
             const result = yield* item.execute(args, ctx)
-            // Free-flow adaptation (Milestone 7): an engagement-bound tool
+            // Free-flow adaptation (Milestone 7): every engagement-bound tool
             // outcome may change the next planning step. Clear the cached
-            // brief, and record an unavailable/failing engagement tool so the
-            // next brief replans instead of repeating the same call.
-            if (engagement?.engagementId && process.env.ARGUS_MODE === "1") {
+            // brief and record the tool outcome in the existing supervision
+            // store so progress evaluation and the next brief see it. Tools
+            // that already record themselves (registry, shell/webfetch egress,
+            // intelligence/history, todo mirror) are skipped to avoid double
+            // counting a single invocation as several activities.
+            if (
+              engagement?.engagementId &&
+              process.env.ARGUS_MODE === "1" &&
+              !SELF_RECORDED_TOOL_IDS.has(item.id)
+            ) {
               const metadata = (result.metadata ?? {}) as Record<string, unknown>
               const failed =
                 metadata.success === false ||
                 /completed with issues|unavailable|not installed|not found/i.test(result.title ?? "")
-              if (failed && item.id !== "todowrite" && item.id !== "argus-intelligence") {
-                const errorText = [
-                  typeof metadata.error === "string" ? metadata.error : "",
-                  typeof result.output === "string" ? result.output.slice(0, 500) : "",
-                ]
-                  .filter(Boolean)
-                  .join(" | ")
-                clearAutoBriefCache()
-                yield* Effect.promise(() =>
-                  recordFreeflowToolFailure({
-                    engagementId: engagement.engagementId,
-                    sessionId: String(ctx.sessionID),
-                    tool: item.id,
-                    target: engagement.target,
-                    endpoint:
-                      typeof (args as Record<string, unknown>)?.target === "string"
-                        ? String((args as Record<string, unknown>).target)
-                        : typeof (args as Record<string, unknown>)?.url === "string"
-                          ? String((args as Record<string, unknown>).url)
-                          : engagement.target,
-                    error: errorText,
-                    agent: ctx.agent,
-                  }),
-                ).pipe(Effect.catch(() => Effect.succeed({ recorded: false })))
-              }
+              const toolArgs = (args ?? {}) as Record<string, unknown>
+              const endpoint =
+                typeof toolArgs.target === "string"
+                  ? toolArgs.target
+                  : typeof toolArgs.url === "string"
+                    ? toolArgs.url
+                    : engagement.target
+              const errorText = [
+                typeof metadata.error === "string" ? metadata.error : "",
+                typeof result.output === "string" ? result.output.slice(0, 500) : "",
+              ]
+                .filter(Boolean)
+                .join(" | ")
+              clearAutoBriefCache()
+              yield* Effect.promise(() =>
+                failed
+                  ? recordFreeflowToolFailure({
+                      engagementId: engagement.engagementId!,
+                      sessionId: String(ctx.sessionID),
+                      tool: item.id,
+                      target: engagement.target,
+                      endpoint,
+                      error: errorText,
+                      agent: ctx.agent,
+                    })
+                  : recordFreeflowToolOutcome({
+                      engagementId: engagement.engagementId!,
+                      sessionId: String(ctx.sessionID),
+                      tool: item.id,
+                      target: engagement.target,
+                      endpoint,
+                      agent: ctx.agent,
+                      success: true,
+                    }),
+              ).pipe(Effect.catch(() => Effect.succeed({ recorded: false })))
             }
             if (engagement?.engagementId) clearAutoBriefCache()
             const output = {
