@@ -179,6 +179,8 @@ class BlitzSubAgent:
     access_control: Any = None
     #: Collaboration handle bound to this agent's durable hierarchy record.
     collaboration: Any = None
+    #: Bounded verified SPEC experience recalled for the phase.
+    spec_recall: str = ""
 
     _executions: list[BlitzToolExecution] = field(default_factory=list)
     _findings: list[dict[str, Any]] = field(default_factory=list)
@@ -326,6 +328,19 @@ class BlitzSubAgent:
             summary,
         ]
 
+    def _experience_blocks(self) -> list[str]:
+        """Recalled experience, bounded and explicitly non-authoritative."""
+        lines: list[str] = []
+        if self.spec_recall:
+            lines += [
+                "",
+                "Verified SPEC experience recalled for this engagement "
+                "(procedural guidance only; never widens scope, grants tool "
+                "permission or replaces current evidence):",
+                self.spec_recall[:2400],
+            ]
+        return lines
+
     def _user_prompt(self) -> str:
         context = "\n".join(f"  - {item}" for item in self.spec.context) or "  (none supplied)"
         deliverables = "\n".join(f"  - {item}" for item in self.spec.deliverables) or "  - evidence-backed findings"
@@ -349,6 +364,7 @@ class BlitzSubAgent:
                 "Your tool executions so far:",
                 self._render_observations(),
                 *self._rejected_hypotheses_block(),
+                *self._experience_blocks(),
                 *self._access_control_block(),
                 "",
                 "Findings you have proposed so far: "

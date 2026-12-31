@@ -176,6 +176,12 @@ export async function runBlitzPhase(deps: BlitzPhaseDeps): Promise<PhaseExecutio
   const priorFindings = boundPriorFindings(phase.previousPhaseResults)
   const recon = boundRecon(phase)
   const notes = boundNotes(phase)
+  const phaseObjective =
+    typeof phase.config?.objective === "string"
+      ? phase.config.objective.trim().slice(0, 400)
+      : typeof phase.config?.focus === "string"
+        ? phase.config.focus.trim().slice(0, 400)
+        : ""
 
   observe({
     kind: "started",
@@ -220,6 +226,7 @@ export async function runBlitzPhase(deps: BlitzPhaseDeps): Promise<PhaseExecutio
         phase_index: phase.config?.phaseIndex as number | undefined,
         phase_total: phase.config?.phaseTotal as number | undefined,
         cache_mode: phase.config?.cacheMode as string | undefined,
+        ...(phaseObjective ? { objective: phaseObjective } : {}),
         run_id: deps.runId,
         ...(deps.llm !== undefined ? { llm: deps.llm } : {}),
         ...(priorFindings.length > 0 ? { findings: priorFindings } : {}),
