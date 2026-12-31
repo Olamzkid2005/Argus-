@@ -192,13 +192,59 @@ export function registerRunEngagement(
 }
 
 /**
+ * Snapshot of one engagement's effective authorization scope, as resolved by
+ * the Python authority (`tools.effective_scope.resolve_effective_scope`).
+ *
+ * Kept as a data snapshot: `source` names the authority (recorded Postgres
+ * scope, environment allowlist, explicit unscoped override, deny-all or
+ * authorization-unavailable) so the native runner can enforce the same
+ * boundary as the MCP worker instead of reading a process-wide scope.
+ */
+export interface EngagementScopeSnapshot {
+  policy: string
+  source: string
+  authorized: boolean
+  domains: string[]
+  ipRanges: string[]
+  unscopedAllowed: boolean
+  error?: string
+}
+
+function parseScopeSnapshot(raw: unknown): EngagementScopeSnapshot | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const obj = raw as Record<string, unknown>
+  const scopeObj = obj.scope && typeof obj.scope === "object" ? (obj.scope as Record<string, unknown>) : {}
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      : []
+  const policy = typeof obj.policy === "string" ? obj.policy.trim() : ""
+  const source = typeof obj.source === "string" ? obj.source.trim() : ""
+  if (!policy && !source) return undefined
+  return {
+    policy: policy || "deny_all",
+    source: source || "authorization_unavailable",
+    authorized: obj.authorized === true,
+    domains: strings(scopeObj.domains),
+    ipRanges: strings(scopeObj.ipRanges),
+    unscopedAllowed: obj.unscoped_allowed === true,
+    ...(typeof obj.error === "string" && obj.error.trim() ? { error: obj.error.trim() } : {}),
+  }
+}
+
+/**
  * Read the stored record for an engagement id, without creating or mutating
  * anything. Used to validate a session binding on resume and target checks.
+ *
+ * `scope` is the engagement's resolved effective scope when the helper
+ * returned one. An older/fake helper may omit it; callers that enforce scope
+ * must treat a missing snapshot as authorization-unavailable (fail closed).
  */
 export function lookupRunEngagement(engagementId: string): {
   found: boolean
   target?: string
   status?: string
+  scope?: EngagementScopeSnapshot
   error?: string
 } {
   const id = String(engagementId ?? "").trim()
@@ -215,12 +261,14 @@ export function lookupRunEngagement(engagementId: string): {
     const parsed = JSON.parse(stdout) as {
       found?: unknown
       engagement?: { target?: unknown; target_url?: unknown; status?: unknown } | null
+      scope?: unknown
     }
     if (!parsed.found || !parsed.engagement) return { found: false }
     const rawTarget = parsed.engagement.target ?? parsed.engagement.target_url
     const target = typeof rawTarget === "string" ? rawTarget.trim() : ""
     const status = typeof parsed.engagement.status === "string" ? parsed.engagement.status : undefined
-    return { found: true, target, status }
+    const scope = parseScopeSnapshot(parsed.scope)
+    return { found: true, target, status, ...(scope ? { scope } : {}) }
   } catch (error) {
     return {
       found: false,

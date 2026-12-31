@@ -146,7 +146,11 @@ export function enforceShellEgress(
           cwd,
         })
       : checkShellEgress(command, {
-          checkDestination: checkShellDestination,
+          checkDestination:
+            identity?.kind === "bound"
+              ? (destination: string) =>
+                  checkShellDestination(destination, { engagementId: identity.engagementId })
+              : checkShellDestination,
           readFile: readScript,
           cwd,
         })
@@ -176,7 +180,13 @@ export function enforceFetchEgress(
     })
     return { ok: false, reason }
   }
-  const verdict = checkFetchEgress(url, { checkDestination: checkShellDestination })
+  const verdict = checkFetchEgress(url, {
+    checkDestination:
+      identity?.kind === "bound"
+        ? (destination: string) =>
+            checkShellDestination(destination, { engagementId: identity.engagementId })
+        : checkShellDestination,
+  })
   if (verdict.ok) {
     const audited = writeAudit({
       at: new Date().toISOString(),

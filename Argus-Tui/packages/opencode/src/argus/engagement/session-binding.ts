@@ -20,7 +20,11 @@
 
 import { Effect } from "effect"
 import type { SessionID } from "@/session/schema"
-import { createRunEngagement, lookupRunEngagement } from "./run-context"
+import {
+  createRunEngagement,
+  lookupRunEngagement,
+  type EngagementScopeSnapshot,
+} from "./run-context"
 
 /** Key under `Session.metadata` that holds the validated engagement binding. */
 export const ENGAGEMENT_METADATA_KEY = "argus.engagement"
@@ -158,11 +162,22 @@ export function metadataWithBinding(
 // or have its target changed after the first validation, so a cached verdict
 // is trusted only for VALIDATION_TTL_MS and then re-checked against the store.
 const VALIDATION_TTL_MS = 30_000
-const validated = new Map<string, { target: string; checkedAt: number }>()
+const validated = new Map<string, { target: string; checkedAt: number; scope?: EngagementScopeSnapshot }>()
+const scopeLookups = new Map<
+  string,
+  { result: EngagementScopeLookup; checkedAt: number }
+>()
 const creationLocks = new Map<string, Promise<{ engagementId: string; target: string }>>()
+
+/** Result of resolving an engagement's effective scope from the store authority. */
+export type EngagementScopeLookup =
+  | { status: "found"; scope?: EngagementScopeSnapshot }
+  | { status: "missing" }
+  | { status: "unavailable"; error?: string }
 
 export function resetSessionBindingCache(): void {
   validated.clear()
+  scopeLookups.clear()
   creationLocks.clear()
 }
 
@@ -206,7 +221,56 @@ function validateBindingRecord(binding: EngagementBinding): void {
         `but the session binding says '${binding.target}'. Refusing the mismatch.`,
     )
   }
-  validated.set(binding.engagementId, { target: recordTarget, checkedAt: Date.now() })
+  validated.set(binding.engagementId, {
+    target: recordTarget,
+    checkedAt: Date.now(),
+    ...(record.scope ? { scope: record.scope } : {}),
+  })
+  if (record.scope) {
+    scopeLookups.set(binding.engagementId, {
+      result: { status: "found", scope: record.scope },
+      checkedAt: Date.now(),
+    })
+  }
+}
+
+/**
+ * Resolve the effective scope for one engagement through the same Python
+ * authority the MCP worker uses (`resolve_effective_scope`). Results are
+ * cached with the session-binding validation TTL.
+ *
+ * `missing` means the store has no such engagement; `unavailable` means the
+ * lookup itself failed (a missing/fake interpreter, corrupt store response, …).
+ * A found record whose helper omitted the scope snapshot returns `found`
+ * without `scope`: callers must fail closed, not fall back to process env.
+ */
+export function lookupEngagementScope(engagementId: string): EngagementScopeLookup {
+  const id = String(engagementId ?? "").trim()
+  if (!id) return { status: "unavailable", error: "engagement id is required" }
+  const cached = scopeLookups.get(id)
+  if (cached && Date.now() - cached.checkedAt < VALIDATION_TTL_MS) return cached.result
+  const entry = validated.get(id)
+  if (entry && Date.now() - entry.checkedAt < VALIDATION_TTL_MS && entry.scope) {
+    const result: EngagementScopeLookup = { status: "found", scope: entry.scope }
+    scopeLookups.set(id, { result, checkedAt: Date.now() })
+    return result
+  }
+  const record = lookupRunEngagement(id)
+  let result: EngagementScopeLookup
+  if (record.found) {
+    result = { status: "found", ...(record.scope ? { scope: record.scope } : {}) }
+    validated.set(id, {
+      target: record.target ?? "",
+      checkedAt: Date.now(),
+      ...(record.scope ? { scope: record.scope } : {}),
+    })
+  } else if (record.error) {
+    result = { status: "unavailable", error: record.error }
+  } else {
+    result = { status: "missing" }
+  }
+  scopeLookups.set(id, { result, checkedAt: Date.now() })
+  return result
 }
 
 function loadSessionMetadata(
@@ -258,6 +322,7 @@ function writeBinding(
         ),
       )
     validated.set(binding.engagementId, { target: binding.target, checkedAt: Date.now() })
+    scopeLookups.delete(binding.engagementId)
     return binding
   })
 }
