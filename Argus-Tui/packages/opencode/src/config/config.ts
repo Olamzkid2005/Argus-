@@ -25,6 +25,9 @@ import { containsPath, type InstanceContext } from "../project/instance-context"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
 import { applyArgusDefaultMcpServers } from "../argus/integrations/twinjar"
+import { applyArgusRadiochronDefaultMcpServer } from "../argus/integrations/radiochron"
+import { applyArgusMcpadDefaultMcpServer } from "../argus/integrations/mcpad"
+import { applyArgusPentesterDefaultMcpServer } from "../argus/integrations/pentester"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 import { ConfigAgent } from "./agent"
@@ -786,11 +789,15 @@ export const layer = Layer.effect(
         }
 
         // Argus's optional external capabilities are registered through the
-        // same MCP map as any user-configured server. Twinjar is enabled by
-        // default in Argus mode; an explicit entry or `{ enabled: false }`
-        // toggle still wins, and a missing binary/server never blocks startup
-        // (the MCP layer isolates per-server failures).
-        result.mcp = applyArgusDefaultMcpServers(result.mcp as any, process.env.ARGUS_MODE === "1") as any
+        // same MCP map as any user-configured server. Twinjar and RadioChron
+        // are enabled by default in Argus mode; an explicit entry or
+        // `{ enabled: false }` toggle still wins, and a missing binary/server
+        // never blocks startup (the MCP layer isolates per-server failures).
+        const argusMode = process.env.ARGUS_MODE === "1"
+        result.mcp = applyArgusDefaultMcpServers(result.mcp as any, argusMode) as any
+        result.mcp = applyArgusRadiochronDefaultMcpServer(result.mcp as any, argusMode) as any
+        result.mcp = applyArgusMcpadDefaultMcpServer(result.mcp as any, argusMode) as any
+        result.mcp = applyArgusPentesterDefaultMcpServer(result.mcp as any, argusMode) as any
 
         return {
           config: result,

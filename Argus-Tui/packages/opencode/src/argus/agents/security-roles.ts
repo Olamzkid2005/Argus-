@@ -17,6 +17,12 @@
  */
 
 import { REGISTRY_TOOL_SPECS } from "@/tool/argus-tools.specs.generated"
+import {
+  RADIOCHRON_READ_TOOLS,
+  RADIOCHRON_STATE_TOOLS,
+  radiochronToolId,
+} from "@/argus/integrations/radiochron"
+import { MCPAD_OPTIONAL_WRITE_TOOL_NAMES, mcpadToolId } from "@/argus/integrations/mcpad"
 
 export type PermissionAction = "allow" | "ask" | "deny"
 export type PermissionRule = PermissionAction | Record<string, PermissionAction>
@@ -155,6 +161,35 @@ function repoScanToolAllow(): Record<string, PermissionRule> {
   return allow
 }
 
+/** RadioChron read-only diagnostic tools (no local-state changes). */
+function radiochronReadAllow(): Record<string, PermissionRule> {
+  const allow: Record<string, PermissionRule> = {}
+  for (const tool of RADIOCHRON_READ_TOOLS) allow[radiochronToolId(tool)] = "allow"
+  return allow
+}
+
+/** RadioChron local-state tools (journal recording / BLE history reset/add). */
+function radiochronStateRules(action: PermissionAction): Record<string, PermissionRule> {
+  const rules: Record<string, PermissionRule> = {}
+  for (const tool of RADIOCHRON_STATE_TOOLS) rules[radiochronToolId(tool)] = action
+  return rules
+}
+
+/**
+ * mcpAD read-only AD/LDAP audit tools use the `mcpad_*` wildcard; the optional
+ * server-opt-in write tools are listed after it so their rule wins.
+ */
+function mcpadRules(readAction: PermissionAction, writeAction: PermissionAction): Record<string, PermissionRule> {
+  const rules: Record<string, PermissionRule> = { "mcpad_*": readAction }
+  for (const tool of MCPAD_OPTIONAL_WRITE_TOOL_NAMES) rules[mcpadToolId(tool)] = writeAction
+  return rules
+}
+
+/** Pentester-MCP wrapper tools; allowed only for active scan/exploitation roles. */
+function pentesterAllow(): Record<string, PermissionRule> {
+  return { "pentester_*": "allow" }
+}
+
 export const SECURITY_ROLES: readonly SecurityRole[] = [
   {
     name: "recon",
@@ -182,6 +217,11 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       twinjar_connect_browser: "allow",
       twinjar_list_requests: "allow",
       twinjar_get_request: "allow",
+      // RadioChron (external MCP): read-only Wi-Fi/BLE diagnostics. Local
+      // journal/history changes stay out of recon.
+      ...radiochronReadAllow(),
+      // mcpAD (external MCP): read-only AD/LDAP audit; optional writes denied.
+      ...mcpadRules("allow", "deny"),
       ...reconToolAllow(),
     },
   },
@@ -215,6 +255,14 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       twinjar_status: "allow",
       twinjar_list_requests: "allow",
       twinjar_get_request: "allow",
+      // RadioChron (external MCP): read-only wireless/BLE diagnostics.
+      ...radiochronReadAllow(),
+      // mcpAD (external MCP): read-only AD/LDAP audit; optional writes denied.
+      ...mcpadRules("allow", "deny"),
+      // Pentester-MCP (external MCP): scanner/exploitation wrappers are in scope
+      // for the vulnerability-scanning role; every call still needs engagement
+      // binding and target-argument scope checks.
+      ...pentesterAllow(),
       ...classifiedToolAllow(),
     },
   },
@@ -252,6 +300,15 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       twinjar_get_request: "allow",
       twinjar_send_request: "allow",
       twinjar_compare_accounts: "allow",
+      // RadioChron (external MCP): read-only diagnostics plus local journal/BLE
+      // history state tools. Target-bearing calls still pass the scope gate.
+      ...radiochronReadAllow(),
+      ...radiochronStateRules("allow"),
+      // mcpAD (external MCP): audit tools allowed; optional write tools require
+      // approval and still require the server operator's MCPAD_ALLOW_WRITE=1.
+      ...mcpadRules("allow", "ask"),
+      // Pentester-MCP (external MCP): 312 wrappers, bound and scope-checked.
+      ...pentesterAllow(),
       ...classifiedToolAllow(),
     },
   },
@@ -286,6 +343,13 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       twinjar_get_request: "allow",
       twinjar_send_request: "ask",
       twinjar_compare_accounts: "ask",
+      // RadioChron (external MCP): independent read-only wireless diagnostics;
+      // local state changes require approval.
+      ...radiochronReadAllow(),
+      ...radiochronStateRules("ask"),
+      // mcpAD (external MCP): independent read-only AD audit; optional writes
+      // require approval and the server's own MCPAD_ALLOW_WRITE=1 opt-in.
+      ...mcpadRules("allow", "ask"),
       ...verifierToolAllow(),
     },
   },

@@ -16,6 +16,9 @@ import { ToolRegistry } from "../workflows/tool-registry"
 import { LLMPlannerService } from "../planner/llm-service"
 import { SECURITY_ROLES, describePermissionSurface } from "../agents/security-roles"
 import { TWINJAR_MIN_NODE_MAJOR, probeTwinjarPrerequisites } from "../integrations/twinjar"
+import { RADIOCHRON_MIN_NODE_MAJOR, probeRadiochronPrerequisites } from "../integrations/radiochron"
+import { probeMcpadPrerequisites } from "../integrations/mcpad"
+import { PENTESTER_TOOL_COUNT, PENTESTER_TOOLKIT_COUNT, probePentesterPrerequisites } from "../integrations/pentester"
 import {
   ALLOW_AMBIENT_ENV_VAR,
   ignoredAmbientLlmEnvVars,
@@ -110,6 +113,9 @@ export async function doctorCommand(options?: {
     securityAgentsCheck(),
     dnsCheck(),
     twinjarCheck(),
+    radiochronCheck(),
+    mcpadCheck(),
+    pentesterCheck(),
   ])
   const phase2: CheckResult[] = await Promise.all([
     mcpCheck(options?.workersPath, options?.pythonPath, {
@@ -146,6 +152,9 @@ export async function doctorCommand(options?: {
     "Zword (optional)",
     "Security Agents",
     "Twinjar (optional)",
+    "Radiochron (optional)",
+    "mcpAD (optional)",
+    "Pentester MCP (optional)",
   ]
   const results: CheckResult[] = order.map((name) => byName.get(name)!)
 
@@ -187,6 +196,106 @@ function twinjarCheck(): CheckResult {
       "MCP server 'twinjar' is enabled by default in Argus sessions " +
       "(disable with mcp.twinjar.enabled=false). Browser pairing and recorded traffic are " +
       "reported by the twinjar_status tool inside a session; the /mcps dialog shows server status.",
+  }
+}
+
+function radiochronCheck(): CheckResult {
+  // Optional external MCP capability: a missing prerequisite is a WARN, never a
+  // FAIL, because Argus must remain fully usable without RadioChron.
+  const prereq = probeRadiochronPrerequisites()
+  const issues: string[] = []
+  if (!prereq.node.ok) {
+    issues.push(
+      prereq.node.version
+        ? `Node.js ${prereq.node.version} is older than RadioChron's required v${RADIOCHRON_MIN_NODE_MAJOR}`
+        : `Node.js v${RADIOCHRON_MIN_NODE_MAJOR}+ was not found on PATH`,
+    )
+  }
+  if (!prereq.npx.ok) issues.push("npx was not found on PATH")
+  if (issues.length > 0) {
+    return {
+      name: "Radiochron (optional)",
+      status: "WARN",
+      message:
+        `${issues.join("; ")}. RadioChron is optional — Argus works without it. ` +
+        "Install Node.js 18+ with npx to enable local Wi-Fi diagnostics and BLE observation.",
+    }
+  }
+  return {
+    name: "Radiochron (optional)",
+    status: "PASS",
+    message:
+      `Node.js ${prereq.node.version} and npx (${prereq.npx.path ?? "npx"}) available. ` +
+      "MCP server 'radiochron' is enabled by default in Argus sessions " +
+      "(disable with mcp.radiochron.enabled=false). It provides read-only Wi-Fi/BLE diagnostics; " +
+      "it does not capture handshakes, deauthenticate or crack WPA keys. " +
+      "The /mcps dialog shows server status.",
+  }
+}
+
+function mcpadCheck(): CheckResult {
+  // Optional external MCP capability: a missing prerequisite is a WARN, never a
+  // FAIL, because Argus must remain fully usable without mcpAD.
+  const prereq = probeMcpadPrerequisites()
+  const issues: string[] = []
+  if (!prereq.uv.ok) issues.push("uv was not found on PATH")
+  if (!prereq.uvx.ok) issues.push("uvx was not found on PATH")
+  if (issues.length > 0) {
+    return {
+      name: "mcpAD (optional)",
+      status: "WARN",
+      message:
+        `${issues.join("; ")}. mcpAD is optional — Argus works without it. ` +
+        "Install uv (which provides uvx) to enable read-only Active Directory / LDAP audit tools.",
+    }
+  }
+  if (!prereq.ad_config.ok) {
+    return {
+      name: "mcpAD (optional)",
+      status: "WARN",
+      message:
+        `uv/uvx available, but AD connection settings are missing. MCP server 'mcpad' is enabled by default in Argus ` +
+        "sessions (disable with mcp.mcpad.enabled=false). Configure ~/.msad.toml with `msad init` or set MSAD_* environment " +
+        "variables before calling the read-only audit tools. Optional write tools exist only with server-side " +
+        "MCPAD_ALLOW_WRITE=1, which Argus never sets.",
+    }
+  }
+  return {
+    name: "mcpAD (optional)",
+    status: "PASS",
+    message:
+      `uv/uvx available (${prereq.uv.version ?? "uv"}) and AD settings found (${prereq.ad_config.source}). ` +
+      "MCP server 'mcpad' is enabled by default in Argus sessions (disable with mcp.mcpad.enabled=false). " +
+      "It provides read-only AD/LDAP audit tools; optional group/account writes require server-side " +
+      "MCPAD_ALLOW_WRITE=1. The /mcps dialog shows server status.",
+  }
+}
+
+function pentesterCheck(): CheckResult {
+  // Optional external MCP capability: a missing prerequisite is a WARN, never a
+  // FAIL, because Argus must remain fully usable without Pentester-MCP.
+  const prereq = probePentesterPrerequisites()
+  const issues: string[] = []
+  if (!prereq.uv.ok) issues.push("uv was not found on PATH")
+  if (!prereq.uvx.ok) issues.push("uvx was not found on PATH")
+  if (!prereq.config.ok) issues.push(`full config file not found at ${prereq.config.path}`)
+  if (issues.length > 0) {
+    return {
+      name: "Pentester MCP (optional)",
+      status: "WARN",
+      message:
+        `${issues.join("; ")}. Pentester-MCP is optional — Argus works without it. ` +
+        "Install uv (which provides uvx) to run the pinned upstream package with the bundled full config.",
+    }
+  }
+  return {
+    name: "Pentester MCP (optional)",
+    status: "PASS",
+    message:
+      `uv/uvx available (${prereq.uv.version ?? "uv"}) and full config present (${PENTESTER_TOOLKIT_COUNT} toolkits, ` +
+      `${PENTESTER_TOOL_COUNT} MCP tools). MCP server 'pentester' is enabled by default in Argus sessions ` +
+      "(disable with mcp.pentester.enabled=false). It runs locally via uvx from a pinned git commit; host tool " +
+      "binaries (nmap, ffuf, sqlmap, john, ...) must be installed separately. The /mcps dialog shows server status.",
   }
 }
 

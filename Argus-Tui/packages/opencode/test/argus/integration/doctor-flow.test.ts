@@ -15,13 +15,13 @@ import { describe, expect, test } from "bun:test"
 const TIMEOUT_MS = 90_000
 
 describe("doctor full-pipeline integration", () => {
-  test("doctorCommand returns exactly 15 checks by default", async () => {
+  test("doctorCommand returns exactly 19 checks by default", async () => {
     const { doctorCommand } = await import("../../../src/argus/commands/doctor")
     const results = await doctorCommand()
-    expect(results.length).toBe(15)
+    expect(results.length).toBe(19)
   }, { timeout: TIMEOUT_MS })
 
-  test("all 15 checks have valid name, status, and message", async () => {
+  test("all 19 checks have valid name, status, and message", async () => {
     const { doctorCommand } = await import("../../../src/argus/commands/doctor")
     const results = await doctorCommand()
 
@@ -41,6 +41,10 @@ describe("doctor full-pipeline integration", () => {
       "Toolchain",
       "Zword (optional)",
       "Security Agents",
+      "Twinjar (optional)",
+      "Radiochron (optional)",
+      "mcpAD (optional)",
+      "Pentester MCP (optional)",
     ]
 
     for (const name of expectedNames) {
@@ -128,10 +132,10 @@ describe("doctor full-pipeline integration", () => {
     expect(toolchain!.message).toMatch(/tools on PATH|0 tools found/)
   }, { timeout: TIMEOUT_MS })
 
-  test("--online flag adds LLM Provider check (total 16)", async () => {
+  test("--online flag adds LLM Provider check (total 20)", async () => {
     const { doctorCommand } = await import("../../../src/argus/commands/doctor")
     const results = await doctorCommand({ online: true })
-    expect(results.length).toBe(16)
+    expect(results.length).toBe(20)
     const llm = results.find((r: any) => r.name === "LLM Provider")!
     expect(llm).toBeDefined()
     expect(["PASS", "WARN"]).toContain(llm!.status)
@@ -156,7 +160,11 @@ describe("doctor full-pipeline integration", () => {
     expect(names[12]).toBe("Toolchain")
     expect(names[13]).toBe("Zword (optional)")
     expect(names[14]).toBe("Security Agents")
-    expect(names.length).toBe(15)
+    expect(names[15]).toBe("Twinjar (optional)")
+    expect(names[16]).toBe("Radiochron (optional)")
+    expect(names[17]).toBe("mcpAD (optional)")
+    expect(names[18]).toBe("Pentester MCP (optional)")
+    expect(names.length).toBe(19)
   }, { timeout: TIMEOUT_MS })
 
   test("status strings are never empty", async () => {

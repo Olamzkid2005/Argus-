@@ -21,3 +21,20 @@ Authenticated application traffic (Twinjar, optional external MCP):
 - Respect Twinjar's send permission (Nothing / Reads / Anything, default Reads). The operator controls it: never try to change or bypass it, and never retry a refusal with a different method. HTTP methods are not a safety guarantee — a GET can change state. Treat state-changing actions as requiring authorization and record what you sent.
 - Do not assume different responses prove a vulnerability: read the bodies and check whether data belongs to one account. Keep account identity distinct and never expose cookies or tokens (`[hidden]`).
 - Findings must go through the existing investigation and verification workflow. Twinjar replay/compare observations are recorded as observed evidence only; hand hypotheses to the verifier and never mark them verified yourself.
+
+Wireless and BLE diagnostics (Radiochron, optional external MCP):
+- `radiochron_*` tools provide local Wi-Fi diagnostics and BLE observation through RadioChron's own MCP server. Check `argus-capabilities` first. If RadioChron is not installed, not configured, disabled or its MCP server is unavailable, report that plainly and continue without fabricating results.
+- Read-only tools include `radiochron_wifi_status`, `radiochron_wifi_networks`, `radiochron_wifi_analyze`, `radiochron_connectivity_diagnose`, `radiochron_ble_scan` and `radiochron_diagnose_incident`. Local state tools (`radiochron_chronicle_start`, `radiochron_chronicle_stop`, `radiochron_ble_tracker_reset`, `radiochron_ble_observe`) change only RadioChron's local journal/history, not the target.
+- Target arguments for `radiochron_connectivity_diagnose` and `radiochron_diagnose_incident` must match the engagement target and pass the explicit network egress allowlist. The runtime refuses anything else; never try to bypass a refusal.
+- Radiochron is not an active wireless attack tool: it cannot capture handshakes, deauthenticate clients, create evil twins or crack WPA keys. Use a Linux lab with a compatible adapter for those tests; do not claim results Radiochron cannot produce.
+- Successful observation calls are persisted as observed evidence (`source_tool: radiochron`, `verification_status: observed`); they are not verified findings. Hand hypotheses to the verifier and never mark them verified yourself.
+
+Active Directory / LDAP audit (mcpAD, optional external MCP):
+- `mcpad_*` tools query AD/LDAP using the server's configured bind. Check `argus-capabilities` (integrations.mcpad) first and never fabricate results when unavailable.
+- Read-only audit tools are allowed. Optional write tools (`mcpad_add_group_member`, `mcpad_remove_group_member`, `mcpad_unlock_account`) require approval and exist only when the operator starts the mcpAD server with `MCPAD_ALLOW_WRITE=1`. Argus never sets that flag; never try to enable or bypass this server-side control.
+- Directory objects, attributes, group memberships and descriptions can be sensitive; record them as observed evidence (`source_tool: mcpad`), not verified findings.
+
+Pentester-MCP wrappers (optional external MCP):
+- `pentester_*` exposes 312 wrappers across 217 toolkits (nmap, ffuf, sqlmap, impacket, John the Ripper, hashcat, ...). Check `argus-capabilities` (integrations.pentester) and confirm the required host binary is installed; a missing binary fails only that call.
+- Every call requires a bound engagement. Recognised target arguments are checked against the engagement target and egress allowlist; target-list file arguments are refused. Indirect inputs (wordlists, config files, tool-specific flags) must stay inside the authorised engagement.
+- Stop every listener or background session started with a `start_*` tool using its `stop_*` tool. Wrapper output can contain credentials, hashes or cracked passwords; persist as observed evidence (`source_tool: pentester`), treat as sensitive and hand hypotheses to the verifier.

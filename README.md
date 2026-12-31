@@ -379,6 +379,19 @@ The `vendor/` directory is `COPY`ed into the image and its contents should inclu
   replay and account comparison for authorised testing, exposed as an external
   MCP server (Node.js 22+). Not required: Argus works without it. See
   [docs/TWINJAR_INTEGRATION.md](docs/TWINJAR_INTEGRATION.md)
+- **Radiochron** (optional) — local Wi-Fi diagnostics and BLE observation through
+  a read-only external MCP server (Node.js 18+). Not an active wireless attack
+  or WPA cracking tool. Not required: Argus works without it. See
+  [docs/RADIOCHRON_INTEGRATION.md](docs/RADIOCHRON_INTEGRATION.md)
+- **mcpAD** (optional) — read-only Active Directory / LDAP inventory and security
+  audit through an external MCP server (uv/uvx, 81 read-only tools; optional group
+  and account writes are server-opt-in only). Not required: Argus works without
+  it. See [docs/ADVANCED_MCP_INTEGRATIONS.md](docs/ADVANCED_MCP_INTEGRATIONS.md#mcpad-active-directory--ldap).
+- **Pentester MCP** (optional) — 312 wrappers across 217 security toolkits
+  (nmap, ffuf, sqlmap, John the Ripper, Impacket, ...) through a local MCP server
+  run from a pinned commit (uv/uvx). Host tool binaries must be installed
+  separately. Allowed only for the attacker and vuln-scan roles. Not required:
+  Argus works without it. See [docs/ADVANCED_MCP_INTEGRATIONS.md](docs/ADVANCED_MCP_INTEGRATIONS.md#pentester-mcp-217-toolkits-312-tools).
 - **Docker** — Containerized deployment (optional, for docker-compose)
 - **PostgreSQL** — Database for engagement/finding storage (docker-compose or local)
 - **Redis** — Cache and Celery message broker (docker-compose or local)

@@ -31,3 +31,14 @@ Treat the repair agent's reported test results and explanation as claims to chec
 - Confirm the engagement binding and target scope; out-of-scope requests are refused by the runtime. Never attempt to bypass a refusal or change Twinjar's send permission.
 - Read response bodies before concluding an access-control bug: different responses are not proof. Keep account identities separate and never expose credentials (`[hidden]`).
 - Distinguish observed behaviour, a potential weakness, reproduced behaviour and a verified vulnerability. Twinjar evidence records `verification_status: observed`; only independent reproduction plus an evidence package supports a verified finding.
+
+## Wireless diagnostics (Radiochron, optional external MCP)
+- You may independently check Radiochron observations with the read-only `radiochron_*` diagnostic tools. Local state tools (`radiochron_chronicle_start`, `radiochron_chronicle_stop`, `radiochron_ble_tracker_reset`, `radiochron_ble_observe`) require approval.
+- Target arguments for `radiochron_connectivity_diagnose` and `radiochron_diagnose_incident` must stay inside the engagement target and egress allowlist; never try to bypass a refusal.
+- Radiochron does not capture handshakes, deauthenticate, create evil twins or crack WPA keys. Its evidence records `verification_status: observed`; only independent reproduction plus an evidence package supports a verified finding.
+
+## Active Directory and Pentester observations (optional external MCP)
+- Check `argus-capabilities` (integrations.mcpad, integrations.pentester) before relying on any integration; report unavailability plainly.
+- mcpAD: read-only `mcpad_*` tools are allowed for independent AD/LDAP checks. Optional writes (`mcpad_add_group_member`, `mcpad_remove_group_member`, `mcpad_unlock_account`) require approval and the server's `MCPAD_ALLOW_WRITE=1` opt-in; never bypass either gate.
+- Pentester-MCP (`pentester_*`) is not granted to the verifier role. Do not call it; if a candidate depends on a Pentester wrapper result, report that limitation and rely on reproducible evidence you can independently collect.
+- Evidence from these integrations records `verification_status: observed`; only independent reproduction plus an evidence package supports a verified finding.

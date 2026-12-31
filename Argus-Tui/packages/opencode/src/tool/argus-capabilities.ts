@@ -28,6 +28,21 @@ import {
   twinjarSnapshotFromExtra,
   twinjarToolName,
 } from "../argus/integrations/twinjar"
+import {
+  describeRadiochronIntegration,
+  radiochronSnapshotFromExtra,
+  radiochronToolName,
+} from "../argus/integrations/radiochron"
+import {
+  describeMcpadIntegration,
+  mcpadSnapshotFromExtra,
+  mcpadToolName,
+} from "../argus/integrations/mcpad"
+import {
+  describePentesterIntegration,
+  pentesterSnapshotFromExtra,
+  pentesterToolName,
+} from "../argus/integrations/pentester"
 
 const DESCRIPTION = `Inspect what this agent can actually do in the current runtime.
 
@@ -79,6 +94,12 @@ type Extra = {
   effectivePermission?: unknown
   /** Snapshot of the `twinjar` MCP server state supplied by SessionTools. */
   twinjar?: unknown
+  /** Snapshot of the `radiochron` MCP server state supplied by SessionTools. */
+  radiochron?: unknown
+  /** Snapshot of the `mcpad` MCP server state supplied by SessionTools. */
+  mcpad?: unknown
+  /** Snapshot of the `pentester` MCP server state supplied by SessionTools. */
+  pentester?: unknown
 }
 
 function stringList(value: unknown): string[] | undefined {
@@ -169,23 +190,22 @@ export const ArgusCapabilitiesTool = Tool.define<typeof Parameters, Metadata, Ag
           // local prerequisite probes, never presented as executable unless the
           // server is actually connected and the role permits the tool.
           const twinjar = describeTwinjarIntegration(twinjarSnapshotFromExtra(extra.twinjar))
+          const radiochron = describeRadiochronIntegration(radiochronSnapshotFromExtra(extra.radiochron))
+          const mcpad = describeMcpadIntegration(mcpadSnapshotFromExtra(extra.mcpad))
+          const pentester = describePentesterIntegration(pentesterSnapshotFromExtra(extra.pentester))
 
           const result = (payload: Record<string, unknown>, success = true) => ({
             title: success
               ? `Argus capabilities — ${action} (${ctx.agent})`
               : `Argus capabilities — ${action} failed`,
-            output: JSON.stringify(
-              {
-                success,
-                role: ctx.agent,
-                source: "runtime",
-                authorization: { grants_execution: false },
-                integrations: { twinjar },
-                ...payload,
-              },
-              null,
-              2,
-            ),
+            output: JSON.stringify({
+              success,
+              role: ctx.agent,
+              source: "runtime",
+              authorization: { grants_execution: false },
+              integrations: { twinjar, radiochron, mcpad, pentester },
+              ...payload,
+            }),
             metadata: {
               role: ctx.agent,
               action,
@@ -231,8 +251,24 @@ export const ArgusCapabilitiesTool = Tool.define<typeof Parameters, Metadata, Ag
             }
             const entry = capabilityForTool(catalogue, tool)
             const found = entry.registered
-            const twinjarTool = twinjarToolName(tool) !== undefined
-            const twinjarNote = !found && twinjarTool ? { twinjar } : {}
+            const toolIntegrations = [
+              { key: "twinjar", label: "Twinjar", match: twinjarToolName(tool) !== undefined, value: twinjar },
+              {
+                key: "radiochron",
+                label: "Radiochron",
+                match: radiochronToolName(tool) !== undefined,
+                value: radiochron,
+              },
+              { key: "mcpad", label: "mcpAD", match: mcpadToolName(tool) !== undefined, value: mcpad },
+              {
+                key: "pentester",
+                label: "Pentester MCP",
+                match: pentesterToolName(tool) !== undefined,
+                value: pentester,
+              },
+            ]
+            const integration = !found ? toolIntegrations.find((item) => item.match) : undefined
+            const integrationNote = integration ? { [integration.key]: integration.value } : {}
             return result({
               found,
               tool,
@@ -241,11 +277,11 @@ export const ArgusCapabilitiesTool = Tool.define<typeof Parameters, Metadata, Ag
               ...(found
                 ? {}
                 : {
-                    error: twinjarTool
-                      ? `Tool '${tool}' is not registered: Twinjar state is '${twinjar.state}' (${twinjar.reason})`
+                    error: integration
+                      ? `Tool '${tool}' is not registered: ${integration.label} state is '${integration.value.state}' (${integration.value.reason})`
                       : `Tool '${tool}' is not registered.`,
                   }),
-              ...twinjarNote,
+              ...integrationNote,
             })
           }
 

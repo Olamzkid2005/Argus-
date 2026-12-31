@@ -36,6 +36,41 @@ import {
   type TwinjarCallDecision,
   type TwinjarRecordedResult,
 } from "@/argus/integrations/twinjar-runtime"
+import {
+  RADIOCHRON_SERVER_NAME,
+  radiochronSnapshotFromMcpStatus,
+  radiochronToolName,
+  type RadiochronToolName,
+} from "@/argus/integrations/radiochron"
+import {
+  captureRadiochronObservation,
+  radiochronResultText,
+  validateRadiochronCall,
+  type RadiochronCallDecision,
+} from "@/argus/integrations/radiochron-runtime"
+import {
+  MCPAD_SERVER_NAME,
+  mcpadSnapshotFromMcpStatus,
+  mcpadToolName,
+  type McpadToolName,
+} from "@/argus/integrations/mcpad"
+import {
+  captureMcpadObservation,
+  mcpResultText as mcpadResultText,
+  validateMcpadCall,
+  type McpadCallDecision,
+} from "@/argus/integrations/mcpad-runtime"
+import {
+  PENTESTER_SERVER_NAME,
+  pentesterSnapshotFromMcpStatus,
+  pentesterToolName,
+} from "@/argus/integrations/pentester"
+import {
+  capturePentesterObservation,
+  mcpResultText as pentesterResultText,
+  validatePentesterCall,
+  type PentesterCallDecision,
+} from "@/argus/integrations/pentester-runtime"
 
 function readRepairBindingSafe(metadata: unknown) {
   try {
@@ -105,10 +140,13 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const mcpToolIDs = Object.keys(mcpTools)
   const mcpStatuses = yield* mcp.status()
   const twinjarSnapshot = twinjarSnapshotFromMcpStatus(mcpStatuses[TWINJAR_SERVER_NAME])
+  const radiochronSnapshot = radiochronSnapshotFromMcpStatus(mcpStatuses[RADIOCHRON_SERVER_NAME])
+  const mcpadSnapshot = mcpadSnapshotFromMcpStatus(mcpStatuses[MCPAD_SERVER_NAME])
+  const pentesterSnapshot = pentesterSnapshotFromMcpStatus(mcpStatuses[PENTESTER_SERVER_NAME])
 
-  // Resolve the validated engagement binding for a Twinjar call. Identity is
-  // always the session's own validated binding (never model input or env).
-  const resolveTwinjarBinding = Effect.fnUntraced(function* (sessionID: SessionID) {
+  // Resolve the validated engagement binding for an external MCP call. Identity
+  // is always the session's own validated binding (never model input or env).
+  const resolveValidatedBinding = Effect.fnUntraced(function* (sessionID: SessionID) {
     const maybeService = yield* Effect.serviceOption(Session.Service)
     if (Option.isNone(maybeService)) {
       return {
@@ -137,7 +175,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     // when no session store is available.
     let binding: EngagementBinding | undefined
     if (!TWINJAR_SETUP_TOOLS.has(tool)) {
-      const bindingResult = yield* resolveTwinjarBinding(sessionID)
+      const bindingResult = yield* resolveValidatedBinding(sessionID)
       if (!bindingResult.ok) {
         return { ok: false as const, error: `refusing twinjar_${tool}: ${bindingResult.error}` }
       }
@@ -157,6 +195,57 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       tool,
       args,
       recorded,
+    })
+    return decision
+  })
+
+  const preflightRadiochron = Effect.fnUntraced(function* (
+    tool: RadiochronToolName,
+    args: Record<string, unknown>,
+    sessionID: SessionID,
+  ) {
+    const bindingResult = yield* resolveValidatedBinding(sessionID)
+    if (!bindingResult.ok) {
+      return { ok: false as const, error: `refusing radiochron_${tool}: ${bindingResult.error}` }
+    }
+    const decision: RadiochronCallDecision = validateRadiochronCall({
+      binding: bindingResult.binding,
+      tool,
+      args,
+    })
+    return decision
+  })
+
+  const preflightMcpad = Effect.fnUntraced(function* (
+    tool: McpadToolName,
+    args: Record<string, unknown>,
+    sessionID: SessionID,
+  ) {
+    const bindingResult = yield* resolveValidatedBinding(sessionID)
+    if (!bindingResult.ok) {
+      return { ok: false as const, error: `refusing mcpad_${tool}: ${bindingResult.error}` }
+    }
+    const decision: McpadCallDecision = validateMcpadCall({
+      binding: bindingResult.binding,
+      tool,
+      args,
+    })
+    return decision
+  })
+
+  const preflightPentester = Effect.fnUntraced(function* (
+    tool: string,
+    args: Record<string, unknown>,
+    sessionID: SessionID,
+  ) {
+    const bindingResult = yield* resolveValidatedBinding(sessionID)
+    if (!bindingResult.ok) {
+      return { ok: false as const, error: `refusing pentester_${tool}: ${bindingResult.error}` }
+    }
+    const decision: PentesterCallDecision = validatePentesterCall({
+      binding: bindingResult.binding,
+      tool,
+      args,
     })
     return decision
   })
@@ -188,6 +277,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       engagementId: engagement?.engagementId,
       engagementTarget: engagement?.target,
       twinjar: twinjarSnapshot,
+      radiochron: radiochronSnapshot,
+      mcpad: mcpadSnapshot,
+      pentester: pentesterSnapshot,
       repairBinding: readRepairBindingSafe(input.session.metadata),
     },
     agent: input.agent.name,
@@ -313,6 +405,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     // `twinjar_*` ids. Governance only applies to those ids, leaving every
     // other MCP tool on the unchanged path.
     const twinjarName = twinjarToolName(key)
+    // Radiochron is a second external MCP server named `radiochron`; its tools
+    // are the `radiochron_*` ids and use the same governance/evidence pattern.
+    const radiochronName = radiochronToolName(key)
+    // mcpAD and Pentester-MCP follow the same pattern: every call needs
+    // a validated engagement binding and successful calls are captured as
+    // observed evidence.
+    const mcpadName = mcpadToolName(key)
+    const pentesterName = pentesterToolName(key)
 
     const schema = yield* Effect.promise(() => Promise.resolve(asSchema(item.inputSchema).jsonSchema))
     const transformed = ProviderTransform.schema(input.model, schema)
@@ -335,10 +435,183 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           )
           const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.gen(function* () {
             yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
-            if (!twinjarName) return yield* Effect.promise(() => execute(args, opts))
+            if (!twinjarName && !radiochronName && !mcpadName && !pentesterName) {
+              return yield* Effect.promise(() => execute(args, opts))
+            }
 
+            if (twinjarName) {
+              const callArgs = (args ?? {}) as Record<string, unknown>
+              const decision = yield* preflightTwinjar(twinjarName, callArgs, input.session.id)
+              if (!decision.ok) {
+                recordNativeToolActivity({
+                  tool: key,
+                  target: engagement?.target,
+                  success: false,
+                  error: decision.error,
+                  kind: "blocked",
+                })
+                return mcpTextResult(decision.error, true) as any
+              }
+
+              const raw = (yield* Effect.promise(() => execute(decision.args, opts))) as any
+              const rawText = twinjarResultText(raw)
+              if (decision.context.postcheck) {
+                const scope = validateTwinjarOutputScope({
+                  tool: twinjarName,
+                  output: rawText,
+                  binding: decision.context.binding,
+                })
+                if (!scope.ok) {
+                  recordNativeToolActivity({
+                    tool: key,
+                    target: decision.context.url ?? decision.context.engagementTarget,
+                    success: false,
+                    error: scope.error,
+                    kind: "blocked",
+                  })
+                  return mcpTextResult(scope.error, true) as any
+                }
+              }
+
+              if (!raw.isError && decision.context.evidence && decision.context.engagementId) {
+                const captured = yield* Effect.promise(() =>
+                  captureTwinjarObservation({
+                    engagementId: decision.context.engagementId as string,
+                    agent: ctx.agent,
+                    sessionID: ctx.sessionID,
+                    tool: twinjarName,
+                    args: decision.args,
+                    context: decision.context,
+                    output: rawText,
+                  }),
+                )
+                raw.metadata = {
+                  ...(raw.metadata ?? {}),
+                  twinjar_evidence: captured.ok
+                    ? {
+                        package_id: captured.packageId,
+                        artifact: captured.artifactPath,
+                        manifest: captured.manifestPath,
+                      }
+                    : { error: captured.error },
+                }
+              }
+
+              const failed = Boolean(raw.isError)
+              recordNativeToolActivity({
+                tool: key,
+                target: decision.context.url ?? decision.context.engagementTarget,
+                success: !failed,
+                error: failed ? rawText.slice(0, 300) : undefined,
+              })
+              return raw
+            }
+
+            if (!radiochronName) {
+              if (mcpadName) {
+                const callArgs = (args ?? {}) as Record<string, unknown>
+                const decision = yield* preflightMcpad(mcpadName, callArgs, input.session.id)
+                if (!decision.ok) {
+                  recordNativeToolActivity({
+                    tool: key,
+                    target: engagement?.target,
+                    success: false,
+                    error: decision.error,
+                    kind: "blocked",
+                  })
+                  return mcpTextResult(decision.error, true) as any
+                }
+
+                const raw = (yield* Effect.promise(() => execute(decision.args, opts))) as any
+                const rawText = mcpadResultText(raw)
+                if (!raw.isError && decision.context.evidence && decision.context.engagementId) {
+                  const captured = yield* Effect.promise(() =>
+                    captureMcpadObservation({
+                      engagementId: decision.context.engagementId as string,
+                      agent: ctx.agent,
+                      sessionID: ctx.sessionID,
+                      tool: mcpadName,
+                      args: decision.args,
+                      context: decision.context,
+                      output: rawText,
+                    }),
+                  )
+                  raw.metadata = {
+                    ...(raw.metadata ?? {}),
+                    mcpad_evidence: captured.ok
+                      ? {
+                          package_id: captured.packageId,
+                          artifact: captured.artifactPath,
+                          manifest: captured.manifestPath,
+                        }
+                      : { error: captured.error },
+                  }
+                }
+
+                const failed = Boolean(raw.isError)
+                recordNativeToolActivity({
+                  tool: key,
+                  target: decision.context.targets[0] ?? decision.context.engagementTarget,
+                  success: !failed,
+                  error: failed ? rawText.slice(0, 300) : undefined,
+                })
+                return raw
+              }
+
+              if (pentesterName) {
+                const callArgs = (args ?? {}) as Record<string, unknown>
+                const decision = yield* preflightPentester(pentesterName, callArgs, input.session.id)
+                if (!decision.ok) {
+                  recordNativeToolActivity({
+                    tool: key,
+                    target: engagement?.target,
+                    success: false,
+                    error: decision.error,
+                    kind: "blocked",
+                  })
+                  return mcpTextResult(decision.error, true) as any
+                }
+
+                const raw = (yield* Effect.promise(() => execute(decision.args, opts))) as any
+                const rawText = pentesterResultText(raw)
+                if (!raw.isError && decision.context.evidence && decision.context.engagementId) {
+                  const captured = yield* Effect.promise(() =>
+                    capturePentesterObservation({
+                      engagementId: decision.context.engagementId as string,
+                      agent: ctx.agent,
+                      sessionID: ctx.sessionID,
+                      tool: pentesterName,
+                      args: decision.args,
+                      context: decision.context,
+                      output: rawText,
+                    }),
+                  )
+                  raw.metadata = {
+                    ...(raw.metadata ?? {}),
+                    pentester_evidence: captured.ok
+                      ? {
+                          package_id: captured.packageId,
+                          artifact: captured.artifactPath,
+                          manifest: captured.manifestPath,
+                        }
+                      : { error: captured.error },
+                  }
+                }
+
+                const failed = Boolean(raw.isError)
+                recordNativeToolActivity({
+                  tool: key,
+                  target: decision.context.targets[0] ?? decision.context.engagementTarget,
+                  success: !failed,
+                  error: failed ? rawText.slice(0, 300) : undefined,
+                })
+                return raw
+              }
+
+              return yield* Effect.promise(() => execute(args, opts))
+            }
             const callArgs = (args ?? {}) as Record<string, unknown>
-            const decision = yield* preflightTwinjar(twinjarName, callArgs, input.session.id)
+            const decision = yield* preflightRadiochron(radiochronName, callArgs, input.session.id)
             if (!decision.ok) {
               recordNativeToolActivity({
                 tool: key,
@@ -351,32 +624,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             }
 
             const raw = (yield* Effect.promise(() => execute(decision.args, opts))) as any
-            const rawText = twinjarResultText(raw)
-            if (decision.context.postcheck) {
-              const scope = validateTwinjarOutputScope({
-                tool: twinjarName,
-                output: rawText,
-                binding: decision.context.binding,
-              })
-              if (!scope.ok) {
-                recordNativeToolActivity({
-                  tool: key,
-                  target: decision.context.url ?? decision.context.engagementTarget,
-                  success: false,
-                  error: scope.error,
-                  kind: "blocked",
-                })
-                return mcpTextResult(scope.error, true) as any
-              }
-            }
-
+            const rawText = radiochronResultText(raw)
             if (!raw.isError && decision.context.evidence && decision.context.engagementId) {
               const captured = yield* Effect.promise(() =>
-                captureTwinjarObservation({
+                captureRadiochronObservation({
                   engagementId: decision.context.engagementId as string,
                   agent: ctx.agent,
                   sessionID: ctx.sessionID,
-                  tool: twinjarName,
+                  tool: radiochronName,
                   args: decision.args,
                   context: decision.context,
                   output: rawText,
@@ -384,7 +639,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               )
               raw.metadata = {
                 ...(raw.metadata ?? {}),
-                twinjar_evidence: captured.ok
+                radiochron_evidence: captured.ok
                   ? {
                       package_id: captured.packageId,
                       artifact: captured.artifactPath,
@@ -397,7 +652,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             const failed = Boolean(raw.isError)
             recordNativeToolActivity({
               tool: key,
-              target: decision.context.url ?? decision.context.engagementTarget,
+              target: decision.context.targets[0] ?? decision.context.engagementTarget,
               success: !failed,
               error: failed ? rawText.slice(0, 300) : undefined,
             })
