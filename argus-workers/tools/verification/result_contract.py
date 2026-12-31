@@ -94,10 +94,17 @@ def build_result(
     refs = _normalize_refs(evidence_refs)
     if not refs:
         refs = _normalize_refs(payload.get("evidence_refs"))
-    if authoritative is None:
-        success = state == "verified"
-    else:
-        success = state == "verified" and bool(authoritative) and bool(persisted)
+    # Legacy diagnostic results (authoritative missing/false) are never
+    # authoritative proof. Success requires every authority field.
+    success = (
+        state == "verified"
+        and verified is True
+        and authoritative is True
+        and bool(persisted)
+        and bool(_clean_str(verification_result_id).strip())
+        and bool(_clean_str(finding_id).strip())
+        and bool(_clean_str(engagement_id).strip())
+    )
     result: dict[str, Any] = {
         "contract_version": CONTRACT_VERSION,
         "finding_id": _clean_str(finding_id),
@@ -241,6 +248,12 @@ def _validate_envelope(
         )
 
     authoritative_raw = raw.get("authoritative")
+    if authoritative_raw is True and (not response_finding or not response_engagement):
+        return malformed_result(
+            "authoritative verification result must include finding_id and engagement_id",
+            finding_id=_clean_str(finding_id or response_finding),
+            engagement_id=_clean_str(engagement_id or response_engagement),
+        )
     result = build_result(
         verified=verified,
         confidence=raw.get("confidence", "low"),
@@ -344,6 +357,12 @@ def _normalize_legacy(
         state = "execution_failed"
     authoritative_raw = raw.get("authoritative", source.get("authoritative"))
     persisted_raw = raw.get("persisted", source.get("persisted"))
+    if authoritative_raw is True and (not response_finding or not response_engagement):
+        return malformed_result(
+            "authoritative verification result must include finding_id and engagement_id",
+            finding_id=_clean_str(finding_id or response_finding),
+            engagement_id=_clean_str(engagement_id or response_engagement),
+        )
     return build_result(
         verified=verified,
         confidence=source.get("confidence", raw.get("confidence", "low")),
@@ -431,3 +450,28 @@ def parse_verification_result(
 def is_verified(result: Any) -> bool:
     """True only for a well-formed, genuinely verified result."""
     return isinstance(result, dict) and result.get("state") == "verified"
+
+
+def is_authoritative_verification(
+    result: Any,
+    *,
+    finding_id: str | None = None,
+    engagement_id: str | None = None,
+) -> bool:
+    """True only for authoritative, durably persisted proof of the requested ids."""
+    if not isinstance(result, dict):
+        return False
+    if result.get("state") != "verified" or result.get("verified") is not True:
+        return False
+    if result.get("authoritative") is not True or result.get("persisted") is not True:
+        return False
+    result_id = _clean_str(result.get("verification_result_id")).strip()
+    result_finding = _clean_str(result.get("finding_id")).strip()
+    result_engagement = _clean_str(result.get("engagement_id")).strip()
+    if not result_id or not result_finding or not result_engagement:
+        return False
+    if finding_id is not None and result_finding != str(finding_id).strip():
+        return False
+    if engagement_id is not None and result_engagement != str(engagement_id).strip():
+        return False
+    return True

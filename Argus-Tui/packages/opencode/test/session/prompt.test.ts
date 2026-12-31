@@ -8,7 +8,7 @@ import { FetchHttpClient } from "effect/unstable/http"
 import { expect } from "bun:test"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { Database as SqliteDatabase } from "bun:sqlite"
 import { fileURLToPath, pathToFileURL } from "url"
@@ -4649,5 +4649,234 @@ print(json.dumps({"engagement_id": eng}))
       }
     }),
   180_000,
+)
+
+// Runtime gate bypass coverage: structured output, disabled prompt enrichment,
+// fresh-brief failure and stale-brief fallback must not allow clean completion.
+it.instance(
+  "[M7] free-flow runtime gate covers structured output, disabled auto brief and unavailable state",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const scratch = mkdtempSync(path.join(tmpdir(), "argus-m7-gate-bypass-"))
+      const workers = path.join(PROJECT_ROOT, "argus-workers")
+      const dbPath = path.join(scratch, "engagement.db")
+      const target = "https://m7-gate-bypass.example.test"
+      const findingId = "find-m7-bypass-sqli"
+      const objective = "Investigate the authorized target for security weaknesses"
+      const baseEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([, value]) => value !== undefined) as [string, string][],
+      )
+      const env: Record<string, string> = {
+        ...baseEnv,
+        ARGUS_MODE: "1",
+        ARGUS_LOCAL_MODE: "1",
+        ARGUS_RUN_DB: dbPath,
+        ARGUS_SPEC_DB: dbPath,
+        ARGUS_CONTINUITY_DB: path.join(scratch, "journal.db"),
+        ARGUS_COLLABORATION_DB: path.join(scratch, "collab.db"),
+        ARGUS_DATA_DIR: path.join(scratch, "data"),
+        ARGUS_OBJECTIVE: objective,
+        ARGUS_AUTO_BRIEF: "1",
+        ARGUS_AUTO_BRIEF_CACHE_MS: "120000",
+        ARGUS_DELEGATION_CONFIG: path.join(scratch, "none.yaml"),
+        ARGUS_DELEGATION_MAX_DEPTH: "3",
+        ARGUS_DELEGATION_MAX_DIRECT_CHILDREN: "5",
+      }
+      const realPython = resolveTestPython(env, workers)
+      env.ARGUS_PYTHON = realPython
+      const modified = [
+        "ARGUS_MODE",
+        "ARGUS_PYTHON",
+        "ARGUS_LOCAL_MODE",
+        "ARGUS_RUN_DB",
+        "ARGUS_SPEC_DB",
+        "ARGUS_CONTINUITY_DB",
+        "ARGUS_COLLABORATION_DB",
+        "ARGUS_DATA_DIR",
+        "ARGUS_OBJECTIVE",
+        "ARGUS_AUTO_BRIEF",
+        "ARGUS_AUTO_BRIEF_CACHE_MS",
+        "ARGUS_DELEGATION_CONFIG",
+        "ARGUS_DELEGATION_MAX_DEPTH",
+        "ARGUS_DELEGATION_MAX_DIRECT_CHILDREN",
+      ]
+      const previous = new Map(modified.map((key) => [key, process.env[key]]))
+      for (const key of modified) process.env[key] = env[key]
+      let db: SqliteDatabase | undefined
+      const savedPath = process.env.PATH
+      const savedExtraPath = process.env.ARGUS_EXTRA_PATH
+      try {
+        clearAutoBriefCache()
+        resetSessionBindingCache()
+        const setupScript = `
+import json, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, ".")
+from tools import run_engagement
+db = Path(sys.argv[1])
+target = sys.argv[2]
+finding_id = sys.argv[3]
+eng = run_engagement.create_engagement(target, org_id="local", db_path=db)
+now = "2026-12-31T10:00:00+00:00"
+conn = sqlite3.connect(str(db))
+conn.execute(
+    "INSERT INTO findings (id, engagement_id, type, title, severity, confidence, endpoint, evidence, source_tool, status, verified, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    (finding_id, eng, "sql-injection", "Reflected SQL injection", "HIGH", 0.8, target + "/search", json.dumps({"evidence_file": "/tmp/argus-m7-bypass.json"}), "nuclei", "PENDING", 0, now, now),
+)
+conn.commit()
+conn.close()
+print(json.dumps({"engagement_id": eng}))
+`
+        const setupRun = Bun.spawnSync(
+          [realPython, "-c", setupScript, dbPath, target, findingId],
+          { cwd: workers, env, stdout: "pipe", stderr: "pipe" },
+        )
+        if (setupRun.exitCode !== 0) {
+          throw new Error(`M7 bypass setup failed: ${Buffer.from(setupRun.stderr).toString("utf8")}`)
+        }
+        const setup = JSON.parse(
+          Buffer.from(setupRun.stdout).toString("utf8").trim().split("\n").at(-1) ?? "{}",
+        )
+        const engagementId = String(setup.engagement_id || "")
+        expect(engagementId.length).toBeGreaterThan(10)
+        db = new SqliteDatabase(dbPath)
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const createBoundSession = (title: string) =>
+          sessions.create({
+            title,
+            agent: "authority-coordinator",
+            permission: [{ permission: "*", pattern: "*", action: "allow" }],
+            metadata: {
+              "argus.engagement": {
+                engagementId,
+                target,
+                boundAt: Date.now(),
+                source: "freeform" as const,
+              },
+            },
+          })
+        const finalText = (result: SessionV1.WithParts) =>
+          result.parts
+            .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.synthetic)
+            .map((part) => part.text)
+            .join("\n")
+        const modelHits = (hits: Array<{ body?: unknown }>, from: number) =>
+          hits
+            .slice(from)
+            .filter((hit) => !JSON.stringify(hit.body ?? {}).includes("Generate a title for this conversation"))
+
+        // 1 + 2: structured JSON output with an unverified finding, while the
+        // optional prompt brief is disabled (ARGUS_AUTO_BRIEF=0).
+        process.env.ARGUS_AUTO_BRIEF = "0"
+        process.env.ARGUS_PYTHON = realPython
+        clearAutoBriefCache()
+        const structuredSession = yield* createBoundSession("M7 bypass structured")
+        const structuredHitsBefore = (yield* llm.hits).length
+        for (let i = 0; i < 3; i += 1) {
+          yield* llm.tool("StructuredOutput", { summary: "I confirmed the SQL injection." })
+        }
+        yield* prompt.prompt({
+          sessionID: structuredSession.id,
+          agent: "authority-coordinator",
+          noReply: true,
+          format: {
+            type: "json_schema",
+            schema: {
+              type: "object",
+              properties: { summary: { type: "string" } },
+              required: ["summary"],
+            },
+            retryCount: 0,
+          },
+          parts: [{ type: "text", text: `Investigate ${target} for security weaknesses.` }],
+        })
+        const structuredResult = yield* prompt.loop({ sessionID: structuredSession.id })
+        const structuredBodies = modelHits(yield* llm.hits, structuredHitsBefore)
+          .map((hit) => JSON.stringify(hit.body ?? {}))
+          .join("\n")
+        expect(structuredBodies).toContain("Runtime free-flow gate")
+        expect(structuredBodies).toContain(findingId)
+        expect(finalText(structuredResult)).toContain("Runtime free-flow gate: investigation not complete")
+        expect(finalText(structuredResult)).not.toContain("I confirmed the SQL injection")
+        if (structuredResult.info.role === "assistant") {
+          expect(structuredResult.info.structured).toBeUndefined()
+        }
+
+        // 3 + 5: the initial prompt brief succeeds and is cached, then the
+        // fresh gate lookup fails. The gate must not fall back to the stale
+        // prompt brief; it publishes the unavailable-state limitation.
+        process.env.ARGUS_AUTO_BRIEF = "1"
+        const countFile = path.join(scratch, "brief-count")
+        const flakyPython = path.join(scratch, "flaky-python.sh")
+        writeFileSync(
+          flakyPython,
+          `#!/bin/sh
+count_file='${countFile}'
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+n=$((n+1))
+printf '%s' "$n" > "$count_file"
+if [ "$n" -eq 1 ]; then exec '${realPython}' "$@"; fi
+echo 'fresh brief lookup failed' >&2
+exit 1
+`,
+        )
+        chmodSync(flakyPython, 0o755)
+        process.env.ARGUS_PYTHON = flakyPython
+        clearAutoBriefCache()
+        resetSessionBindingCache()
+        const staleSession = yield* createBoundSession("M7 bypass stale brief")
+        const staleHitsBefore = (yield* llm.hits).length
+        yield* llm.text("I confirmed the SQL injection.")
+        yield* prompt.prompt({
+          sessionID: staleSession.id,
+          agent: "authority-coordinator",
+          noReply: true,
+          parts: [{ type: "text", text: `Investigate ${target} for security weaknesses.` }],
+        })
+        const staleResult = yield* prompt.loop({ sessionID: staleSession.id })
+        expect(modelHits(yield* llm.hits, staleHitsBefore).length).toBeGreaterThan(0)
+        expect(finalText(staleResult)).toContain("Runtime free-flow gate: authoritative state unavailable")
+        expect(finalText(staleResult)).toContain("authoritative gate state unavailable")
+        expect(finalText(staleResult)).toContain("not a verified completion")
+        expect(finalText(staleResult)).not.toContain("I confirmed the SQL injection")
+
+        // 4: both the initial and fresh brief lookups fail. The gate must
+        // refuse clean completion and publish the limitation.
+        const brokenPython = path.join(scratch, "broken-python.sh")
+        writeFileSync(brokenPython, "#!/bin/sh\necho 'brief service down' >&2\nexit 1\n")
+        chmodSync(brokenPython, 0o755)
+        process.env.ARGUS_PYTHON = brokenPython
+        clearAutoBriefCache()
+        const brokenSession = yield* createBoundSession("M7 bypass both brief lookups fail")
+        yield* llm.text("Investigation complete.")
+        yield* prompt.prompt({
+          sessionID: brokenSession.id,
+          agent: "authority-coordinator",
+          noReply: true,
+          parts: [{ type: "text", text: `Investigate ${target} for security weaknesses.` }],
+        })
+        const brokenResult = yield* prompt.loop({ sessionID: brokenSession.id })
+        expect(finalText(brokenResult)).toContain("Runtime free-flow gate: authoritative state unavailable")
+        expect(finalText(brokenResult)).not.toContain("Investigation complete.")
+      } finally {
+        if (savedPath === undefined) delete process.env.PATH
+        else process.env.PATH = savedPath
+        if (savedExtraPath === undefined) delete process.env.ARGUS_EXTRA_PATH
+        else process.env.ARGUS_EXTRA_PATH = savedExtraPath
+        try {
+          db?.close()
+        } catch {}
+        rmSync(scratch, { recursive: true, force: true })
+        clearAutoBriefCache()
+        resetSessionBindingCache()
+        for (const [key, value] of previous) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      }
+    }),
+  240_000,
 )
 

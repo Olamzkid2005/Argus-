@@ -8,6 +8,7 @@ from tools.verification.result_contract import (
     CONTRACT_VERSION,
     build_result,
     failure_result,
+    is_authoritative_verification,
     is_verified,
     malformed_result,
     parse_verification_result,
@@ -39,11 +40,25 @@ def test_build_result_state_inference_and_defaults():
         verified=True,
         evidence_refs=["ref-1"],
         data={"evidence_refs": ["fallback-ref"], "detail": "x"},
+        finding_id="finding-1",
+        engagement_id="engagement-1",
+        authoritative=True,
+        persisted=True,
+        verification_result_id="vr-1",
     )
     assert verified["contract_version"] == CONTRACT_VERSION
     assert verified["state"] == "verified"
     assert verified["verified"] is True
     assert verified["success"] is True
+    assert is_authoritative_verification(verified) is True
+    assert is_authoritative_verification(verified, finding_id="finding-1", engagement_id="engagement-1") is True
+
+    # A verified reproduction without authority metadata stays diagnostic.
+    diagnostic = build_result(verified=True, finding_id="finding-1", engagement_id="engagement-1")
+    assert diagnostic["state"] == "verified"
+    assert diagnostic["authoritative"] is False
+    assert diagnostic["success"] is False
+    assert is_authoritative_verification(diagnostic) is False
     assert verified["evidence_refs"] == ["ref-1"]
     assert verified["confidence"] == "low"
 
@@ -247,3 +262,75 @@ def test_is_verified_requires_a_canonical_verified_state():
     assert is_verified({"verified": True}) is False
     assert is_verified(None) is False
     assert is_verified("verified") is False
+
+
+def test_legacy_authority_gaps_are_never_authoritative_success():
+    # Missing identity: a legacy reproduction can stay diagnostic, never proof.
+    missing_identity = parse_verification_result(
+        {"success": True, "data": {"verified": True, "reason": "legacy"}},
+        finding_id="f-1",
+        engagement_id="e-1",
+    )
+    assert missing_identity["state"] == "verified"
+    assert missing_identity["authoritative"] is False
+    assert missing_identity["success"] is False
+    assert is_authoritative_verification(
+        missing_identity, finding_id="f-1", engagement_id="e-1"
+    ) is False
+
+    # Missing persistence metadata: authoritative but not persisted.
+    missing_persistence = parse_verification_result(
+        {
+            "success": True,
+            "data": {
+                "verified": True,
+                "finding_id": "f-1",
+                "engagement_id": "e-1",
+                "authoritative": True,
+            },
+        },
+        finding_id="f-1",
+        engagement_id="e-1",
+    )
+    assert missing_persistence["persisted"] is False
+    assert missing_persistence["success"] is False
+    assert is_authoritative_verification(
+        missing_persistence, finding_id="f-1", engagement_id="e-1"
+    ) is False
+
+    # Missing verification result id: persisted flag alone is not durable proof.
+    missing_result_id = parse_verification_result(
+        {
+            "contract_version": CONTRACT_VERSION,
+            "finding_id": "f-1",
+            "engagement_id": "e-1",
+            "state": "verified",
+            "verified": True,
+            "authoritative": True,
+            "persisted": True,
+            "verification_result_id": "",
+        },
+        finding_id="f-1",
+        engagement_id="e-1",
+    )
+    assert missing_result_id["state"] == "verified"
+    assert missing_result_id["success"] is False
+    assert is_authoritative_verification(
+        missing_result_id, finding_id="f-1", engagement_id="e-1"
+    ) is False
+
+    # Authoritative claim without its own identity is rejected as malformed.
+    missing_response_identity = parse_verification_result(
+        {
+            "contract_version": CONTRACT_VERSION,
+            "state": "verified",
+            "verified": True,
+            "authoritative": True,
+            "persisted": True,
+            "verification_result_id": "vr-1",
+        },
+        finding_id="f-1",
+        engagement_id="e-1",
+    )
+    assert missing_response_identity["state"] == "malformed"
+    assert missing_response_identity["success"] is False

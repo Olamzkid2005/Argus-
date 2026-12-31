@@ -34,7 +34,14 @@ Both surfaces consume the same shared inputs and contracts:
   engagement (`tools/effective_scope.py` on the Python side, engagement-bound
   scope lookup in `src/tool/argus-tools.ts` on the TS side). An
   authorization refusal stops before work and is recorded as `FAILED` with an
-  `authorization_denied` limitation (Python exit code 3; TS non-zero/failed).
+  `authorization_denied` limitation (Python exit code 3).
+  **TS distinction:** `WorkflowRunner.run` validates the target before it
+  creates or updates an engagement, so a target/scope refusal throws before
+  `decideRunOutcome` runs and is **not** persisted as a FAILED assessment for a
+  new engagement. The fixture's `authorization_denied_is_failed` case pins the
+  decision helper (`decideRunOutcome({ authorizationDenied: true })`), not a
+  persisted entry-point outcome. Callers that record an authorization denial in
+  an existing engagement must pass that fact to the helper explicitly.
 - **Persistence** — A required durable write failure produces `FAILED`, never a
   clean completion (Python exit code 4; TS `decideRunOutcome` returns `FAILED`
   and the runner marks the engagement `FAILED`).
@@ -66,6 +73,9 @@ The fixture covers clean verified completion, empty runs, unverified candidates,
 persistence failure, authorization refusal, interruption, LLM degradation,
 partial phase, failed phase and missing tools. Any change to either
 `decide_outcome` or `decideRunOutcome` must keep both tests green together. The
+authorization-denial case exercises the shared decision helper on the TS side
+only; it does not claim that the `/assess` entry point persists a FAILED
+assessment for a pre-validation refusal. The
 two surfaces are not claimed to share a report format, resume implementation or
 exit-code table; those interface differences are listed above and in the
 remediation report.

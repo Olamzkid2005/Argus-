@@ -16,6 +16,7 @@ import * as Log from "@opencode-ai/core/util/log"
 import { WorkersBridge } from "./bridge/mcp-client"
 import type { ToolResult } from "./bridge/types"
 import {
+  isAuthoritativeVerification,
   parseVerificationResult,
   type VerificationResult as ContractVerificationResult,
 } from "./bridge/verification-contract"
@@ -1280,10 +1281,11 @@ export class WorkflowRunner {
 
           if (
             result?.success &&
-            verification?.state === "verified" &&
-            verification.verified === true &&
-            verification.authoritative !== false &&
-            verification.persisted !== false
+            verification &&
+            isAuthoritativeVerification(verification, {
+              findingId: finding.id,
+              engagementId,
+            })
           ) {
             finderResult.verifiedCount++
             finding.verificationResult = {

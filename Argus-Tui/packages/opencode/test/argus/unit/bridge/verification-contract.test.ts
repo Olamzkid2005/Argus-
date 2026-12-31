@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { parseVerificationResult } from "../../../../src/argus/bridge/verification-contract"
+import {
+  isAuthoritativeVerification,
+  parseVerificationResult,
+} from "../../../../src/argus/bridge/verification-contract"
 
 describe("verification result contract (F-10)", () => {
   test("parses the canonical worker envelope", () => {
@@ -94,5 +97,72 @@ describe("verification result contract (F-10)", () => {
       data: { verified: false },
     })
     expect(contradictory.state).toBe("malformed")
+  })
+
+  test("requires every authority field for an authoritative verification", () => {
+    const expected = { findingId: "f-1", engagementId: "e-1" }
+    const authoritative = parseVerificationResult(
+      {
+        contractVersion: 1,
+        state: "verified",
+        verified: true,
+        findingId: "f-1",
+        engagementId: "e-1",
+        authoritative: true,
+        persisted: true,
+        verificationResultId: "vr-1",
+      },
+      expected,
+    )
+    expect(isAuthoritativeVerification(authoritative, expected)).toBe(true)
+
+    // Legacy responses without authority metadata are diagnostic only.
+    const missingIdentity = parseVerificationResult(
+      { success: true, data: { verified: true, reason: "legacy" } },
+      expected,
+    )
+    expect(isAuthoritativeVerification(missingIdentity, expected)).toBe(false)
+
+    const missingPersistence = parseVerificationResult(
+      {
+        contractVersion: 1,
+        state: "verified",
+        verified: true,
+        findingId: "f-1",
+        engagementId: "e-1",
+        authoritative: true,
+      },
+      expected,
+    )
+    expect(isAuthoritativeVerification(missingPersistence, expected)).toBe(false)
+
+    const missingResultId = parseVerificationResult(
+      {
+        contractVersion: 1,
+        state: "verified",
+        verified: true,
+        findingId: "f-1",
+        engagementId: "e-1",
+        authoritative: true,
+        persisted: true,
+        verificationResultId: "",
+      },
+      expected,
+    )
+    expect(isAuthoritativeVerification(missingResultId, expected)).toBe(false)
+
+    // An authoritative claim without its own identity is malformed.
+    const missingResponseIdentity = parseVerificationResult(
+      {
+        contractVersion: 1,
+        state: "verified",
+        verified: true,
+        authoritative: true,
+        persisted: true,
+        verificationResultId: "vr-1",
+      },
+      expected,
+    )
+    expect(missingResponseIdentity.state).toBe("malformed")
   })
 })

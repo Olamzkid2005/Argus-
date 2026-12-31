@@ -416,3 +416,76 @@ export async function loadAutoArgusBrief(
   const result = await loadAutoArgusBriefWithData(binding, role)
   return result.text
 }
+
+/**
+ * Authoritative gate state for a bound free-flow conversation.
+ *
+ * The prompt-enrichment brief is optional and controlled by ARGUS_AUTO_BRIEF.
+ * Enforcement is not: the runtime gate asks for this state directly, never
+ * reuses a cached or older prompt brief, and refuses clean completion when the
+ * state cannot be obtained.
+ */
+export type FreeflowGateState =
+  | { available: true; brief: IntelBrief }
+  | { available: false; reason: string }
+
+export async function loadAutoArgusGateState(
+  binding?: EngagementBinding,
+  role?: string,
+  options?: { sessionID?: string; objective?: string },
+): Promise<FreeflowGateState> {
+  if (!binding?.engagementId || !binding.engagementId.trim()) {
+    return { available: false, reason: "no usable engagement binding" }
+  }
+  if (!binding.target || !binding.target.trim()) {
+    return { available: false, reason: "engagement binding has no target" }
+  }
+  const context = { engagementId: binding.engagementId, target: binding.target }
+  const effectiveRole = (role ?? "").trim() || "authority-coordinator"
+  const sessionSuffix = (options?.sessionID ?? "").trim()
+  const objective = (options?.objective ?? process.env.ARGUS_OBJECTIVE ?? "").trim()
+  try {
+    const workers = join(PROJECT_ROOT, "argus-workers")
+    const env = buildIntelligenceEnv(process.env, workers)
+    env.ARGUS_ENGAGEMENT_ID = context.engagementId
+    const brief = await runIntelligenceBrief(
+      {
+        engagementId: context.engagementId,
+        target: context.target,
+        objective,
+        maxObjectives: 5,
+        role: effectiveRole,
+        sessionId: sessionSuffix || undefined,
+      },
+      { env, workers },
+    )
+    if (brief.available === false) {
+      return {
+        available: false,
+        reason: String(brief.reason || "authoritative intelligence brief unavailable"),
+      }
+    }
+    const verification = brief.verification
+    const completion = brief.completion
+    if (
+      !verification ||
+      typeof verification !== "object" ||
+      (verification as Record<string, unknown>).available !== true ||
+      !completion ||
+      typeof completion !== "object" ||
+      (completion as Record<string, unknown>).available !== true
+    ) {
+      return {
+        available: false,
+        reason: "authoritative gate state is missing verification/completion data",
+      }
+    }
+    return { available: true, brief }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return {
+      available: false,
+      reason: `authoritative gate state unavailable: ${detail.slice(0, 300)}`,
+    }
+  }
+}

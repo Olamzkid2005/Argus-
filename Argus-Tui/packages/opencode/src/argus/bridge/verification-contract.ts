@@ -74,6 +74,26 @@ function malformed(reason: string, expected?: { findingId?: string; engagementId
   }
 }
 
+/**
+ * True only for an authoritative, durably persisted verification of the
+ * requested finding and engagement. Missing metadata is not authoritative.
+ */
+export function isAuthoritativeVerification(
+  result: VerificationResult | undefined,
+  expected?: { findingId?: string; engagementId?: string },
+): boolean {
+  if (!result) return false
+  if (result.state !== "verified" || result.verified !== true) return false
+  if (result.authoritative !== true || result.persisted !== true) return false
+  const resultId = asString(result.verificationResultId).trim()
+  const findingId = asString(result.findingId).trim()
+  const engagementId = asString(result.engagementId).trim()
+  if (!resultId || !findingId || !engagementId) return false
+  if (expected?.findingId && findingId !== expected.findingId) return false
+  if (expected?.engagementId && engagementId !== expected.engagementId) return false
+  return true
+}
+
 export function parseVerificationResult(
   raw: unknown,
   expected?: { findingId?: string; engagementId?: string },
@@ -122,8 +142,16 @@ export function parseVerificationResult(
     if (state === "inconclusive" && verified !== null) {
       return malformed("verification state 'inconclusive' contradicts verified value", expected)
     }
-    const findingId = asString(obj.findingId ?? obj.finding_id)
-    const engagementId = asString(obj.engagementId ?? obj.engagement_id)
+    const responseFindingId = asString(obj.findingId ?? obj.finding_id).trim()
+    const responseEngagementId = asString(obj.engagementId ?? obj.engagement_id).trim()
+    if (obj.authoritative === true && (!responseFindingId || !responseEngagementId)) {
+      return malformed(
+        "authoritative verification result must include finding_id and engagement_id",
+        expected,
+      )
+    }
+    const findingId = responseFindingId
+    const engagementId = responseEngagementId
     if (expected?.findingId && findingId && findingId !== expected.findingId) {
       return malformed("verification response finding_id does not match the request", expected)
     }
@@ -180,8 +208,17 @@ export function parseVerificationResult(
   if (verified !== null && typeof verified !== "boolean") {
     return malformed("'verified' must be true, false or null", expected)
   }
-  const findingId = asString(obj.findingId ?? obj.finding_id ?? source.finding_id ?? source.findingId)
-  const engagementId = asString(obj.engagementId ?? obj.engagement_id ?? source.engagement_id ?? source.engagementId)
+  const responseFindingId = asString(obj.findingId ?? obj.finding_id ?? source.finding_id ?? source.findingId).trim()
+  const responseEngagementId = asString(obj.engagementId ?? obj.engagement_id ?? source.engagement_id ?? source.engagementId).trim()
+  const legacyAuthoritative = obj.authoritative ?? source.authoritative
+  if (legacyAuthoritative === true && (!responseFindingId || !responseEngagementId)) {
+    return malformed(
+      "authoritative verification result must include finding_id and engagement_id",
+      expected,
+    )
+  }
+  const findingId = responseFindingId
+  const engagementId = responseEngagementId
   if (expected?.findingId && findingId && findingId !== expected.findingId) {
     return malformed("verification response finding_id does not match the request", expected)
   }

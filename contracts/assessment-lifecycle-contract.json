@@ -1,6 +1,6 @@
 {
   "contract": "argus.assessment_lifecycle.v1",
-  "description": "Shared outcome/evidence contract between the Python CLI assessment lifecycle (cli/cmd/assess.py -> assessment_outcome.decide_outcome) and the TypeScript /assess lifecycle (commands/assess.ts -> WorkflowRunner -> engagement/completion-gate.ts::decideRunOutcome). Both sides load this fixture in their cross-entry-point contract tests.",
+  "description": "Shared outcome/evidence contract between the Python CLI assessment lifecycle (cli/cmd/assess.py -> assessment_outcome.decide_outcome) and the TypeScript /assess lifecycle (commands/assess.ts -> WorkflowRunner -> engagement/completion-gate.ts::decideRunOutcome). Both sides load this fixture in their cross-entry-point contract tests. The TS authorization_denied_is_failed case pins the decision helper only: WorkflowRunner.run validates targets before engagement creation/status update and throws, so a pre-validation refusal is not persisted as a FAILED assessment.",
   "entry_points": {
     "python_cli": {
       "entry": "argus-workers/cli/cmd/assess.py",

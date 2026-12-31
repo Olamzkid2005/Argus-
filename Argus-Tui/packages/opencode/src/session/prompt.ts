@@ -74,7 +74,7 @@ import {
   effectiveSurface,
   promptFingerprint,
 } from "@/argus/prompt/contract"
-import { loadAutoArgusBriefWithData } from "@/argus/prompt/auto-brief"
+import { loadAutoArgusBriefWithData, loadAutoArgusGateState } from "@/argus/prompt/auto-brief"
 import {
   ensureSessionBinding,
   readEngagementBinding,
@@ -91,6 +91,7 @@ import {
 import {
   evaluateFreeflowGate,
   formatFreeflowRuntimeLimitation,
+  formatFreeflowRuntimeStateUnavailable,
   MAX_FREEFLOW_GATE_RETRIES,
 } from "@/argus/investigation/freeflow-gate"
 import { syncSuggestedTodos } from "@/tool/argus-intelligence"
@@ -1802,15 +1803,15 @@ export const layer = Layer.effect(
               toolChoice: format.type === "json_schema" ? "required" : undefined,
             })
 
-            if (structured !== undefined) {
-              handle.message.structured = structured
+            const structuredOutput = structured !== undefined
+            if (structuredOutput) {
               handle.message.finish = handle.message.finish ?? "stop"
-              yield* sessions.updateMessage(handle.message)
-              return "break" as const
             }
 
-            const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
-            if (finished && !handle.message.error) {
+            const finished = Boolean(
+              handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish),
+            )
+            if (finished && !handle.message.error && !structuredOutput) {
               if (format.type === "json_schema") {
                 handle.message.error = new SessionV1.StructuredOutputError({
                   message: "Model did not produce structured output",
@@ -1821,90 +1822,120 @@ export const layer = Layer.effect(
               }
             }
 
-            if (result === "stop") {
-              return "break" as const
-            }
-            if (finished && !handle.message.error) {
-              // Free-flow runtime gate: the brief reports mandatory replanning,
-              // unverified findings and completion gaps. Enforce that state at
-              // the loop boundary instead of relying on prompt text. A model
-              // cannot finish an incomplete investigation or present an
-              // unverified finding as confirmed through natural-language output.
-              if (briefBinding) {
-                const gateBriefResult = yield* Effect.promise(() =>
-                  loadAutoArgusBriefWithData(briefBinding, agent.name, {
+            // A completed turn includes structured output and a plain stop,
+            // not only a message whose finish field is already "stop".
+            const completing =
+              structuredOutput || result === "stop" || (finished && !handle.message.error)
+            if (completing) {
+              // Free-flow runtime gate: the authoritative brief reports mandatory
+              // replanning, unverified findings and completion gaps. Enforce
+              // that state at the loop boundary instead of relying on prompt
+              // text. A model cannot finish an incomplete investigation or
+              // present an unverified finding as confirmed through natural-
+              // language or structured output.
+              if (briefBinding && !handle.message.error) {
+                const gateState = yield* Effect.promise(() =>
+                  loadAutoArgusGateState(briefBinding, agent.name, {
                     sessionID: String(sessionID),
                     objective: briefObjective,
-                    userMessage: userChangesPlan ? lastUserText : "",
-                    fresh: true,
                   }),
                 ).pipe(
-                  Effect.catch(() =>
-                    Effect.succeed({} as Awaited<ReturnType<typeof loadAutoArgusBriefWithData>>),
+                  Effect.catch((error) =>
+                    Effect.succeed({
+                      available: false as const,
+                      reason: `authoritative gate state unavailable: ${(error as Error).message}`,
+                    }),
                   ),
                 )
-                const gateBrief = gateBriefResult.brief ?? autoBriefResult.brief
-                if (gateBrief) {
-                  const assistantParts = yield* MessageV2.parts(handle.message.id).pipe(
-                    Effect.provideService(Database.Service, database),
-                    Effect.catchCause(() => Effect.succeed([] as SessionV1.Part[])),
-                  )
-                  const assistantText = assistantParts
-                    .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.synthetic)
-                    .map((part) => part.text)
-                    .join("\n")
-                  const gateDecision = evaluateFreeflowGate(
-                    gateBrief as Record<string, unknown>,
-                    assistantText,
-                  )
-                  if (gateDecision.action === "block") {
-                    if (freeflowGateBlocks < MAX_FREEFLOW_GATE_RETRIES) {
-                      freeflowGateBlocks += 1
-                      yield* sessions.updatePart({
-                        id: PartID.ascending(),
-                        messageID: lastUser.id,
-                        sessionID,
-                        type: "text",
-                        text: gateDecision.directive,
-                        synthetic: true,
-                      })
-                      yield* slog.warn("freeflow runtime gate blocked finish", {
-                        kind: gateDecision.kind,
-                        reason: gateDecision.reason,
-                        attempt: freeflowGateBlocks,
-                      })
-                      freeflowGatePending = true
-                      return "continue" as const
+                const assistantParts = yield* MessageV2.parts(handle.message.id).pipe(
+                  Effect.provideService(Database.Service, database),
+                  Effect.catchCause(() => Effect.succeed([] as SessionV1.Part[])),
+                )
+                if (!gateState.available) {
+                  // The optional prompt brief must never substitute for gate
+                  // state. Missing authoritative state refuses clean completion
+                  // and publishes the limitation deterministically.
+                  for (const part of assistantParts) {
+                    if (part.type === "text" && !part.synthetic) {
+                      yield* sessions
+                        .removePart({ sessionID, messageID: handle.message.id, partID: part.id })
+                        .pipe(Effect.ignore)
                     }
-                    // Bounded correction exhausted: the runtime publishes the
-                    // truthful limitation and removes the noncompliant draft
-                    // text so it cannot stand as the final coordinator answer.
-                    const limitation = formatFreeflowRuntimeLimitation(
-                      gateDecision,
-                      freeflowGateBlocks,
-                    )
-                    for (const part of assistantParts) {
-                      if (part.type === "text" && !part.synthetic) {
-                        yield* sessions
-                          .removePart({ sessionID, messageID: handle.message.id, partID: part.id })
-                          .pipe(Effect.ignore)
-                      }
-                    }
+                  }
+                  yield* sessions.updatePart({
+                    id: PartID.ascending(),
+                    messageID: handle.message.id,
+                    sessionID,
+                    type: "text",
+                    text: formatFreeflowRuntimeStateUnavailable(gateState.reason),
+                  })
+                  structured = undefined
+                  yield* slog.warn("freeflow runtime gate state unavailable; published limitation", {
+                    reason: gateState.reason,
+                  })
+                  return "break" as const
+                }
+                const assistantText = assistantParts
+                  .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.synthetic)
+                  .map((part) => part.text)
+                  .join("\n")
+                const gateDecision = evaluateFreeflowGate(
+                  gateState.brief as Record<string, unknown>,
+                  assistantText,
+                )
+                if (gateDecision.action === "block") {
+                  if (freeflowGateBlocks < MAX_FREEFLOW_GATE_RETRIES) {
+                    freeflowGateBlocks += 1
+                    structured = undefined
                     yield* sessions.updatePart({
                       id: PartID.ascending(),
-                      messageID: handle.message.id,
+                      messageID: lastUser.id,
                       sessionID,
                       type: "text",
-                      text: limitation,
+                      text: gateDecision.directive,
+                      synthetic: true,
                     })
-                    yield* slog.warn("freeflow runtime gate exhausted; published limitation", {
+                    yield* slog.warn("freeflow runtime gate blocked finish", {
                       kind: gateDecision.kind,
                       reason: gateDecision.reason,
-                      attempts: freeflowGateBlocks + 1,
+                      attempt: freeflowGateBlocks,
                     })
-                    return "break" as const
+                    freeflowGatePending = true
+                    return "continue" as const
                   }
+                  // Bounded correction exhausted: the runtime publishes the
+                  // truthful limitation and removes the noncompliant draft
+                  // text so it cannot stand as the final coordinator answer.
+                  const limitation = formatFreeflowRuntimeLimitation(
+                    gateDecision,
+                    freeflowGateBlocks,
+                  )
+                  for (const part of assistantParts) {
+                    if (part.type === "text" && !part.synthetic) {
+                      yield* sessions
+                        .removePart({ sessionID, messageID: handle.message.id, partID: part.id })
+                        .pipe(Effect.ignore)
+                    }
+                  }
+                  yield* sessions.updatePart({
+                    id: PartID.ascending(),
+                    messageID: handle.message.id,
+                    sessionID,
+                    type: "text",
+                    text: limitation,
+                  })
+                  structured = undefined
+                  yield* slog.warn("freeflow runtime gate exhausted; published limitation", {
+                    kind: gateDecision.kind,
+                    reason: gateDecision.reason,
+                    attempts: freeflowGateBlocks + 1,
+                  })
+                  return "break" as const
                 }
+              }
+              if (structuredOutput) {
+                handle.message.structured = structured
+                yield* sessions.updateMessage(handle.message)
               }
               return "break" as const
             }

@@ -91,11 +91,21 @@ describe("shared assessment lifecycle contract (TUI /assess side)", () => {
     expect(outcome.gaps.some((gap) => gap.includes("goal unproven"))).toBe(true)
   })
 
-  test("authorization refusal and persistence failure both force FAILED", () => {
+  test("authorization refusal and persistence failure both force FAILED in the decision helper", () => {
     const shared = contract()
     for (const id of ["authorization_denied_is_failed", "persistence_failure_is_failed"]) {
       const item = shared.cases.find((c) => c.id === id)!
       expect(decideRunOutcome(tsInput(item.facts)).status).toBe("FAILED")
     }
+  })
+
+  test("authorization refusal is a decision-helper contract, not a persisted entry-point outcome", () => {
+    // WorkflowRunner.run validates the target before engagement creation/status
+    // update and throws; it does not call decideRunOutcome with a denial fact.
+    // This asserts the documented distinction so the fixture is not misread.
+    const shared = contract()
+    const item = shared.cases.find((c) => c.id === "authorization_denied_is_failed")!
+    expect(tsInput(item.facts).authorizationDenied).toBe(true)
+    expect(decideRunOutcome(tsInput(item.facts)).reasons).toContain("authorization denied")
   })
 })

@@ -283,6 +283,17 @@ export function evaluateFreeflowGate(
   return { action: "allow" }
 }
 
+/** Deterministic limitation published when authoritative gate state is missing. */
+export function formatFreeflowRuntimeStateUnavailable(reason: string): string {
+  const detail = String(reason ?? "").trim() || "authoritative gate state could not be obtained"
+  return [
+    "[Runtime free-flow gate: authoritative state unavailable]",
+    "The runtime could not obtain authoritative investigation state to verify completion.",
+    `Reason: ${detail}`,
+    "This run is not a verified completion. Unverified findings must not be reported as confirmed, and completion requires authoritative persisted proof. Restore the engagement/runtime state and continue the investigation before reporting completion.",
+  ].join("\n")
+}
+
 /** Deterministic limitation published when the coordinator ignores the gate. */
 export function formatFreeflowRuntimeLimitation(
   decision: FreeflowGateBlock,
