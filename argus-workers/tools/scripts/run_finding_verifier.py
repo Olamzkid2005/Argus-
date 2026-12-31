@@ -104,7 +104,16 @@ async def _run_verification(
     if finding_id:
         finding["id"] = finding_id
 
-    result = await verify_finding(finding, engagement_id=str(engagement_id or "").strip())
+    # Only an engagement + finding identity can produce an authoritative,
+    # persisted verification. Without both identities the call is a diagnostic
+    # reproduction: it must not create a dangling verification row that a
+    # completion gate or SPEC learner could mistake for proof.
+    persist_engagement = (
+        str(engagement_id or "").strip() if str(finding_id or "").strip() else ""
+    )
+    result = await verify_finding(
+        finding, engagement_id=str(persist_engagement or "").strip()
+    )
     verification = dict(result.get("verification") or {})
     verification.setdefault("endpoint", destination)
     verification["finding_type"] = canonical
@@ -118,6 +127,11 @@ async def _run_verification(
 
 def _envelope(args: argparse.Namespace, raw: dict) -> dict:
     verifier = str(raw.get("verifier") or f"finding_verifier:{args.finding_type}")
+    identity_complete = bool(
+        str(args.engagement_id or "").strip()
+        and str(args.finding_id or "").strip()
+    )
+    persisted = bool(raw.get("persisted") or raw.get("verification_result_id"))
     output = build_result(
         verified=raw.get("verified"),
         confidence=raw.get("confidence", "low"),
@@ -135,12 +149,12 @@ def _envelope(args: argparse.Namespace, raw: dict) -> dict:
             if raw.get("error") and raw.get("verified") is not True
             else None
         ),
+        persisted=persisted,
+        verification_result_id=str(raw.get("verification_result_id") or ""),
+        authoritative=identity_complete,
+        diagnostic=not identity_complete,
+        proof_status=str(raw.get("proof_status") or ""),
     )
-    output["persisted"] = bool(
-        raw.get("persisted") or raw.get("verification_result_id")
-    )
-    output["verification_result_id"] = str(raw.get("verification_result_id") or "")
-    output["proof_status"] = str(raw.get("proof_status") or "")
     if raw.get("persistence_error"):
         output["persistence_error"] = str(raw.get("persistence_error"))
     return output
@@ -193,16 +207,24 @@ def main() -> None:
         )
         output["persisted"] = False
         output["verification_result_id"] = ""
+        output["authoritative"] = False
+        output["diagnostic"] = not bool(
+            str(args.engagement_id or "").strip()
+            and str(args.finding_id or "").strip()
+        )
+        output["success"] = False
 
     verified = output.get("verified") is True
     persisted = output.get("persisted") is True
-    # A verdict that claims reproduction but has no durable verification row is
-    # not a successful proof: fail honestly instead of presenting it as durable.
-    output["success"] = verified and (persisted or not args.engagement_id)
+    authoritative = output.get("authoritative") is True
+    # Authoritative verification requires both identities and a durable
+    # persisted verification row. A diagnostic reproduction without them is
+    # labelled non-authoritative and can never exit successfully.
+    output["success"] = bool(verified and authoritative and persisted)
     persistence_error = str(output.get("persistence_error") or "")
     if persistence_error:
         output["persistence_error"] = persistence_error
-    elif verified and args.engagement_id and not persisted:
+    elif verified and output.get("diagnostic") is not True and not persisted:
         output["persistence_error"] = "verification result was not persisted"
     print(json.dumps(output))
     sys.exit(0 if output.get("success") else 1)

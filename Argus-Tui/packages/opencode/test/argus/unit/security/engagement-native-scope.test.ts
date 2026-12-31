@@ -10,7 +10,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { mkdtempSync, rmSync } from "fs"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { Session } from "@/session/session"
@@ -242,6 +242,79 @@ describe("engagement-resolved native tool scope", () => {
         expect(env["ARGUS_ALLOW_UNSCOPED"]).toBeUndefined()
       },
     )
+  })
+
+  test("an engagement-bound shell request fails closed when the scope lookup is missing", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "argus-scope-missing-"))
+    const fakePython = join(scratch, "lookup-missing.sh")
+    writeFileSync(fakePython, "#!/bin/sh\nprintf '%s\\n' '{\"found\":false}'\n", { mode: 0o755 })
+    chmodSync(fakePython, 0o755)
+    const envKeys = ["ARGUS_PYTHON", "ARGUS_SCOPE_MODE", "ARGUS_ALLOWED_TARGETS", "ARGUS_DATA_DIR"]
+    const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]))
+    try {
+      process.env.ARGUS_PYTHON = fakePython
+      process.env.ARGUS_DATA_DIR = join(scratch, "data")
+      // The ambient operator allowlist would authorize this destination. A
+      // bound request must still fail closed because its engagement scope is
+      // missing.
+      process.env.ARGUS_SCOPE_MODE = "allowlist"
+      process.env.ARGUS_ALLOWED_TARGETS = "scope-a.example"
+      resetSessionBindingCache()
+      const shell = checkShellDestination(TARGET, { engagementId: "ENG-missing-lookup" })
+      expect(shell.ok).toBe(false)
+      if (!shell.ok) {
+        expect(shell.reason).toContain("does not exist in the engagement store")
+        expect(shell.reason).toContain("shell and webfetch require an explicit allowlist")
+      }
+      const native = runRegistryInvocation(spec(), { target: TARGET }, {
+        engagementId: "ENG-missing-lookup",
+        target: TARGET,
+      })
+      expect(native.success).toBe(false)
+      expect(native.error).toContain("does not exist in the engagement store")
+      expect(native.error).toContain("denies all targets")
+      expect(native.data).toBe("")
+    } finally {
+      for (const key of envKeys) {
+        const value = previous[key]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      resetSessionBindingCache()
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  test("an engagement-bound shell request fails closed when the scope lookup is unavailable", () => {
+    const envKeys = ["ARGUS_PYTHON", "ARGUS_SCOPE_MODE", "ARGUS_ALLOWED_TARGETS", "ARGUS_DATA_DIR"]
+    const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]))
+    try {
+      process.env.ARGUS_PYTHON = "/nonexistent/argus-python-for-scope-test"
+      process.env.ARGUS_DATA_DIR = "/tmp/argus-scope-unavailable-test"
+      process.env.ARGUS_SCOPE_MODE = "allowlist"
+      process.env.ARGUS_ALLOWED_TARGETS = "scope-a.example"
+      resetSessionBindingCache()
+      const shell = checkShellDestination(TARGET, { engagementId: "ENG-unavailable-lookup" })
+      expect(shell.ok).toBe(false)
+      if (!shell.ok) {
+        expect(shell.reason).toContain("authorization_unavailable")
+        expect(shell.reason).toContain("shell and webfetch require an explicit allowlist")
+      }
+      const native = runRegistryInvocation(spec(), { target: TARGET }, {
+        engagementId: "ENG-unavailable-lookup",
+        target: TARGET,
+      })
+      expect(native.success).toBe(false)
+      expect(native.error).toContain("authorization_unavailable")
+      expect(native.data).toBe("")
+    } finally {
+      for (const key of envKeys) {
+        const value = previous[key]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      resetSessionBindingCache()
+    }
   })
 
   test("a real engagement store record without scope is deny-all for native tools", () => {

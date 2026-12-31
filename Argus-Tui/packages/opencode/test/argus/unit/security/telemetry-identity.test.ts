@@ -69,9 +69,36 @@ let saved: Record<string, string | undefined> = {}
 
 function fakePythonCapture(): string {
   const script = join(scratch, "capture.sh")
-  writeFileSync(script, '#!/bin/sh\npayload=$(cat)\nprintf \'%s\\n\' "$payload" >> "$ARGUS_ACTIVITY_CAPTURE"\n')
+  writeFileSync(
+    script,
+    [
+      "#!/bin/sh",
+      'if [ "$2" = "--lookup" ]; then',
+      '  if [ "$3" = "ENG-egress-3" ]; then',
+      `    printf '%s\\n' '{"found":true,"engagement":{"target":"https://lab1.example"},"scope":{"policy":"allowlist","source":"test_engagement_scope","authorized":true,"scope":{"domains":["allowed.example"],"ipRanges":[]}}}'`,
+      "  else",
+      `    printf '%s\\n' '{"found":true,"engagement":{"target":"https://lab1.example"},"scope":{"policy":"allowlist","source":"test_engagement_scope","authorized":true,"scope":{"domains":["lab1.example"],"ipRanges":[]}}}'`,
+      "  fi",
+      "  exit 0",
+      "fi",
+      'payload=$(cat)',
+      'printf \'%s\\n\' "$payload" >> "$ARGUS_ACTIVITY_CAPTURE"',
+      "",
+    ].join("\n"),
+  )
   chmodSync(script, 0o755)
   return script
+}
+
+function explicitScope(domains: string[]) {
+  return {
+    policy: "allowlist",
+    source: "test_engagement_scope",
+    authorized: true,
+    domains,
+    ipRanges: [],
+    unscopedAllowed: false,
+  }
 }
 
 function writeStalePointer(): void {
@@ -214,6 +241,7 @@ describe("native registry invocation telemetry", () => {
     const result = runRegistryInvocation(completedSpec("telemetry-ok"), { target: TARGET }, {
       engagementId: "ENG-bound-3",
       target: TARGET,
+      scope: explicitScope(["lab1.example"]),
     })
     expect(result.success).toBe(true)
     const lines = await waitForLines(1)
@@ -228,6 +256,7 @@ describe("native registry invocation telemetry", () => {
     const result = runRegistryInvocation(failingSpec("telemetry-fail"), { target: TARGET }, {
       engagementId: "ENG-bound-4",
       target: TARGET,
+      scope: explicitScope(["lab1.example"]),
     })
     expect(result.success).toBe(false)
     const lines = await waitForLines(1)
@@ -244,6 +273,7 @@ describe("native registry invocation telemetry", () => {
     const result = runRegistryInvocation(completedSpec("telemetry-blocked"), { target: TARGET }, {
       engagementId: "ENG-bound-5",
       target: TARGET,
+      scope: explicitScope(["allowed.example"]),
     })
     expect(result.success).toBe(false)
     expect(result.error).toContain("outside the engagement scope")
@@ -256,6 +286,11 @@ describe("native registry invocation telemetry", () => {
   })
 
   test("an invocation without an engagement binding is not attributed to the stale run", async () => {
+    // Configure an operator allowlist so preflight reaches the binding gate:
+    // an unbound invocation must fail because it has no engagement, not because
+    // the ambient scope happens to deny the target.
+    process.env.ARGUS_SCOPE_MODE = "allowlist"
+    process.env.ARGUS_ALLOWED_TARGETS = TARGET
     const result = runRegistryInvocation(completedSpec("telemetry-unbound"), { target: TARGET })
     expect(result.success).toBe(false)
     expect(result.error).toContain("no engagement is bound")
@@ -269,10 +304,12 @@ describe("native registry invocation telemetry", () => {
       runRegistryInvocationAsync(completedSpec("concurrent-a"), { target: "https://a.example" }, {
         engagementId: "ENG-concurrent-1",
         target: "https://a.example",
+        scope: explicitScope(["a.example"]),
       }).then((result) => ({ result, engagementId: "ENG-concurrent-1", tool: "concurrent-a" })),
       runRegistryInvocationAsync(completedSpec("concurrent-b"), { target: "https://b.example" }, {
         engagementId: "ENG-concurrent-2",
         target: "https://b.example",
+        scope: explicitScope(["b.example"]),
       }).then((result) => ({ result, engagementId: "ENG-concurrent-2", tool: "concurrent-b" })),
     ])
     expect(first.result.success).toBe(true)

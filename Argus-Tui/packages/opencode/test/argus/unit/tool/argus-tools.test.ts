@@ -185,7 +185,9 @@ describe("runRegistryInvocation", () => {
     process.env["ARGUS_SCOPE_MODE"] = "allowlist"
     process.env["ARGUS_ALLOWED_TARGETS"] = "https://allowed.example"
     try {
-      const result = runRegistryInvocation(KATANA_LIKE, { target: "https://evil.example" }, ENGAGEMENT)
+      // No engagement binding: this is the ambient operator-scope path for a
+      // genuinely unbound invocation. A bound invocation uses its own scope.
+      const result = runRegistryInvocation(KATANA_LIKE, { target: "https://evil.example" })
       expect(result.success).toBe(false)
       expect(result.error).toContain("outside the engagement scope")
     } finally {
@@ -210,7 +212,18 @@ const MARKER_VAR = "ARGUS_ENV_FIXTURE_MARKER"
 // Explicit validated engagement binding for every invocation in this file.
 // Milestone 1 removed the ARGUS_ENGAGEMENT_ID / on-disk / process-global
 // fallbacks: a native tool invocation must be handed a validated binding.
-const ENGAGEMENT = { engagementId: "ENG-native-test", target: FIXTURE_TARGET }
+const ENGAGEMENT = {
+  engagementId: "ENG-native-test",
+  target: FIXTURE_TARGET,
+  scope: {
+    policy: "allowlist",
+    source: "test_explicit_allowlist",
+    authorized: true,
+    domains: ["t.example"],
+    ipRanges: [],
+    unscopedAllowed: false,
+  },
+}
 
 function envFixtureSpec(overrides: Partial<RegistryToolSpec> = {}): RegistryToolSpec {
   return {

@@ -593,10 +593,10 @@ function checkEngagementScope(
  * Resolve the effective scope for a direct `runRegistryInvocation` caller.
  *
  * Session-resolved bindings carry `scope` from `resolveRegistryToolEngagement`.
- * Legacy direct callers (unit tests pass a bare binding without a store record)
- * keep the previous `checkNativeScope` fallback when the id is not found or the
- * lookup helper is unavailable; a store record that exists is enforced, and a
- * record without a scope snapshot fails closed.
+ * Any binding with a non-empty engagement id is enforced fail-closed: a missing
+ * record, an unavailable lookup or a record without a scope snapshot denies
+ * execution. The legacy ambient `checkNativeScope` path is kept only for a
+ * genuinely unbound invocation with no engagement id at all.
  */
 function resolveDirectToolScope(engagement: ToolEngagement): {
   scope?: ToolEngagementScope
@@ -615,7 +615,16 @@ function resolveDirectToolScope(engagement: ToolEngagement): {
     }
     return { scope: snapshotToToolScope(lookup.scope), legacy: false }
   }
-  return { legacy: true }
+  if (lookup.status === "unavailable") {
+    return {
+      scope: unavailableToolScope(lookup.error ?? `engagement ${id} scope lookup failed`),
+      legacy: false,
+    }
+  }
+  return {
+    scope: unavailableToolScope(`engagement ${id} does not exist in the engagement store`),
+    legacy: false,
+  }
 }
 
 function boundToolScope(engagementId: string): ToolEngagementScope {
@@ -656,45 +665,57 @@ export function checkShellDestination(
   }
   const engagementId = String(options?.engagementId ?? "").trim()
   if (engagementId) {
+    // A non-empty engagement id is a bound call. Missing or unavailable scope
+    // must deny network access: never fall through to the ambient operator
+    // scope. Only a genuinely unbound session (no engagement id) uses it.
     const lookup = lookupEngagementScope(engagementId)
+    let resolved: ToolEngagementScope
     if (lookup.status === "found") {
-      const resolved = lookup.scope
+      resolved = lookup.scope
         ? snapshotToToolScope(lookup.scope)
         : unavailableToolScope(`engagement ${engagementId} lookup returned no scope snapshot`)
-      const configured = effectiveScope()
-      const blockedHit = configured.blocked.find((pattern) => matchesAllowlist(target, pattern))
-      if (blockedHit) {
-        return {
-          ok: false,
-          reason: `network access refused: destination ${target} matches blocked pattern ${blockedHit}`,
-        }
+    } else if (lookup.status === "unavailable") {
+      resolved = unavailableToolScope(
+        lookup.error ?? `engagement ${engagementId} scope lookup failed`,
+      )
+    } else {
+      resolved = unavailableToolScope(
+        `engagement ${engagementId} does not exist in the engagement store`,
+      )
+    }
+    const configured = effectiveScope()
+    const blockedHit = configured.blocked.find((pattern) => matchesAllowlist(target, pattern))
+    if (blockedHit) {
+      return {
+        ok: false,
+        reason: `network access refused: destination ${target} matches blocked pattern ${blockedHit}`,
       }
-      if (resolved.policy === "allowlist" && resolved.authorized) {
-        const entries = [...resolved.domains, ...resolved.ipRanges]
-        if (entries.length === 0) {
-          return {
-            ok: false,
-            reason:
-              `network access refused: engagement ${engagementId} has an empty allowlist; ` +
-              "an empty allowlist authorizes no network destination",
-          }
-        }
-        if (matchesEngagementScope(target, resolved)) return { ok: true }
+    }
+    if (resolved.policy === "allowlist" && resolved.authorized) {
+      const entries = [...resolved.domains, ...resolved.ipRanges]
+      if (entries.length === 0) {
         return {
           ok: false,
           reason:
-            `network access refused: destination ${target} is outside the engagement scope ` +
-            `(engagement ${engagementId} allowlist: ${entries.join(", ")}; source: ${resolved.source})`,
+            `network access refused: engagement ${engagementId} has an empty allowlist; ` +
+            "an empty allowlist authorizes no network destination",
         }
       }
-      const detail = resolved.error ? `: ${resolved.error}` : ""
+      if (matchesEngagementScope(target, resolved)) return { ok: true }
       return {
         ok: false,
         reason:
-          `network access refused: engagement ${engagementId} does not authorize this destination ` +
-          `(policy: ${resolved.policy}, source: ${resolved.source || "deny_all"}${detail}); ` +
-          "shell and webfetch require an explicit allowlist",
+          `network access refused: destination ${target} is outside the engagement scope ` +
+          `(engagement ${engagementId} allowlist: ${entries.join(", ")}; source: ${resolved.source})`,
       }
+    }
+    const detail = resolved.error ? `: ${resolved.error}` : ""
+    return {
+      ok: false,
+      reason:
+        `network access refused: engagement ${engagementId} does not authorize this destination ` +
+        `(policy: ${resolved.policy}, source: ${resolved.source || "deny_all"}${detail}); ` +
+        "shell and webfetch require an explicit allowlist",
     }
   }
   const scope = effectiveScope()

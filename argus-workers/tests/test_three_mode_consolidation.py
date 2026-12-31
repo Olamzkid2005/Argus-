@@ -119,6 +119,27 @@ def test_legacy_single_agent_blitz_bridge_is_off_by_default(monkeypatch):
     assert _legacy_react_blitz_enabled() is True
 
 
+def test_orchestrator_has_no_duplicate_blitz_route():
+    """The only Blitz executor is MCP ``blitz_phase`` -> PhaseSupervisor.
+
+    The old orchestrator-internal ``_run_blitz_specialists`` pass and its
+    ``blitz_mode`` job payload switch are removed, so a recon/scan job cannot
+    start a second Blitz lifecycle even if it carries ``blitz``/``mode=blitz``.
+    """
+    import inspect
+
+    import orchestrator_pkg.orchestrator as orchestrator_module
+    from agent.blitz.service import run_blitz_phase
+
+    source = inspect.getsource(orchestrator_module)
+    assert not hasattr(orchestrator_module.Orchestrator, "_run_blitz_specialists")
+    assert "_run_blitz_specialists" not in source
+    assert "blitz_mode" not in source
+    assert "PhaseSupervisor" not in source
+    assert 'job.get("blitz")' not in source
+    assert callable(run_blitz_phase)
+
+
 def test_normal_react_planning_does_not_call_the_legacy_blitz_bridge(monkeypatch):
     monkeypatch.delenv("ARGUS_LEGACY_REACT_BLITZ_PLANNER", raising=False)
     agent = ReActAgent(_registry("sqlmap"), phase="scan")

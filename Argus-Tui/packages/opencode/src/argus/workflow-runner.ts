@@ -1278,7 +1278,13 @@ export class WorkflowRunner {
             return
           }
 
-          if (result?.success && verification?.state === "verified" && verification.verified === true) {
+          if (
+            result?.success &&
+            verification?.state === "verified" &&
+            verification.verified === true &&
+            verification.authoritative !== false &&
+            verification.persisted !== false
+          ) {
             finderResult.verifiedCount++
             finding.verificationResult = {
               passed: true,

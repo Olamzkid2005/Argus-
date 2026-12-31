@@ -200,6 +200,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # that consumes their output.
     "test_benchmark_false_negatives.py": ("scanning",),
     "test_assessment_lifecycle_benchmark.py": ("integration", "reporting"),
+    # Shared assessment lifecycle contract: completion/authorization/proof
+    # invariants across the Python CLI and TypeScript TUI entry points.
+    "test_assessment_lifecycle_contract.py": ("orchestrator", "security", "reporting"),
     # Phase 9 security coverage: definitions and invariants are security data,
     # the coverage reports are reporting, and the loader is database access.
     "test_security_coverage_taxonomy.py": ("security", "reporting"),

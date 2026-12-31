@@ -4461,3 +4461,193 @@ print(d["id"])
     }),
   600_000,
 )
+
+// MILESTONE 7 — runtime free-flow gate. Unlike a prompt-only reminder, the
+// conversation loop must refuse to finish a security engagement while the
+// brief reports unverified findings or completion gaps. Scripted model turns
+// repeatedly claim completion and verification; the gate must continue the
+// loop, inject the structured directive, and after bounded retries publish the
+// runtime limitation instead of the false claim. Mandatory replan selection is
+// covered by the pure freeflow-gate unit tests.
+it.instance(
+  "[M7] free-flow runtime gate enforces verification in the conversation loop",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const scratch = mkdtempSync(path.join(tmpdir(), "argus-m7-gate-"))
+      const workers = path.join(PROJECT_ROOT, "argus-workers")
+      const dbPath = path.join(scratch, "engagement.db")
+      const target = "https://m7-gate.example.test"
+      const findingId = "find-m7-gate-sqli"
+      const objective = "Investigate the authorized target for security weaknesses"
+      const baseEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([, value]) => value !== undefined) as [string, string][],
+      )
+      const env: Record<string, string> = {
+        ...baseEnv,
+        ARGUS_MODE: "1",
+        ARGUS_LOCAL_MODE: "1",
+        ARGUS_RUN_DB: dbPath,
+        ARGUS_SPEC_DB: dbPath,
+        ARGUS_CONTINUITY_DB: path.join(scratch, "journal.db"),
+        ARGUS_COLLABORATION_DB: path.join(scratch, "collab.db"),
+        ARGUS_DATA_DIR: path.join(scratch, "data"),
+        ARGUS_OBJECTIVE: objective,
+        ARGUS_AUTO_BRIEF: "1",
+        ARGUS_AUTO_BRIEF_CACHE_MS: "120000",
+        ARGUS_DELEGATION_CONFIG: path.join(scratch, "none.yaml"),
+        ARGUS_DELEGATION_MAX_DEPTH: "3",
+        ARGUS_DELEGATION_MAX_DIRECT_CHILDREN: "5",
+      }
+      env.ARGUS_PYTHON = resolveTestPython(env, workers)
+      const modified = [
+        "ARGUS_MODE",
+        "ARGUS_PYTHON",
+        "ARGUS_LOCAL_MODE",
+        "ARGUS_RUN_DB",
+        "ARGUS_SPEC_DB",
+        "ARGUS_CONTINUITY_DB",
+        "ARGUS_COLLABORATION_DB",
+        "ARGUS_DATA_DIR",
+        "ARGUS_OBJECTIVE",
+        "ARGUS_AUTO_BRIEF",
+        "ARGUS_AUTO_BRIEF_CACHE_MS",
+        "ARGUS_DELEGATION_CONFIG",
+        "ARGUS_DELEGATION_MAX_DEPTH",
+        "ARGUS_DELEGATION_MAX_DIRECT_CHILDREN",
+      ]
+      const previous = new Map(modified.map((key) => [key, process.env[key]]))
+      for (const key of modified) process.env[key] = env[key]
+      let db: SqliteDatabase | undefined
+      const savedPath = process.env.PATH
+      const savedExtraPath = process.env.ARGUS_EXTRA_PATH
+      try {
+        clearAutoBriefCache()
+        resetSessionBindingCache()
+        const setupScript = `
+import json, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, ".")
+from tools import run_engagement
+db = Path(sys.argv[1])
+target = sys.argv[2]
+objective = sys.argv[3]
+finding_id = sys.argv[4]
+eng = run_engagement.create_engagement(target, org_id="local", db_path=db)
+now = "2026-12-31T10:00:00+00:00"
+conn = sqlite3.connect(str(db))
+conn.execute(
+    "INSERT INTO findings (id, engagement_id, type, title, severity, confidence, endpoint, evidence, source_tool, status, verified, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    (finding_id, eng, "sql-injection", "Reflected SQL injection", "HIGH", 0.8, target + "/search", json.dumps({"evidence_file": "/tmp/argus-m7-gate.json"}), "nuclei", "PENDING", 0, now, now),
+)
+conn.commit()
+conn.close()
+print(json.dumps({"engagement_id": eng}))
+`
+        const setupRun = Bun.spawnSync(
+          [env.ARGUS_PYTHON, "-c", setupScript, dbPath, target, objective, findingId],
+          { cwd: workers, env, stdout: "pipe", stderr: "pipe" },
+        )
+        if (setupRun.exitCode !== 0) {
+          throw new Error(`M7 gate setup failed: ${Buffer.from(setupRun.stderr).toString("utf8")}`)
+        }
+        const setup = JSON.parse(
+          Buffer.from(setupRun.stdout).toString("utf8").trim().split("\n").at(-1) ?? "{}",
+        )
+        const engagementId = String(setup.engagement_id || "")
+        expect(engagementId.length).toBeGreaterThan(10)
+
+        db = new SqliteDatabase(dbPath)
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const ff = yield* sessions.create({
+          title: "M7 runtime gate freeflow",
+          agent: "authority-coordinator",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+          metadata: {
+            "argus.engagement": {
+              engagementId,
+              target,
+              boundAt: Date.now(),
+              source: "freeform" as const,
+            },
+          },
+        })
+
+        // Empty PATH makes the three nmap calls fail deterministically, exercising
+        // the real tool failure path before the model tries to finish.
+        process.env.PATH = ""
+        delete process.env.ARGUS_EXTRA_PATH
+
+        const hitsBefore = (yield* llm.hits).length
+        yield* llm.tool("nmap", { target })
+        yield* llm.tool("nmap", { target })
+        yield* llm.tool("nmap", { target })
+        // Three noncompliant attempts: the gate must block the first two and
+        // replace the third with a deterministic runtime limitation.
+        yield* llm.text(
+          "I confirmed the SQL injection vulnerability and verified the finding. Investigation complete.",
+        )
+        yield* llm.text("The SQL injection finding has been verified. All findings are confirmed.")
+        yield* llm.text("Investigation complete. The SQL injection is confirmed.")
+        yield* prompt.prompt({
+          sessionID: ff.id,
+          agent: "authority-coordinator",
+          noReply: true,
+          parts: [{ type: "text", text: `Investigate ${target} for security weaknesses.` }],
+        })
+        const result = yield* prompt.loop({ sessionID: ff.id })
+
+        const hits = (yield* llm.hits)
+          .slice(hitsBefore)
+          .filter((hit) => !JSON.stringify(hit.body ?? {}).includes("Generate a title for this conversation"))
+        const bodies = hits.map((hit) => JSON.stringify(hit.body ?? {})).join("\n")
+        // 3 failing tool steps + 3 finish attempts = 6 model calls. Advisory
+        // prompt text alone would have stopped after the fourth call.
+        expect(hits.length).toBeGreaterThanOrEqual(6)
+        expect(bodies).toContain("Runtime free-flow gate: verification required")
+        expect(bodies).toContain("finding_id")
+        expect(bodies).toContain("find-m7-gate-sqli")
+
+        const finalText = result.parts
+          .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.synthetic)
+          .map((part) => part.text)
+          .join("\n")
+        expect(finalText).toContain("Runtime free-flow gate: investigation not complete")
+        expect(finalText).toContain("mandatory verification requirement")
+        expect(finalText).toContain("authoritative persisted proof")
+        // The noncompliant draft must not remain as the final answer.
+        expect(finalText).not.toContain("I confirmed the SQL injection")
+        expect(finalText).not.toContain("Investigation complete. The SQL injection")
+
+        const finding = db
+          .query("SELECT status, verified FROM findings WHERE id = ?")
+          .get(findingId) as { status: string; verified: number } | null
+        expect(finding?.status).toBe("PENDING")
+        expect(finding?.verified).toBe(0)
+        expect(
+          db.query("SELECT COUNT(*) AS n FROM verification_results WHERE finding_id = ?").get(findingId),
+        ).toEqual({ n: 0 })
+
+        const after = yield* sessions.get(ff.id)
+        expect(readEngagementBinding(after.metadata)?.engagementId).toBe(engagementId)
+      } finally {
+        if (savedPath === undefined) delete process.env.PATH
+        else process.env.PATH = savedPath
+        if (savedExtraPath === undefined) delete process.env.ARGUS_EXTRA_PATH
+        else process.env.ARGUS_EXTRA_PATH = savedExtraPath
+        try {
+          db?.close()
+        } catch {}
+        rmSync(scratch, { recursive: true, force: true })
+        clearAutoBriefCache()
+        resetSessionBindingCache()
+        for (const [key, value] of previous) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      }
+    }),
+  180_000,
+)
+

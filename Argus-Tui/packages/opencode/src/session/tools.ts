@@ -472,6 +472,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               const decision = yield* preflightTwinjar(twinjarName, callArgs, input.session.id)
               if (!decision.ok) {
                 recordNativeToolActivity({
+                  engagementId: engagement?.engagementId ?? "",
                   tool: key,
                   target: engagement?.target,
                   success: false,
@@ -491,6 +492,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 })
                 if (!scope.ok) {
                   recordNativeToolActivity({
+                    engagementId: engagement?.engagementId ?? "",
                     tool: key,
                     target: decision.context.url ?? decision.context.engagementTarget,
                     success: false,
@@ -527,6 +529,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
               const failed = Boolean(raw.isError)
               recordNativeToolActivity({
+                engagementId: engagement?.engagementId ?? "",
                 tool: key,
                 target: decision.context.url ?? decision.context.engagementTarget,
                 success: !failed,
@@ -541,6 +544,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 const decision = yield* preflightMcpad(mcpadName, callArgs, input.session.id)
                 if (!decision.ok) {
                   recordNativeToolActivity({
+                    engagementId: engagement?.engagementId ?? "",
                     tool: key,
                     target: engagement?.target,
                     success: false,
@@ -578,6 +582,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
                 const failed = Boolean(raw.isError)
                 recordNativeToolActivity({
+                  engagementId: engagement?.engagementId ?? "",
                   tool: key,
                   target: decision.context.targets[0] ?? decision.context.engagementTarget,
                   success: !failed,
@@ -591,6 +596,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 const decision = yield* preflightPentester(pentesterName, callArgs, input.session.id)
                 if (!decision.ok) {
                   recordNativeToolActivity({
+                    engagementId: engagement?.engagementId ?? "",
                     tool: key,
                     target: engagement?.target,
                     success: false,
@@ -628,6 +634,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
                 const failed = Boolean(raw.isError)
                 recordNativeToolActivity({
+                  engagementId: engagement?.engagementId ?? "",
                   tool: key,
                   target: decision.context.targets[0] ?? decision.context.engagementTarget,
                   success: !failed,
@@ -642,6 +649,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             const decision = yield* preflightRadiochron(radiochronName, callArgs, input.session.id)
             if (!decision.ok) {
               recordNativeToolActivity({
+                engagementId: engagement?.engagementId ?? "",
                 tool: key,
                 target: engagement?.target,
                 success: false,
@@ -679,6 +687,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
             const failed = Boolean(raw.isError)
             recordNativeToolActivity({
+              engagementId: engagement?.engagementId ?? "",
               tool: key,
               target: decision.context.targets[0] ?? decision.context.engagementTarget,
               success: !failed,

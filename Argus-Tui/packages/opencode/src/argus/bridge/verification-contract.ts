@@ -30,6 +30,12 @@ export interface VerificationResult {
   evidenceRefs: string[]
   error: string
   data: Record<string, unknown>
+  /** Present when the worker reports whether the result is durable proof. */
+  persisted?: boolean
+  /** False for a diagnostic reproduction without engagement + finding identity. */
+  authoritative?: boolean
+  diagnostic?: boolean
+  verificationResultId?: string
 }
 
 const VALID_STATES = new Set<VerificationState>([
@@ -144,6 +150,12 @@ export function parseVerificationResult(
       evidenceRefs: asRefs(obj.evidenceRefs ?? obj.evidence_refs ?? (payload as Record<string, unknown> | undefined)?.evidence_refs),
       error: asString(obj.error),
       data: (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>,
+      ...(typeof obj.persisted === "boolean" ? { persisted: obj.persisted } : {}),
+      ...(typeof obj.authoritative === "boolean" ? { authoritative: obj.authoritative } : {}),
+      ...(typeof obj.diagnostic === "boolean" ? { diagnostic: obj.diagnostic } : {}),
+      ...(typeof (obj.verificationResultId ?? obj.verification_result_id) === "string"
+        ? { verificationResultId: asString(obj.verificationResultId ?? obj.verification_result_id) }
+        : {}),
     }
   }
 
@@ -178,6 +190,10 @@ export function parseVerificationResult(
   }
   const state: VerificationState =
     verified === true ? "verified" : verified === false ? "negative" : "inconclusive"
+  const persisted = obj.persisted ?? source.persisted
+  const authoritative = obj.authoritative ?? source.authoritative
+  const diagnostic = obj.diagnostic ?? source.diagnostic
+  const verificationResultId = obj.verificationResultId ?? obj.verification_result_id ?? source.verificationResultId ?? source.verification_result_id
   return {
     contractVersion: 1,
     findingId: findingId || asString(expected?.findingId),
@@ -194,5 +210,9 @@ export function parseVerificationResult(
     evidenceRefs: asRefs(obj.evidenceRefs ?? source.evidence_refs ?? source.evidenceRefs),
     error: asString(obj.error ?? source.error),
     data: source,
+    ...(typeof persisted === "boolean" ? { persisted } : {}),
+    ...(typeof authoritative === "boolean" ? { authoritative } : {}),
+    ...(typeof diagnostic === "boolean" ? { diagnostic } : {}),
+    ...(typeof verificationResultId === "string" ? { verificationResultId } : {}),
   }
 }

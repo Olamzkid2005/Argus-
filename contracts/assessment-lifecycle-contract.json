@@ -1,0 +1,261 @@
+{
+  "contract": "argus.assessment_lifecycle.v1",
+  "description": "Shared outcome/evidence contract between the Python CLI assessment lifecycle (cli/cmd/assess.py -> assessment_outcome.decide_outcome) and the TypeScript /assess lifecycle (commands/assess.ts -> WorkflowRunner -> engagement/completion-gate.ts::decideRunOutcome). Both sides load this fixture in their cross-entry-point contract tests.",
+  "entry_points": {
+    "python_cli": {
+      "entry": "argus-workers/cli/cmd/assess.py",
+      "decision": "argus-workers/assessment_outcome.py::decide_outcome",
+      "outcome_vocabulary": ["COMPLETED", "COMPLETED_WITH_GAPS", "DEGRADED", "FAILED", "INTERRUPTED"]
+    },
+    "ts_tui_and_cli": {
+      "entry": "Argus-Tui/packages/opencode/src/argus/commands/assess.ts",
+      "decision": "Argus-Tui/packages/opencode/src/argus/engagement/completion-gate.ts::decideRunOutcome",
+      "outcome_vocabulary": ["COMPLETED", "COMPLETED_WITH_GAPS", "DEGRADED", "PARTIAL", "FAILED", "INTERRUPTED"]
+    }
+  },
+  "cases": [
+    {
+      "id": "clean_verified",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": true,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "completed" },
+          { "phase": "analyze", "status": "completed" },
+          { "phase": "report", "status": "completed" }
+        ],
+        "findings": [{ "status": "CONFIRMED" }],
+        "verification": { "attempted": 1, "confirmed": 1 },
+        "goals": { "created": 1, "proven": 1 },
+        "llm_degraded": false,
+        "missing_tools": [],
+        "degradations": []
+      },
+      "expect": {
+        "python_status": "COMPLETED",
+        "ts_status": "COMPLETED"
+      }
+    },
+    {
+      "id": "empty_run",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": true,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "completed" },
+          { "phase": "analyze", "status": "completed" },
+          { "phase": "report", "status": "completed" }
+        ],
+        "findings": [],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 0, "proven": 0 },
+        "llm_degraded": false,
+        "missing_tools": [],
+        "degradations": []
+      },
+      "expect": {
+        "python_status": "COMPLETED",
+        "ts_status": "COMPLETED"
+      }
+    },
+    {
+      "id": "unverified_candidates_are_not_completion",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": true,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "completed" },
+          { "phase": "analyze", "status": "completed" },
+          { "phase": "report", "status": "completed" }
+        ],
+        "findings": [{ "status": "PENDING" }],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 1, "proven": 0 },
+        "llm_degraded": false,
+        "missing_tools": [],
+        "degradations": []
+      },
+      "expect": {
+        "python_status": "COMPLETED_WITH_GAPS",
+        "ts_status": "COMPLETED_WITH_GAPS"
+      }
+    },
+    {
+      "id": "persistence_failure_is_failed",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": false,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "completed" },
+          { "phase": "analyze", "status": "completed" },
+          { "phase": "report", "status": "completed" }
+        ],
+        "findings": [],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 0, "proven": 0 },
+        "llm_degraded": false,
+        "missing_tools": [],
+        "degradations": []
+      },
+      "expect": {
+        "python_status": "FAILED",
+        "ts_status": "FAILED"
+      }
+    },
+    {
+      "id": "authorization_denied_is_failed",
+      "facts": {
+        "authorized": false,
+        "persistence_ok": true,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [],
+        "findings": [],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 0, "proven": 0 },
+        "llm_degraded": false,
+        "missing_tools": [],
+        "degradations": []
+      },
+      "expect": {
+        "python_status": "FAILED",
+        "ts_status": "FAILED"
+      }
+    },
+    {
+      "id": "interrupted_is_not_completion",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": true,
+        "interrupted": true,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "completed" }
+        ],
+        "findings": [],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 0, "proven": 0 },
+        "llm_degraded": false,
+        "missing_tools": [],
+        "degradations": []
+      },
+      "expect": {
+        "python_status": "INTERRUPTED",
+        "ts_status": "INTERRUPTED"
+      }
+    },
+    {
+      "id": "llm_degradation_degrades",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": true,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "completed" },
+          { "phase": "analyze", "status": "completed" },
+          { "phase": "report", "status": "completed" }
+        ],
+        "findings": [],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 0, "proven": 0 },
+        "llm_degraded": true,
+        "missing_tools": [],
+        "degradations": ["llm: provider returned 403 — placeholder analysis used"]
+      },
+      "expect": {
+        "python_status": "DEGRADED",
+        "ts_status": "DEGRADED"
+      }
+    },
+    {
+      "id": "partial_phase_is_gapped_not_clean",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": true,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "partial" },
+          { "phase": "analyze", "status": "completed" },
+          { "phase": "report", "status": "completed" }
+        ],
+        "findings": [],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 0, "proven": 0 },
+        "llm_degraded": false,
+        "missing_tools": [],
+        "degradations": ["phase-partial: scan"]
+      },
+      "expect": {
+        "python_status": "COMPLETED_WITH_GAPS",
+        "ts_status": "COMPLETED_WITH_GAPS"
+      }
+    },
+    {
+      "id": "failed_phase_never_completes",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": true,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "failed" },
+          { "phase": "analyze", "status": "completed" },
+          { "phase": "report", "status": "completed" }
+        ],
+        "findings": [],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 0, "proven": 0 },
+        "llm_degraded": false,
+        "missing_tools": [],
+        "degradations": ["phase-failed: scan"]
+      },
+      "expect": {
+        "python_status": "DEGRADED",
+        "ts_status": "PARTIAL"
+      }
+    },
+    {
+      "id": "missing_tool_is_gapped",
+      "facts": {
+        "authorized": true,
+        "persistence_ok": true,
+        "interrupted": false,
+        "execution_failed": false,
+        "phases": [
+          { "phase": "recon", "status": "completed" },
+          { "phase": "scan", "status": "completed" },
+          { "phase": "analyze", "status": "completed" },
+          { "phase": "report", "status": "completed" }
+        ],
+        "findings": [],
+        "verification": { "attempted": 0, "confirmed": 0 },
+        "goals": { "created": 0, "proven": 0 },
+        "llm_degraded": false,
+        "missing_tools": ["nuclei"],
+        "degradations": ["tool-unavailable: nuclei"]
+      },
+      "expect": {
+        "python_status": "COMPLETED_WITH_GAPS",
+        "ts_status": "COMPLETED_WITH_GAPS"
+      }
+    }
+  ]
+}

@@ -468,6 +468,8 @@ class TestCliWrapper:
                 "sqli",
                 "--engagement-id",
                 "ENG-canon-1",
+                "--finding-id",
+                "find-canon-1",
             ],
         )
         wrapper = _load_wrapper()
@@ -478,6 +480,59 @@ class TestCliWrapper:
         assert output["success"] is False
         assert output["persisted"] is False
         assert output["persistence_error"]
+
+    def test_unbound_reproduced_result_is_a_failed_diagnostic(self, local_store, fake_evidence, monkeypatch, capsys):
+        async def fake_run(finding, endpoint, engagement_id, allowed_targets=None):
+            return _outcome(reproduced=True)
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "run_finding_verifier.py",
+                "--target",
+                "https://app.example.test",
+                "--finding-type",
+                "sqli",
+                "--endpoint",
+                "https://app.example.test/search?q=1",
+                "--payload",
+                "' OR 1=1--",
+            ],
+        )
+        wrapper = _load_wrapper()
+        with pytest.raises(SystemExit) as exc:
+            wrapper.main()
+        assert exc.value.code == 1
+        output = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert output["state"] == "verified"
+        assert output["verified"] is True
+        assert output["persisted"] is False
+        assert output["verification_result_id"] == ""
+        assert output["authoritative"] is False
+        assert output["diagnostic"] is True
+        assert output["success"] is False
+        assert _repo().load_for_engagement("ENG-canon-1") == []
+
+    async def test_engagement_without_finding_id_does_not_persist(self, local_store, fake_evidence, monkeypatch):
+        async def fake_run(finding, endpoint, engagement_id, allowed_targets=None):
+            return _outcome(reproduced=True)
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
+        wrapper = _load_wrapper()
+        result = await wrapper._run_verification(
+            finding_type="sqli",
+            target="https://app.example.test",
+            endpoint="https://app.example.test/search?q=1",
+            payload="' OR 1=1--",
+            engagement_id="ENG-canon-1",
+            finding_id="",
+        )
+        assert result["verified"] is True
+        assert result["persisted"] is False
+        assert result["verification_result_id"] == ""
+        assert _repo().load_for_engagement("ENG-canon-1") == []
 
     def test_script_runs_standalone_for_an_unsupported_request(self, local_store, tmp_path):
         env = {

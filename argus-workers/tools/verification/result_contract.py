@@ -61,8 +61,21 @@ def build_result(
     evidence_refs: Any = None,
     error: str = "",
     state: str | None = None,
+    persisted: bool = False,
+    verification_result_id: str = "",
+    authoritative: bool | None = None,
+    diagnostic: bool = False,
+    proof_status: str = "",
 ) -> dict[str, Any]:
-    """Build the canonical envelope from a raw verifier outcome."""
+    """Build the canonical envelope from a raw verifier outcome.
+
+    ``state`` describes what the reproduction attempt found. ``persisted``,
+    ``authoritative`` and ``diagnostic`` separately describe whether that
+    result is durable proof tied to an engagement and finding. An unbound
+    diagnostic reproduction can be ``verified`` and true in ``state`` while
+    ``authoritative`` is false and ``success`` is false; consumers must never
+    treat it as persisted proof.
+    """
     if state is None:
         if verified is True:
             state = "verified"
@@ -81,6 +94,10 @@ def build_result(
     refs = _normalize_refs(evidence_refs)
     if not refs:
         refs = _normalize_refs(payload.get("evidence_refs"))
+    if authoritative is None:
+        success = state == "verified"
+    else:
+        success = state == "verified" and bool(authoritative) and bool(persisted)
     result: dict[str, Any] = {
         "contract_version": CONTRACT_VERSION,
         "finding_id": _clean_str(finding_id),
@@ -95,8 +112,14 @@ def build_result(
         "evidence_refs": refs,
         "error": _clean_str(error),
         "data": payload,
-        # Backwards-compatible summary fields; ``state`` is authoritative.
-        "success": state == "verified",
+        "persisted": bool(persisted),
+        "verification_result_id": _clean_str(verification_result_id),
+        "authoritative": bool(authoritative) if authoritative is not None else False,
+        "diagnostic": bool(diagnostic),
+        "proof_status": _clean_str(proof_status),
+        # Backwards-compatible summary fields; ``state`` is authoritative, and
+        # ``success`` additionally requires an authoritative persisted proof.
+        "success": success,
     }
     return result
 
@@ -217,6 +240,7 @@ def _validate_envelope(
             engagement_id=str(engagement_id),
         )
 
+    authoritative_raw = raw.get("authoritative")
     result = build_result(
         verified=verified,
         confidence=raw.get("confidence", "low"),
@@ -230,6 +254,15 @@ def _validate_envelope(
         evidence_refs=raw.get("evidence_refs"),
         error=_clean_str(raw.get("error")),
         state=state,
+        persisted=raw.get("persisted") is True,
+        verification_result_id=_clean_str(
+            raw.get("verification_result_id") or raw.get("verificationResultId")
+        ),
+        authoritative=(
+            authoritative_raw if isinstance(authoritative_raw, bool) else None
+        ),
+        diagnostic=raw.get("diagnostic") is True,
+        proof_status=_clean_str(raw.get("proof_status")),
     )
     # Preserve any verifier-specific fields from ``data`` at the top level of
     # ``data`` only; the raw payload is already kept there verbatim.
@@ -309,6 +342,8 @@ def _normalize_legacy(
     )
     if (raw.get("error") or source.get("error")) and verified is not True:
         state = "execution_failed"
+    authoritative_raw = raw.get("authoritative", source.get("authoritative"))
+    persisted_raw = raw.get("persisted", source.get("persisted"))
     return build_result(
         verified=verified,
         confidence=source.get("confidence", raw.get("confidence", "low")),
@@ -324,6 +359,20 @@ def _normalize_legacy(
         evidence_refs=raw.get("evidence_refs") or source.get("evidence_refs"),
         error=_clean_str(raw.get("error") or source.get("error")),
         state=state,
+        persisted=persisted_raw is True,
+        verification_result_id=_clean_str(
+            raw.get("verification_result_id")
+            or raw.get("verificationResultId")
+            or source.get("verification_result_id")
+            or source.get("verificationResultId")
+        ),
+        authoritative=(
+            authoritative_raw if isinstance(authoritative_raw, bool) else None
+        ),
+        diagnostic=bool(raw.get("diagnostic", source.get("diagnostic"))) is True,
+        proof_status=_clean_str(
+            raw.get("proof_status") or source.get("proof_status")
+        ),
     )
 
 

@@ -88,6 +88,11 @@ import {
   extractFreeflowTarget,
   missingTargetNotice,
 } from "@/argus/investigation/freeflow"
+import {
+  evaluateFreeflowGate,
+  formatFreeflowRuntimeLimitation,
+  MAX_FREEFLOW_GATE_RETRIES,
+} from "@/argus/investigation/freeflow-gate"
 import { syncSuggestedTodos } from "@/tool/argus-intelligence"
 import { Todo } from "./todo"
 import { SessionReminders } from "./reminders"
@@ -1311,6 +1316,8 @@ export const layer = Layer.effect(
         const slog = elog.with({ sessionID })
         let structured: unknown
         let step = 0
+        let freeflowGateBlocks = 0
+        let freeflowGatePending = false
         let session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         while (true) {
@@ -1341,6 +1348,7 @@ export const layer = Layer.effect(
             ) ?? false
 
           if (
+            !freeflowGatePending &&
             lastAssistant?.finish &&
             !["tool-calls"].includes(lastAssistant.finish) &&
             !hasToolCalls &&
@@ -1359,6 +1367,7 @@ export const layer = Layer.effect(
             yield* slog.info("exiting loop")
             break
           }
+          freeflowGatePending = false
 
           step++
           if (step === 1)
@@ -1812,7 +1821,93 @@ export const layer = Layer.effect(
               }
             }
 
-            if (result === "stop") return "break" as const
+            if (result === "stop") {
+              return "break" as const
+            }
+            if (finished && !handle.message.error) {
+              // Free-flow runtime gate: the brief reports mandatory replanning,
+              // unverified findings and completion gaps. Enforce that state at
+              // the loop boundary instead of relying on prompt text. A model
+              // cannot finish an incomplete investigation or present an
+              // unverified finding as confirmed through natural-language output.
+              if (briefBinding) {
+                const gateBriefResult = yield* Effect.promise(() =>
+                  loadAutoArgusBriefWithData(briefBinding, agent.name, {
+                    sessionID: String(sessionID),
+                    objective: briefObjective,
+                    userMessage: userChangesPlan ? lastUserText : "",
+                    fresh: true,
+                  }),
+                ).pipe(
+                  Effect.catch(() =>
+                    Effect.succeed({} as Awaited<ReturnType<typeof loadAutoArgusBriefWithData>>),
+                  ),
+                )
+                const gateBrief = gateBriefResult.brief ?? autoBriefResult.brief
+                if (gateBrief) {
+                  const assistantParts = yield* MessageV2.parts(handle.message.id).pipe(
+                    Effect.provideService(Database.Service, database),
+                    Effect.catchCause(() => Effect.succeed([] as SessionV1.Part[])),
+                  )
+                  const assistantText = assistantParts
+                    .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.synthetic)
+                    .map((part) => part.text)
+                    .join("\n")
+                  const gateDecision = evaluateFreeflowGate(
+                    gateBrief as Record<string, unknown>,
+                    assistantText,
+                  )
+                  if (gateDecision.action === "block") {
+                    if (freeflowGateBlocks < MAX_FREEFLOW_GATE_RETRIES) {
+                      freeflowGateBlocks += 1
+                      yield* sessions.updatePart({
+                        id: PartID.ascending(),
+                        messageID: lastUser.id,
+                        sessionID,
+                        type: "text",
+                        text: gateDecision.directive,
+                        synthetic: true,
+                      })
+                      yield* slog.warn("freeflow runtime gate blocked finish", {
+                        kind: gateDecision.kind,
+                        reason: gateDecision.reason,
+                        attempt: freeflowGateBlocks,
+                      })
+                      freeflowGatePending = true
+                      return "continue" as const
+                    }
+                    // Bounded correction exhausted: the runtime publishes the
+                    // truthful limitation and removes the noncompliant draft
+                    // text so it cannot stand as the final coordinator answer.
+                    const limitation = formatFreeflowRuntimeLimitation(
+                      gateDecision,
+                      freeflowGateBlocks,
+                    )
+                    for (const part of assistantParts) {
+                      if (part.type === "text" && !part.synthetic) {
+                        yield* sessions
+                          .removePart({ sessionID, messageID: handle.message.id, partID: part.id })
+                          .pipe(Effect.ignore)
+                      }
+                    }
+                    yield* sessions.updatePart({
+                      id: PartID.ascending(),
+                      messageID: handle.message.id,
+                      sessionID,
+                      type: "text",
+                      text: limitation,
+                    })
+                    yield* slog.warn("freeflow runtime gate exhausted; published limitation", {
+                      kind: gateDecision.kind,
+                      reason: gateDecision.reason,
+                      attempts: freeflowGateBlocks + 1,
+                    })
+                    return "break" as const
+                  }
+                }
+              }
+              return "break" as const
+            }
             if (result === "compact") {
               yield* compaction.create({
                 sessionID,

@@ -356,7 +356,7 @@ export interface AutoBriefResult {
 export async function loadAutoArgusBriefWithData(
   binding?: EngagementBinding,
   role?: string,
-  options?: { sessionID?: string; objective?: string; userMessage?: string },
+  options?: { sessionID?: string; objective?: string; userMessage?: string; fresh?: boolean },
 ): Promise<AutoBriefResult> {
   if (process.env.ARGUS_MODE !== "1") return {}
   if ((process.env.ARGUS_AUTO_BRIEF ?? "").trim() === "0") return {}
@@ -374,7 +374,7 @@ export async function loadAutoArgusBriefWithData(
   const messageKey = userMessage.replace(/\s+/g, " ").slice(0, 180)
   const key = `${context.engagementId}|${context.target}|${effectiveRole}${sessionSuffix ? `|${sessionSuffix}` : ""}${messageKey ? `|${messageKey}` : ""}`
   const ttl = autoBriefCacheTtlMs()
-  const cached = readAutoBriefCache(key, { ttlMs: ttl })
+  const cached = options?.fresh ? undefined : readAutoBriefCache(key, { ttlMs: ttl })
   if (cached) return { text: cached }
   try {
     const workers = join(PROJECT_ROOT, "argus-workers")
