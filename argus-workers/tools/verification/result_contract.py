@@ -472,6 +472,4 @@ def is_authoritative_verification(
         return False
     if finding_id is not None and result_finding != str(finding_id).strip():
         return False
-    if engagement_id is not None and result_engagement != str(engagement_id).strip():
-        return False
-    return True
+    return engagement_id is None or result_engagement == str(engagement_id).strip()

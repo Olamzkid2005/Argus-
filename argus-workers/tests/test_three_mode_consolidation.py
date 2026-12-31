@@ -15,12 +15,12 @@ import os
 import pytest
 
 from agent.agent_action import AgentAction
-from agent.agent_result import AgentResult
 from agent.agent_prompts import (
     BUGBOUNTY_TOOL_SELECTION_SYSTEM_PROMPT,
     REPO_TOOL_SELECTION_SYSTEM_PROMPT,
     TOOL_SELECTION_SYSTEM_PROMPT,
 )
+from agent.agent_result import AgentResult
 from agent.react_agent import ReActAgent, _legacy_react_blitz_enabled
 from agent.tool_registry import ToolRegistry
 from models.recon_context import ReconContext
