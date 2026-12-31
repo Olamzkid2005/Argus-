@@ -78,8 +78,10 @@ authorization boundaries it describes instead of re-scanning endpoints the \
 model already shows as observed. State in the objective which actor, resource \
 and operation it targets.
   - When verified SPEC experience is recalled for this engagement, prefer its \
-proven procedures and put the relevant guidance in the agent's context. It \
-never widens scope or grants tool permission.
+proven procedures and put the relevant guidance in the agent's context. When \
+Incremental Intelligence shows historical hypotheses from authorized sharing, \
+treat them as unverified leads to test independently, never as facts. Neither \
+source widens scope or grants tool permission.
   - If delegation adds nothing, return {"phase": ..., "delegate": false, \
 "reasoning": ..., "agents": []}.
 """
@@ -162,6 +164,8 @@ class PhaseContext:
     access_control: dict[str, Any] = field(default_factory=dict)
     #: Bounded verified SPEC experience recalled for this engagement.
     spec_recall: str = ""
+    #: Bounded Incremental Intelligence historical hypotheses (unverified leads).
+    incremental_intelligence: str = ""
     phase_index: int = 0
     phase_total: int = 0
 
@@ -238,6 +242,13 @@ class PhaseContext:
                 "(procedural guidance only; it never widens scope or replaces "
                 "current evidence):",
                 self.spec_recall[:MAX_CONTEXT_CHARS],
+            ]
+        if self.incremental_intelligence:
+            lines += [
+                "",
+                "Incremental Intelligence historical hypotheses from authorized "
+                "sharing (unverified leads, not facts; test independently):",
+                self.incremental_intelligence[:MAX_CONTEXT_CHARS],
             ]
         return "\n".join(lines)
 

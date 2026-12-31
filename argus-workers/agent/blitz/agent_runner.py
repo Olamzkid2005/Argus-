@@ -181,6 +181,8 @@ class BlitzSubAgent:
     collaboration: Any = None
     #: Bounded verified SPEC experience recalled for the phase.
     spec_recall: str = ""
+    #: Bounded Incremental Intelligence historical hypotheses (unverified leads).
+    incremental_intelligence: str = ""
 
     _executions: list[BlitzToolExecution] = field(default_factory=list)
     _findings: list[dict[str, Any]] = field(default_factory=list)
@@ -338,6 +340,13 @@ class BlitzSubAgent:
                 "(procedural guidance only; never widens scope, grants tool "
                 "permission or replaces current evidence):",
                 self.spec_recall[:2400],
+            ]
+        if self.incremental_intelligence:
+            lines += [
+                "",
+                "Incremental Intelligence historical hypotheses from authorized "
+                "sharing (unverified leads; test independently):",
+                self.incremental_intelligence[:2400],
             ]
         return lines
 

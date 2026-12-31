@@ -132,7 +132,35 @@ class FakeSpecService:
         return True
 
 
-def _supervisor(llm, executed, *, spec=None, objective="Find XSS on target"):
+class FakeIncrementalIntelligence:
+    def __init__(self, packet="II PACKET: historical lead on /api/export"):
+        self.packet = packet
+        self.retrieve_calls: list[dict] = []
+        self.usage: list[tuple[str, str, dict]] = []
+
+    def retrieve(self, engagement_id, **kwargs):
+        self.retrieve_calls.append({"engagement_id": engagement_id, **kwargs})
+        record = SimpleNamespace(
+            intelligence_id="ii-blitz-1",
+            tool_sequence=["httpx"],
+            lead_id="lead-blitz-1",
+        )
+        evaluation = SimpleNamespace(record=record, score=0.9, role="recommended")
+        return SimpleNamespace(
+            packet=self.packet,
+            recommendations=[evaluation] if self.packet else [],
+            avoid=[],
+            authorized=True,
+            reason="",
+            context_digest="digest-blitz-1",
+        )
+
+    def record_usage(self, engagement_id, intelligence_id, **kwargs):
+        self.usage.append((engagement_id, intelligence_id, kwargs))
+        return True
+
+
+def _supervisor(llm, executed, *, spec=None, intelligence=None, objective="Find XSS on target"):
     def execute(name, arguments, timeout):
         executed.append({"tool": name, "arguments": dict(arguments)})
         return tool_result(name)
@@ -159,6 +187,7 @@ def _supervisor(llm, executed, *, spec=None, objective="Find XSS on target"):
             max_waves_per_phase=1,
         ),
         spec_service=spec,
+        incremental_intelligence=intelligence,
         phase_objective=objective,
     )
 
@@ -196,6 +225,36 @@ def test_blitz_recalls_spec_into_planner_and_agent_context():
     assert agent_prompts and all("SPEC PACKET" in user for user in agent_prompts)
     assert result.governor["spec_recall"]["available"] is True
     assert result.governor["spec_recall"]["experience_ids"] == ["exp-blitz-1"]
+
+
+def test_blitz_recalls_incremental_intelligence_and_records_usage():
+    spec = FakeSpecService(packet="")
+    intelligence = FakeIncrementalIntelligence()
+    llm = _agent_llm({"agent": 0})
+    supervisor = _supervisor(llm, [], spec=spec, intelligence=intelligence)
+    result = supervisor.run()
+
+    assert len(intelligence.retrieve_calls) == 1
+    retrieve = intelligence.retrieve_calls[0]
+    assert retrieve["engagement_id"] == "ENG-EXP"
+    assert retrieve["objective"] == "Find XSS on target"
+    assert retrieve["purpose"] == "phase_planning"
+    assert "II PACKET" in llm.calls[0][1]
+    agent_prompts = [user for system, user in llm.calls if _is_agent_prompt(system)]
+    assert agent_prompts and all("II PACKET" in user for user in agent_prompts)
+    # The agent ran httpx, which matches the recalled historical procedure.
+    assert len(intelligence.usage) == 1
+    engagement_id, intelligence_id, kwargs = intelligence.usage[0]
+    assert engagement_id == "ENG-EXP"
+    assert intelligence_id == "ii-blitz-1"
+    assert kwargs["decision"] == "applied"
+    assert kwargs["purpose"] == "phase"
+    assert kwargs["detail"]["phase"] == "scan"
+    assert "httpx" in kwargs["detail"]["tools"]
+    governor = result.governor["incremental_intelligence"]
+    assert governor["available"] is True
+    assert governor["intelligence_ids"] == ["ii-blitz-1"]
+    assert governor["usage"] == [{"intelligence_id": "ii-blitz-1", "decision": "applied"}]
 
 
 def test_blitz_submits_verified_finding_through_configured_spec_service(monkeypatch):
@@ -331,22 +390,25 @@ def test_blitz_spec_disabled_never_submits_or_constructs_fallback(monkeypatch):
 
 def test_attach_helper_uses_shared_gate_and_disables_submission_without_spec(monkeypatch):
     spec = FakeSpecService(packet="")
+    intelligence = FakeIncrementalIntelligence(packet="")
 
     def fake_attach(agent):
         agent.spec_service = spec
+        agent.incremental_intelligence = intelligence
         return agent
 
     monkeypatch.setattr("spec.service.attach_spec", fake_attach)
-    supervisor = _supervisor(_agent_llm({"agent": 0}), [], spec=None)
+    supervisor = _supervisor(_agent_llm({"agent": 0}), [], spec=None, intelligence=None)
     _attach_blitz_experience_services(supervisor)
     assert supervisor.spec_service is spec
+    assert supervisor.incremental_intelligence is intelligence
     assert supervisor.spec_learning_enabled is True
 
     def no_attach(agent):
         return agent
 
     monkeypatch.setattr("spec.service.attach_spec", no_attach)
-    disabled = _supervisor(_agent_llm({"agent": 0}), [], spec=None)
+    disabled = _supervisor(_agent_llm({"agent": 0}), [], spec=None, intelligence=None)
     _attach_blitz_experience_services(disabled)
     assert disabled.spec_service is None
     assert disabled.spec_learning_enabled is False
