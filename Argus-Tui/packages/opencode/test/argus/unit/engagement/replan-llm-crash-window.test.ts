@@ -70,7 +70,12 @@ function runChild(
   // 123s timeout. Awaiting the child keeps the event loop alive.
   const child = Bun.spawn([process.execPath, ...args], {
     cwd: PACKAGE_ROOT,
-    env: { ...process.env, ...env },
+    env: {
+      ...process.env,
+      ARGUS_SCOPE_MODE: "allowlist",
+      ARGUS_ALLOWED_TARGETS: "example.com",
+      ...env,
+    },
     stdout: "pipe",
     stderr: "pipe",
   })

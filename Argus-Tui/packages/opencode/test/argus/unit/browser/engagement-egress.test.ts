@@ -145,14 +145,13 @@ describe("authoritative browser scope", () => {
     ])
   })
 
-  test("warn mode without an allowlist keeps the configured policy", () => {
+  test("warn mode without an allowlist fails closed", () => {
     process.env.ARGUS_SCOPE_MODE = "warn"
-    const scope = resolveBrowserScope("eng-1", "https://app.example")
-    // Documented legacy behaviour: an unconfigured scope uses the engagement
-    // target, and says so, instead of claiming an operator grant.
-    expect(scope.authorization).toBe("unconfigured-target")
-    expect(scope.tunnelGrant).toBe("")
-    expect(scope.allowedTargets).toEqual(["app.example:443"])
+    // F-01: an empty allowlist authorizes nothing, including in legacy warn mode.
+    expect(getTargetValidator().authorizeTarget("https://app.example").valid).toBe(false)
+    expect(() => resolveBrowserScope("eng-1", "https://app.example")).toThrow(
+      /not authorized by the operator's allowlist:.*allowlist is empty \(mode 'warn'\)/,
+    )
   })
 
   test("an explicit host wildcard authorizes a one-label subdomain tunnel", () => {
@@ -214,13 +213,13 @@ describe("authoritative browser scope", () => {
     expect(scope.allowedTargets).not.toContain("app.example:443")
   })
 
-  test("an unconfigured override is labelled as target-derived, not operator", () => {
+  test("an unconfigured override is denied, not treated as an operator grant", () => {
     process.env.ARGUS_SCOPE_MODE = "warn"
-    const scope = resolveBrowserScope("eng-1", "https://override.example", {
-      targetSource: "override",
-    })
-    expect(scope.targetSource).toBe("override")
-    expect(scope.authorization).toBe("unconfigured-target")
+    expect(() =>
+      resolveBrowserScope("eng-1", "https://override.example", {
+        targetSource: "override",
+      }),
+    ).toThrow(/not authorized by the operator's allowlist:.*allowlist is empty/)
   })
 
   test("an IPv6 host-and-port grant is passed through and authorizes its tunnel", () => {
@@ -260,6 +259,7 @@ describe("authoritative browser scope", () => {
     const previousStrict = process.env.ARGUS_STRICT_EGRESS
     try {
       process.env.ARGUS_SCOPE_MODE = "warn"
+      process.env.ARGUS_ALLOWED_TARGETS = "app.example"
       process.env.ARGUS_STRICT_EGRESS = "0"
       resetStrictEgress()
       expect(resolveBrowserScope("eng-1", "http://app.example").strict).toBe(false)
