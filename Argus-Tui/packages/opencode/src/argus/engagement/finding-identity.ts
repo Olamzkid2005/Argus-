@@ -1,4 +1,5 @@
 import type { NormalizedFinding } from "../shared/types"
+import { findingHasProof, isClosedDisposition } from "./confidence"
 
 /**
  * What a finding *is*: the thing found, where, and by which tool.
@@ -30,5 +31,20 @@ export function mergeFinding(findings: NormalizedFinding[], finding: NormalizedF
   }
   if (finding.severity > existing.severity) existing.severity = finding.severity
   if (finding.confidence > existing.confidence) existing.confidence = finding.confidence
+  // A duplicate observation from another phase must not erase verified proof.
+  // An authoritative reproduced proof replaces weaker metadata; a closed
+  // disposition (REJECTED/DISMISSED) is never reopened by a later duplicate.
+  if (finding.verificationResult) {
+    if (!existing.verificationResult || (findingHasProof(finding) && !findingHasProof(existing))) {
+      existing.verificationResult = finding.verificationResult
+    }
+  }
+  if (
+    finding.status === "CONFIRMED" &&
+    findingHasProof(finding) &&
+    !isClosedDisposition(existing)
+  ) {
+    existing.status = "CONFIRMED"
+  }
   return false
 }

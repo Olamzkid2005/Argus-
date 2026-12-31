@@ -2,12 +2,26 @@
 """
 CLI wrapper for the async finding_verifier module.
 
-Called by the MCP server when the `finding_verifier` tool is invoked.
-Routes the request to the appropriate async verifier function and outputs a
-strict, versioned JSON result envelope (F-10) for downstream consumption.
+Called by the MCP server and the native tool runner when the
+`finding_verifier` tool is invoked. The wrapper is an adapter over the one
+canonical verification lifecycle (`tools.finding_verifier.verify_finding`):
+it validates the request, runs the contract-driven reproduction and persists
+the outcome through the same path as every other verifier entry point. It
+never calls the legacy per-type wrappers directly, because those used to
+return a verdict that was never saved to `verification_results`.
 
-Every outcome — including a crash — prints a complete envelope.  The exit code
-is 0 only for a genuinely verified finding and 1 otherwise.
+Every outcome — including a crash — prints a complete strict envelope (F-10).
+The exit code is 0 only for a genuinely verified, durably persisted finding
+verification and 1 otherwise.
+
+Usage:
+    python3 tools/scripts/run_finding_verifier.py \\
+        --target https://example.com \\
+        --finding-type xss \\
+        --payload '<script>alert(1)</script>' \\
+        --endpoint https://example.com/search \\
+        --engagement-id eng-001 \\
+        --finding-id f-001
 """
 
 import argparse
@@ -16,11 +30,48 @@ import json
 import os
 import sys
 import time
+from urllib.parse import urlparse
 
 # Ensure the parent directory is on the path so tools/ can be imported
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from tools.verification.result_contract import build_result, failure_result
+from tools.verification.proof_status import ProofStatus  # noqa: E402
+from tools.verification.result_contract import build_result, failure_result  # noqa: E402
+
+#: Finding-type aliases accepted by this tool. Values are the canonical
+#: contract categories resolved by `tools.verification.contracts`.
+_TYPE_ALIASES = {
+    "sqli": "sql-injection",
+    "sql-injection": "sql-injection",
+    "xss": "xss",
+    "cross-site-scripting": "xss",
+    "open-redirect": "open-redirect",
+}
+
+
+def _canonical_finding_type(raw: str) -> str:
+    text = str(raw or "").strip().lower().replace("_", "-")
+    return _TYPE_ALIASES.get(text, "")
+
+
+def _valid_http_endpoint(endpoint: str) -> bool:
+    """Shape check only: a verification request must name an HTTP(S) endpoint."""
+    parsed = urlparse(str(endpoint or "").strip())
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _failure_payload(reason: str) -> dict:
+    return {
+        "verified": False,
+        "confidence": "low",
+        "reason": reason,
+        "proof_status": ProofStatus.UNSUPPORTED.value,
+        "completed": False,
+        "blocked": False,
+        "inconclusive": False,
+        "persisted": False,
+        "verification_result_id": "",
+    }
 
 
 async def _run_verification(
@@ -31,36 +82,57 @@ async def _run_verification(
     engagement_id: str,
     finding_id: str = "",
 ) -> dict:
-    """Run the appropriate finding verifier and return its raw result."""
-    from tools.finding_verifier import verify_open_redirect, verify_sqli, verify_xss
+    """Run one verification through the canonical lifecycle and return its verdict."""
+    from tools.finding_verifier import verify_finding
 
     start = time.time()
+    canonical = _canonical_finding_type(finding_type)
+    if not canonical:
+        return _failure_payload(f"No verifier for finding type: {finding_type}")
+    destination = str(endpoint or target or "").strip()
+    if not _valid_http_endpoint(destination):
+        return _failure_payload(f"Invalid or missing HTTP(S) endpoint: {destination or '<empty>'}")
 
-    if finding_type in ("sqli", "sql-injection", "sql_injection"):
-        result = await verify_sqli(endpoint, payload, engagement_id=engagement_id)
-    elif finding_type in ("xss", "cross-site-scripting"):
-        result = await verify_xss(endpoint, payload, engagement_id=engagement_id)
-    elif finding_type in ("open_redirect", "open-redirect"):
-        result = await verify_open_redirect(endpoint, engagement_id=engagement_id)
-    else:
-        result = {
-            "verified": None,
-            "confidence": "unknown",
-            "reason": f"No verifier for finding type: {finding_type}",
-            "inconclusive": True,
-        }
+    finding: dict = {
+        "type": canonical,
+        "endpoint": destination,
+        "target": str(target or "").strip(),
+        "engagement_id": str(engagement_id or "").strip(),
+        "payload": payload,
+        "evidence": {"payload": payload} if payload else {},
+    }
+    if finding_id:
+        finding["id"] = finding_id
 
-    duration_ms = int((time.time() - start) * 1000)
-    result = dict(result or {})
-    result["duration_ms"] = duration_ms
-    result["engagement_id"] = engagement_id
-    result["finding_id"] = finding_id
-    return result
+    # Only an engagement + finding identity can produce an authoritative,
+    # persisted verification. Without both identities the call is a diagnostic
+    # reproduction: it must not create a dangling verification row that a
+    # completion gate or SPEC learner could mistake for proof.
+    persist_engagement = (
+        str(engagement_id or "").strip() if str(finding_id or "").strip() else ""
+    )
+    result = await verify_finding(
+        finding, engagement_id=str(persist_engagement or "").strip()
+    )
+    verification = dict(result.get("verification") or {})
+    verification.setdefault("endpoint", destination)
+    verification["finding_type"] = canonical
+    verification["engagement_id"] = str(engagement_id or "").strip()
+    if finding_id:
+        verification["finding_id"] = finding_id
+    verification.setdefault("persisted", bool(verification.get("verification_result_id")))
+    verification["duration_ms"] = int((time.time() - start) * 1000)
+    return verification
 
 
 def _envelope(args: argparse.Namespace, raw: dict) -> dict:
     verifier = str(raw.get("verifier") or f"finding_verifier:{args.finding_type}")
-    return build_result(
+    identity_complete = bool(
+        str(args.engagement_id or "").strip()
+        and str(args.finding_id or "").strip()
+    )
+    persisted = bool(raw.get("persisted") or raw.get("verification_result_id"))
+    output = build_result(
         verified=raw.get("verified"),
         confidence=raw.get("confidence", "low"),
         reason=raw.get("reason", ""),
@@ -77,17 +149,37 @@ def _envelope(args: argparse.Namespace, raw: dict) -> dict:
             if raw.get("error") and raw.get("verified") is not True
             else None
         ),
+        persisted=persisted,
+        verification_result_id=str(raw.get("verification_result_id") or ""),
+        authoritative=identity_complete,
+        diagnostic=not identity_complete,
+        proof_status=str(raw.get("proof_status") or ""),
     )
+    if raw.get("persistence_error"):
+        output["persistence_error"] = str(raw.get("persistence_error"))
+    return output
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run finding verification")
     parser.add_argument("--target", required=True, help="Target URL")
-    parser.add_argument("--finding-type", required=True, help="Finding type (sqli, xss, open_redirect)")
+    parser.add_argument(
+        "--finding-type",
+        required=True,
+        help="Finding type (sqli, xss, open_redirect, or a contract alias)",
+    )
     parser.add_argument("--payload", default="", help="Payload from original finding")
     parser.add_argument("--endpoint", default="", help="Specific endpoint URL")
-    parser.add_argument("--engagement-id", default="", help="Engagement ID")
-    parser.add_argument("--finding-id", default="", help="Finding ID")
+    parser.add_argument(
+        "--engagement-id",
+        default="",
+        help="Engagement ID that owns and authorizes the verification",
+    )
+    parser.add_argument(
+        "--finding-id",
+        default="",
+        help="Finding ID this verification result is bound to",
+    )
     args = parser.parse_args()
 
     # Normalize endpoint: if not provided, use target
@@ -113,9 +205,29 @@ def main() -> None:
             verifier=f"finding_verifier:{args.finding_type}",
             verifier_version="1",
         )
+        output["persisted"] = False
+        output["verification_result_id"] = ""
+        output["authoritative"] = False
+        output["diagnostic"] = not bool(
+            str(args.engagement_id or "").strip()
+            and str(args.finding_id or "").strip()
+        )
+        output["success"] = False
 
+    verified = output.get("verified") is True
+    persisted = output.get("persisted") is True
+    authoritative = output.get("authoritative") is True
+    # Authoritative verification requires both identities and a durable
+    # persisted verification row. A diagnostic reproduction without them is
+    # labelled non-authoritative and can never exit successfully.
+    output["success"] = bool(verified and authoritative and persisted)
+    persistence_error = str(output.get("persistence_error") or "")
+    if persistence_error:
+        output["persistence_error"] = persistence_error
+    elif verified and output.get("diagnostic") is not True and not persisted:
+        output["persistence_error"] = "verification result was not persisted"
     print(json.dumps(output))
-    sys.exit(0 if output.get("state") == "verified" else 1)
+    sys.exit(0 if output.get("success") else 1)
 
 
 if __name__ == "__main__":

@@ -17,8 +17,7 @@ import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-
-import { currentRunContext } from "../engagement/run-context"
+import { buildIntelligenceEnv, resolveIntelligencePython } from "../../tool/argus-intelligence"
 
 function projectRoot(): string {
   let dir = dirname(fileURLToPath(import.meta.url))
@@ -32,6 +31,8 @@ function projectRoot(): string {
 }
 
 export interface NativeToolActivity {
+  /** Session-bound engagement id that owns and authorizes this tool run. */
+  engagementId: string
   tool: string
   target?: unknown
   success: boolean
@@ -45,8 +46,10 @@ export interface NativeToolActivity {
 
 /** Build the supervision activity payload for one native tool run. */
 export function buildNativeActivityPayload(activity: NativeToolActivity): Record<string, unknown> | undefined {
-  const context = currentRunContext()
-  const engagementId = context?.engagementId ?? ""
+  const engagementId = typeof activity.engagementId === "string" ? activity.engagementId.trim() : ""
+  // No fallback to the process-global run context, `ARGUS_ENGAGEMENT_ID` or the
+  // on-disk pointer: those are shared between sessions. An unattributed call
+  // records nothing instead of attaching a stale engagement.
   if (!engagementId) return undefined
   const target = typeof activity.target === "string" ? activity.target : ""
   const kind = activity.kind ?? "tool_call"
@@ -73,18 +76,50 @@ export function buildNativeActivityPayload(activity: NativeToolActivity): Record
   }
 }
 
-/** Record one native tool execution in the supervision store (best effort). */
-export function recordNativeToolActivity(activity: NativeToolActivity): void {
+export interface SupervisionProcessContext {
+  root: string
+  workers: string
+  python: string
+  script: string
+  env: Record<string, string>
+}
+
+/**
+ * Resolve the interpreter and environment for a Python supervision child.
+ *
+ * The old telemetry path spawned a bare `python3` with the raw TUI
+ * environment. In a normal install that interpreter lacks the worker
+ * dependencies (or `ARGUS_DATA_DIR`/DB settings are filtered differently from
+ * the bridge), so activity silently never landed and the free-flow supervisor
+ * reported `activity_count: 0`. This uses the same worker-aware environment
+ * and interpreter resolution as the intelligence/supervision bridges.
+ */
+export function supervisionProcessContext(
+  root: string = projectRoot(),
+  parentEnv: NodeJS.ProcessEnv = process.env,
+): SupervisionProcessContext | undefined {
+  if (!root) return undefined
+  const workers = join(root, "argus-workers")
+  const script = join(workers, "tools", "investigation_supervision.py")
+  if (!existsSync(script)) return undefined
+  const env = buildIntelligenceEnv(parentEnv, workers)
+  return {
+    root,
+    workers,
+    python: resolveIntelligencePython(env, workers),
+    script,
+    env,
+  }
+}
+
+/** Send one activity payload to the Python supervision store (best effort). */
+export function dispatchSupervisionActivity(payload: Record<string, unknown>): void {
   try {
-    const payload = buildNativeActivityPayload(activity)
-    if (!payload) return
-    const root = projectRoot()
-    if (!root) return
-    const script = join(root, "argus-workers", "tools", "investigation_supervision.py")
-    const python = (process.env.ARGUS_PYTHON ?? "").trim() || "python3"
-    const child = spawn(python, [script, "activity", "--json"], {
-      cwd: join(root, "argus-workers"),
-      env: process.env,
+    const context = supervisionProcessContext()
+    if (!context) return
+    const child = spawn(context.python, [context.script, "activity", "--json"], {
+      cwd: context.workers,
+      env: context.env,
       stdio: ["pipe", "ignore", "ignore"],
     })
     child.on("error", () => {})
@@ -93,4 +128,11 @@ export function recordNativeToolActivity(activity: NativeToolActivity): void {
   } catch {
     // Telemetry must never break the tool path.
   }
+}
+
+/** Record one native tool execution in the supervision store (best effort). */
+export function recordNativeToolActivity(activity: NativeToolActivity): void {
+  const payload = buildNativeActivityPayload(activity)
+  if (!payload) return
+  dispatchSupervisionActivity(payload)
 }

@@ -12,10 +12,10 @@
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { spawn } from "node:child_process"
 
-import { checkShellDestination, findProjectRoot } from "../../tool/argus-tools"
-import { currentRunContext } from "../engagement/run-context"
+import { checkShellDestination } from "../../tool/argus-tools"
+import { dispatchSupervisionActivity } from "./runtime-telemetry"
+import type { ToolEgressIdentity } from "../engagement/tool-context"
 import {
   checkFetchEgress,
   checkShellEgress,
@@ -67,36 +67,23 @@ function writeAudit(record: Record<string, unknown>): boolean {
 
 /** Best-effort activity event in the Python supervision store. */
 export function recordEgressActivity(payload: Record<string, unknown>): void {
-  try {
-    const root = findProjectRoot()
-    if (!root) return
-    const script = join(root, "argus-workers", "tools", "investigation_supervision.py")
-    const python = (process.env.ARGUS_PYTHON ?? "").trim() || "python3"
-    const child = spawn(python, [script, "activity", "--json"], {
-      cwd: join(root, "argus-workers"),
-      env: process.env,
-      stdio: ["pipe", "ignore", "ignore"],
-    })
-    child.on("error", () => {})
-    child.stdin?.end(JSON.stringify(payload))
-    child.unref()
-  } catch {
-    // Telemetry must never break the tool path.
-  }
+  dispatchSupervisionActivity(payload)
 }
 
 function auditAndRecord(
   tool: string,
   command: string,
   decision: ShellEgressDecision,
+  identity: ToolEgressIdentity | undefined,
 ): ShellEgressDecision {
-  const context = currentRunContext()
-  const engagementId = context?.engagementId ?? ""
+  const bound = identity?.kind === "bound" ? identity : undefined
+  const engagementId = bound?.engagementId ?? ""
   const record = {
     at: new Date().toISOString(),
     tool,
     engagement_id: engagementId,
-    target: context?.target ?? "",
+    target: bound?.target ?? "",
+    ...(identity?.kind === "invalid" ? { identity_error: identity.error } : {}),
     decision: decision.allowed ? "allowed" : "denied",
     reason: decision.reason,
     destinations: decision.destinations,
@@ -133,27 +120,79 @@ function auditAndRecord(
   return decision
 }
 
-/** Check and audit one shell command before it is spawned. */
-export function enforceShellEgress(command: string, cwd?: string): ShellEgressDecision {
-  const decision = checkShellEgress(command, {
-    checkDestination: checkShellDestination,
-    readFile: readScript,
-    cwd,
-  })
-  return auditAndRecord("shell", command, decision)
+/**
+ * Check and audit one shell command before it is spawned.
+ *
+ * `identity` comes from the calling session's validated binding. When the
+ * session binding exists but cannot be validated, network commands fail closed
+ * while local commands stay available. An unbound ordinary session keeps its
+ * existing operator-scope behaviour and is never attributed to a stale run.
+ */
+export function enforceShellEgress(
+  command: string,
+  cwd?: string,
+  identity?: ToolEgressIdentity,
+): ShellEgressDecision {
+  const decision =
+    identity?.kind === "invalid"
+      ? checkShellEgress(command, {
+          checkDestination: () => ({
+            ok: false,
+            reason:
+              "network access refused: the session engagement binding could not be resolved " +
+              `(${identity.error})`,
+          }),
+          readFile: readScript,
+          cwd,
+        })
+      : checkShellEgress(command, {
+          checkDestination:
+            identity?.kind === "bound"
+              ? (destination: string) =>
+                  checkShellDestination(destination, { engagementId: identity.engagementId })
+              : checkShellDestination,
+          readFile: readScript,
+          cwd,
+        })
+  return auditAndRecord("shell", command, decision, identity)
 }
 
 /** Check and audit one webfetch URL before the request is made. */
-export function enforceFetchEgress(url: string): { ok: true } | { ok: false; reason: string } {
-  const verdict = checkFetchEgress(url, { checkDestination: checkShellDestination })
-  const context = currentRunContext()
-  const engagementId = context?.engagementId ?? ""
+export function enforceFetchEgress(
+  url: string,
+  identity?: ToolEgressIdentity,
+): { ok: true } | { ok: false; reason: string } {
+  const bound = identity?.kind === "bound" ? identity : undefined
+  const engagementId = bound?.engagementId ?? ""
+  if (identity?.kind === "invalid") {
+    const reason =
+      "network access refused: the session engagement binding could not be resolved " +
+      `(${identity.error})`
+    writeAudit({
+      at: new Date().toISOString(),
+      tool: "webfetch",
+      engagement_id: "",
+      target: "",
+      identity_error: identity.error,
+      decision: "denied",
+      reason,
+      destinations: [url],
+    })
+    return { ok: false, reason }
+  }
+  const verdict = checkFetchEgress(url, {
+    checkDestination:
+      identity?.kind === "bound"
+        ? (destination: string) =>
+            checkShellDestination(destination, { engagementId: identity.engagementId })
+        : checkShellDestination,
+  })
   if (verdict.ok) {
     const audited = writeAudit({
       at: new Date().toISOString(),
       tool: "webfetch",
       engagement_id: engagementId,
-      target: context?.target ?? "",
+      target: bound?.target ?? "",
       decision: "allowed",
       reason: `destination authorized: ${url}`,
       destinations: [url],
@@ -189,7 +228,7 @@ export function enforceFetchEgress(url: string): { ok: true } | { ok: false; rea
     at: new Date().toISOString(),
     tool: "webfetch",
     engagement_id: engagementId,
-    target: context?.target ?? "",
+    target: bound?.target ?? "",
     decision: "denied",
     reason: verdict.reason,
     destinations: [url],

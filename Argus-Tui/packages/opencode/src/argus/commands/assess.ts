@@ -1,4 +1,4 @@
-import { runAssessment } from "../assessment/service"
+import { runAssessment, type AssessmentMode } from "../assessment/service"
 import type { WorkflowRunResult } from "../workflow-runner"
 import { ReportGenerator, persistedReportOptions } from "../reporting/generator"
 import { EngagementStore } from "../engagement/store"
@@ -7,7 +7,7 @@ import type { Feature } from "../config/feature-flags"
 import type { ProgressEvent } from "../shared/progress"
 import { cliProgress } from "./progress"
 
-export async function assessCommand(target: string, options?: {
+export interface AssessCommandOptions {
   workersPath?: string
   useLLM?: boolean
   credsPath?: string
@@ -23,10 +23,27 @@ export async function assessCommand(target: string, options?: {
   writeReport?: boolean
   /** Cooperative cancellation, checked by the runner at each phase boundary. */
   shouldStop?: () => boolean
-}): Promise<WorkflowRunResult> {
+  /**
+   * Internal mode selector shared by /assess and /blitz. Both commands run the
+   * same assessment lifecycle, report writer and audit-bundle writer; Blitz
+   * only sets the per-phase execution mode and the bundle's Blitz metadata.
+   */
+  mode?: Extract<AssessmentMode, "assess" | "blitz">
+}
+
+/**
+ * Single command-level assessment path for `/assess` and `/blitz`.
+ *
+ * `runAssessment` owns target validation, engagement resolution and the
+ * WorkflowRunner; this function owns the one report/audit-bundle publisher.
+ * Blitz passes `mode: "blitz"` and nothing else forks.
+ */
+export async function assessCommand(target: string, options?: AssessCommandOptions): Promise<WorkflowRunResult> {
+  const mode = options?.mode ?? "assess"
   const result = await runAssessment(
     {
       target,
+      ...(mode === "blitz" ? { mode: "blitz" as const, blitz: true } : {}),
       useLLM: options?.useLLM,
       workersPath: options?.workersPath,
       credsPath: options?.credsPath,
@@ -53,7 +70,11 @@ export async function assessCommand(target: string, options?: {
   const report = reportGen.generateFromEngagement(result.engagementId, "markdown", store, reportOptions)
   try {
     const reportPath = reportGen.writeArtifact(result.engagementId, report, "markdown")
-    process.stderr.write(`\n✓ Report written: ${reportPath}\n`)
+    process.stderr.write(
+      mode === "blitz"
+        ? `\n✓ Blitz report written: ${reportPath}\n`
+        : `\n✓ Report written: ${reportPath}\n`,
+    )
   } catch (err) {
     process.stderr.write(`\n⚠ Could not write the report artifact: ${(err as Error).message}\n`)
   }
@@ -69,11 +90,20 @@ export async function assessCommand(target: string, options?: {
       const k = String(f.severity)
       bySeverity[k] = (bySeverity[k] ?? 0) + 1
     }
+    const auditLog = store.getAuditLog(result.engagementId)
     const bundle = {
       engagementId: result.engagementId,
       target,
       generatedAt: new Date().toISOString(),
       success: result.success,
+      ...(mode === "blitz"
+        ? {
+            mode: "blitz",
+            blitz: {
+              requests: auditLog.filter((entry) => String(entry.eventType ?? "").startsWith("BLITZ_")),
+            },
+          }
+        : {}),
       intel: result.intel ?? null,
       goals: result.goals ?? [],
       findings: {
@@ -86,7 +116,7 @@ export async function assessCommand(target: string, options?: {
       },
       phases: store.getPhases(result.engagementId).map((p) => ({ name: p.name, status: p.status })),
       degradations: result.degradations ?? [],
-      auditLog: store.getAuditLog(result.engagementId),
+      auditLog,
     }
     // writeArtifact names its own file; the bundle writes directly.
     const { mkdirSync, writeFileSync } = await import("node:fs")
@@ -96,7 +126,9 @@ export async function assessCommand(target: string, options?: {
     mkdirSync(bundleDir, { recursive: true })
     const bundlePath = join(bundleDir, "audit-bundle.json")
     writeFileSync(bundlePath, JSON.stringify(bundle, null, 2), "utf-8")
-    process.stderr.write(`✓ Audit bundle written: ${bundlePath}\n`)
+    process.stderr.write(
+      mode === "blitz" ? `✓ Blitz audit bundle written: ${bundlePath}\n` : `✓ Audit bundle written: ${bundlePath}\n`,
+    )
   } catch (err) {
     process.stderr.write(`⚠ Could not write the audit bundle: ${(err as Error).message}\n`)
   }

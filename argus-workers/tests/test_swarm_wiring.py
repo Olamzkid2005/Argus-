@@ -135,6 +135,9 @@ class TestSwarmLocalTargets:
         scope decision, so an authorized, opted-in target could never run. It
         now asks the same validator as every other target (plan 3.1.3).
         """
+        from types import SimpleNamespace
+
+        import agent.swarm as swarm_module
         from agent.swarm import IDORAgent
 
         monkeypatch.setenv("ARGUS_ALLOW_INTERNAL_TARGETS", "1")
@@ -144,7 +147,14 @@ class TestSwarmLocalTargets:
             has_api=True,
         )
         agent = IDORAgent(None, None, rc, "swarm-test-001")
-        with patch("tools.scope_validator.validate_target_scope", return_value=True) as scope:
+        # Patch the module object `agent.swarm` uses. Module-level test mocks in
+        # this file can leave it pointing at an equivalent module instance that
+        # is no longer the one in sys.modules.
+        with patch.object(
+            swarm_module.scope_validator,
+            "authorize_target",
+            return_value=SimpleNamespace(authorized=True),
+        ) as scope:
             assert agent.should_activate() is True
             assert agent._get_targets() == ["http://127.0.0.1:55693/api/users"]
         scope.assert_called()
@@ -152,6 +162,9 @@ class TestSwarmLocalTargets:
     def test_internal_target_opt_in_without_authorization_is_refused(
         self, monkeypatch
     ):
+        from types import SimpleNamespace
+
+        import agent.swarm as swarm_module
         from agent.swarm import IDORAgent
 
         monkeypatch.setenv("ARGUS_ALLOW_INTERNAL_TARGETS", "1")
@@ -161,7 +174,11 @@ class TestSwarmLocalTargets:
             has_api=True,
         )
         agent = IDORAgent(None, None, rc, "swarm-test-001")
-        with patch("tools.scope_validator.validate_target_scope", return_value=False):
+        with patch.object(
+            swarm_module.scope_validator,
+            "authorize_target",
+            return_value=SimpleNamespace(authorized=False),
+        ):
             assert agent._get_targets() == []
 
 
@@ -311,98 +328,24 @@ class TestSwarmGating:
             assert orch._run_swarm_specialists(MagicMock(), "extreme") == []
 
 
-class TestBlitzWiring:
-    """Blitz is its own explicit execution mode, never inferred from aggressiveness."""
+class TestLegacyOrchestratorBlitzRemoved:
+    """The Python assessment orchestrator has no second Blitz execution path.
 
-    def test_inactive_by_default(self):
-        orch = _orch(blitz_mode=False)
-        assert orch._run_blitz_specialists(MagicMock()) == []
-        orch.llm_client.is_available.assert_not_called()
+    Canonical Blitz is ``blitz_phase`` -> ``agent.blitz.supervisor`` from the
+    TypeScript WorkflowRunner. Job payload fields such as ``blitz`` or
+    ``mode=blitz`` cannot activate an in-orchestrator Blitz pass.
+    """
 
-    def test_activation_requires_an_llm(self):
-        orch = _orch(blitz_mode=True)
-        orch.llm_client.is_available.return_value = False
-        assert orch._run_blitz_specialists(MagicMock()) == []
+    def test_orchestrator_has_no_legacy_blitz_entry_point(self):
+        assert not hasattr(Orchestrator, "_run_blitz_specialists")
 
-    def test_scope_resolution_failure_never_dispatches(self, monkeypatch):
-        orch = _orch(blitz_mode=True)
+    def test_job_payload_cannot_activate_legacy_blitz(self):
+        import inspect
 
-        def boom(engagement_id):
-            raise RuntimeError("no scope record")
+        import orchestrator_pkg.orchestrator as orchestrator_module
 
-        monkeypatch.setattr("tools.effective_scope.resolve_effective_scope", boom)
-        assert orch._run_blitz_specialists(MagicMock()) == []
-
-    def test_supervisor_findings_are_normalised_with_provenance(self, monkeypatch):
-        from types import SimpleNamespace
-
-        orch = _orch(blitz_mode=True)
-        captured = {}
-
-        class FakeSupervisor:
-            def __init__(self, **kwargs):
-                captured.update(kwargs)
-
-            def run(self):
-                return SimpleNamespace(
-                    degraded=False,
-                    degraded_reason="",
-                    reports=[SimpleNamespace(agent_id="a1"), SimpleNamespace(agent_id="a2")],
-                    findings=[
-                        {
-                            "title": "Reflected XSS",
-                            "type": "XSS",
-                            "endpoint": "https://example.com/search",
-                            "severity": "medium",
-                            "confidence": 0.6,
-                            "source_tool": "httpx",
-                            "source_agent": "a1",
-                        }
-                    ],
-                )
-
-        # Patch the module object, not a dotted import path: another test can
-        # leave `agent.blitz.supervisor` re-imported, so a string target would
-        # patch a stale module the orchestrator no longer imports from.
-        import agent.blitz.supervisor as blitz_supervisor
-
-        monkeypatch.setattr(blitz_supervisor, "PhaseSupervisor", FakeSupervisor)
-        monkeypatch.setattr(
-            "tools.effective_scope.resolve_effective_scope",
-            lambda engagement_id: SimpleNamespace(scope={"mode": "allowlist", "allowed_targets": ["example.com"]}, policy=None),
-        )
-
-        rc = ReconContext(target_url="https://example.com", tech_stack=["nginx"])
-        findings = orch._run_blitz_specialists(rc, auth_config={}, targets=["https://example.com"])
-
-        assert len(findings) == 1
-        assert captured["phase"] == "scanning"
-        assert captured["target"] == "https://example.com"
-        assert captured["recon"]["target_url"] == "https://example.com"
-        assert findings[0]["source_agent"] == "a1"
-
-    def test_degraded_supervisor_contributes_nothing(self, monkeypatch):
-        from types import SimpleNamespace
-
-        orch = _orch(blitz_mode=True)
-
-        class DegradedSupervisor:
-            def __init__(self, **kwargs):
-                pass
-
-            def run(self):
-                return SimpleNamespace(
-                    degraded=True,
-                    degraded_reason="LLM planning failed",
-                    findings=[],
-                    reports=[],
-                )
-
-        import agent.blitz.supervisor as blitz_supervisor
-
-        monkeypatch.setattr(blitz_supervisor, "PhaseSupervisor", DegradedSupervisor)
-        monkeypatch.setattr(
-            "tools.effective_scope.resolve_effective_scope",
-            lambda engagement_id: SimpleNamespace(scope={"mode": "allowlist", "allowed_targets": ["example.com"]}, policy=None),
-        )
-        assert orch._run_blitz_specialists(MagicMock(target_url="https://example.com")) == []
+        source = inspect.getsource(orchestrator_module)
+        assert "_run_blitz_specialists" not in source
+        assert "blitz_mode" not in source
+        assert "PhaseSupervisor" not in source
+        assert 'job.get("blitz")' not in source

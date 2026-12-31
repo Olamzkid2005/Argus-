@@ -212,6 +212,51 @@ class TestMCPServer:
         assert result["isError"] is True
         assert "shell metacharacters" in result["content"][0]["text"].lower()
 
+    def test_finding_verifier_requires_authoritative_envelope(self):
+        import sys
+
+        server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+
+        def call(envelope: dict) -> dict:
+            td = ToolDefinition(
+                name="finding_verifier",
+                command=sys.executable,
+                args=["-c", f"import json; print(json.dumps({envelope!r}))"],
+                parameters=[
+                    {"name": "finding_id", "type": "string"},
+                    {"name": "engagement_id", "type": "string"},
+                ],
+            )
+            server.register_tool(td)
+            return server.call_tool(
+                "finding_verifier",
+                {"finding_id": "f-1", "engagement_id": "e-1"},
+                engagement_id="e-1",
+                cache_mode="no_cache",
+            )
+
+        legacy = call({"success": True, "data": {"verified": True, "reason": "legacy"}})
+        assert legacy["isError"] is True
+        legacy_verification = legacy["meta"]["data"]["verification"]
+        assert legacy_verification["success"] is False
+        assert legacy_verification["authoritative"] is False
+
+        authoritative = call(
+            {
+                "contract_version": 1,
+                "finding_id": "f-1",
+                "engagement_id": "e-1",
+                "state": "verified",
+                "verified": True,
+                "authoritative": True,
+                "persisted": True,
+                "verification_result_id": "vr-1",
+                "reason": "reproduced",
+            }
+        )
+        assert authoritative["isError"] is False
+        assert authoritative["meta"]["data"]["verification"]["success"] is True
+
     def test_get_stats(self):
         server = MCPServer()
         td = ToolDefinition(name="test", command="test")

@@ -1249,7 +1249,19 @@ describe("formatFindingsSummary", () => {
       const { deps } = makeDeps()
       deps.bridge.callTool = mock(async () => ({
         success: true,
-        data: { verified: true, confidence: "HIGH", reason: "endpoint returned 200" },
+        data: {},
+        structured: [{
+          contract_version: 1,
+          finding_id: "find-sqli-1",
+          engagement_id: "ENG-test-002",
+          state: "verified",
+          verified: true,
+          authoritative: true,
+          persisted: true,
+          verification_result_id: "vr-probe-1",
+          reason: "endpoint returned 200",
+          confidence: "HIGH",
+        }],
       }))
 
       const probeFinding: any = {
@@ -1285,6 +1297,73 @@ describe("formatFindingsSummary", () => {
         promoted = engine.promote(asFinding)
       }
       expect(asFinding.confidence).toBe(3) // HIGH, never VERIFIED/CONFIRMED
+    })
+
+    test("rejects legacy verification envelopes without authority metadata", async () => {
+      const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+      const { deps } = makeDeps()
+
+      const cases: Array<{ label: string; data: Record<string, unknown> }> = [
+        { label: "missing identity", data: { verified: true, reason: "legacy" } },
+        {
+          label: "missing persistence metadata",
+          data: {
+            verified: true,
+            finding_id: "find-sqli-legacy",
+            engagement_id: "ENG-test-legacy",
+            authoritative: true,
+            reason: "legacy",
+          },
+        },
+        {
+          label: "missing verification result id",
+          data: {
+            contract_version: 1,
+            state: "verified",
+            verified: true,
+            finding_id: "find-sqli-legacy",
+            engagement_id: "ENG-test-legacy",
+            authoritative: true,
+            persisted: true,
+            verification_result_id: "",
+            reason: "legacy",
+          },
+        },
+      ]
+
+      for (const item of cases) {
+        deps.bridge.callTool = mock(async () => ({
+          success: true,
+          data: item.data,
+        }))
+        const finding: any = {
+          id: "find-sqli-legacy",
+          title: "Legacy SQL injection",
+          severity: 3,
+          confidence: 2,
+          status: "PENDING" as const,
+          description: "Login form returns a SQL error page",
+          subtype: "sqli",
+          tool: "scanner",
+          phase: "scan",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }
+        const runner = new WorkflowRunner(deps)
+        ;(runner as any).executorBridge = deps.bridge
+        const messages: string[] = []
+        const emit = (event: any) => {
+          if (typeof event === "string") messages.push(event)
+        }
+        await (runner as any).mcpVerifyFindings(
+          [finding],
+          "https://example.com",
+          "ENG-test-legacy",
+          emit,
+        )
+        expect(finding.verificationResult, item.label).toBeUndefined()
+        expect(messages.some((m) => m.includes("MCP verification passed")), item.label).toBe(false)
+      }
     })
   })
 

@@ -37,6 +37,8 @@ const VERIFIED_FINDING_STATUSES = new Set(["CONFIRMED", "VERIFIED", "FINALIZED"]
 
 export interface RunOutcomeInput {
   executionError?: boolean
+  /** The effective scope/authorization gate refused the run. */
+  authorizationDenied?: boolean
   /** A required durable write failed; no completion claim is valid. */
   persistenceError?: boolean
   stopped?: boolean
@@ -73,6 +75,9 @@ export function decideRunOutcome(input: RunOutcomeInput): RunOutcome {
     : (input.degradations ?? [])
   const findings = input.findings ?? []
 
+  if (input.authorizationDenied) {
+    return { status: "FAILED", gaps, reasons: ["authorization denied"] }
+  }
   if (input.executionError) {
     return { status: "FAILED", gaps, reasons: ["execution error"] }
   }

@@ -2266,14 +2266,19 @@ class MCPServer:
             # strictly and surface it under meta.data.verification so the bridge
             # never has to guess from raw text.
             _verification_result = None
+            _expected_finding = ""
+            _expected_engagement = ""
             if name == "finding_verifier":
-                from tools.verification.result_contract import parse_verification_result
+                from tools.verification.result_contract import (
+                    is_authoritative_verification,
+                    parse_verification_result,
+                )
 
-                _expected_finding = str((arguments or {}).get("finding_id") or "")
+                _expected_finding = str((arguments or {}).get("finding_id") or "").strip()
                 _expected_engagement = (
                     str(engagement_id or "")
                     or str((arguments or {}).get("engagement_id") or "")
-                )
+                ).strip()
                 _verification_result = parse_verification_result(
                     output_to_parse,
                     finding_id=_expected_finding or None,
@@ -2294,7 +2299,13 @@ class MCPServer:
             if name == "finding_verifier" and _verification_result is not None:
                 success = (
                     result.returncode == 0
-                    and _verification_result.get("state") == "verified"
+                    and bool(_expected_finding)
+                    and bool(_expected_engagement)
+                    and is_authoritative_verification(
+                        _verification_result,
+                        finding_id=_expected_finding,
+                        engagement_id=_expected_engagement,
+                    )
                 )
             # 124 is our own wall clock (see WALL_LIMITED_TOOLS), not a scanner
             # failure: the tool ran and was stopped on purpose, so having no

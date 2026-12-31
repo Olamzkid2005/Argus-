@@ -508,9 +508,6 @@ class Orchestrator:
         self.execution_generation: int = 0
         self.resume_lease_guard = None
         self.bug_bounty_mode = False
-        # Blitz is an explicit execution mode, never inferred from
-        # aggressiveness: the job payload asks for it or it stays off.
-        self.blitz_mode = False
         # Provenance of the run scope: whether a scope dictionary was explicitly
         # supplied (job payload or persisted engagement config). The attribute
         # values cannot say this on their own — an explicit ``{"mode":
@@ -953,9 +950,6 @@ class Orchestrator:
 
         aggressiveness = job.get("aggressiveness", DEFAULT_AGGRESSIVENESS)
         cache_mode = job.get("cache_mode")
-        self.blitz_mode = bool(job.get("blitz")) or str(
-            job.get("mode") or ""
-        ).lower() == "blitz"
         findings, recon_context = execute_recon_pipeline(
             self, target, job.get("budget", {}), aggressiveness,
             cache_mode=cache_mode,
@@ -1885,9 +1879,6 @@ class Orchestrator:
         )
 
         scan_aggressiveness = job.get("aggressiveness", DEFAULT_AGGRESSIVENESS)
-        self.blitz_mode = bool(job.get("blitz")) or str(
-            job.get("mode") or ""
-        ).lower() == "blitz"
         recon_context = job.get("recon_context") or load_recon_context(
             self.engagement_id
         )
@@ -2629,14 +2620,11 @@ class Orchestrator:
                 normalized.append(norm)
         return normalized
 
-    # ── Blitz: adaptive, LLM-directed multi-agent pass ────────────────────
-
-    #: Tool phase names the Blitz scanning pass draws its catalogue from.
-    BLITZ_SCAN_PHASES = ("scan", "deep_scan")
+    # ── Planning context helpers ──────────────────────────────────────────
 
     @staticmethod
     def _blitz_recon_summary(recon_context) -> dict:
-        """Bounded recon facts a Blitz planner may read."""
+        """Bounded recon facts a planner may read."""
         if recon_context is None:
             return {}
         summary = {}
@@ -2659,261 +2647,6 @@ class Orchestrator:
                 value = list(value)[:20]
             summary[key] = value
         return summary
-
-    @staticmethod
-    def _blitz_argv(definition, arguments: dict) -> list[str]:
-        """Map a subagent's argument object onto a tool's CLI arguments."""
-        argv: list[str] = []
-        target = arguments.get("target")
-        if isinstance(target, str) and target:
-            argv.append(target)
-        for param in getattr(definition, "parameters", None) or ():
-            name = getattr(param, "name", "")
-            if not name or name == "target":
-                continue
-            value = arguments.get(name)
-            if value in (None, "", False, []):
-                continue
-            flag = getattr(param, "flag", None)
-            if flag:
-                if value is True:
-                    argv.append(flag)
-                else:
-                    argv.extend([flag, str(value)])
-            else:
-                argv.append(str(value))
-        return argv
-
-    def _run_blitz_specialists(
-        self,
-        recon_context,
-        auth_config: dict | None = None,
-        targets: list[str] | None = None,
-    ) -> list[dict]:
-        """Run the adaptive Blitz supervisor for the scanning phase.
-
-        Unlike the fixed specialist swarm, the number and roles of subagents is
-        decided by the LLM for this target, and the supervisor can spawn further
-        waves after reviewing results. Activation is explicit (``blitz_mode``),
-        never inferred from aggressiveness or a legacy swarm flag.
-
-        Non-fatal by contract: any failure returns no findings and records the
-        degradation instead of pretending the phase was Blitz-orchestrated.
-        """
-        if not getattr(self, "blitz_mode", False):
-            return []
-        llm_client = getattr(self, "llm_client", None)
-        if not llm_client or not llm_client.is_available():
-            logger.warning(
-                "Blitz requested but the LLM is unavailable — the phase ran "
-                "without adaptive delegation"
-            )
-            emit_thinking(
-                self.engagement_id,
-                "Blitz degraded: no LLM available — adaptive delegation skipped",
-            )
-            return []
-        try:
-            from agent.blitz.models import BlitzLimits
-            from agent.blitz.supervisor import PhaseSupervisor
-            from agent.blitz.telemetry import BlitzTelemetry, default_artifact_dir
-            from llm_service import LLMService
-            from runtime import EngagementState
-            from runtime.rate_limiter import PER_HOST_LIMITER
-            from tool_definitions import TOOLS
-            from tools.effective_scope import resolve_effective_scope
-            from tools.scope_validator import ScopeValidator
-
-            effective = resolve_effective_scope(self.engagement_id)
-            scope_validator = ScopeValidator(
-                self.engagement_id,
-                effective.scope,
-                scope_resolved=True,
-                policy=effective.policy,
-            )
-        except Exception as exc:
-            logger.warning("Blitz skipped (scope/LLM wiring failed): %s", exc)
-            return []
-
-        catalogue = tuple(
-            {
-                "name": definition.name,
-                "description": definition.description or "",
-                "phases": list(definition.phases or ()),
-                "parameters": [
-                    {
-                        "name": getattr(param, "name", ""),
-                        "type": getattr(param, "type", "string"),
-                        "description": getattr(param, "description", ""),
-                        "required": bool(getattr(param, "required", False)),
-                    }
-                    for param in (definition.parameters or ())
-                ],
-            }
-            for definition in TOOLS.values()
-            if set(definition.phases or ()) & set(self.BLITZ_SCAN_PHASES)
-        )
-        target = (
-            getattr(recon_context, "target_url", None)
-            or (targets[0] if targets else "")
-        )
-        if not target:
-            return []
-
-        def _execute(name: str, arguments: dict, timeout: float):
-            definition = TOOLS.get(name)
-            argv = self._blitz_argv(definition, arguments) if definition else []
-            if not argv:
-                from tool_core.result import ToolStatus, UnifiedToolResult
-
-                return UnifiedToolResult(
-                    tool_name=name,
-                    target=str(arguments.get("target") or target),
-                    status=ToolStatus.SKIPPED,
-                    error_message=f"tool {name!r} is not in the Blitz catalogue",
-                )
-            return self.tool_runner.run(name, argv, timeout=int(timeout))
-
-        try:
-            existing = []
-            state = getattr(self, "state", None)
-            if state is not None and getattr(state, "findings", None):
-                existing = [dict(f) for f in list(state.findings)[:20]]
-        except Exception:
-            existing = []
-
-        application_model: dict = {}
-        try:
-            from orchestrator_pkg.planning.business_flow_planning import (
-                application_model_summary,
-            )
-            from security_verification.application_model import build_application_model
-
-            # Make the evidence-backed application model available to the
-            # Blitz planner, and keep it updated from the recon + findings the
-            # phase already has rather than building a planner-only summary.
-            built = build_application_model(
-                self.engagement_id,
-                target,
-                recon=self._blitz_recon_summary(recon_context),
-                findings=[dict(f) for f in existing[:20] if isinstance(f, dict)],
-            )
-            try:
-                built.save()
-            except Exception:  # noqa: BLE001 - persistence is best effort here
-                pass
-            application_model = application_model_summary(self.engagement_id, target)
-        except Exception as exc:  # noqa: BLE001 - planner context is optional
-            logger.debug("Application model unavailable for Blitz context: %s", exc)
-
-        def _verify_blitz_finding(finding: dict, engagement_id: str):
-            from tools.finding_verifier import verify_finding
-
-            return verify_finding(finding, engagement_id)
-
-        hypotheses = None
-        try:
-            from agent.blitz.hypotheses import HypothesisStore
-
-            hypotheses = HypothesisStore(self.engagement_id, persist=True)
-        except Exception as exc:  # noqa: BLE001 - shared state falls back in-memory
-            logger.debug("Shared hypothesis store unavailable: %s", exc)
-
-        objective_id = None
-        try:
-            from supervision.objectives import ensure_primary_objective
-
-            canonical = ensure_primary_objective(
-                self.engagement_id, target=str(target or "")
-            )
-            objective_id = str(canonical.get("id") or "") or None
-        except Exception:  # noqa: BLE001 - objective lookup is best effort here
-            objective_id = None
-        try:
-            from supervision.store import default_db_path
-
-            replan_db_path = str(default_db_path())
-        except Exception:  # noqa: BLE001
-            replan_db_path = None
-        graph_activator = None
-        spec_service = None
-        intel_runtime = getattr(self, "_intelligence_runtime", None)
-        if intel_runtime is not None:
-            graph_activator = getattr(intel_runtime, "activator", None)
-            try:
-                getter = getattr(intel_runtime, "get_spec_service", None)
-                spec_service = (
-                    getter()
-                    if callable(getter)
-                    else getattr(intel_runtime, "spec_service", None)
-                )
-            except Exception:  # noqa: BLE001 - integration is optional
-                spec_service = None
-        supervisor = PhaseSupervisor(
-            engagement_id=self.engagement_id,
-            phase="scanning",
-            target=target,
-            objective_id=objective_id,
-            llm_service=LLMService(llm_client=llm_client),
-            tool_executor=_execute,
-            tool_catalogue=catalogue,
-            scope_validator=scope_validator,
-            engagement_state=EngagementState(self.engagement_id),
-            rate_limiter=PER_HOST_LIMITER,
-            recon=self._blitz_recon_summary(recon_context),
-            prior_findings=tuple(existing),
-            capabilities=("vulnerability_scanning",),
-            limits=BlitzLimits.from_env(),
-            should_cancel=getattr(self, "_blitz_cancelled", None),
-            telemetry=BlitzTelemetry(self.engagement_id, "scanning"),
-            artifact_dir=str(default_artifact_dir(self.engagement_id, "scanning")),
-            application_model=application_model,
-            finding_verifier=_verify_blitz_finding,
-            hypotheses=hypotheses,
-            replan_db_path=replan_db_path,
-            graph_activator=graph_activator,
-            spec_service=spec_service,
-            tenant_id=str(getattr(self, "org_id", "") or ""),
-        )
-        result = supervisor.run()
-        if getattr(result, "access_control", None):
-            self._access_control_snapshot = result.access_control
-        artifacts = getattr(result, "artifacts", None)
-        if artifacts:
-            logger.info(
-                "Blitz execution artefacts for engagement %s: %s",
-                self.engagement_id,
-                artifacts,
-            )
-        if result.degraded:
-            logger.warning(
-                "Blitz degraded for engagement %s: %s",
-                self.engagement_id,
-                result.degraded_reason,
-            )
-            emit_thinking(
-                self.engagement_id,
-                f"Blitz degraded: {result.degraded_reason}",
-            )
-            return []
-        normalized: list[dict] = []
-        for finding in result.findings:
-            norm = self._normalize_finding(
-                finding,
-                finding.get("source_tool") or finding.get("tool") or "blitz",
-            )
-            if norm:
-                norm.setdefault("source_agent", finding.get("source_agent", ""))
-                norm.setdefault("phase", "scanning")
-                normalized.append(norm)
-        if normalized:
-            logger.info(
-                "Blitz produced %d finding(s) across %d agent(s) for engagement %s",
-                len(normalized),
-                len(result.reports),
-                self.engagement_id,
-            )
-        return normalized
 
     def _run_scan_with_fallback(
         self,
@@ -3061,14 +2794,10 @@ class Orchestrator:
             )
             self._merge_swarm_findings(findings, swarm_findings)
 
-            # ── Blitz: adaptive, LLM-directed delegation pass ──
-            # Explicit activation only (job requested Blitz). The supervisor
-            # decides agent count and roles for this target; a degraded run
-            # reports itself and contributes nothing rather than pretending.
-            blitz_findings = self._run_blitz_specialists(
-                recon_context, auth_config=auth_config, targets=targets
-            )
-            self._merge_swarm_findings(findings, blitz_findings)
+            # Blitz execution is not part of the Python assessment orchestrator:
+            # the canonical path is the TS WorkflowRunner -> MCP blitz_phase ->
+            # agent.blitz.supervisor. Job payloads cannot activate a second
+            # Blitz orchestrator here.
 
             # ── Application model & planner-selected business-flow pass ──
             # Part of the normal assessment: the planner selects a generated
@@ -3150,18 +2879,6 @@ class Orchestrator:
             for sf in swarm_findings:
                 norm = self._normalize_finding(
                     sf, sf.get("source_tool") or sf.get("tool") or "swarm"
-                )
-                if norm:
-                    result.append(norm)
-
-            # The Blitz pass is part of the requested execution mode, not a
-            # reward for a successful agent path: a fallback scan still gets it.
-            blitz_findings = self._run_blitz_specialists(
-                recon_context, auth_config=auth_config, targets=targets
-            )
-            for bf in blitz_findings:
-                norm = self._normalize_finding(
-                    bf, bf.get("source_tool") or bf.get("tool") or "blitz"
                 )
                 if norm:
                     result.append(norm)
@@ -4455,7 +4172,15 @@ class Orchestrator:
             try:
                 result = await _run_finding_verifier(finding, self.engagement_id)
                 verification = result.get("verification", {})
-                if verification.get("verified"):
+                # Only a persisted row bound to this engagement and a finding id
+                # is durable proof. A reproduced verdict without persistence is
+                # an in-memory diagnostic, never a verified finding.
+                if (
+                    verification.get("verified") is True
+                    and verification.get("persisted") is True
+                    and str(verification.get("verification_result_id") or "").strip()
+                    and str(finding.get("id") or finding.get("_saved_id") or "").strip()
+                ):
                     finding["verification"] = verification
                     finding["_verified"] = True
                     return result

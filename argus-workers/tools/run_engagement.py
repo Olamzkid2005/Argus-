@@ -216,6 +216,64 @@ def lookup_engagement(
         conn.close()
 
 
+def resolve_engagement_scope(
+    engagement_id: str,
+    *,
+    db_path: Path | None = None,
+) -> dict:
+    """Resolve the engagement's effective authorization scope for native tools.
+
+    Uses the same authority the Python worker's ``scope_validator_for_engagement``
+    reads, so the TypeScript native runner and the MCP worker cannot disagree
+    about which targets an engagement may touch. Returns a JSON-serializable
+    snapshot; an unreadable authority is reported as ``authorization_unavailable``
+    and never falls back to a wider environment allowlist.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    row = lookup_engagement(engagement_id, db_path=db_path) if engagement_id else None
+    base = {"found": row is not None, "engagement_id": engagement_id}
+    if not engagement_id:
+        return {
+            **base,
+            "policy": "deny_all",
+            "source": "authorization_unavailable",
+            "authorized": False,
+            "scope": {"domains": [], "ipRanges": []},
+            "unscoped_allowed": False,
+            "fingerprint": "",
+            "error": "engagement id is required",
+        }
+    try:
+        from tools.effective_scope import resolve_effective_scope
+
+        effective = resolve_effective_scope(engagement_id)
+        scope = effective.scope if isinstance(effective.scope, dict) else {}
+        return {
+            **base,
+            "policy": effective.policy,
+            "source": effective.source,
+            "authorized": bool(effective.authorized),
+            "scope": {
+                "domains": list(scope.get("domains") or []),
+                "ipRanges": list(scope.get("ipRanges") or []),
+            },
+            "unscoped_allowed": bool(effective.unscoped_allowed),
+            "fingerprint": effective.fingerprint,
+            "error": effective.error or "",
+        }
+    except Exception as exc:  # defensive: a resolver failure denies every target
+        return {
+            **base,
+            "policy": "deny_all",
+            "source": "authorization_unavailable",
+            "authorized": False,
+            "scope": {"domains": [], "ipRanges": []},
+            "unscoped_allowed": False,
+            "fingerprint": "",
+            "error": str(exc),
+        }
+
+
 def evidence_path(engagement_id: str, tool: str) -> Path:
     """Where one tool's raw output for *engagement_id* is kept."""
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -811,14 +869,24 @@ def main() -> int:
         default="",
         help="Print the stored engagement row for this id as JSON (read-only)",
     )
+    parser.add_argument(
+        "--scope",
+        default="",
+        help="Print the engagement's resolved effective scope as JSON (read-only)",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON")
     args = parser.parse_args()
+
+    if args.scope:
+        print(json.dumps(resolve_engagement_scope(args.scope)))
+        return 0
 
     if args.lookup:
         row = lookup_engagement(args.lookup)
         payload = {
             "found": row is not None,
             "engagement": row,
+            "scope": resolve_engagement_scope(args.lookup),
             "db": str(default_db_path()),
         }
         print(json.dumps(payload))

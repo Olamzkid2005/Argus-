@@ -1517,6 +1517,17 @@ def is_agent_internal_tool(tool_name: str) -> bool:
     return tool_classification(tool_name) == "agent"
 
 
+def is_command_only_tool(tool_name: str) -> bool:
+    """True when *tool_name* may only start from an explicit slash command.
+
+    Command-only tools (for example ``assessment_orchestrator``) must never be
+    offered to a conversational/LLM agent registry or prompt: they belong to
+    an explicit assessment workflow, not to the model's tool surface.
+    """
+    tool = TOOLS.get(tool_name)
+    return bool(getattr(tool, "command_only", False))
+
+
 def is_pipeline_step(tool_name: str) -> bool:
     """True when *tool_name* is an in-process step, not an executable tool."""
     return tool_classification(tool_name) == "pipeline"

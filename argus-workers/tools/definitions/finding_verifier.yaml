@@ -26,12 +26,12 @@ parameters:
     flag: "--endpoint"
   - name: engagement_id
     type: string
-    description: "Engagement ID for logging"
+    description: "Engagement ID for logging and persisting the verification result"
     required: false
     flag: "--engagement-id"
   - name: finding_id
     type: string
-    description: "Finding ID this verification result belongs to"
+    description: "Persisted finding id to link the verification result to"
     required: false
     flag: "--finding-id"
 capabilities:

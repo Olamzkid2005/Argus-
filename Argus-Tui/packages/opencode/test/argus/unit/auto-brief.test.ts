@@ -111,4 +111,72 @@ describe("automatic pre-recon intelligence brief", () => {
     expect(text).toBeDefined()
     expect(text).toContain("not selected: reporting-demo--write-report")
   })
+
+  test("shows supervision activity and stagnation reasons", () => {
+    const text = formatAutoBrief({
+      evaluation: {
+        detected: true,
+        reasons: ["no material progress", "repeated failed tool"],
+        activity_count: 4,
+        material_progress_count: 0,
+        recommended_action: "replan",
+      },
+      spec_recall: {},
+      ctf: { tracked: false },
+      hypotheses: [],
+    })
+    expect(text).toBeDefined()
+    expect(text).toContain("### Supervision")
+    expect(text).toContain("stagnation detected: no material progress; repeated failed tool")
+    expect(text).toContain("activity: 4 event(s), 0 material progress event(s)")
+    expect(text).toContain("recommended action: replan")
+  })
+
+  test("shows verification status and completion gate gaps", () => {
+    const text = formatAutoBrief({
+      verification: {
+        available: true,
+        total: 2,
+        verified: 0,
+        unverified: 2,
+        confirmed_claims: 1,
+        failed: 1,
+        unverified_findings: [
+          { id: "f-1", title: "SQL injection", severity: "HIGH", reason: "no persisted verification result" },
+        ],
+      },
+      completion: {
+        available: true,
+        complete: false,
+        status: "COMPLETED_WITH_GAPS",
+        gaps: ["verification not attempted: 0 of 2 finding(s) tested", "assessment goal still open"],
+      },
+      spec_recall: {},
+      ctf: { tracked: false },
+      hypotheses: [],
+    })
+    expect(text).toBeDefined()
+    expect(text).toContain("### Verification status")
+    expect(text).toContain("findings: 2 total, 0 verified, 2 unverified")
+    expect(text).toContain("confirmed claims without persisted proof: 1")
+    expect(text).toContain("unverified: f-1 SQL injection (HIGH)")
+    expect(text).toContain("pass finding_id")
+    expect(text).toContain("### Completion gate")
+    expect(text).toContain("status: COMPLETED_WITH_GAPS")
+    expect(text).toContain("gap: verification not attempted: 0 of 2 finding(s) tested")
+    expect(text).toContain("do not claim the engagement is complete while gaps remain")
+  })
+
+  test("does not show a completion warning when verified", () => {
+    const text = formatAutoBrief({
+      verification: { available: true, total: 1, verified: 1, unverified: 0 },
+      completion: { available: true, complete: true, status: "COMPLETED", gaps: [] },
+      spec_recall: {},
+      ctf: { tracked: false },
+      hypotheses: [],
+    })
+    expect(text).toBeDefined()
+    expect(text).toContain("status: COMPLETED")
+    expect(text).not.toContain("do not claim the engagement is complete")
+  })
 })

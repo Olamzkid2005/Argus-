@@ -145,6 +145,27 @@ def _verify_finding_for_blitz(finding: dict[str, Any], engagement_id: str):
     return verify_finding(finding, engagement_id)
 
 
+def _attach_blitz_experience_services(supervisor: Any) -> None:
+    """Attach SPEC and Incremental Intelligence through the shared feature gate.
+
+    Blitz used to construct its supervisor with neither service: verified
+    outcomes never reached the configured SPEC service and planning never saw
+    recalled experience or authorized historical hypotheses. ``attach_spec`` is
+    the same gate every ReActAgent construction path uses, so feature flags and
+    fail-closed tenant checks stay in one place. When SPEC is off or cannot be
+    initialised, submission is disabled instead of constructing a fallback.
+    """
+    try:
+        from spec.service import attach_spec
+
+        attach_spec(supervisor)
+    except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+        logger.debug("Blitz experience services unavailable: %s", exc)
+    supervisor.spec_learning_enabled = (
+        getattr(supervisor, "spec_service", None) is not None
+    )
+
+
 def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
     """Execute one phase through the adaptive supervisor.
 
@@ -317,7 +338,9 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
         artifact_dir=artifact_dir,
         finding_verifier=_verify_finding_for_blitz,
         replan_db_path=replan_db_path,
+        phase_objective=str(params.get("objective") or ""),
     )
+    _attach_blitz_experience_services(supervisor)
     try:
         result: BlitzPhaseResult = supervisor.run()
     except Exception as exc:  # noqa: BLE001 — report the degradation, do not crash

@@ -21,6 +21,7 @@ import {
 } from "@/argus/rate-budget"
 import { ShellID } from "./shell/id"
 import { enforceShellEgress } from "@/argus/security/shell-egress-runtime"
+import { resolveToolEgressIdentity } from "@/argus/engagement/tool-context"
 
 import * as Truncate from "./truncate"
 import { Plugin } from "@/plugin"
@@ -716,8 +717,11 @@ export const ShellTool = Tool.define(
               const ps = Shell.ps(shell)
               // Universal egress gate: shell is not an authorization bypass.
               // Every network-capable command must name in-scope destinations;
-              // local computation and file operations continue to run.
-              const egress = enforceShellEgress(params.command, cwd)
+              // local computation and file operations continue to run. The
+              // engagement identity comes from this session's binding, never
+              // from a process-global pointer.
+              const identity = yield* resolveToolEgressIdentity(ctx.sessionID)
+              const egress = enforceShellEgress(params.command, cwd, identity)
               if (!egress.allowed) {
                 throw new Error(egress.reason)
               }

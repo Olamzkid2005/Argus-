@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import inspect
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -51,6 +52,8 @@ from .planner import BlitzPlanner, PhaseContext
 from .synthesis import synthesize
 from .telemetry import BlitzTelemetry
 from .tool_selection import ToolSelector, discoverable_facts
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -143,6 +146,12 @@ class PhaseSupervisor:
     #: Optional existing dual-graph activator and SPEC service for integration.
     graph_activator: Any = None
     spec_service: Any = None
+    #: Incremental Intelligence service; historical hypotheses only.
+    incremental_intelligence: Any = None
+    #: False when SPEC is disabled or unavailable; prevents fallback construction.
+    spec_learning_enabled: bool = True
+    #: Optional phase objective text used for recall queries.
+    phase_objective: str = ""
     tenant_id: str = ""
     #: Bound on findings sent to the independent verifier per phase.
     max_findings_to_verify: int = 10
@@ -179,6 +188,11 @@ class PhaseSupervisor:
     _collaboration_handles: dict[str, Any] = field(default_factory=dict)
     _engine: Any = None
     _catalogue: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _recall_loaded: bool = False
+    _spec_recall_state: dict[str, Any] = field(default_factory=dict)
+    _incremental_recall_state: dict[str, Any] = field(default_factory=dict)
+    _incremental_records: dict[str, Any] = field(default_factory=dict)
+    _incremental_usage: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.usage is None:
@@ -228,6 +242,23 @@ class PhaseSupervisor:
             )
         else:
             self._governor = self.governor
+        if not self._spec_recall_state:
+            self._spec_recall_state = {
+                "available": False,
+                "packet": "",
+                "experience_ids": [],
+                "reason": "not recalled",
+            }
+        if not self._incremental_recall_state:
+            self._incremental_recall_state = {
+                "available": False,
+                "authorized": False,
+                "packet": "",
+                "intelligence_ids": [],
+                "avoid_tools": [],
+                "reason": "not recalled",
+                "context_digest": "",
+            }
 
     # ── event helpers ─────────────────────────────────────────────────────
 
@@ -303,6 +334,220 @@ class PhaseSupervisor:
             )
         return tuple(lines)
 
+    def _phase_objective_text(self) -> str:
+        objective = str(self.phase_objective or "").strip()
+        if objective:
+            return objective[:400]
+        return f"{self.phase} phase for {self.target}"[:400]
+
+    def _available_tool_names(self) -> list[str]:
+        return [
+            str(tool.get("name")).strip()
+            for tool in self.tool_catalogue
+            if isinstance(tool, dict) and str(tool.get("name") or "").strip()
+        ]
+
+    def _recall_spec_experience(self) -> dict[str, Any]:
+        """Recall within-engagement SPEC experience once per phase."""
+        state = {
+            "available": False,
+            "packet": "",
+            "experience_ids": [],
+            "reason": "",
+        }
+        service = self.spec_service
+        if service is None:
+            state["reason"] = "SPEC service not attached"
+            self._spec_recall_state = state
+            return state
+        objective = self._phase_objective_text()
+        try:
+            result = service.recall_for_objective(
+                objective,
+                available_tools=self._available_tool_names(),
+                engagement_id=self.engagement_id,
+                tenant_id=self.tenant_id or "",
+            )
+        except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+            state["reason"] = f"SPEC recall failed: {exc}"[:200]
+            self._spec_recall_state = state
+            self._emit("spec_recall_failed", phase=self.phase, reason=state["reason"])
+            return state
+        packet = str(getattr(result, "packet", "") or "").strip()
+        experience_ids: list[str] = []
+        for item in getattr(result, "applicable", ()) or ():
+            record = getattr(item, "record", None)
+            experience_id = str(getattr(record, "experience_id", "") or "")
+            if experience_id and experience_id not in experience_ids:
+                experience_ids.append(experience_id)
+        state.update(
+            {
+                "available": bool(packet),
+                "packet": packet[:4000],
+                "experience_ids": experience_ids[:10],
+                "reason": str(getattr(result, "reason", "") or "")[:200],
+            }
+        )
+        self._spec_recall_state = state
+        if packet:
+            self._emit(
+                "spec_recalled",
+                phase=self.phase,
+                objective=objective[:200],
+                experience_ids=experience_ids[:10],
+            )
+        return state
+
+    def _recall_incremental_intelligence(self) -> dict[str, Any]:
+        """Recall authorized historical hypotheses; never treats them as facts."""
+        state = {
+            "available": False,
+            "authorized": False,
+            "packet": "",
+            "intelligence_ids": [],
+            "avoid_tools": [],
+            "reason": "",
+        }
+        service = self.incremental_intelligence
+        if service is None:
+            state["reason"] = "Incremental Intelligence service not attached"
+            self._incremental_recall_state = state
+            return state
+        objective = self._phase_objective_text()
+        try:
+            result = service.retrieve(
+                self.engagement_id,
+                objective=objective,
+                recon_context=self.recon or None,
+                findings=list(self.prior_findings or ())[:10] or None,
+                available_tools=self._available_tool_names(),
+                limit=3,
+                purpose="phase_planning",
+            )
+        except Exception as exc:  # noqa: BLE001 - intelligence is an optimisation
+            state["reason"] = f"Incremental Intelligence recall failed: {exc}"[:200]
+            self._incremental_recall_state = state
+            self._emit(
+                "incremental_intelligence_recall_failed",
+                phase=self.phase,
+                reason=state["reason"],
+            )
+            return state
+        packet = str(getattr(result, "packet", "") or "").strip()
+        intelligence_ids: list[str] = []
+        records: dict[str, Any] = {}
+        for evaluation in getattr(result, "recommendations", ()) or ():
+            record = getattr(evaluation, "record", None)
+            intelligence_id = str(getattr(record, "intelligence_id", "") or "")
+            if intelligence_id:
+                intelligence_ids.append(intelligence_id)
+                if record is not None:
+                    records[intelligence_id] = record
+        avoid_tools: list[str] = []
+        for evaluation in getattr(result, "avoid", ()) or ():
+            record = getattr(evaluation, "record", None)
+            for tool in getattr(record, "tool_sequence", ()) or ():
+                name = str(tool).strip()
+                if name and name not in avoid_tools:
+                    avoid_tools.append(name)
+        state.update(
+            {
+                "available": bool(packet),
+                "authorized": bool(getattr(result, "authorized", False)),
+                "packet": packet[:4000],
+                "intelligence_ids": intelligence_ids[:10],
+                "avoid_tools": avoid_tools[:10],
+                "reason": str(getattr(result, "reason", "") or "")[:200],
+                "context_digest": str(getattr(result, "context_digest", "") or ""),
+            }
+        )
+        self._incremental_recall_state = state
+        self._incremental_records = records
+        if packet:
+            self._emit(
+                "incremental_intelligence_recalled",
+                phase=self.phase,
+                objective=objective[:200],
+                intelligence_ids=intelligence_ids[:10],
+                authorized=state["authorized"],
+            )
+        return state
+
+    def _record_incremental_usage(self, result: BlitzPhaseResult) -> None:
+        """Record how recalled historical hypotheses were used in this phase."""
+        service = self.incremental_intelligence
+        if service is None or not self._incremental_records:
+            return
+        tool_runs: list[tuple[str, bool]] = []
+        for report in result.reports:
+            for execution in report.tool_executions:
+                tool_runs.append((str(execution.tool or "").strip().lower(), bool(execution.success)))
+        usage: list[dict[str, Any]] = []
+        for intelligence_id, record in self._incremental_records.items():
+            expected = {
+                str(tool).strip().lower()
+                for tool in getattr(record, "tool_sequence", ()) or ()
+                if str(tool).strip()
+            }
+            if not expected:
+                continue
+            matching = [(tool, ok) for tool, ok in tool_runs if tool in expected]
+            if not matching:
+                continue
+            decision = "applied" if any(ok for _tool, ok in matching) else "attempted_failed"
+            try:
+                service.record_usage(
+                    self.engagement_id,
+                    intelligence_id,
+                    decision=decision,
+                    purpose="phase",
+                    detail={
+                        "phase": self.phase,
+                        "tools": sorted({tool for tool, _ok in matching}),
+                        "lead_id": str(getattr(record, "lead_id", "") or ""),
+                    },
+                    objective=self._phase_objective_text(),
+                    context_digest=str(
+                        self._incremental_recall_state.get("context_digest", "") or ""
+                    ),
+                )
+                usage.append({"intelligence_id": intelligence_id, "decision": decision})
+            except Exception:  # noqa: BLE001 - usage is non-fatal
+                logger.debug("Incremental Intelligence phase usage could not be recorded")
+        self._incremental_usage = usage
+        if usage:
+            self._emit(
+                "incremental_intelligence_used",
+                phase=self.phase,
+                usage=usage,
+            )
+
+    def _spec_recall_summary(self) -> dict[str, Any]:
+        state = self._spec_recall_state or {}
+        return {
+            "available": bool(state.get("available")),
+            "experience_ids": list(state.get("experience_ids") or ()),
+            "reason": str(state.get("reason") or ""),
+        }
+
+    def _incremental_recall_summary(self) -> dict[str, Any]:
+        state = self._incremental_recall_state or {}
+        return {
+            "available": bool(state.get("available")),
+            "authorized": bool(state.get("authorized")),
+            "intelligence_ids": list(state.get("intelligence_ids") or ()),
+            "avoid_tools": list(state.get("avoid_tools") or ()),
+            "usage": [dict(item) for item in self._incremental_usage],
+            "reason": str(state.get("reason") or ""),
+        }
+
+    def _ensure_recall_context(self) -> None:
+        if self._recall_loaded:
+            return
+        self._recall_loaded = True
+        self._recall_spec_experience()
+        self._recall_incremental_intelligence()
+
     def _refresh_collaboration_context(self, context: PhaseContext) -> None:
         """Refresh shared discoveries into the planner context.
 
@@ -312,6 +557,7 @@ class PhaseSupervisor:
         context.notes = tuple(self.notes) + self._shared_discoveries_lines()
 
     def _context(self) -> PhaseContext:
+        self._ensure_recall_context()
         return PhaseContext(
             phase=self.phase,
             target=self.target,
@@ -330,6 +576,10 @@ class PhaseSupervisor:
                 if self.access_control is not None
                 and self.access_control.boundaries()
                 else {}
+            ),
+            spec_recall=str(self._spec_recall_state.get("packet") or ""),
+            incremental_intelligence=str(
+                self._incremental_recall_state.get("packet") or ""
             ),
         )
 
@@ -695,6 +945,10 @@ class PhaseSupervisor:
                 hypotheses=self.hypotheses,
                 access_control=self.access_control,
                 collaboration=child_handle,
+                spec_recall=str(self._spec_recall_state.get("packet") or ""),
+                incremental_intelligence=str(
+                    self._incremental_recall_state.get("packet") or ""
+                ),
             )
             report = agent.run()
             return {
@@ -757,6 +1011,10 @@ class PhaseSupervisor:
             hypotheses=self.hypotheses,
             access_control=self.access_control,
             collaboration=collaboration_handle,
+            spec_recall=str(self._spec_recall_state.get("packet") or ""),
+            incremental_intelligence=str(
+                self._incremental_recall_state.get("packet") or ""
+            ),
         )
         report = agent.run()
         if collaboration_handle is not None:
@@ -2039,7 +2297,7 @@ class PhaseSupervisor:
             else ("stagnation_intervention" if stalled_agents else "")
         )
         spec_learning = {"reviewed": 0, "submitted": 0, "skipped": []}
-        if any(
+        if self.spec_learning_enabled and any(
             isinstance(finding, dict)
             and (
                 str(finding.get("proof_status") or "").lower() == "reproduced"
@@ -2053,8 +2311,11 @@ class PhaseSupervisor:
             for finding in result.findings
         ):
             spec_learning = submit_verified_experiences(
-                self.engagement_id, result.findings
+                self.engagement_id,
+                result.findings,
+                service=self.spec_service,
             )
+        self._record_incremental_usage(result)
         hypothesis_snapshot: dict[str, Any] = {}
         if self.hypotheses is not None and hasattr(self.hypotheses, "snapshot"):
             try:
@@ -2101,6 +2362,8 @@ class PhaseSupervisor:
             "replans": [dict(item) for item in result.replans],
             "replan_requests": [dict(item) for item in self._replan_requests],
             "spec_learning": spec_learning,
+            "spec_recall": self._spec_recall_summary(),
+            "incremental_intelligence": self._incremental_recall_summary(),
             "access_control": {
                 "boundaries": len(self.access_control.boundaries())
                 if self.access_control is not None

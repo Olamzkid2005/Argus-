@@ -30,6 +30,7 @@ import { Session } from "@/session/session"
 import type { SessionID } from "@/session/schema"
 import {
   ensureSessionBinding,
+  lookupEngagementScope,
   resolveSessionBinding,
   targetMismatchError,
   validateEngagementId,
@@ -37,13 +38,32 @@ import {
   type EngagementBindingError,
   type SessionBindingStore,
 } from "../argus/engagement/session-binding"
+import type { EngagementScopeSnapshot } from "../argus/engagement/run-context"
+import { cidrMatches } from "../argus/shared/ip-cidr"
 import { ToolHealthMonitor } from "../argus/bridge/tool-health"
 import { recordNativeToolActivity } from "../argus/security/runtime-telemetry"
+
+/**
+ * Engagement-resolved authorization snapshot attached to one native tool
+ * invocation. `policy`/`source` mirror the Python worker's effective scope;
+ * no process-wide environment allowlist may widen it.
+ */
+export interface ToolEngagementScope {
+  policy: string
+  source: string
+  authorized: boolean
+  domains: string[]
+  ipRanges: string[]
+  unscopedAllowed: boolean
+  error?: string
+}
 
 /** Validated engagement identity attached to one registry-tool invocation. */
 export interface ToolEngagement {
   engagementId: string
   target: string
+  /** Resolved effective scope; required for session-resolved bindings. */
+  scope?: ToolEngagementScope
 }
 
 /** One declared parameter, in registry declaration order. */
@@ -460,6 +480,165 @@ export function checkNativeScope(target: unknown): { ok: true } | { ok: false; r
   }
 }
 
+function snapshotToToolScope(snapshot: EngagementScopeSnapshot): ToolEngagementScope {
+  return {
+    policy: snapshot.policy,
+    source: snapshot.source,
+    authorized: snapshot.authorized,
+    domains: [...snapshot.domains],
+    ipRanges: [...snapshot.ipRanges],
+    unscopedAllowed: snapshot.unscopedAllowed,
+    ...(snapshot.error ? { error: snapshot.error } : {}),
+  }
+}
+
+function unavailableToolScope(error: string): ToolEngagementScope {
+  return {
+    policy: "deny_all",
+    source: "authorization_unavailable",
+    authorized: false,
+    domains: [],
+    ipRanges: [],
+    unscopedAllowed: false,
+    error,
+  }
+}
+
+function matchesEngagementScope(target: string, scope: ToolEngagementScope): boolean {
+  if (scope.domains.some((pattern) => matchesAllowlist(target, pattern))) return true
+  const host = extractHostname(target).toLowerCase()
+  return scope.ipRanges.some((entry) => {
+    const pattern = entry.trim()
+    if (!pattern) return false
+    if (cidrMatches(pattern, host)) return true
+    const bare = pattern.replace(/^\[|\]$/g, "").toLowerCase()
+    return host === bare
+  })
+}
+
+/**
+ * Scope verdict against one engagement's resolved authorization.
+ *
+ * Blocked patterns and SSRF targets are refused in every mode, including the
+ * explicit unscoped development override. An allowlist with no entries, a
+ * deny-all policy or an unavailable authority all fail closed — the native
+ * runner may not substitute its own env/config scope for a missing answer.
+ */
+function checkEngagementScope(
+  target: unknown,
+  scope: ToolEngagementScope,
+  engagementId: string,
+): { ok: true } | { ok: false; reason: string } {
+  if (typeof target !== "string" || target.trim() === "") {
+    return { ok: false, reason: "refusing to run: no target was supplied" }
+  }
+  const host = extractHostname(target)
+  if (isLoopbackOrLinkLocal(host)) {
+    return {
+      ok: false,
+      reason: `refusing to run: ${target} is a loopback, link-local or cloud-metadata target (SSRF prevention)`,
+    }
+  }
+  const configured = effectiveScope()
+  const blockedHit = configured.blocked.find((pattern) => matchesAllowlist(target, pattern))
+  if (blockedHit) {
+    return {
+      ok: false,
+      reason:
+        `refusing to run: target ${target} matches blocked pattern ${blockedHit}. ` +
+        `Blocked targets are never scanned, in any scope mode.`,
+    }
+  }
+  if (!scope.authorized && scope.policy !== "allowlist") {
+    // fall through to the deny-all refusal below
+  } else if (!scope.authorized) {
+    const detail = scope.error ? `: ${scope.error}` : ""
+    return {
+      ok: false,
+      reason:
+        `refusing to run: target ${target} is outside the engagement scope — ` +
+        `engagement ${engagementId} is not authorized (source: ${scope.source || "deny_all"}${detail}).`,
+    }
+  }
+  if (scope.policy === "allowlist" && scope.authorized) {
+    const entries = [...scope.domains, ...scope.ipRanges]
+    if (entries.length === 0) {
+      return {
+        ok: false,
+        reason:
+          `refusing to run: target ${target} is outside the engagement scope — ` +
+          `engagement ${engagementId} has an empty allowlist and authorizes nothing.`,
+      }
+    }
+    if (matchesEngagementScope(target, scope)) return { ok: true }
+    return {
+      ok: false,
+      reason:
+        `refusing to run: target ${target} is outside the engagement scope ` +
+        `(engagement ${engagementId} allowlist: ${entries.join(", ")}; source: ${scope.source}). ` +
+        `The scope is the engagement's authorization boundary — a target the LLM supplies can never authorize itself.`,
+    }
+  }
+  if (scope.policy === "unscoped_override") return { ok: true }
+  const detail = scope.error ? `: ${scope.error}` : ""
+  return {
+    ok: false,
+    reason:
+      `refusing to run: target ${target} is outside the engagement scope — ` +
+      `engagement ${engagementId} denies all targets (source: ${scope.source || "deny_all"}${detail}).`,
+  }
+}
+
+/**
+ * Resolve the effective scope for a direct `runRegistryInvocation` caller.
+ *
+ * Session-resolved bindings carry `scope` from `resolveRegistryToolEngagement`.
+ * Any binding with a non-empty engagement id is enforced fail-closed: a missing
+ * record, an unavailable lookup or a record without a scope snapshot denies
+ * execution. The legacy ambient `checkNativeScope` path is kept only for a
+ * genuinely unbound invocation with no engagement id at all.
+ */
+function resolveDirectToolScope(engagement: ToolEngagement): {
+  scope?: ToolEngagementScope
+  legacy: boolean
+} {
+  if (engagement.scope) return { scope: engagement.scope, legacy: false }
+  const id = String(engagement.engagementId ?? "").trim()
+  if (!id) return { legacy: true }
+  const lookup = lookupEngagementScope(id)
+  if (lookup.status === "found") {
+    if (!lookup.scope) {
+      return {
+        scope: unavailableToolScope(`engagement ${id} lookup returned no scope snapshot`),
+        legacy: false,
+      }
+    }
+    return { scope: snapshotToToolScope(lookup.scope), legacy: false }
+  }
+  if (lookup.status === "unavailable") {
+    return {
+      scope: unavailableToolScope(lookup.error ?? `engagement ${id} scope lookup failed`),
+      legacy: false,
+    }
+  }
+  return {
+    scope: unavailableToolScope(`engagement ${id} does not exist in the engagement store`),
+    legacy: false,
+  }
+}
+
+function boundToolScope(engagementId: string): ToolEngagementScope {
+  const lookup = lookupEngagementScope(engagementId)
+  if (lookup.status === "found") {
+    if (lookup.scope) return snapshotToToolScope(lookup.scope)
+    return unavailableToolScope(`engagement ${engagementId} lookup returned no scope snapshot`)
+  }
+  if (lookup.status === "unavailable") {
+    return unavailableToolScope(lookup.error ?? `engagement ${engagementId} scope lookup failed`)
+  }
+  return unavailableToolScope(`engagement ${engagementId} does not exist in the engagement store`)
+}
+
 /**
  * Strict destination verdict for the shell and webfetch egress gate.
  *
@@ -470,7 +649,10 @@ export function checkNativeScope(target: unknown): { ok: true } | { ok: false; r
  * an explicit allowlist authorization. An unset, warn, open or empty-allowlist
  * scope authorizes no network destination, and the denial names the reason.
  */
-export function checkShellDestination(target: unknown): { ok: true } | { ok: false; reason: string } {
+export function checkShellDestination(
+  target: unknown,
+  options?: { engagementId?: string },
+): { ok: true } | { ok: false; reason: string } {
   if (typeof target !== "string" || target.trim() === "") {
     return { ok: false, reason: "network access refused: no destination was supplied" }
   }
@@ -479,6 +661,61 @@ export function checkShellDestination(target: unknown): { ok: true } | { ok: fal
     return {
       ok: false,
       reason: `network access refused: ${target} is a loopback, link-local or cloud-metadata destination (SSRF prevention)`,
+    }
+  }
+  const engagementId = String(options?.engagementId ?? "").trim()
+  if (engagementId) {
+    // A non-empty engagement id is a bound call. Missing or unavailable scope
+    // must deny network access: never fall through to the ambient operator
+    // scope. Only a genuinely unbound session (no engagement id) uses it.
+    const lookup = lookupEngagementScope(engagementId)
+    let resolved: ToolEngagementScope
+    if (lookup.status === "found") {
+      resolved = lookup.scope
+        ? snapshotToToolScope(lookup.scope)
+        : unavailableToolScope(`engagement ${engagementId} lookup returned no scope snapshot`)
+    } else if (lookup.status === "unavailable") {
+      resolved = unavailableToolScope(
+        lookup.error ?? `engagement ${engagementId} scope lookup failed`,
+      )
+    } else {
+      resolved = unavailableToolScope(
+        `engagement ${engagementId} does not exist in the engagement store`,
+      )
+    }
+    const configured = effectiveScope()
+    const blockedHit = configured.blocked.find((pattern) => matchesAllowlist(target, pattern))
+    if (blockedHit) {
+      return {
+        ok: false,
+        reason: `network access refused: destination ${target} matches blocked pattern ${blockedHit}`,
+      }
+    }
+    if (resolved.policy === "allowlist" && resolved.authorized) {
+      const entries = [...resolved.domains, ...resolved.ipRanges]
+      if (entries.length === 0) {
+        return {
+          ok: false,
+          reason:
+            `network access refused: engagement ${engagementId} has an empty allowlist; ` +
+            "an empty allowlist authorizes no network destination",
+        }
+      }
+      if (matchesEngagementScope(target, resolved)) return { ok: true }
+      return {
+        ok: false,
+        reason:
+          `network access refused: destination ${target} is outside the engagement scope ` +
+          `(engagement ${engagementId} allowlist: ${entries.join(", ")}; source: ${resolved.source})`,
+      }
+    }
+    const detail = resolved.error ? `: ${resolved.error}` : ""
+    return {
+      ok: false,
+      reason:
+        `network access refused: engagement ${engagementId} does not authorize this destination ` +
+        `(policy: ${resolved.policy}, source: ${resolved.source || "deny_all"}${detail}); ` +
+        "shell and webfetch require an explicit allowlist",
     }
   }
   const scope = effectiveScope()
@@ -1328,7 +1565,11 @@ export function resolveRegistryToolEngagement(
       }
       return {
         ok: true as const,
-        binding: { engagementId: existing.engagementId, target: existing.target },
+        binding: {
+          engagementId: existing.engagementId,
+          target: existing.target,
+          scope: boundToolScope(existing.engagementId),
+        },
       }
     }
     if (!target) {
@@ -1345,7 +1586,11 @@ export function resolveRegistryToolEngagement(
     }
     return {
       ok: true as const,
-      binding: { engagementId: ensured.value.engagementId, target: ensured.value.target },
+      binding: {
+        engagementId: ensured.value.engagementId,
+        target: ensured.value.target,
+        scope: boundToolScope(ensured.value.engagementId),
+      },
     }
   })
 }
@@ -1361,6 +1606,30 @@ function bindRunEngagement(
   if (!checked.ok) return { argv, env, error: checked.error }
   const engagementId = checked.engagement.engagementId
   env["ARGUS_ENGAGEMENT_ID"] = engagementId
+  // Bind the child to the engagement's resolved scope, never a stale
+  // process-wide allowlist from another engagement.
+  const resolvedScope = engagement?.scope
+  if (resolvedScope?.policy === "allowlist") {
+    const entries = [...resolvedScope.domains, ...resolvedScope.ipRanges]
+    if (entries.length === 0) {
+      return {
+        argv,
+        env,
+        error: `refusing to run ${spec.id}: engagement ${engagementId} has an empty allowlist scope`,
+      }
+    }
+    env["ARGUS_SCOPE_MODE"] = "allowlist"
+    env["ARGUS_ALLOWED_TARGETS"] = entries.join(",")
+    delete env["ARGUS_ALLOW_UNSCOPED"]
+  } else if (resolvedScope && resolvedScope.policy !== "unscoped_override") {
+    return {
+      argv,
+      env,
+      error:
+        `refusing to run ${spec.id}: engagement ${engagementId} has no usable authorization ` +
+        `scope (${resolvedScope.source || "deny_all"})`,
+    }
+  }
   const checkpoint = loadAuthCheckpointEnv(engagementId, spec, params)
   if (checkpoint.error) {
     return { argv, env, error: checkpoint.error }
@@ -1400,6 +1669,7 @@ function preflight(
   spec: RegistryToolSpec,
   params: Record<string, unknown>,
   start: number,
+  engagement?: ToolEngagement,
 ): (RegistryToolResult & { refused: true }) | null {
   // A path-only tool takes a local artifact, not a hostname. Running it through
   // the URL/DNS gate either refuses a legitimate sample or reads a directory
@@ -1418,7 +1688,15 @@ function preflight(
       return { success: false, data: "", error: local.reason, durationMs: Date.now() - start, refused: true }
     }
   } else {
-    const scope = checkNativeScope(params["target"])
+    let scope: { ok: true } | { ok: false; reason: string }
+    if (engagement) {
+      const resolved = resolveDirectToolScope(engagement)
+      scope = resolved.scope
+        ? checkEngagementScope(params["target"], resolved.scope, engagement.engagementId)
+        : checkNativeScope(params["target"])
+    } else {
+      scope = checkNativeScope(params["target"])
+    }
     if (!scope.ok) {
       return { success: false, data: "", error: scope.reason, durationMs: Date.now() - start, refused: true }
     }
@@ -1495,7 +1773,7 @@ function runRegistryInvocationInner(
   engagement?: ToolEngagement,
 ): RegistryToolResult {
   const start = Date.now()
-  const refused = preflight(spec, params, start)
+  const refused = preflight(spec, params, start, engagement)
   if (refused) return refused
 
   const cwdResult = resolveSpecCwd(spec)
@@ -1583,12 +1861,20 @@ export function runRegistryInvocation(
 ): RegistryToolResult {
   const result = runRegistryInvocationInner(spec, params, engagement)
   recordNativeToolActivity({
+    engagementId: engagement?.engagementId ?? "",
     tool: spec.toolName,
     target: params["target"],
     success: result.success,
     error: result.error,
+    kind: isPolicyRefusal(result) ? "blocked" : undefined,
   })
   return result
+}
+
+/** A preflight refusal is a policy denial, not a tool crash. */
+function isPolicyRefusal(result: RegistryToolResult): boolean {
+  if (result.success) return false
+  return /^(?:refusing to run|network access refused)\b/.test(result.error ?? "")
 }
 
 /**
@@ -1605,7 +1891,7 @@ function runRegistryInvocationAsyncInner(
   engagement?: ToolEngagement,
 ): Promise<RegistryToolResult> {
   const start = Date.now()
-  const refused = preflight(spec, params, start)
+  const refused = preflight(spec, params, start, engagement)
   if (refused) return Promise.resolve(refused)
 
   const cwdResult = resolveSpecCwd(spec)
@@ -1716,10 +2002,12 @@ export function runRegistryInvocationAsync(
 ): Promise<RegistryToolResult> {
   return runRegistryInvocationAsyncInner(spec, params, engagement).then((result) => {
     recordNativeToolActivity({
+      engagementId: engagement?.engagementId ?? "",
       tool: spec.toolName,
       target: params["target"],
       success: result.success,
       error: result.error,
+      kind: isPolicyRefusal(result) ? "blocked" : undefined,
     })
     return result
   })

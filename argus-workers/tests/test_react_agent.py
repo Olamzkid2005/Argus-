@@ -513,9 +513,12 @@ class TestPhaseFactoryDispatch:
             "engagement_analytics_engine",
             "secure_code_intelligence_engine",
             "infrastructure_security_analyzer",
-            "assessment_orchestrator",
         ):
             assert agent.registry.get_tool(name) is not None, name
+        # Command-only tools (the retired Python assessment orchestrator) are
+        # never offered to the ReAct agent: the TS assessment service is the
+        # only user-facing assessment engine.
+        assert agent.registry.get_tool("assessment_orchestrator") is None
 
     def test_declared_parameters_reach_the_runner_as_declared_flags(
         self, _arjun_stub_on_path

@@ -137,6 +137,8 @@ export interface VerificationResult {
   identity?: ProofIdentity[]
   /** Authoritative Python verification_results row id (W1.3). */
   verificationResultId?: string
+  /** Persisted evidence artifact references captured by the verifier. */
+  evidenceRefs?: string[]
 }
 
 // Note: This file uses camelCase for in-memory/API transfer.

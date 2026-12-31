@@ -6,6 +6,7 @@ import TurndownService from "turndown"
 import DESCRIPTION from "./webfetch.txt"
 import { isImageAttachment } from "@/util/media"
 import { enforceFetchEgress } from "@/argus/security/shell-egress-runtime"
+import { resolveToolEgressIdentity } from "@/argus/engagement/tool-context"
 
 const MAX_RESPONSE_SIZE = 5 * 1024 * 1024 // 5MB
 const DEFAULT_TIMEOUT = 30 * 1000 // 30 seconds
@@ -39,7 +40,9 @@ export const WebFetchTool = Tool.define(
 
           // Universal egress gate: webfetch obeys the same engagement scope as
           // every other network path and refuses unauthorized destinations.
-          const egress = enforceFetchEgress(params.url)
+          // The engagement identity comes from this session's binding.
+          const identity = yield* resolveToolEgressIdentity(ctx.sessionID)
+          const egress = enforceFetchEgress(params.url, identity)
           if (!egress.ok) {
             throw new Error(egress.reason)
           }

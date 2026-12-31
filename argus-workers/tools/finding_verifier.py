@@ -176,7 +176,9 @@ async def verify_sqli(
     outcome = await _run(
         finding, endpoint, engagement_id=engagement_id, allowed_targets=allowed_targets
     )
-    payload_out = _verification_payload(outcome, endpoint=endpoint)
+    payload_out = _finalize_outcome(
+        finding, endpoint, outcome, engagement_id=engagement_id
+    )
     slog.info(
         "verification result: verified=%s, proof=%s",
         payload_out["verified"],
@@ -289,7 +291,9 @@ async def verify_open_redirect(
     outcome = await _run(
         finding, endpoint, engagement_id=engagement_id, allowed_targets=allowed_targets
     )
-    payload_out = _verification_payload(outcome, endpoint=endpoint)
+    payload_out = _finalize_outcome(
+        finding, endpoint, outcome, engagement_id=engagement_id
+    )
     slog.info(
         "verification result: verified=%s, proof=%s",
         payload_out["verified"],
@@ -346,7 +350,9 @@ async def verify_lfi(
     outcome = await _run(
         finding, endpoint, engagement_id=engagement_id, allowed_targets=allowed_targets
     )
-    payload_out = _verification_payload(outcome, endpoint=endpoint)
+    payload_out = _finalize_outcome(
+        finding, endpoint, outcome, engagement_id=engagement_id
+    )
     slog.info(
         "verification result: verified=%s, proof=%s",
         payload_out["verified"],
@@ -400,7 +406,9 @@ async def verify_jwt(
     outcome = await _run(
         finding, endpoint, engagement_id=engagement_id, allowed_targets=allowed_targets
     )
-    payload_out = _verification_payload(outcome, endpoint=endpoint)
+    payload_out = _finalize_outcome(
+        finding, endpoint, outcome, engagement_id=engagement_id
+    )
     slog.info(
         "verification result: verified=%s, proof=%s",
         payload_out["verified"],
@@ -462,7 +470,9 @@ async def verify_csrf(
     outcome = await _run(
         finding, endpoint, engagement_id=engagement_id, allowed_targets=allowed_targets
     )
-    payload_out = _verification_payload(outcome, endpoint=endpoint)
+    payload_out = _finalize_outcome(
+        finding, endpoint, outcome, engagement_id=engagement_id
+    )
     slog.info(
         "verification result: verified=%s, proof=%s",
         payload_out["verified"],
@@ -511,7 +521,7 @@ def _persist_http_verification(
     Persistence is best-effort. An unavailable database returns empty fields,
     which the learner treats as "not verified", never as proof.
     """
-    if not engagement_id or contract is None:
+    if not engagement_id:
         return {}
 
     try:
@@ -598,7 +608,16 @@ def _persist_http_verification(
                 close()
     except Exception as exc:  # noqa: BLE001 - never fail verification over history
         logger.warning("HTTP verification result was not persisted: %s", exc)
-        return {}
+        return {
+            "persistence_error": f"verification result was not persisted: {exc}",
+        }
+
+    if not result_id:
+        return {
+            "persistence_error": (
+                "verification result was not persisted: the repository returned no id"
+            )
+        }
 
     return {
         "verification_result_id": str(result_id or ""),
@@ -606,6 +625,40 @@ def _persist_http_verification(
         "evidence_refs": evidence_refs,
         "control_refs": control_refs,
     }
+
+
+def _finalize_outcome(
+    finding: dict,
+    endpoint: str,
+    outcome: dict,
+    *,
+    engagement_id: str,
+    contract=None,
+) -> dict:
+    """Build the canonical verdict and persist the attempt when attributed.
+
+    Every verifier entry point (the legacy wrappers and ``verify_finding``)
+    ends here, so an engine verdict cannot be returned as durable proof unless
+    the authoritative persistence path ran. A persistence failure is reported
+    in ``persistence_error`` and leaves ``verification_result_id`` empty, so a
+    caller cannot treat it as a persisted proof record.
+    """
+    payload = _verification_payload(outcome, endpoint=endpoint)
+    if contract is None:
+        contract = resolve_contract(
+            str(finding.get("type") or ""), implementation="python"
+        )
+    persistence = _persist_http_verification(
+        finding=finding,
+        endpoint=endpoint,
+        outcome=outcome,
+        payload=payload,
+        engagement_id=engagement_id,
+        contract=contract,
+    )
+    payload.update(persistence)
+    payload["persisted"] = bool(payload.get("verification_result_id"))
+    return payload
 
 
 async def verify_finding(finding: dict, engagement_id: str = "") -> dict:
@@ -619,6 +672,8 @@ async def verify_finding(finding: dict, engagement_id: str = "") -> dict:
     A verification made on behalf of an engagement is also persisted to
     ``verification_results``. The payload carries that row's id and captured
     references, so SPEC can validate the proof instead of trusting this dict.
+    A persistence failure is surfaced in ``persistence_error`` with
+    ``persisted: False``; it is never silently presented as durable proof.
     """
     finding_type = finding.get("type") or finding.get("subtype") or ""
     contract = resolve_contract(finding_type, implementation="python")
@@ -627,26 +682,63 @@ async def verify_finding(finding: dict, engagement_id: str = "") -> dict:
     if contract is None:
         # No verifier exists for this issue type. That is not a negative: the
         # honest legacy answer is `verified: None` (nothing was established)
-        # alongside the canonical `unsupported` proof status.
-        finding["verification"] = {
+        # alongside the canonical `unsupported` proof status. When an
+        # engagement is named, the unsupported attempt is still recorded so
+        # the verification history shows that it was considered.
+        reason = f"No verifier for issue type {finding_type!r} in the Python path"
+        payload = {
             "verified": None,
             "confidence": "low",
-            "reason": f"No verifier for issue type {finding_type!r} in the Python path",
+            "reason": reason,
             "proof_status": ProofStatus.UNSUPPORTED.value,
+            "completed": True,
+            "blocked": False,
+            "inconclusive": False,
+            "real_http": False,
+            "contract_id": "",
+            "contract_version": "",
+            "verifier_id": "",
+            "verifier_version": "",
+            "evidence_refs": [],
+            "control_refs": [],
+            "controls": [],
+            "verification_timestamp": "",
+            "verification_result_id": "",
+            "blocked_reason": "",
+            "error": None,
+            "endpoint": endpoint,
+            "persisted": False,
         }
+        if engagement_id:
+            payload.update(
+                _persist_http_verification(
+                    finding=finding,
+                    endpoint=endpoint,
+                    outcome={
+                        "reproduced": None,
+                        "supported": False,
+                        "completed": True,
+                        "blocked": False,
+                        "inconclusive": False,
+                        "reason": reason,
+                        "evidence": {},
+                    },
+                    payload=payload,
+                    engagement_id=engagement_id,
+                    contract=None,
+                )
+            )
+            payload["persisted"] = bool(payload.get("verification_result_id"))
+        finding["verification"] = payload
         return finding
 
     outcome = await _run(finding, endpoint, engagement_id=engagement_id)
-    payload = _verification_payload(outcome, endpoint=endpoint)
-    payload.update(
-        _persist_http_verification(
-            finding=finding,
-            endpoint=endpoint,
-            outcome=outcome,
-            payload=payload,
-            engagement_id=engagement_id,
-            contract=contract,
-        )
+    payload = _finalize_outcome(
+        finding,
+        endpoint,
+        outcome,
+        engagement_id=engagement_id,
+        contract=contract,
     )
     finding["verification"] = payload
     return finding

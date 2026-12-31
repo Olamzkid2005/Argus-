@@ -88,6 +88,89 @@ export function formatAutoBrief(
       "- do not repeat the same failing call; select an available alternative from the replan strategy and update the TODO list",
     )
   }
+  const supervisionReasons = Array.isArray(evaluation.reasons)
+    ? evaluation.reasons.map(String).filter(Boolean)
+    : []
+  const supervisionDetected = evaluation.detected === true
+  const supervisionWaiting = evaluation.waiting === true
+  if (
+    supervisionDetected ||
+    supervisionWaiting ||
+    supervisionReasons.length > 0 ||
+    typeof evaluation.activity_count === "number"
+  ) {
+    const rows: string[] = []
+    if (supervisionDetected) {
+      rows.push(
+        `- stagnation detected: ${supervisionReasons.slice(0, 3).join("; ") || String(evaluation.reason || "investigation is not making material progress")}`,
+      )
+    } else if (supervisionWaiting) {
+      rows.push(`- status: waiting (${String(evaluation.wait_reason || "long-running operation in progress")})`)
+    } else if (supervisionReasons.length > 0) {
+      rows.push(`- status: ${supervisionReasons.slice(0, 3).join("; ")}`)
+    } else {
+      rows.push("- status: active")
+    }
+    if (typeof evaluation.activity_count === "number" || typeof evaluation.material_progress_count === "number") {
+      rows.push(
+        `- activity: ${String(evaluation.activity_count ?? 0)} event(s), ${String(evaluation.material_progress_count ?? 0)} material progress event(s)`,
+      )
+    }
+    if (
+      evaluation.recommended_action &&
+      String(evaluation.recommended_action) !== "none" &&
+      !supervisionWaiting
+    ) {
+      rows.push(`- recommended action: ${String(evaluation.recommended_action)}`)
+    }
+    lines.push("", "### Supervision", ...rows)
+  }
+  const verification = (brief.verification ?? {}) as Record<string, unknown>
+  if (verification.available === true) {
+    const rows: string[] = [
+      `- findings: ${String(verification.total ?? 0)} total, ${String(verification.verified ?? 0)} verified, ${String(verification.unverified ?? 0)} unverified`,
+    ]
+    if (Number(verification.confirmed_claims ?? 0) > 0) {
+      rows.push(
+        `- confirmed claims without persisted proof: ${String(verification.confirmed_claims)}`,
+      )
+    }
+    if (Number(verification.failed ?? 0) > 0) {
+      rows.push(`- latest verification attempt did not reproduce: ${String(verification.failed)}`)
+    }
+    const unverified = Array.isArray(verification.unverified_findings)
+      ? verification.unverified_findings
+      : []
+    for (const item of unverified.slice(0, 4)) {
+      if (!item || typeof item !== "object") continue
+      const row = item as Record<string, unknown>
+      rows.push(
+        `- unverified: ${String(row.id || "finding")} ${String(row.title || row.type || "").slice(0, 120)} (${String(row.severity || "UNKNOWN")})`,
+      )
+    }
+    if (unverified.length > 0) {
+      rows.push(
+        "- next step: verify each unverified finding with verification_agent or finding_verifier (pass finding_id); a persisted reproduced verification result is required before confirmation",
+      )
+    }
+    lines.push("", "### Verification status", ...rows)
+  }
+  const completion = (brief.completion ?? {}) as Record<string, unknown>
+  if (completion && Object.keys(completion).length > 0) {
+    const complete = completion.complete === true
+    const rows: string[] = [
+      `- status: ${String(completion.status || (complete ? "COMPLETED" : "INCOMPLETE"))}`,
+    ]
+    if (completion.outcome) rows.push(`- engagement outcome: ${String(completion.outcome)}`)
+    const gaps = Array.isArray(completion.gaps) ? completion.gaps.map(String) : []
+    for (const gap of gaps.slice(0, 5)) rows.push(`- gap: ${gap.slice(0, 240)}`)
+    if (!complete) {
+      rows.push(
+        "- do not claim the engagement is complete while gaps remain; resolve them or report each as an explicit limitation",
+      )
+    }
+    lines.push("", "### Completion gate", ...rows)
+  }
   const strategy = (brief.strategy ?? {}) as Record<string, unknown>
   const replan = (brief.replan ?? {}) as Record<string, unknown>
   const active = (strategy.active ?? {}) as Record<string, unknown>
@@ -96,6 +179,8 @@ export function formatAutoBrief(
   if (replan.replanned) {
     strategyRows.push(`- automatic replan: ${String(replan.reason || "strategy changed")}`)
     if (replan.trigger_reason) strategyRows.push(`- trigger: ${String(replan.trigger_reason).slice(0, 300)}`)
+  } else if (replan.reason && String(replan.reason) !== "not_stagnant") {
+    strategyRows.push(`- replan not applied: ${String(replan.reason).slice(0, 200)}`)
   }
   if (selected && Object.keys(selected).length) {
     strategyRows.push(`- current strategy: ${String(selected.name || selected.strategy_key || "selected strategy")}`)
@@ -271,7 +356,7 @@ export interface AutoBriefResult {
 export async function loadAutoArgusBriefWithData(
   binding?: EngagementBinding,
   role?: string,
-  options?: { sessionID?: string; objective?: string; userMessage?: string },
+  options?: { sessionID?: string; objective?: string; userMessage?: string; fresh?: boolean },
 ): Promise<AutoBriefResult> {
   if (process.env.ARGUS_MODE !== "1") return {}
   if ((process.env.ARGUS_AUTO_BRIEF ?? "").trim() === "0") return {}
@@ -289,7 +374,7 @@ export async function loadAutoArgusBriefWithData(
   const messageKey = userMessage.replace(/\s+/g, " ").slice(0, 180)
   const key = `${context.engagementId}|${context.target}|${effectiveRole}${sessionSuffix ? `|${sessionSuffix}` : ""}${messageKey ? `|${messageKey}` : ""}`
   const ttl = autoBriefCacheTtlMs()
-  const cached = readAutoBriefCache(key, { ttlMs: ttl })
+  const cached = options?.fresh ? undefined : readAutoBriefCache(key, { ttlMs: ttl })
   if (cached) return { text: cached }
   try {
     const workers = join(PROJECT_ROOT, "argus-workers")
@@ -330,4 +415,77 @@ export async function loadAutoArgusBrief(
 ): Promise<string | undefined> {
   const result = await loadAutoArgusBriefWithData(binding, role)
   return result.text
+}
+
+/**
+ * Authoritative gate state for a bound free-flow conversation.
+ *
+ * The prompt-enrichment brief is optional and controlled by ARGUS_AUTO_BRIEF.
+ * Enforcement is not: the runtime gate asks for this state directly, never
+ * reuses a cached or older prompt brief, and refuses clean completion when the
+ * state cannot be obtained.
+ */
+export type FreeflowGateState =
+  | { available: true; brief: IntelBrief }
+  | { available: false; reason: string }
+
+export async function loadAutoArgusGateState(
+  binding?: EngagementBinding,
+  role?: string,
+  options?: { sessionID?: string; objective?: string },
+): Promise<FreeflowGateState> {
+  if (!binding?.engagementId || !binding.engagementId.trim()) {
+    return { available: false, reason: "no usable engagement binding" }
+  }
+  if (!binding.target || !binding.target.trim()) {
+    return { available: false, reason: "engagement binding has no target" }
+  }
+  const context = { engagementId: binding.engagementId, target: binding.target }
+  const effectiveRole = (role ?? "").trim() || "authority-coordinator"
+  const sessionSuffix = (options?.sessionID ?? "").trim()
+  const objective = (options?.objective ?? process.env.ARGUS_OBJECTIVE ?? "").trim()
+  try {
+    const workers = join(PROJECT_ROOT, "argus-workers")
+    const env = buildIntelligenceEnv(process.env, workers)
+    env.ARGUS_ENGAGEMENT_ID = context.engagementId
+    const brief = await runIntelligenceBrief(
+      {
+        engagementId: context.engagementId,
+        target: context.target,
+        objective,
+        maxObjectives: 5,
+        role: effectiveRole,
+        sessionId: sessionSuffix || undefined,
+      },
+      { env, workers },
+    )
+    if (brief.available === false) {
+      return {
+        available: false,
+        reason: String(brief.reason || "authoritative intelligence brief unavailable"),
+      }
+    }
+    const verification = brief.verification
+    const completion = brief.completion
+    if (
+      !verification ||
+      typeof verification !== "object" ||
+      (verification as Record<string, unknown>).available !== true ||
+      !completion ||
+      typeof completion !== "object" ||
+      (completion as Record<string, unknown>).available !== true
+    ) {
+      return {
+        available: false,
+        reason: "authoritative gate state is missing verification/completion data",
+      }
+    }
+    return { available: true, brief }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return {
+      available: false,
+      reason: `authoritative gate state unavailable: ${detail.slice(0, 300)}`,
+    }
+  }
 }

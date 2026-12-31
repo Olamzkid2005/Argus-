@@ -100,6 +100,44 @@ export async function recordFreeflowToolFailure(
   )
 }
 
+export interface FreeflowToolOutcomeInput extends FreeflowToolFailureInput {
+  /** Whether the engagement tool completed successfully. */
+  success: boolean
+}
+
+/**
+ * Record one engagement-bound free-flow tool outcome (success or failure) so
+ * progress evaluation and the next brief see every tool the model invoked,
+ * not only unavailable/failing ones.
+ */
+export async function recordFreeflowToolOutcome(
+  input: FreeflowToolOutcomeInput,
+  options?: { env?: Record<string, string>; timeoutMs?: number; workers?: string },
+): Promise<SupervisionBridgeResult> {
+  if (!input.engagementId.trim()) return { recorded: false, reason: "no engagement" }
+  const errorText = String(input.error ?? "").trim().slice(0, 1000)
+  return callInvestigationSupervision(
+    "tool-call",
+    {
+      engagement_id: input.engagementId,
+      task_id: input.sessionId,
+      tool: input.tool,
+      endpoint: input.endpoint || input.target || "",
+      outcome_class: input.success ? "EXECUTION_COMPLETED" : "EXECUTION_FAILED",
+      response_class: input.success ? "" : "tool_failure",
+      unsuccessful: !input.success,
+      error: input.success ? "" : errorText || "tool unavailable or failed",
+      payload: {
+        session_id: input.sessionId,
+        agent: input.agent ?? "",
+        success: input.success,
+        source: "freeflow_tool",
+      },
+    },
+    options,
+  )
+}
+
 export interface DurableTaskItem {
   content: string
   status?: string
