@@ -331,7 +331,8 @@ def test_in_loop_hypothesis_generation_supplies_next_experiment():
     assert active and active[0]["next_experiment"]
 
 
-def test_blitz_plan_runs_executes_and_reviews_wave():
+def test_blitz_plan_runs_executes_and_reviews_wave(monkeypatch):
+    monkeypatch.setenv("ARGUS_LEGACY_REACT_BLITZ_PLANNER", "1")
     registry = _registry("sqlmap")
     plan = {
         "phase": "scan",

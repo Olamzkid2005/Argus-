@@ -67,9 +67,6 @@ secure_code_intelligence_engine
 infrastructure_security_analyzer
   Finds: Terraform/Kubernetes/Docker misconfigurations and attack paths
   Use when: the target is a repo containing IaC/container files.
-assessment_orchestrator
-  Finds: coordinates all phases (recon → scan → deep_scan → analyze → report)
-  Use when: a full phase-spanning run is wanted instead of individual tools.
 """
 
 WEBAPP_TOOL_CATALOGUE = """

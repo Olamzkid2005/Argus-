@@ -17,6 +17,7 @@ Key design decisions:
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
@@ -355,6 +356,19 @@ class _DirectToolPayload(Exception):
     def __init__(self, payload: dict):
         super().__init__("direct tool decision")
         self.payload = payload
+
+
+def _legacy_react_blitz_enabled() -> bool:
+    """Whether the retired in-ReAct Blitz planner bridge is explicitly enabled.
+
+    Blitz has one canonical execution path: the TypeScript assessment driver
+    invokes the ``blitz_phase`` RPC, which runs ``agent.blitz.supervisor``.
+    The older single-agent bridge in this file (``plan_wave`` / ``replan_wave``
+    inside ``_call_llm_for_action``) was a second Blitz path and also ran in
+    ordinary ReAct planning. It stays opt-in for historical debugging only.
+    """
+    raw = os.getenv("ARGUS_LEGACY_REACT_BLITZ_PLANNER", "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _make_bridge_planner(llm_service: Any, extra_system: str = ""):
@@ -1608,12 +1622,21 @@ class ReActAgent:
         # reachable set. Offer every agent-internal tool in addition to the
         # phase's own tools so the model can actually select them.
         try:
-            from tool_definitions import is_agent_internal_tool
+            from tool_definitions import is_agent_internal_tool, is_command_only_tool
 
-            agent_internal = [name for name in TOOLS if is_agent_internal_tool(name)]
+            agent_internal = [
+                name
+                for name in TOOLS
+                if is_agent_internal_tool(name) and not is_command_only_tool(name)
+            ]
         except Exception:
-            agent_internal = []
-        offered_tools = list(dict.fromkeys([*phase_tools, *agent_internal]))
+            offered_tools = list(phase_tools)
+        else:
+            offered_tools = [
+                name
+                for name in dict.fromkeys([*phase_tools, *agent_internal])
+                if not is_command_only_tool(name)
+            ]
 
         for tool_name in offered_tools:
 
@@ -3045,9 +3068,11 @@ class ReActAgent:
                 self._replan_context_text() if self._replan_required else ""
             )
 
-            # ── Blitz planner in the single-agent path (plan_wave) ──
+            # ── Legacy Blitz planner bridge (opt-in only) ──
+            # Canonical Blitz runs through blitz_phase -> agent.blitz.supervisor.
             if (
-                recon_context is not None
+                _legacy_react_blitz_enabled()
+                and recon_context is not None
                 and not self._blitz_attempted
                 and not self._replan_required
             ):
@@ -3065,9 +3090,10 @@ class ReActAgent:
                 elif kind == "plan":
                     active_plan_text = self._blitz_active_plan_text()
 
-            # ── Repeat outcome: Blitz replan_wave when a plan is active ──
+            # ── Repeat outcome: legacy Blitz replan_wave (opt-in only) ──
             if (
-                decision is None
+                _legacy_react_blitz_enabled()
+                and decision is None
                 and self._replan_required
                 and self._blitz_plan is not None
                 and recon_context is not None
