@@ -36,13 +36,38 @@ export function sanitizeSkillExcerpt(text: string, limit = DEFAULT_SKILL_EXCERPT
   return out
 }
 
+export interface RenderableSkill {
+  id: string
+  name: string
+  reason: string
+  body: string
+  truncated: boolean
+  source: { repository: string; licence: string }
+  /** Override the excerpt cap. The skill tool passes the full loaded body. */
+  maxChars?: number
+}
+
+/**
+ * Canonical renderer for one loaded skill document. Both free-flow skill
+ * loading and /assess planning guidance go through this function so a skill
+ * is framed and sanitised identically everywhere.
+ */
+export function renderLoadedSkillReference(skill: RenderableSkill): string {
+  return (
+    `--- SKILL: ${skill.name} [${skill.id}]${skill.truncated ? " (truncated)" : ""}\n` +
+    `source: ${skill.source.repository} (${skill.source.licence})\n` +
+    `why selected: ${skill.reason}\n---\n` +
+    `${sanitizeSkillExcerpt(skill.body, skill.maxChars ?? DEFAULT_SKILL_EXCERPT_CHARS)}\n`
+  )
+}
+
 /**
  * Render selected skills as a delimited reference block for a planning prompt.
  * Returns an empty string when nothing was selected, so prompts that do not use
  * skills are byte-identical to before.
  */
 export function renderPlanningSkillGuidance(
-  skills: ReadonlyArray<{ id: string; name: string; reason: string; body: string; truncated: boolean; source: { repository: string; licence: string } }>,
+  skills: ReadonlyArray<RenderableSkill>,
   maxTotalChars = 12_000,
 ): string {
   if (skills.length === 0) return ""
@@ -59,11 +84,7 @@ export function renderPlanningSkillGuidance(
   const parts: string[] = [header]
   let used = header.length + footer.length
   for (const skill of skills) {
-    const chunk =
-      `--- SKILL: ${skill.name} [${skill.id}]${skill.truncated ? " (truncated)" : ""}\n` +
-      `source: ${skill.source.repository} (${skill.source.licence})\n` +
-      `why selected: ${skill.reason}\n---\n` +
-      `${sanitizeSkillExcerpt(skill.body)}\n`
+    const chunk = renderLoadedSkillReference(skill)
     if (used + chunk.length > maxTotalChars) break
     parts.push(chunk)
     used += chunk.length

@@ -62,6 +62,11 @@ export function validateIndex(registry: SkillRegistry): SkillValidationIssue[] {
     if (record.entry.startsWith("/") || record.entry.split(/[\\/]/).includes("..")) {
       problem("entry path is unsafe")
     }
+    // Exact case is required: lowercase skill.md exists in some upstream
+    // archives and silently fails on case-sensitive filesystems.
+    if (record.entry !== "SKILL.md") {
+      problem("entry must be exactly SKILL.md (case-sensitive)")
+    }
     if (!Array.isArray(record.files) || record.files.length === 0) {
       problem("skill declares no files")
     } else {

@@ -1568,7 +1568,7 @@
 {"path":"methodology/playbook-catalog--analyst/ssrf/SKILL.md","sha256":"0fc3c84d65c62ceb7799b9348006fcd22088a8e287c7ac0a5ce9e542b7009d56","bytes":5130}
 {"path":"methodology/playbook-catalog--analyst/ssti/SKILL.md","sha256":"a03531faf1e212ade8b97bf4da2955da6fd6fa10d9a3e8391cd50d3a4a6f5103","bytes":913}
 {"path":"methodology/playbook-catalog--analyst/xxe/SKILL.md","sha256":"227343c7b2fa09ced606ae7dbdc8cf38854548e69a49bed01eac071bc9907a2f","bytes":744}
-{"path":"methodology/poc-validation--poc-development/skill.md","sha256":"0bea51604eb58a83d85a572b1afe9d27dcd83830b36f0331b45fbbfa06edbcf3","bytes":5547}
+{"path":"methodology/poc-validation--poc-development/SKILL.md","sha256":"0bea51604eb58a83d85a572b1afe9d27dcd83830b36f0331b45fbbfa06edbcf3","bytes":5547}
 {"path":"methodology/portswigger-lab-playbook--essential-skills/SKILL.md","sha256":"0723f6073f2370f6e24444506d1c7c9a2ac51420a54dbda665a6bcd8d7aad15f","bytes":3806}
 {"path":"methodology/program-scope-selection--01-program-selection/SKILL.md","sha256":"746ee6503d497608f1e5fc96f175aa2e94d7c34c32a7d4c8f83584b419e68ec7","bytes":7343}
 {"path":"methodology/proxy-integration--kaido-proxy-integration/SKILL.md","sha256":"e941451570e23eaab643fd18f11b663932dd6997712afa763b45ba5abc18d35b","bytes":6382}

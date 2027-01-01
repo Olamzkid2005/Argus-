@@ -17,6 +17,7 @@ import * as Log from "@opencode-ai/core/util/log"
 import { Discovery } from "./discovery"
 import CUSTOMIZE_OPENCODE_SKILL_BODY from "./prompt/customize-opencode.md" with { type: "text" }
 import { isRecord } from "@/util/record"
+import { resolveLibraryRoot } from "@/argus/skills/registry"
 
 const log = Log.create({ service: "skill" })
 const CLAUDE_EXTERNAL_DIR = ".claude"
@@ -222,6 +223,17 @@ const discoverSkills = Effect.fnUntraced(function* (
     const pulledDirs = yield* discovery.pull(url)
     for (const dir of pulledDirs) {
       yield* scan(state, dir, SKILL_PATTERN)
+    }
+  }
+
+  // Argus Skill Intelligence library (E1): register the vendored library as a
+  // skill source in Argus sessions so interactive model-initiated skill loads
+  // see the same documents as /assess. Opt out with ARGUS_LIBRARY_SKILLS=0.
+  if (process.env.ARGUS_MODE === "1" && (process.env.ARGUS_LIBRARY_SKILLS ?? "1").trim() !== "0") {
+    const libraryRoot = resolveLibraryRoot()
+    if (libraryRoot) {
+      yield* scan(state, libraryRoot, SKILL_PATTERN)
+      log.info("argus skill library registered", { path: libraryRoot })
     }
   }
 
