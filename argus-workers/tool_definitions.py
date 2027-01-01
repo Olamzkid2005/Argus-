@@ -1441,6 +1441,9 @@ _register(
 # Register the definitions module
 TOOLS_DEFINED = list(TOOLS.keys())
 
+#: Every registered tool definition (the public inventory of the registry).
+ALL_TOOLS: list[ToolDefinition] = list(TOOLS.values())
+
 
 #: How an in-process tool reaches the agent. Exactly one classification per
 #: tool, so the same name can never be both "offered to the ReAct agent" and

@@ -51,6 +51,13 @@ process.env["XDG_STATE_HOME"] = path.join(dir, "state")
 // whole suite hermetic.
 process.env["ARGUS_DATA_DIR"] = path.join(dir, "argus-data")
 
+// An ambient ARGUS_MODE=1 (a developer shell export, not set in CI) makes
+// config loading merge the default twinjar/radiochron/mcpAD/pentester MCP
+// servers, which turns bare config-loading tests into 10-key configs and hangs
+// connect-timeout tests on servers that were never asked for. Delete it so the
+// suite is hermetic; tests that need Argus mode set it explicitly.
+delete process.env["ARGUS_MODE"]
+
 // CI and local runs have no operator master key in this isolated data dir.
 // Protected writes would otherwise fail closed in every test that does not
 // initialise encryption itself. Explicitly opt into the plaintext test path;
