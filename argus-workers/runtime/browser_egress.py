@@ -1318,8 +1318,11 @@ class BrowserEgressAttestation:
 
 def default_run_root() -> Path:
     configured = os.environ.get("ARGUS_BROWSER_RUNS_DIR", "").strip()
-    root = Path(configured) if configured else Path.home() / ".argus" / "browser-runs"
-    return root
+    if configured:
+        return Path(configured)
+    from utils.argus_paths import argus_data_dir
+
+    return argus_data_dir() / "browser-runs"
 
 
 def find_browser_executable() -> str:

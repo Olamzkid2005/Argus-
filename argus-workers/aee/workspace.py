@@ -26,9 +26,11 @@ class WorkspaceManager:
     """Create, validate and destroy per-session workspaces under one root."""
 
     def __init__(self, base_dir: str | Path | None = None):
-        raw = base_dir or os.getenv(
-            "AEE_WORKSPACE_BASE", "~/.argus/aee/workspaces"
-        )
+        raw = base_dir or (os.getenv("AEE_WORKSPACE_BASE") or "").strip()
+        if not raw:
+            from utils.argus_paths import argus_data_dir
+
+            raw = str(argus_data_dir() / "aee" / "workspaces")
         self.base_dir = Path(raw).expanduser().resolve()
 
     # ----- provisioning -----

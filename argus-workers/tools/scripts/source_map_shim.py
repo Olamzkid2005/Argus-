@@ -58,9 +58,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-maps", type=int, default=12)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--max-response-bytes", type=int, default=5 * 1024 * 1024)
+    artifact_root = (os.environ.get("ARGUS_ARTIFACT_ROOT") or "").strip()
+    if not artifact_root:
+        data_dir = (os.environ.get("ARGUS_DATA_DIR") or "").strip()
+        artifact_root = (
+            os.path.join(data_dir, "artifacts") if data_dir else "~/.argus/artifacts"
+        )
     parser.add_argument(
         "--artifact-root",
-        default=os.environ.get("ARGUS_ARTIFACT_ROOT", "~/.argus/artifacts"),
+        default=artifact_root,
         help="Existing engagement artifact root",
     )
     return parser

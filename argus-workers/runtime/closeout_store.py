@@ -39,7 +39,6 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -461,7 +460,9 @@ def default_local_closeout_path() -> str:
     if explicit:
         return explicit
     try:
-        directory = Path.home() / ".argus" / "assessments"
+        from utils.argus_paths import argus_data_dir
+
+        directory = argus_data_dir() / "assessments"
         directory.mkdir(parents=True, exist_ok=True)
         return str(directory / "assessments.db")
     except OSError:

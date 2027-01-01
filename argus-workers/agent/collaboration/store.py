@@ -171,7 +171,9 @@ def default_db_path() -> Path:
         configured = (os.getenv(name) or "").strip()
         if configured:
             return Path(configured)
-    return Path.home() / ".argus" / "collaboration.db"
+    from utils.argus_paths import argus_data_dir
+
+    return argus_data_dir() / "collaboration.db"
 
 
 def _decode_row(row: Any | None) -> dict[str, Any] | None:

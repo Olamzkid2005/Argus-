@@ -296,7 +296,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             return 1
 
     # ── Create local SQLite database directory ──
-    db_dir = Path.home() / ".argus" / "assessments"
+    from utils.argus_paths import argus_data_dir
+
+    db_dir = argus_data_dir() / "assessments"
     try:
         db_dir.mkdir(parents=True, exist_ok=True)
         print(f"  Local database directory: {db_dir}")

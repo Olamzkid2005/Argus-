@@ -46,7 +46,9 @@ def local_db_path():
         configured = (os.getenv(name) or "").strip()
         if configured:
             return Path(configured)
-    return Path.home() / ".argus" / "assessments" / "assessments.db"
+    from utils.argus_paths import argus_data_dir
+
+    return argus_data_dir() / "assessments" / "assessments.db"
 
 
 def _merge_stored_threat_intel(
@@ -204,6 +206,20 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
             updated_at TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS tool_execution_log (
+            id TEXT PRIMARY KEY,
+            engagement_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            target_type TEXT NOT NULL DEFAULT 'unknown',
+            capability TEXT NOT NULL DEFAULT '',
+            succeeded INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            target TEXT NOT NULL DEFAULT '',
+            outcome_class TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS subagent_results (
             engagement_id TEXT NOT NULL,
             task_id TEXT NOT NULL,
@@ -256,6 +272,16 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
             UNIQUE(engagement_id, finding_id, contract_id, contract_version, payload_digest)
         );
 
+        CREATE TABLE IF NOT EXISTS execution_logs (
+            id TEXT PRIMARY KEY,
+            engagement_id TEXT,
+            trace_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            metadata TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_findings_engagement
             ON findings(engagement_id);
         CREATE INDEX IF NOT EXISTS idx_hypotheses_engagement
@@ -264,8 +290,16 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
             ON ctf_flags(engagement_id);
         CREATE INDEX IF NOT EXISTS idx_tool_run_outcomes_engagement
             ON tool_run_outcomes(engagement_id);
+        CREATE INDEX IF NOT EXISTS idx_tool_execution_log_engagement
+            ON tool_execution_log(engagement_id);
+        CREATE INDEX IF NOT EXISTS idx_tool_execution_log_tool
+            ON tool_execution_log(tool_name);
         CREATE INDEX IF NOT EXISTS idx_subagent_results_engagement
             ON subagent_results(engagement_id);
+        CREATE INDEX IF NOT EXISTS idx_execution_logs_engagement
+            ON execution_logs(engagement_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_execution_logs_trace
+            ON execution_logs(trace_id);
     """)
 
     _ctf_columns = {
@@ -543,6 +577,7 @@ class SQLiteFindingRepo:
             )
             row = cursor.fetchone()
             if row:
+                self._conn.commit()
                 return str(row["id"])
 
             self._conn.execute(
@@ -564,6 +599,48 @@ class SQLiteFindingRepo:
             )
             self._conn.commit()
             return finding_id
+
+    def update_finding(
+        self,
+        finding_id: str,
+        *,
+        engagement_id: str | None = None,
+        evidence: dict | str | None = None,
+        confidence: float | None = None,
+        severity: str | None = None,
+        title: str | None = None,
+    ) -> bool:
+        """Update one existing finding by id and commit the change."""
+        assignments: list[str] = []
+        params: list[Any] = []
+        if severity is not None:
+            assignments.append("severity = ?")
+            params.append(severity)
+        if confidence is not None:
+            assignments.append("confidence = ?")
+            params.append(confidence)
+        if evidence is not None:
+            assignments.append("evidence = ?")
+            params.append(json.dumps(evidence) if isinstance(evidence, dict) else evidence)
+        if title is not None:
+            assignments.append("title = ?")
+            params.append(title)
+        if not assignments:
+            return False
+        assignments.append("updated_at = ?")
+        params.append(_now())
+        where = "id = ?"
+        params.append(str(finding_id))
+        if engagement_id is not None:
+            where += " AND engagement_id = ?"
+            params.append(str(engagement_id))
+        with self._lock:
+            cursor = self._conn.execute(
+                f"UPDATE findings SET {', '.join(assignments)} WHERE {where}",
+                params,
+            )
+            self._conn.commit()
+            return cursor.rowcount > 0
 
     def batch_create_or_update_findings(
         self, engagement_id: str, findings: list[dict],

@@ -80,7 +80,7 @@ class TaskArtifactStore(ArtifactStorage):
 
     def __init__(
         self,
-        base_dir: str = "~/.argus/artifacts",
+        base_dir: str | None = None,
         *,
         quarantine_ttl_seconds: int = _DEFAULT_QUARANTINE_TTL_SECONDS,
     ):

@@ -758,7 +758,9 @@ def _row_value(row: Any, key: str, default: Any = None) -> Any:
 
 
 def _default_local_db_path() -> str:
-    path = Path.home() / ".argus" / "investigation.db"
+    from utils.argus_paths import argus_data_dir
+
+    path = argus_data_dir() / "investigation.db"
     path.parent.mkdir(parents=True, exist_ok=True)
     return str(path)
 

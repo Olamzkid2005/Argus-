@@ -109,7 +109,9 @@ def default_local_db_path() -> str:
     explicit = os.getenv("ARGUS_LOCAL_DB")
     if explicit:
         return explicit
-    return str(Path.home() / ".argus" / "assessments" / "assessments.db")
+    from utils.argus_paths import argus_data_dir
+
+    return str(argus_data_dir() / "assessments" / "assessments.db")
 
 
 def _resolve_backend(backend: BackendName, db_path: str | None) -> BackendName:

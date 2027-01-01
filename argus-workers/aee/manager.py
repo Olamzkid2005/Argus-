@@ -265,9 +265,12 @@ class AEEManager:
     ):
         self.workspace_manager = workspace_manager or WorkspaceManager()
         self.backend = backend or RestrictedSubprocessBackend()
-        self.artifact_store = artifact_store or TaskArtifactStore(
-            base_dir=os.getenv("AEE_ARTIFACT_DIR", "~/.argus/artifacts")
-        )
+        artifact_dir = (os.getenv("AEE_ARTIFACT_DIR") or "").strip()
+        if not artifact_dir:
+            from utils.argus_paths import argus_data_dir
+
+            artifact_dir = str(argus_data_dir() / "artifacts")
+        self.artifact_store = artifact_store or TaskArtifactStore(base_dir=artifact_dir)
         self.profile_selector = profile_selector or ProfileSelector()
         self.scope_validator_factory = scope_validator_factory
         self.allocator = ResourceAllocator(budget)

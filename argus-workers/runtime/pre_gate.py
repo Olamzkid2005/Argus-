@@ -767,7 +767,9 @@ def local_findings_db_path() -> str:
     explicit = os.getenv("ARGUS_LOCAL_DB") or os.getenv("ARGUS_PRE_GATE_DB")
     if explicit:
         return explicit
-    return str(Path.home() / ".argus" / "assessments" / "assessments.db")
+    from utils.argus_paths import argus_data_dir
+
+    return str(argus_data_dir() / "assessments" / "assessments.db")
 
 
 def read_sqlite_findings(engagement_id: str, db_path: str | None = None) -> list[dict]:

@@ -280,10 +280,12 @@ class CoordinationStore:
         local = os.environ.get("ARGUS_LOCAL_MODE", "").lower() in ("1", "true")
         database_url = os.environ.get("DATABASE_URL", "")
         if local or not database_url:
+            data_dir = (os.environ.get("ARGUS_DATA_DIR") or "").strip()
+            base = data_dir or os.path.join(os.path.expanduser("~"), ".argus")
             path = (
                 os.environ.get("ARGUS_COORD_DB")
                 or os.environ.get("ARGUS_LOCAL_DB")
-                or os.path.join(os.path.expanduser("~"), ".argus", "assessments", "assessments.db")
+                or os.path.join(base, "assessments", "assessments.db")
             )
             return cls(sqlite_path=path, clock=clock, limits=limits)
         return cls(dsn=database_url, clock=clock, limits=limits)

@@ -156,9 +156,9 @@ def _local_db_path() -> str:
     if explicit:
         return explicit
     try:
-        from pathlib import Path
+        from utils.argus_paths import argus_data_dir
 
-        directory = Path.home() / ".argus" / "assessments"
+        directory = argus_data_dir() / "assessments"
         directory.mkdir(parents=True, exist_ok=True)
         return str(directory / "assessments.db")
     except OSError:

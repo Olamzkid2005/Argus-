@@ -146,7 +146,9 @@ def default_db_path() -> Path:
         configured = (os.getenv(name) or "").strip()
         if configured:
             return Path(configured)
-    return Path.home() / ".argus" / "assessments" / "assessments.db"
+    from utils.argus_paths import argus_data_dir
+
+    return argus_data_dir() / "assessments" / "assessments.db"
 
 
 def postgres_mode() -> bool:

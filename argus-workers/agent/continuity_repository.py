@@ -39,7 +39,6 @@ import sqlite3
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from agent.auth_sessions import REDACTED, redact_arguments, redact_text
@@ -930,7 +929,9 @@ def default_local_journal_path() -> str:
     if explicit:
         return explicit
     try:
-        directory = Path.home() / ".argus" / "assessments"
+        from utils.argus_paths import argus_data_dir
+
+        directory = argus_data_dir() / "assessments"
         directory.mkdir(parents=True, exist_ok=True)
         return str(directory / "assessments.db")
     except OSError:

@@ -317,6 +317,31 @@ def mock_db_connection_string():
     return "postgresql://test:test@localhost:5432/test_db"
 
 
+# --- Argus data root isolation ----------------------------------------------
+#
+# Every default store path (engagements, verification evidence, SPEC,
+# collaboration, rate state, artifacts) resolves under ARGUS_DATA_DIR. Nothing
+# in the Python suite used to set it, so a test that took a default path wrote
+# into the developer's ~/.argus database and read state left by earlier runs.
+# Pin the whole session to a temporary directory so tests and the subprocesses
+# they spawn are hermetic. A test that needs a narrower path still uses
+# monkeypatch, which wins over this fixture.
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_argus_data_dir(tmp_path_factory):
+    previous = os.environ.get("ARGUS_DATA_DIR")
+    data_dir = tmp_path_factory.mktemp("argus-data")
+    os.environ["ARGUS_DATA_DIR"] = str(data_dir)
+    try:
+        yield data_dir
+    finally:
+        if previous is None:
+            os.environ.pop("ARGUS_DATA_DIR", None)
+        else:
+            os.environ["ARGUS_DATA_DIR"] = previous
+
+
 # --- Continuity journal isolation -------------------------------------------
 #
 # The journal defaults to ~/.argus/assessments/assessments.db in local mode. Tests

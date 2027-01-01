@@ -346,10 +346,13 @@ def _safe_path_component(value: Any, fallback: str) -> str:
 
 def default_artifact_dir(engagement_id: str, phase: str) -> Path:
     """Directory for Blitz execution artefacts, mirroring the AEE tree."""
-    base = Path(
-        os.getenv("ARGUS_BLITZ_ARTIFACT_DIR")
-        or Path.home() / ".argus" / "artifacts"
-    )
+    configured = (os.getenv("ARGUS_BLITZ_ARTIFACT_DIR") or "").strip()
+    if configured:
+        base = Path(configured)
+    else:
+        from utils.argus_paths import argus_data_dir
+
+        base = argus_data_dir() / "artifacts"
     safe_engagement = _safe_path_component(engagement_id, "unknown")
     safe_phase = _safe_path_component(phase, "phase")
     return base / "engagements" / safe_engagement / "blitz" / safe_phase

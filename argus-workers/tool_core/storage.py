@@ -12,6 +12,7 @@ Storage layout:
 """
 
 import hashlib
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,7 +39,14 @@ class ArtifactRef:
 
 
 class ArtifactStorage:
-    def __init__(self, base_dir: str = "~/.argus/artifacts"):
+    def __init__(self, base_dir: str | None = None):
+        if base_dir is None:
+            data_dir = (os.environ.get("ARGUS_DATA_DIR") or "").strip()
+            base_dir = (
+                os.path.join(data_dir, "artifacts")
+                if data_dir
+                else "~/.argus/artifacts"
+            )
         self.base_dir = Path(base_dir).expanduser()
 
     def store(
