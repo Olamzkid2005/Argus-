@@ -296,18 +296,14 @@ class Parser:
                     parse_time_ms=duration_ms,
                 )
 
-                try:
-                    from llm_parser_fallback import LLMParserFallback
-
-                    fallback = LLMParserFallback()
-                    llm_findings = fallback.extract_findings(tool_name, raw_output)
+                # The fallback flag is respected on this path too, exactly as
+                # in _try_llm_fallback: with the feature disabled no LLM call
+                # is made (F-18).
+                llm_findings = self._try_llm_fallback(tool_name, raw_output)
+                if llm_findings:
                     for i in range(0, len(llm_findings), batch_size):
                         yield llm_findings[i : i + batch_size]
                     return
-                except Exception as llm_err:
-                    logger.warning(
-                        "LLM fallback also failed for %s: %s", tool_name, llm_err
-                    )
 
                 raise ParserError(
                     f"Failed to stream parse {tool_name} output: {e}"

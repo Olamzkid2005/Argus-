@@ -16,12 +16,15 @@ ARGUS_ALLOW_AMBIENT_LLM_ENV=1 is set — see config/llm_env.py.
 """
 
 import asyncio
+import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from config.constants import LLM_AGENT_COST_PER_1K_INPUT, LLM_AGENT_COST_PER_1K_OUTPUT
 from config.custom_models import (
@@ -30,10 +33,25 @@ from config.custom_models import (
     resolve_custom_model_key,
 )
 from config.llm_env import resolve_llm_api_key, worker_llm_config
-from exceptions import LLMUnavailableError
+from exceptions import LLMProviderRefusal, LLMUnavailableError
 from utils.logging_utils import ScanLogger
 
 logger = logging.getLogger(__name__)
+
+
+#: Refusal phrases at the start of an HTTP 200 completion. Deliberately
+#: anchored: a technical answer that merely mentions the word "cannot" is not
+#: a provider refusal.
+_REFUSAL_PATTERN = re.compile(
+    r"^\s*(?:i'?m sorry|i am sorry|i can(?:'|no)t|i cannot|i must decline|"
+    r"i won'?t|i will not|as an ai|unfortunately,? i can(?:'|no)t|sorry,? (?:but )?i)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_refusal(text: str) -> bool:
+    snippet = (text or "").strip()[:400]
+    return bool(snippet and _REFUSAL_PATTERN.match(snippet))
 
 
 @dataclass
@@ -64,6 +82,7 @@ class LLMClient:
         max_retries: int = 2,
         redis_url: str | None = None,
         user_email: str | None = None,
+        fallbacks: list[dict[str, Any]] | None = None,
     ):
         """
         Initialize LLM client.
@@ -305,6 +324,101 @@ class LLMClient:
         self._circuit_cooldown = 30.0
         self._circuit_lock = threading.Lock()
         self._rate_lock = threading.Lock()
+        # Ordered provider failover list (explicit arg, then
+        # LLM_FALLBACK_PROVIDERS / LLM_FALLBACK_MODELS environment config).
+        self._fallbacks: list[dict[str, Any]] = self._resolve_fallbacks(fallbacks)
+
+    def _resolve_fallbacks(
+        self, explicit: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        """Resolve the ordered fallback provider list.
+
+        Accepts an explicit list or configuration:
+        * ``LLM_FALLBACK_PROVIDERS`` JSON array of objects with ``model`` and
+          ``api_url`` (or a custom-model ``name``), optional ``provider``,
+          ``api_key`` / ``api_key_env``.
+        * ``LLM_FALLBACK_MODELS`` / ``LLM_FALLBACK_PROVIDERS`` comma-separated
+          names from ``config/custom_models.json``.
+        """
+        raw = explicit
+        source = "argument"
+        if raw is None:
+            env_value = (
+                os.getenv("LLM_FALLBACK_PROVIDERS")
+                or os.getenv("LLM_FALLBACK_MODELS")
+                or ""
+            ).strip()
+            if not env_value:
+                return []
+            source = "environment"
+            if env_value.startswith("["):
+                try:
+                    raw = json.loads(env_value)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"LLM_FALLBACK_PROVIDERS is not valid JSON: {exc}"
+                    ) from exc
+                if not isinstance(raw, list):
+                    raise ValueError("LLM_FALLBACK_PROVIDERS must be a JSON array")
+            else:
+                raw = [part.strip() for part in env_value.split(",") if part.strip()]
+        targets: list[dict[str, Any]] = []
+        for item in raw or []:
+            if isinstance(item, str):
+                name = item.strip()
+                entry = resolve_custom_model(name) if name else None
+                if entry is None:
+                    raise ValueError(
+                        f"fallback model {name!r} ({source}) is not registered in "
+                        "config/custom_models.json; define it or use a JSON provider object"
+                    )
+                key = resolve_custom_model_key(entry) or resolve_llm_api_key()
+                targets.append(
+                    {
+                        "provider": "generic",
+                        "model": entry.model,
+                        "api_url": chat_completions_url(entry.base_url),
+                        "api_key": key or "",
+                    }
+                )
+                continue
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"fallback provider entries ({source}) must be objects or custom-model names"
+                )
+            entry_name = str(item.get("name") or "").strip()
+            registered = resolve_custom_model(entry_name) if entry_name else None
+            model_name = str(item.get("model") or "").strip() or (
+                registered.model if registered else ""
+            )
+            base_url = str(item.get("base_url") or item.get("baseUrl") or "").strip()
+            api_url = str(item.get("api_url") or item.get("apiUrl") or "").strip()
+            if not api_url and registered is not None:
+                api_url = chat_completions_url(registered.base_url)
+            if not api_url and base_url:
+                api_url = chat_completions_url(base_url)
+            if not model_name or not api_url:
+                raise ValueError(
+                    f"fallback provider entry ({source}) needs model and api_url/base_url or a registered name"
+                )
+            api_key = str(item.get("api_key") or item.get("apiKey") or "").strip()
+            if not api_key:
+                env_name = str(item.get("api_key_env") or "").strip()
+                if env_name:
+                    api_key = (os.getenv(env_name) or "").strip()
+            if not api_key and registered is not None:
+                api_key = resolve_custom_model_key(registered) or ""
+            if not api_key:
+                api_key = resolve_llm_api_key() or ""
+            targets.append(
+                {
+                    "provider": str(item.get("provider") or "generic"),
+                    "model": model_name,
+                    "api_url": api_url,
+                    "api_key": api_key,
+                }
+            )
+        return targets
 
     def _load_key_from_db(self) -> str | None:
         """
@@ -584,11 +698,58 @@ class LLMClient:
 
     @staticmethod
     def _parse_response_text(data: dict) -> str:
-        """Extract response text from API response data, handling multiple formats."""
-        if "choices" in data and len(data["choices"]) > 0:
-            return data["choices"][0]["message"]["content"]
-        elif "content" in data:
-            return data["content"]
+        """Extract response text; classify refusals and empty completions.
+
+        HTTP 200 with no choices, a refusal field, a content-filter finish or
+        empty text raises LLMProviderRefusal (typed outcome for failover and
+        diagnostics) instead of falling through to JSON parsing.
+        """
+        if not isinstance(data, dict):
+            raise LLMProviderRefusal(
+                "provider returned a non-object response body", reason="bad_response"
+            )
+        if "choices" in data:
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise LLMProviderRefusal(
+                    "provider returned HTTP 200 with no choices", reason="empty_choices"
+                )
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+            refusal = message.get("refusal") if isinstance(message, dict) else None
+            if isinstance(refusal, str) and refusal.strip():
+                raise LLMProviderRefusal(
+                    f"provider refused: {refusal.strip()[:200]}", reason="refusal_text"
+                )
+            finish = str(choice.get("finish_reason") or "").lower()
+            if finish == "content_filter":
+                raise LLMProviderRefusal(
+                    "provider refused: finish_reason=content_filter", reason="content_filter"
+                )
+            text = message.get("content") if message else choice.get("text", "")
+            if text is None:
+                text = ""
+            text = str(text)
+            if _looks_like_refusal(text):
+                raise LLMProviderRefusal(
+                    f"provider refused: {text.strip()[:200]}", reason="refusal_text"
+                )
+            if not text.strip():
+                raise LLMProviderRefusal(
+                    "provider returned an empty completion", reason="empty_completion"
+                )
+            return text
+        if "content" in data:
+            text = str(data.get("content") or "")
+            if _looks_like_refusal(text):
+                raise LLMProviderRefusal(
+                    f"provider refused: {text.strip()[:200]}", reason="refusal_text"
+                )
+            if not text.strip():
+                raise LLMProviderRefusal(
+                    "provider returned an empty completion", reason="empty_completion"
+                )
+            return text
         return str(data)
 
     @staticmethod
@@ -657,10 +818,39 @@ class LLMClient:
         return input_tokens, output_tokens, cost
 
     def _build_llm_response_from_sdk(self, response, start: float) -> LLMResponse:
-        """Build an LLMResponse from an OpenAI SDK response."""
+        """Build an LLMResponse from an OpenAI SDK response (guarded choices)."""
+        choices = getattr(response, "choices", None)
+        if not isinstance(choices, (list, tuple)) or not choices:
+            raise LLMProviderRefusal(
+                "provider returned HTTP 200 with no choices", reason="empty_choices"
+            )
+        choice = choices[0]
+        message = getattr(choice, "message", None)
+        refusal = getattr(message, "refusal", None) if message is not None else None
+        if isinstance(refusal, str) and refusal.strip():
+            raise LLMProviderRefusal(
+                f"provider refused: {refusal.strip()[:200]}", reason="refusal_text"
+            )
+        finish = getattr(choice, "finish_reason", None)
+        if str(finish or "").lower() == "content_filter":
+            raise LLMProviderRefusal(
+                "provider refused: finish_reason=content_filter", reason="content_filter"
+            )
+        text = getattr(message, "content", None) if message is not None else None
+        if text is None:
+            text = ""
+        text = str(text)
+        if _looks_like_refusal(text):
+            raise LLMProviderRefusal(
+                f"provider refused: {text.strip()[:200]}", reason="refusal_text"
+            )
+        if not text.strip():
+            raise LLMProviderRefusal(
+                "provider returned an empty completion", reason="empty_completion"
+            )
         input_tokens, output_tokens, cost = self._extract_usage_and_cost(response)
         return LLMResponse(
-            text=response.choices[0].message.content,
+            text=text,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_usd=cost,
@@ -678,6 +868,221 @@ class LLMClient:
             output_tokens=output_tokens,
             cost_usd=cost,
         )
+
+    @staticmethod
+    def _is_context_overflow_error(e: Exception) -> bool:
+        """Whether a provider error is a context-window overflow (HTTP 400)."""
+        message = str(e).lower()
+        try:
+            body = getattr(e, "response", None)
+            if body is not None:
+                text = getattr(body, "text", None)
+                if isinstance(text, str):
+                    message += " " + text.lower()
+                try:
+                    message += " " + json.dumps(body.json(), default=str).lower()
+                except Exception:  # noqa: BLE001 - body may not be JSON
+                    pass
+        except Exception:  # noqa: BLE001 - classification must not fail
+            pass
+        markers = (
+            "maximum context length",
+            "context_length_exceeded",
+            "context length exceeded",
+            "context window",
+            "maximum number of tokens",
+            "prompt is too long",
+            "input is too long",
+            "reduce the length of the messages",
+            "too many tokens",
+        )
+        return any(marker in message for marker in markers)
+
+    def _trim_messages_for_context(
+        self, messages: list[dict], max_tokens: int
+    ) -> list[dict]:
+        """Trim conversation history to fit the model budget via context_budget."""
+        from runtime.context_budget import ContextBudget, estimate_tokens
+
+        budget = ContextBudget.for_model(self.model, output_tokens=max_tokens)
+        usable = max(256, int(budget.usable * 0.85))
+        total = sum(estimate_tokens(str(m.get("content") or "")) for m in messages)
+        target = usable if total > usable else max(256, total // 2)
+
+        system_msg = None
+        rest = list(messages)
+        if rest and str(rest[0].get("role") or "") == "system":
+            system_msg = dict(rest[0])
+            rest = rest[1:]
+        system_budget = 0
+        if system_msg is not None:
+            system_text = str(system_msg.get("content") or "")
+            system_cost = estimate_tokens(system_text)
+            system_budget = min(system_cost, max(64, target // 4))
+            if system_cost > system_budget:
+                max_chars = max(200, system_budget * 4)
+                system_msg["content"] = system_text[:max_chars] + "\n...[truncated]"
+            else:
+                system_budget = system_cost
+        remaining = max(96, target - system_budget)
+        kept: list[dict] = []
+        used = 0
+        for item in reversed(rest):
+            content = str(item.get("content") or "")
+            cost = estimate_tokens(content)
+            if used + cost > remaining:
+                if kept:
+                    break
+                max_chars = max(200, remaining * 4)
+                clipped = dict(item)
+                clipped["content"] = content[:max_chars] + "\n...[truncated]"
+                kept.append(clipped)
+                break
+            kept.append(item)
+            used += cost
+        kept.reverse()
+        trimmed: list[dict] = []
+        if system_msg is not None:
+            trimmed.append(system_msg)
+        trimmed.extend(kept)
+        if not trimmed:
+            last = rest[-1] if rest else (messages[-1] if messages else {"role": "user", "content": ""})
+            fallback = dict(last)
+            fallback["content"] = str(fallback.get("content") or "")[: max(200, remaining * 4)]
+            trimmed = [fallback]
+        return trimmed
+
+    def _invoke_target_sync(
+        self,
+        target: dict[str, Any],
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        response_format: dict | None,
+        timeout: int,
+    ) -> LLMResponse:
+        """Perform one request to a provider target (primary or fallback)."""
+        start = time.time()
+        is_primary = bool(target.get("primary"))
+        model_name = str(target.get("model") or self.model)
+        if (
+            is_primary
+            and self.provider == "openai"
+            and self._get_openai_client()
+        ):
+            kwargs: dict = {
+                "model": model_name,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "timeout": timeout,
+            }
+            if response_format:
+                kwargs["response_format"] = response_format
+            if self._openai_client is None:
+                raise LLMUnavailableError(
+                    "OpenAI client not initialized — fall back to HTTP API"
+                )
+            response = self._openai_client.chat.completions.create(**kwargs)
+            return self._build_llm_response_from_sdk(response, start)
+
+        import certifi
+        import httpx
+
+        payload: dict = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format:
+            payload["response_format"] = response_format
+        api_url = str(target.get("api_url") or "")
+        api_key = str(target.get("api_key") or "")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        with httpx.Client(timeout=timeout, verify=certifi.where()) as client:
+            resp = client.post(api_url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        return self._build_llm_response_from_http(data, start)
+
+    async def _invoke_target_async(
+        self,
+        target: dict[str, Any],
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        response_format: dict | None,
+        timeout: int,
+    ) -> LLMResponse:
+        """Async variant of _invoke_target_sync."""
+        start = time.time()
+        is_primary = bool(target.get("primary"))
+        model_name = str(target.get("model") or self.model)
+        if (
+            is_primary
+            and self.provider == "openai"
+            and self._get_openai_client()
+        ):
+            kwargs: dict = {
+                "model": model_name,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "timeout": timeout,
+            }
+            if response_format:
+                kwargs["response_format"] = response_format
+            if self._async_openai_client is None:
+                raise LLMUnavailableError(
+                    "Async OpenAI client not initialized — fall back to HTTP API"
+                )
+            response = await asyncio.wait_for(
+                self._async_openai_client.chat.completions.create(**kwargs),
+                timeout=timeout,
+            )
+            return self._build_llm_response_from_sdk(response, start)
+
+        import certifi
+        import httpx
+
+        payload: dict = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format:
+            payload["response_format"] = response_format
+        api_url = str(target.get("api_url") or "")
+        api_key = str(target.get("api_key") or "")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        async with httpx.AsyncClient(timeout=timeout, verify=certifi.where()) as client:
+            resp = await client.post(api_url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        return self._build_llm_response_from_http(data, start)
+
+    def _call_targets(self) -> list[dict[str, Any]]:
+        """Ordered call targets: primary direct endpoint, then fallbacks."""
+        targets: list[dict[str, Any]] = []
+        if not self._uses_opencode_server:
+            targets.append(
+                {
+                    "primary": True,
+                    "provider": self.provider,
+                    "model": self.model,
+                    "api_url": self.api_url,
+                    "api_key": self.api_key or "",
+                }
+            )
+        for item in self._fallbacks:
+            targets.append({**item, "primary": False})
+        return targets
 
     def _log_llm_complete(
         self, start: float, tokens: int = 0, cost: float = 0.0
@@ -718,109 +1123,118 @@ class LLMClient:
         if self._uses_opencode_server:
             # The server is a plain synchronous HTTP API and the client for it
             # blocks, so keep it off the event loop.
-            return await asyncio.to_thread(
-                self._call_opencode_server_sync,
-                messages,
-                temperature,
-                max_tokens,
-                response_format,
-                timeout,
-            )
+            try:
+                return await asyncio.to_thread(
+                    self._call_opencode_server_sync,
+                    messages,
+                    temperature,
+                    max_tokens,
+                    response_format,
+                    timeout,
+                )
+            except LLMUnavailableError as exc:
+                if not self._fallbacks or not (
+                    getattr(exc, "retryable", False)
+                    or isinstance(exc, LLMProviderRefusal)
+                    or self._is_context_overflow_error(exc)
+                ):
+                    raise
+                logger.warning(
+                    "OpenCode server failed; trying %d fallback provider(s): %s",
+                    len(self._fallbacks), exc,
+                )
 
         req_timeout = timeout or 30
         start = time.time()
-        last_error = None
+        last_error: Exception | None = None
+        targets = self._call_targets()
+        if not targets:
+            raise LLMUnavailableError("LLM client has no callable provider target")
 
-        for attempt in range(self.max_retries + 1):
-            try:
-                if self.provider == "openai" and self._get_openai_client():
-                    kwargs: dict = {
-                        "model": self.model,
-                        "messages": messages,
-                        "temperature": temperature,
-                        "max_tokens": max_tokens,
-                        "timeout": req_timeout,
-                    }
-                    if response_format:
-                        kwargs["response_format"] = response_format
-
-                    if self._async_openai_client is None:
-                        raise LLMUnavailableError(
-                            "Async OpenAI client not initialized — fall back to HTTP API"
-                        )
-                    response = await asyncio.wait_for(
-                        self._async_openai_client.chat.completions.create(**kwargs),
-                        timeout=req_timeout,
+        for target_index, target in enumerate(targets):
+            if target_index > 0:
+                logger.warning(
+                    "LLM primary call failed; trying fallback %d/%d: model=%s url=%s",
+                    target_index, len(targets) - 1, target.get("model"), target.get("api_url"),
+                )
+            current_messages = list(messages)
+            attempt = 0
+            context_retried = False
+            target_error: Exception | None = None
+            while attempt <= self.max_retries:
+                try:
+                    result = await self._invoke_target_async(
+                        target, current_messages, temperature, max_tokens,
+                        response_format, req_timeout,
                     )
                     self._circuit_failures = 0
-                    result = self._build_llm_response_from_sdk(response, start)
                     self._log_llm_complete(
                         start, tokens=result.input_tokens + result.output_tokens, cost=result.cost_usd
                     )
                     return result
-                else:
-                    import certifi
-                    import httpx
-
-                    async with httpx.AsyncClient(
-                        timeout=req_timeout, verify=certifi.where()
-                    ) as client:
-                        payload: dict = {
-                            "model": self.model,
-                            "messages": messages,
-                            "temperature": temperature,
-                            "max_tokens": max_tokens,
-                        }
-                        if response_format:
-                            payload["response_format"] = response_format
-
-                        headers = {"Content-Type": "application/json"}
-                        if self.api_key:
-                            headers["Authorization"] = f"Bearer {self.api_key}"
-
-                        resp = await client.post(
-                            self.api_url, json=payload, headers=headers
-                        )
-                        resp.raise_for_status()
-                        data = resp.json()
-                        self._circuit_failures = 0
-                        result = self._build_llm_response_from_http(data, start)
-                        self._log_llm_complete(
-                            start, tokens=result.input_tokens + result.output_tokens, cost=result.cost_usd
-                        )
-                        return result
-
-            except LLMUnavailableError:
-                raise
-            except Exception as e:
-                last_error = e
-                if not self._is_retryable_error(e):
-                    # Permanent client-side error (400/401/403/validation) —
-                    # retrying cannot succeed and only burns provider quota.
-                    # Do NOT trip the circuit breaker: this is a config error,
-                    # not an availability problem, and wedging the circuit
-                    # would take down otherwise-healthy LLM features.
+                except LLMProviderRefusal as e:
+                    target_error = e
+                    last_error = e
                     logger.warning(
-                        "LLM chat_async non-retryable error (no retry): %s", e
+                        "LLM chat_async provider refusal (target=%s): %s",
+                        target.get("model"), e,
                     )
-                    raise LLMUnavailableError(
-                        f"LLM call failed (non-retryable): {e}"
-                    ) from e
-                self._increment_circuit_breaker()
-                logger.warning(
-                    "LLM chat_async attempt %d failed: %s", attempt + 1, e
-                )
-                if attempt < self.max_retries:
-                    if (
-                        self._circuit_open_until
-                        and time.time() < self._circuit_open_until
-                    ):
+                    break
+                except LLMUnavailableError:
+                    raise
+                except Exception as e:
+                    target_error = e
+                    last_error = e
+                    if self._is_context_overflow_error(e):
+                        if not context_retried:
+                            context_retried = True
+                            trimmed = self._trim_messages_for_context(current_messages, max_tokens)
+                            if trimmed:
+                                current_messages = trimmed
+                                logger.warning(
+                                    "LLM context overflow; retrying once with trimmed messages (%d -> %d)",
+                                    len(messages), len(current_messages),
+                                )
+                                continue
                         logger.warning(
-                            "Circuit breaker still open — aborting retries"
+                            "LLM context overflow persisted for %s; trying next target",
+                            target.get("model"),
                         )
                         break
-                    await asyncio.sleep(self._backoff_delay(attempt, e))
+                    if not self._is_retryable_error(e):
+                        # Permanent client-side error (400/401/403/validation) —
+                        # retrying cannot succeed and only burns provider quota.
+                        # Do NOT trip the circuit breaker: this is a config error,
+                        # not an availability problem, and wedging the circuit
+                        # would take down otherwise-healthy LLM features.
+                        logger.warning(
+                            "LLM chat_async non-retryable error (no retry): %s", e
+                        )
+                        raise LLMUnavailableError(
+                            f"LLM call failed (non-retryable): {e}"
+                        ) from e
+                    self._increment_circuit_breaker()
+                    logger.warning(
+                        "LLM chat_async attempt %d failed: %s", attempt + 1, e
+                    )
+                    if attempt < self.max_retries:
+                        if (
+                            self._circuit_open_until
+                            and time.time() < self._circuit_open_until
+                        ):
+                            logger.warning(
+                                "Circuit breaker still open — aborting retries"
+                            )
+                            break
+                        await asyncio.sleep(self._backoff_delay(attempt, e))
+                    attempt += 1
+            if target_index < len(targets) - 1 and target_error is not None:
+                continue
 
+        if len(targets) > 1:
+            raise LLMUnavailableError(
+                f"LLM call failed across {len(targets)} provider targets: {last_error}"
+            )
         raise LLMUnavailableError(
             f"LLM call failed after {self.max_retries + 1} retries: {last_error}"
         )
@@ -851,101 +1265,113 @@ class LLMClient:
         self._check_rate_limit()
 
         if self._uses_opencode_server:
-            return self._call_opencode_server_sync(
-                messages, temperature, max_tokens, response_format, timeout
-            )
+            try:
+                return self._call_opencode_server_sync(
+                    messages, temperature, max_tokens, response_format, timeout
+                )
+            except LLMUnavailableError as exc:
+                if not self._fallbacks or not (
+                    getattr(exc, "retryable", False)
+                    or isinstance(exc, LLMProviderRefusal)
+                    or self._is_context_overflow_error(exc)
+                ):
+                    raise
+                logger.warning(
+                    "OpenCode server failed; trying %d fallback provider(s): %s",
+                    len(self._fallbacks), exc,
+                )
 
         req_timeout = timeout or 30
         start = time.time()
-        last_error = None
+        last_error: Exception | None = None
+        targets = self._call_targets()
+        if not targets:
+            raise LLMUnavailableError("LLM client has no callable provider target")
 
-        for attempt in range(self.max_retries + 1):
-            try:
-                if self.provider == "openai" and self._get_openai_client():
-                    kwargs: dict = {
-                        "model": self.model,
-                        "messages": messages,
-                        "temperature": temperature,
-                        "max_tokens": max_tokens,
-                        "timeout": req_timeout,
-                    }
-                    if response_format:
-                        kwargs["response_format"] = response_format
-
-                    if self._openai_client is None:
-                        raise LLMUnavailableError(
-                            "OpenAI client not initialized — fall back to HTTP API"
-                        )
-                    response = self._openai_client.chat.completions.create(**kwargs)
+        for target_index, target in enumerate(targets):
+            if target_index > 0:
+                logger.warning(
+                    "LLM primary call failed; trying fallback %d/%d: model=%s url=%s",
+                    target_index, len(targets) - 1, target.get("model"), target.get("api_url"),
+                )
+            current_messages = list(messages)
+            attempt = 0
+            context_retried = False
+            target_error: Exception | None = None
+            while attempt <= self.max_retries:
+                try:
+                    result = self._invoke_target_sync(
+                        target, current_messages, temperature, max_tokens,
+                        response_format, req_timeout,
+                    )
                     self._circuit_failures = 0
-                    result = self._build_llm_response_from_sdk(response, start)
                     self._log_llm_complete(
                         start, tokens=result.input_tokens + result.output_tokens, cost=result.cost_usd
                     )
                     return result
-                else:
-                    import certifi
-                    import httpx
-
-                    with httpx.Client(
-                        timeout=req_timeout, verify=certifi.where()
-                    ) as client:
-                        payload: dict = {
-                            "model": self.model,
-                            "messages": messages,
-                            "temperature": temperature,
-                            "max_tokens": max_tokens,
-                        }
-                        if response_format:
-                            payload["response_format"] = response_format
-
-                        headers = {"Content-Type": "application/json"}
-                        if self.api_key:
-                            headers["Authorization"] = f"Bearer {self.api_key}"
-
-                        resp = client.post(
-                            self.api_url, json=payload, headers=headers
-                        )
-                        resp.raise_for_status()
-                        data = resp.json()
-                        self._circuit_failures = 0
-                        result = self._build_llm_response_from_http(data, start)
-                        self._log_llm_complete(
-                            start, tokens=result.input_tokens + result.output_tokens, cost=result.cost_usd
-                        )
-                        return result
-
-            except LLMUnavailableError:
-                raise
-            except Exception as e:
-                last_error = e
-                if not self._is_retryable_error(e):
-                    # Permanent client-side error (400/401/403/validation) —
-                    # retrying cannot succeed and only burns provider quota.
-                    # Do NOT trip the circuit breaker: this is a config error,
-                    # not an availability problem, and wedging the circuit
-                    # would take down otherwise-healthy LLM features.
+                except LLMProviderRefusal as e:
+                    target_error = e
+                    last_error = e
                     logger.warning(
-                        "LLM chat_sync non-retryable error (no retry): %s", e
+                        "LLM chat_sync provider refusal (target=%s): %s",
+                        target.get("model"), e,
                     )
-                    raise LLMUnavailableError(
-                        f"LLM call failed (non-retryable): {e}"
-                    ) from e
-                self._increment_circuit_breaker()
-                logger.warning(
-                    "LLM chat_sync attempt %d failed: %s", attempt + 1, e
-                )
-                if attempt < self.max_retries:
-                    if (
-                        self._circuit_open_until
-                        and time.time() < self._circuit_open_until
-                    ):
+                    break
+                except LLMUnavailableError:
+                    raise
+                except Exception as e:
+                    target_error = e
+                    last_error = e
+                    if self._is_context_overflow_error(e):
+                        if not context_retried:
+                            context_retried = True
+                            trimmed = self._trim_messages_for_context(current_messages, max_tokens)
+                            if trimmed:
+                                current_messages = trimmed
+                                logger.warning(
+                                    "LLM context overflow; retrying once with trimmed messages (%d -> %d)",
+                                    len(messages), len(current_messages),
+                                )
+                                continue
                         logger.warning(
-                            "Circuit breaker still open — aborting retries"
+                            "LLM context overflow persisted for %s; trying next target",
+                            target.get("model"),
                         )
                         break
-                    time.sleep(self._backoff_delay(attempt, e))
+                    if not self._is_retryable_error(e):
+                        # Permanent client-side error (400/401/403/validation) —
+                        # retrying cannot succeed and only burns provider quota.
+                        # Do NOT trip the circuit breaker: this is a config error,
+                        # not an availability problem, and wedging the circuit
+                        # would take down otherwise-healthy LLM features.
+                        logger.warning(
+                            "LLM chat_sync non-retryable error (no retry): %s", e
+                        )
+                        raise LLMUnavailableError(
+                            f"LLM call failed (non-retryable): {e}"
+                        ) from e
+                    self._increment_circuit_breaker()
+                    logger.warning(
+                        "LLM chat_sync attempt %d failed: %s", attempt + 1, e
+                    )
+                    if attempt < self.max_retries:
+                        if (
+                            self._circuit_open_until
+                            and time.time() < self._circuit_open_until
+                        ):
+                            logger.warning(
+                                "Circuit breaker still open — aborting retries"
+                            )
+                            break
+                        time.sleep(self._backoff_delay(attempt, e))
+                    attempt += 1
+            if target_index < len(targets) - 1 and target_error is not None:
+                continue
 
+        if len(targets) > 1:
+            raise LLMUnavailableError(
+                f"LLM call failed across {len(targets)} provider targets: {last_error}"
+            )
         raise LLMUnavailableError(
             f"LLM call failed after {self.max_retries + 1} retries: {last_error}"
         )

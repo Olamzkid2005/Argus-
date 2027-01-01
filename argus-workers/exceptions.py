@@ -184,6 +184,20 @@ class LLMUnavailableError(ResourceError):
         self.retry_after: int | None = retry_after
 
 
+class LLMProviderRefusal(LLMUnavailableError):
+    """Provider returned a refusal or empty completion (typed outcome).
+
+    Raised for HTTP 200 responses with an explicit refusal, content filter,
+    missing/empty ``choices`` or empty completion text. Callers route this to
+    provider failover and diagnostics instead of the JSON-parse fallback path.
+    """
+
+    def __init__(self, message: str = "", *, reason: str = "refusal") -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.retryable = False
+
+
 class AuthError(ResourceError):
     """Authentication or authorization failure."""
 
