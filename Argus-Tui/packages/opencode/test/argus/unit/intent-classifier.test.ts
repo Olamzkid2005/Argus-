@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { classify, detectSlashCommand, SLASH_COMMANDS } from "../../../src/argus/intent-classifier"
+import { getArgusTuiCommands } from "../../../src/argus/tui-commands"
 import type { ClassifiedIntent } from "../../../src/argus/intent-classifier"
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -20,9 +21,9 @@ describe("detectSlashCommand", () => {
     expect(result).toEqual({ type: "slash_command", command: "assess", args: "https://example.com" })
   })
 
-  test("does not recognise /scan as a slash command", () => {
+  test("recognises /scan, a registered TUI alias of /assess", () => {
     const result = detectSlashCommand("/scan")
-    expect(result).toBeNull()
+    expect(result).toEqual({ type: "slash_command", command: "scan", args: "" })
   })
 
   test("recognises /recon with target", () => {
@@ -344,7 +345,23 @@ describe("SLASH_COMMANDS set", () => {
     }
   })
 
-  test("size matches expected count", () => {
-    expect(SLASH_COMMANDS.size).toBe(25)
+  test("derives every registered TUI command and slash alias", () => {
+    for (const command of getArgusTuiCommands()) {
+      const aliases = new Set([command.name, ...command.slashes])
+      for (const alias of aliases) {
+        expect(SLASH_COMMANDS.has(alias)).toBe(true)
+      }
+    }
+  })
+
+  test("detectSlashCommand recognises every TUI command", () => {
+    for (const command of getArgusTuiCommands()) {
+      for (const slash of new Set([command.name, ...command.slashes])) {
+        const result = detectSlashCommand(`/${slash}`)
+        expect(result).not.toBeNull()
+        expect(result?.type).toBe("slash_command")
+        if (result?.type === "slash_command") expect(result.command).toBe(slash.toLowerCase())
+      }
+    }
   })
 })

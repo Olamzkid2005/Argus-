@@ -11,6 +11,7 @@
  */
 
 import { URL } from "url"
+import { getArgusTuiCommands } from "./tui-commands"
 
 // ── Public types ────────────────────────────────────────────────
 
@@ -22,32 +23,26 @@ export type ClassifiedIntent =
 // ── Stage 1: Slash command detection ────────────────────────────
 
 /**
- * Known Argus slash commands.
- * Extended at startup by scanning registered TUI commands.
+ * TUI-level process aliases that are not ArgusTuiCommand registry entries.
+ * Kept here so the classifier still recognises them as slash commands.
  */
-export const SLASH_COMMANDS = new Set([
-  "assess",
-  "blitz",
-  "stop",
-  "doctor", "health",
-  "recon",
-  "verify",
-  "report",
-  "resume",
-  "evidence",
-  "findings",
-  "engagements",
-  "open",
-  "tools",
-  "workflows",
-  "spec",
-  "workspace",
-  "config", "status",
-  "flows",
-  "help",
-  "quit", "exit",
-  "encryption", "encrypt",
-])
+const BUILTIN_SLASH_ALIASES = ["quit", "exit"] as const
+
+/**
+ * Build the slash-command set from the TUI command registry itself, so the
+ * classifier can never fall behind the commands the TUI actually registers.
+ */
+function deriveSlashCommands(): Set<string> {
+  const names = new Set<string>(BUILTIN_SLASH_ALIASES)
+  for (const command of getArgusTuiCommands()) {
+    names.add(command.name)
+    for (const slash of command.slashes) names.add(slash)
+  }
+  return names
+}
+
+/** Known Argus slash commands, derived from the TUI registry. */
+export const SLASH_COMMANDS = deriveSlashCommands()
 
 export function detectSlashCommand(input: string): ClassifiedIntent | null {
   const trimmed = input.trim()
