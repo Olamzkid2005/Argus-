@@ -772,3 +772,50 @@ describe("generateFromEngagement reconciliation", () => {
     expect(md).toContain("Total Findings: 2")
   })
 })
+
+describe("R3 — zero findings and zero evidence is INCONCLUSIVE", () => {
+  test("markdown header and summary report INCONCLUSIVE for a zero/zero run", () => {
+    const generator = new ReportGenerator()
+    const report = generator.generate([], "eng-zero", "https://example.com", "wf")
+    expect(report.summary.outcome).toBe("INCONCLUSIVE")
+    const markdown = generator.generateMarkdown([], "eng-zero", "https://example.com", "wf")
+    expect(markdown).toContain("**Outcome:** INCONCLUSIVE")
+    expect(markdown).toContain("does not prove the target is clean")
+  })
+
+  test("a run with a finding is CONCLUDED, not INCONCLUSIVE", () => {
+    const generator = new ReportGenerator()
+    const report = generator.generate([makeFinding()], "eng-f", "https://example.com", "wf")
+    expect(report.summary.outcome).toBe("CONCLUDED")
+    const markdown = generator.generateMarkdown([makeFinding()], "eng-f", "https://example.com", "wf")
+    expect(markdown).toContain("**Outcome:** CONCLUDED")
+  })
+
+  test("zero findings with recorded execution evidence is CONCLUDED", () => {
+    const generator = new ReportGenerator()
+    const options = {
+      execution: {
+        scope: ["https://example.com"],
+        actions: [{ id: "a-1", tool: "http_probe", status: "succeeded" as const, readOnly: true }],
+        observations: ["GET / returned 200"],
+        secretRefs: [],
+        authIdentities: [],
+        budgetUsage: {
+          llmCalls: 0,
+          llmFailures: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          costKnown: true,
+          toolCalls: 1,
+          requestCount: 1,
+          source: "local-estimate" as const,
+          discrepancies: [],
+        },
+        checkpointAt: new Date().toISOString(),
+      },
+    }
+    const report = generator.generate([], "eng-e", "https://example.com", "wf", options)
+    expect(report.summary.outcome).toBe("CONCLUDED")
+  })
+})

@@ -133,7 +133,15 @@ export interface ReportContentOptions {
   goalStatus?: Array<{ id: string; objective: string; state: "open" | "proven"; provenBy?: string[] }>
 }
 
+/**
+ * Overall assessment outcome. A run that produced zero findings AND zero
+ * evidence is INCONCLUSIVE: it cannot distinguish "target clean" from
+ * "pipeline inert", so it must never be presented as an implicit clean.
+ */
+export type AssessmentOutcome = "INCONCLUSIVE" | "CONCLUDED"
+
 export interface ReportSummary {
+  outcome: AssessmentOutcome
   totalFindings: number
   analyzedCount?: number
   bySeverity: Record<string, number>

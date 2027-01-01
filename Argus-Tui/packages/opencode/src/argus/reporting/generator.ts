@@ -538,13 +538,23 @@ export class ReportGenerator {
       byStatus[f.status] = (byStatus[f.status] ?? 0) + 1
     }
 
+    const proof = this.proofLedger(findings, options.coverageGaps ?? [], options.evidenceByFinding ?? {})
+    const execution = options.execution
+    const hasEvidence =
+      proof.evidencePackages > 0 ||
+      proof.evidenceArtifacts > 0 ||
+      (execution?.observations.length ?? 0) > 0 ||
+      (execution?.actions.length ?? 0) > 0
+    const outcome = findings.length === 0 && !hasEvidence ? "INCONCLUSIVE" : "CONCLUDED"
+
     return {
+      outcome,
       totalFindings: findings.length,
       analyzedCount: this.analyses.length > 0 ? this.analyses.length : undefined,
       bySeverity,
       byConfidence,
       byStatus,
-      proof: this.proofLedger(findings, options.coverageGaps ?? [], options.evidenceByFinding ?? {}),
+      proof,
     }
   }
 
@@ -562,6 +572,13 @@ export class ReportGenerator {
     lines.push(`**Engagement:** ${engagementId}`)
     lines.push(`**Workflow:** ${workflow}`)
     lines.push(`**Date:** ${report.createdAt}`)
+    lines.push(`**Outcome:** ${report.summary.outcome}`)
+    if (report.summary.outcome === "INCONCLUSIVE") {
+      lines.push(
+        "**Warning:** this assessment produced zero findings and zero evidence. " +
+          "It is INCONCLUSIVE and does not prove the target is clean.",
+      )
+    }
     lines.push("")
     lines.push("## Summary")
     lines.push(`- Total Findings: ${report.summary.totalFindings}`)
@@ -822,6 +839,14 @@ export class ReportGenerator {
     html = html.replace("{{ENGAGEMENT_ID}}", this.escapeHtml(engagementId))
     html = html.replace("{{WORKFLOW}}", this.escapeHtml(workflow))
     html = html.replace(/{{DATE}}/g, report.createdAt)
+    if (report.summary.outcome === "INCONCLUSIVE") {
+      const banner =
+        '<div class="inconclusive-banner" style="padding:0.75rem;margin:0.75rem 0;' +
+        'background:#fff3cd;border:1px solid #ffe69c;color:#664d03">' +
+        'INCONCLUSIVE: zero findings and zero evidence were produced. ' +
+        'This run does not prove the target is clean.</div>'
+      html = html.replace(/<body([^>]*)>/i, `<body$1>${banner}`)
+    }
     html = html.replace("{{TOTAL_FINDINGS}}", String(s.totalFindings))
     html = html.replace("{{CRITICAL_COUNT}}", String(sevCounts.CRITICAL))
     html = html.replace("{{HIGH_COUNT}}", String(sevCounts.HIGH))
