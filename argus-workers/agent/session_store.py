@@ -10,10 +10,14 @@ optimization, not a durability requirement.
 from __future__ import annotations
 
 import copy
+import logging
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -30,6 +34,10 @@ class ToolExecution:
     # Non-secret identity label the action used, when one was named. This is
     # provenance metadata only; secret values are redacted before recording.
     identity: str = ""
+    # Canonical tool_execution_log fields (D3).
+    target: str = ""
+    outcome_class: str = ""
+    error: str = ""
 
 
 @dataclass
@@ -250,6 +258,10 @@ class AgentSessionStore:
     def add_execution(self, session_id: str, execution: ToolExecution) -> None:
         """Record a tool execution in the session history.
 
+        This is the single Python-side writer of ``tool_execution_log``. The
+        TypeScript runtime writes the same canonical row shape through
+        EngagementStore.recordToolExecution for TUI-native tools.
+
         Args:
             session_id: The session identifier.
             execution: The ToolExecution to append.
@@ -260,6 +272,68 @@ class AgentSessionStore:
         with self._lock:
             session = self._get_and_touch(session_id)
             session.tool_history.append(execution)
+            engagement_id = session.engagement_id
+        self._persist_tool_execution(engagement_id, execution)
+
+    def _persist_tool_execution(self, engagement_id: str, execution: ToolExecution) -> None:
+        """Write one canonical row to the local SQLite tool_execution_log.
+
+        Requires an engagement id: an unattributed execution cannot be tied to
+        an engagement store, so it is not written. Persistence failures are
+        logged, never hidden; telemetry must not fail the tool path.
+        """
+        engagement_id = (engagement_id or "").strip()
+        tool_name = (execution.tool or "").strip()
+        if not engagement_id or not tool_name:
+            return
+        target = str(execution.target or "")
+        target_type = (
+            "url"
+            if target.lower().startswith(("http://", "https://"))
+            else "ip"
+            if target and all(part.isdigit() for part in target.split(".")) and target.count(".") == 3
+            else "host"
+            if target
+            else "unknown"
+        )
+        outcome_class = str(
+            execution.outcome_class
+            or ("EXECUTION_COMPLETED" if execution.success else "EXECUTION_FAILED")
+        )
+        try:
+            from database.sqlite_backend import _ensure_tables, local_db_path
+
+            db_path = local_db_path()
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                _ensure_tables(conn)
+                conn.execute(
+                    """INSERT INTO tool_execution_log
+                       (id, engagement_id, tool_name, target_type, capability,
+                        succeeded, duration_ms, target, outcome_class, error, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        f"texec-{uuid4().hex}",
+                        engagement_id,
+                        tool_name[:200],
+                        target_type,
+                        "",
+                        1 if execution.success else 0,
+                        max(0, int(execution.duration_ms or 0)),
+                        target[:500],
+                        outcome_class[:100],
+                        str(execution.error or "")[:1000],
+                        int(time.time() * 1000),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 - logged, not silent
+            logger.warning(
+                "tool_execution_log write failed for session tool %s: %s", tool_name, exc
+            )
 
     def add_observation(self, session_id: str, observation: str) -> None:
         """Add an LLM-readable observation summary to the session.

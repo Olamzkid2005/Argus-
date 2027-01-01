@@ -164,6 +164,11 @@ class StructuredLogger:
         slog.info("[%s] %s: %s", trace_id[:8], event_type, message)
 
     def _store_log(self, log_entry: dict) -> None:
+        from database.connection import local_mode_active
+
+        if local_mode_active():
+            _store_log_sqlite(log_entry)
+            return
         if not self.connection_string:
             return
         engagement_id = log_entry.get("engagement_id")
@@ -397,6 +402,177 @@ def get_logger(connection_string: str = None) -> StructuredLogger:
 
 def get_span_recorder(connection_string: str = None) -> ExecutionSpan:
     return ExecutionSpan(connection_string)
+
+
+def _sqlite_log_connection():
+    """Open the local SQLite store and make sure execution_logs exists."""
+    import sqlite3
+
+    from database.sqlite_backend import local_db_path
+
+    path = local_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS execution_logs (
+            id TEXT PRIMARY KEY,
+            engagement_id TEXT,
+            trace_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            metadata TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_execution_logs_engagement "
+        "ON execution_logs(engagement_id, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_execution_logs_trace "
+        "ON execution_logs(trace_id)"
+    )
+    return conn
+
+
+def _store_log_sqlite(log_entry: dict) -> None:
+    """Persist a structured log row to the local SQLite execution_logs table."""
+    try:
+        from utils.logging_utils import redact_dict, redact_string
+
+        message = redact_string(str(log_entry.get("message", "")))
+        metadata = redact_dict(log_entry.get("metadata") or {})
+        engagement_id = log_entry.get("engagement_id")
+        conn = _sqlite_log_connection()
+        try:
+            conn.execute(
+                "INSERT INTO execution_logs "
+                "(id, engagement_id, trace_id, event_type, message, metadata, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(uuid.uuid4()),
+                    str(engagement_id) if engagement_id else None,
+                    str(log_entry.get("trace_id") or ""),
+                    str(log_entry.get("event_type") or ""),
+                    message,
+                    json.dumps(metadata, default=str),
+                    str(log_entry.get("created_at") or datetime.now(utc).isoformat()),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - logging must never break a run
+        logger.error("Failed to store log in local SQLite: %s", exc)
+
+
+def read_execution_logs(
+    engagement_id: str | None = None,
+    *,
+    trace_id: str | None = None,
+    event_type: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Read persisted execution_logs rows, newest first.
+
+    Reads from PostgreSQL when it is the active backend and falls back to the
+    local SQLite store. This is the reader half of the structured execution
+    log (the writer is StructuredLogger._store_log).
+    """
+    from database.connection import local_mode_active
+
+    capped = max(1, min(int(limit or 200), 2000))
+    if not local_mode_active() and os.getenv("DATABASE_URL"):
+        try:
+            from database.connection import get_db
+
+            clauses: list[str] = []
+            params: list[Any] = []
+            if engagement_id:
+                clauses.append("engagement_id = %s")
+                params.append(engagement_id)
+            if trace_id:
+                clauses.append("trace_id = %s")
+                params.append(trace_id)
+            if event_type:
+                clauses.append("event_type = %s")
+                params.append(event_type)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            params.append(capped)
+            db = get_db()
+            conn = db.get_connection()
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT id::text AS id, engagement_id::text AS engagement_id, "
+                        "trace_id, event_type, message, metadata, created_at "
+                        f"FROM execution_logs {where} "
+                        "ORDER BY created_at DESC LIMIT %s",
+                        tuple(params),
+                    )
+                    rows = cursor.fetchall()
+                    columns = [d[0] for d in cursor.description]
+            finally:
+                db.release_connection(conn)
+            result = []
+            for row in rows:
+                item = dict(zip(columns, row, strict=False))
+                if isinstance(item.get("metadata"), str):
+                    try:
+                        item["metadata"] = json.loads(item["metadata"])
+                    except (TypeError, ValueError):
+                        item["metadata"] = {}
+                if item.get("created_at") is not None:
+                    item["created_at"] = str(item["created_at"])
+                result.append(item)
+            return result
+        except Exception as exc:  # noqa: BLE001 - fall back to local SQLite
+            logger.debug("Postgres execution_logs read failed, trying SQLite: %s", exc)
+
+    try:
+        from database.sqlite_backend import local_db_path
+
+        path = local_db_path()
+        if not path.exists():
+            return []
+        conn = _sqlite_log_connection()
+        try:
+            clauses = []
+            params = []
+            if engagement_id:
+                clauses.append("engagement_id = ?")
+                params.append(str(engagement_id))
+            if trace_id:
+                clauses.append("trace_id = ?")
+                params.append(str(trace_id))
+            if event_type:
+                clauses.append("event_type = ?")
+                params.append(str(event_type))
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            params.append(capped)
+            rows = conn.execute(
+                "SELECT id, engagement_id, trace_id, event_type, message, metadata, created_at "
+                f"FROM execution_logs {where} "
+                "ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                try:
+                    item["metadata"] = json.loads(item.get("metadata") or "{}")
+                except (TypeError, ValueError):
+                    item["metadata"] = {}
+                result.append(item)
+            return result
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - reader must not break callers
+        logger.debug("SQLite execution_logs read failed: %s", exc)
+        return []
 
 
 def get_tracing_manager(connection_string: str = None) -> TracingManager:

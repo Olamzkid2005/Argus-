@@ -241,3 +241,59 @@ export function validateTaskTransition(
     reason: `invalid task transition ${from} -> ${to}`,
   }
 }
+
+export type ExecutionLifecycleStatus =
+  | "IN_FLIGHT"
+  | "COMPLETED"
+  | "FAILED"
+  | "BLOCKED"
+  | "CANCELLED"
+  | "UNKNOWN_OUTCOME"
+  | "SKIPPED"
+
+const EXECUTION_TRANSITIONS: Record<ExecutionLifecycleStatus, ReadonlySet<ExecutionLifecycleStatus>> = {
+  // An in-flight attempt may reach any terminal outcome. A completed attempt
+  // is terminal: a later status change must be a new attempt, not a rewrite.
+  IN_FLIGHT: new Set([
+    "IN_FLIGHT",
+    "COMPLETED",
+    "FAILED",
+    "BLOCKED",
+    "CANCELLED",
+    "UNKNOWN_OUTCOME",
+    "SKIPPED",
+  ]),
+  // Reconciliation resolves an uncertain outcome to a terminal status.
+  UNKNOWN_OUTCOME: new Set([
+    "UNKNOWN_OUTCOME",
+    "COMPLETED",
+    "FAILED",
+    "BLOCKED",
+    "CANCELLED",
+    "SKIPPED",
+  ]),
+  COMPLETED: new Set(["COMPLETED"]),
+  FAILED: new Set(["FAILED"]),
+  BLOCKED: new Set(["BLOCKED"]),
+  CANCELLED: new Set(["CANCELLED"]),
+  SKIPPED: new Set(["SKIPPED"]),
+}
+
+export function validateExecutionTransition(
+  from: ExecutionLifecycleStatus | string,
+  to: ExecutionLifecycleStatus | string,
+): TransitionResult {
+  if (!(to in EXECUTION_TRANSITIONS)) {
+    return { ok: false, reason: `unknown execution status: ${String(to)}` }
+  }
+  if (from === to) return OK
+  const allowed = EXECUTION_TRANSITIONS[from as ExecutionLifecycleStatus]
+  if (!allowed) {
+    return { ok: false, reason: `unknown execution status: ${String(from)}` }
+  }
+  if (allowed.has(to as ExecutionLifecycleStatus)) return OK
+  return {
+    ok: false,
+    reason: `invalid execution transition ${from} -> ${to}`,
+  }
+}

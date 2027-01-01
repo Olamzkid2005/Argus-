@@ -36,7 +36,7 @@ function _loadDrizzle(): DrizzleFunction {
   }
   return _drizzle
 }
-import { eq, desc, asc, sql, SQL, type AnyColumn, type SQLWrapper, inArray } from "drizzle-orm"
+import { eq, and, desc, asc, sql, SQL, type AnyColumn, type SQLWrapper, inArray } from "drizzle-orm"
 import { join, dirname } from "path"
 import { homedir, hostname } from "os"
 import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, rmSync } from "fs"
@@ -54,6 +54,9 @@ let _engagementSeq = 0
 // when ordered by `id DESC`.
 let _auditSeq = 0
 
+// Monotonic counter for tool_execution_log rows created in the same millisecond.
+let _toolExecSeq = 0
+
 // Monotonic counter for checkpoint rows created in the same millisecond.
 let _checkpointSeq = 0
 import {
@@ -61,6 +64,7 @@ import {
   findings as findingsTable,
   phases as phasesTable,
   audit_log,
+  tool_execution_log,
   evidence_packages,
   artifacts,
   workflow_snapshots,
@@ -79,6 +83,7 @@ import {
   validateEngagementTransition,
   validatePhaseTransition,
   validateTaskTransition,
+  validateExecutionTransition,
   type TransitionOptions,
 } from "./lifecycle"
 import type {
@@ -230,7 +235,9 @@ const PER_ENGAGEMENT_TABLE_SQL = [
   `CREATE TABLE IF NOT EXISTS tool_execution_log (
     id TEXT PRIMARY KEY, engagement_id TEXT NOT NULL,
     tool_name TEXT NOT NULL, target_type TEXT NOT NULL, capability TEXT NOT NULL,
-    succeeded INTEGER NOT NULL, duration_ms INTEGER NOT NULL, created_at INTEGER NOT NULL
+    succeeded INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+    target TEXT NOT NULL DEFAULT '', outcome_class TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_tool_exec_engagement ON tool_execution_log(engagement_id)`,
   `CREATE INDEX IF NOT EXISTS idx_tool_exec_tool ON tool_execution_log(tool_name)`,
@@ -1443,6 +1450,11 @@ export class EngagementStore implements IEngagementStore {
     } catch {
       // Column already exists — safe to ignore
     }
+    // Migration: tool_execution_log carries target/outcome/error so tool
+    // activity can be audited without parsing the JSON payload.
+    try { sqlite.exec("ALTER TABLE tool_execution_log ADD COLUMN target TEXT NOT NULL DEFAULT ''") } catch { /* exists */ }
+    try { sqlite.exec("ALTER TABLE tool_execution_log ADD COLUMN outcome_class TEXT NOT NULL DEFAULT ''") } catch { /* exists */ }
+    try { sqlite.exec("ALTER TABLE tool_execution_log ADD COLUMN error TEXT NOT NULL DEFAULT ''") } catch { /* exists */ }
   }
 
   private _seedCounters(): void {
@@ -2062,6 +2074,100 @@ export class EngagementStore implements IEngagementStore {
         createdAt: r.created_at,
       }))
     } catch { return [] }
+  }
+
+  // ── Tool execution log (per-engagement DB with fallback) ──
+
+  recordToolExecution(entry: {
+    engagementId: string
+    toolName: string
+    targetType?: string
+    capability?: string
+    succeeded: boolean
+    durationMs?: number
+    target?: string
+    outcomeClass?: string
+    error?: string
+  }): void {
+    if (!entry.engagementId || !entry.toolName) return
+    const pe = this._ensureEngagementDb(entry.engagementId)
+    const now = Date.now()
+    pe.drizzle.insert(tool_execution_log).values({
+      id: `texec-${now.toString(36)}-${(_toolExecSeq++).toString(36)}`,
+      engagement_id: entry.engagementId,
+      tool_name: entry.toolName.slice(0, 200),
+      target_type: (entry.targetType ?? "unknown").slice(0, 100),
+      capability: (entry.capability ?? "").slice(0, 100),
+      succeeded: Boolean(entry.succeeded),
+      duration_ms: Math.max(0, Math.round(entry.durationMs ?? 0)),
+      target: (entry.target ?? "").slice(0, 500),
+      outcome_class: (entry.outcomeClass ?? "").slice(0, 100),
+      error: (entry.error ?? "").slice(0, 1000),
+      created_at: now,
+    }).run()
+  }
+
+  listToolExecutions(
+    engagementId: string,
+    options?: { limit?: number; toolName?: string },
+  ): Array<{
+    id: string
+    engagementId: string
+    toolName: string
+    targetType: string
+    capability: string
+    succeeded: boolean
+    durationMs: number
+    target: string
+    outcomeClass: string
+    error: string
+    createdAt: number
+  }> {
+    const rawLimit = options?.limit ?? 200
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 2000) : 200
+    const toolName = options?.toolName?.trim()
+    type ToolExecRow = {
+      id: string
+      engagementId: string
+      toolName: string
+      targetType: string
+      capability: string
+      succeeded: boolean
+      durationMs: number
+      target: string
+      outcomeClass: string
+      error: string
+      createdAt: number
+    }
+    const read = (db: any): ToolExecRow[] => {
+      const base = db.select().from(tool_execution_log)
+      const filtered = toolName
+        ? base.where(and(eq(tool_execution_log.engagement_id, engagementId), eq(tool_execution_log.tool_name, toolName)))
+        : base.where(eq(tool_execution_log.engagement_id, engagementId))
+      const rows = filtered.orderBy(desc(tool_execution_log.created_at), desc(tool_execution_log.id)).limit(limit).all()
+      return rows.map((r: any) => ({
+        id: r.id,
+        engagementId: r.engagement_id,
+        toolName: r.tool_name,
+        targetType: r.target_type,
+        capability: r.capability,
+        succeeded: Boolean(r.succeeded),
+        durationMs: r.duration_ms,
+        target: r.target ?? "",
+        outcomeClass: r.outcome_class ?? "",
+        error: r.error ?? "",
+        createdAt: r.created_at,
+      }))
+    }
+    const pe = this._getEngagementDb(engagementId)
+    if (pe) {
+      try { return read(pe.drizzle as any) } catch { return [] }
+    }
+    try {
+      return read(this.rootDb as any)
+    } catch {
+      return []
+    }
   }
 
   // ── Evidence (per-engagement DB with fallback) ──
@@ -2940,7 +3046,19 @@ export class EngagementStore implements IEngagementStore {
       columns.push(`${column} = ?`)
       params.push(value)
     }
-    if (patch.status !== undefined) set("status", patch.status)
+    if (patch.status !== undefined) {
+      const existing = pe.db
+        .query("SELECT status FROM task_executions WHERE id = ? AND engagement_id = ?")
+        .get(executionId, engagementId) as { status?: string } | null
+      if (!existing) {
+        throw new Error(`Task execution ${executionId} not found for engagement ${engagementId}`)
+      }
+      const transition = validateExecutionTransition(String(existing.status ?? ""), patch.status)
+      if (!transition.ok) {
+        throw new Error(`Task execution ${executionId}: ${transition.reason}`)
+      }
+      set("status", patch.status)
+    }
     if (patch.workerIdentity !== undefined) set("worker_identity", patch.workerIdentity)
     if (patch.sideEffecting !== undefined) set("side_effecting", patch.sideEffecting ? 1 : 0)
     if (patch.resultReference !== undefined) set("result_reference", patch.resultReference)

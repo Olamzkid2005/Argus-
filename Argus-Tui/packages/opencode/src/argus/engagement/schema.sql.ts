@@ -155,6 +155,12 @@ export const tool_execution_log = sqliteTable("tool_execution_log", {
   capability: text().notNull(),
   succeeded: integer({ mode: "boolean" }).notNull(),
   duration_ms: integer().notNull(),
+  /** Concrete target value (URL/host/IP) for this execution. */
+  target: text().notNull().default(""),
+  /** Typed outcome class (e.g. EXECUTION_COMPLETED, policy_denied). */
+  outcome_class: text().notNull().default(""),
+  /** Failure detail when the execution did not succeed. */
+  error: text().notNull().default(""),
   created_at: integer().notNull().$default(() => Date.now()),
 }, (table) => [
   index("idx_tool_exec_engagement").on(table.engagement_id),

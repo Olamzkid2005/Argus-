@@ -18,6 +18,13 @@ import { existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { buildIntelligenceEnv, resolveIntelligencePython } from "../../tool/argus-intelligence"
+import { EngagementStore } from "../engagement/store"
+
+let _telemetryStore: EngagementStore | undefined
+function telemetryStore(): EngagementStore {
+  if (!_telemetryStore) _telemetryStore = new EngagementStore()
+  return _telemetryStore
+}
 
 function projectRoot(): string {
   let dir = dirname(fileURLToPath(import.meta.url))
@@ -42,6 +49,12 @@ export interface NativeToolActivity {
   outcomeClass?: string
   responseClass?: string
   destinations?: string[]
+  /** Wall-clock duration of the tool call in milliseconds, when known. */
+  durationMs?: number
+  /** Normalized target type (url, host, domain, ip, path, unknown). */
+  targetType?: string
+  /** Tool capability category (recon, scan, exploit, verify, ...). */
+  capability?: string
 }
 
 /** Build the supervision activity payload for one native tool run. */
@@ -135,4 +148,25 @@ export function recordNativeToolActivity(activity: NativeToolActivity): void {
   const payload = buildNativeActivityPayload(activity)
   if (!payload) return
   dispatchSupervisionActivity(payload)
+  // Persist the execution to the engagement's tool_execution_log so tool
+  // activity can be reconstructed locally (was write-only schema, F-07).
+  try {
+    const target = typeof activity.target === "string" ? activity.target : ""
+    const targetType =
+      activity.targetType ??
+      (/^https?:\/\//i.test(target) ? "url" : /^[\d.]+$/.test(target) ? "ip" : target ? "host" : "unknown")
+    telemetryStore().recordToolExecution({
+      engagementId: payload.engagement_id as string,
+      toolName: activity.tool,
+      targetType,
+      capability: activity.capability ?? "",
+      succeeded: Boolean(activity.success) && activity.kind !== "blocked",
+      durationMs: activity.durationMs ?? 0,
+      target,
+      outcomeClass: String(payload.outcome_class ?? ""),
+      error: activity.error ? String(activity.error) : "",
+    })
+  } catch {
+    // Tool execution logging must never break the tool path.
+  }
 }
