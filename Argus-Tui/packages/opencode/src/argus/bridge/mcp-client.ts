@@ -141,19 +141,26 @@ export function normalizeWorkerBudgetStatus(input: unknown): WorkerBudgetStatus 
 /**
  * Resolve the interpreter used to spawn the Python worker.
  *
- * Order: `ARGUS_PYTHON` → the repo virtualenv (`argus-workers/venv`) → bare
- * `python3`.
+ * Order: `ARGUS_PYTHON` → the repo virtualenvs (`argus-workers/venv`, then
+ * `argus-workers/.venv`) → bare `python3`.
  *
  * The venv matters for reproducibility: defaulting to bare `python3` means a
- * run depends on the worker's dependencies happening to be installed on the
- * system interpreter, which is environmental luck rather than a configuration.
+ * run depends on the worker's dependencies (psycopg2 included) happening to be
+ * installed on the system interpreter, which is environmental luck rather than
+ * a configuration. Checkout tooling creates either `venv` or `.venv`, so both
+ * are accepted.
  */
 export function resolveDefaultPython(): string {
   const explicit = process.env.ARGUS_PYTHON?.trim()
   if (explicit) return explicit
 
-  const venv = join(PROJECT_ROOT, "argus-workers", "venv")
-  const candidates = [join(venv, "bin", "python"), join(venv, "Scripts", "python.exe")]
+  const workers = join(PROJECT_ROOT, "argus-workers")
+  const candidates = [
+    join(workers, "venv", "bin", "python"),
+    join(workers, "venv", "Scripts", "python.exe"),
+    join(workers, ".venv", "bin", "python"),
+    join(workers, ".venv", "Scripts", "python.exe"),
+  ]
   for (const candidate of candidates) {
     try {
       accessSync(candidate, constants.X_OK)
@@ -1345,7 +1352,7 @@ export class WorkersBridge {
     // this check never returned true and every fifth phase paid for a full
     // detectDrift().
     const mcpBlocked = new Set(
-      mcpTools.filter((t) => t.disabled || t.available === false).map((t) => t.name),
+      mcpTools.filter((t) => t.disabled || t.available === false || t.pipeline_step === true).map((t) => t.name),
     )
     // Collaboration tools are agent capabilities advertised for discovery;
     // they have no planner registry entry, so they are not drift.
@@ -1382,7 +1389,7 @@ export class WorkersBridge {
     // Collaboration tools are agent capabilities (advertised for discovery),
     // not planner-scheduled scanners, so they have no registry entry.
     const dispatchable = mcpTools.filter(
-      (t) => !t.disabled && t.available !== false && !(t.capabilities ?? []).includes("collaboration"),
+      (t) => !t.disabled && t.available !== false && t.pipeline_step !== true && !(t.capabilities ?? []).includes("collaboration"),
     )
 
     // Detect capability gaps: tools that exist in both but have different capability sets

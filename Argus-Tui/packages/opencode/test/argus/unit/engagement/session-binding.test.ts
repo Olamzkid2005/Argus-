@@ -111,6 +111,24 @@ describe("milestone 1 — engagement identity, session binding and isolation", (
     })
   })
 
+  test("2b. the BB Arena CTF lobby page cannot be bound as a target", async () => {
+    const sessions = new FakeSessions()
+    const id = sessions.seed("ses_lobby") as SessionID
+    const refused = await run(
+      ensureSessionBinding(sessions, id, "https://ctf.blackboxarena.ai/challenges").pipe(Effect.flip),
+    )
+    expect(refused.message).toContain("BB Arena CTF lobby")
+    expect(refused.message).toContain("instance URL")
+    // No binding was written and no engagement was opened.
+    expect(readEngagementBinding(sessions.rows.get("ses_lobby")?.metadata)).toBeUndefined()
+    expect(existsSync(process.env.ARGUS_SPEC_DB!)).toBe(false)
+    // The live instance URL binds normally.
+    const bound = await run(
+      ensureSessionBinding(sessions, id, "https://0008b6099ba4a7c38272.ctfbox.net/"),
+    )
+    expect(bound.target).toBe("https://0008b6099ba4a7c38272.ctfbox.net/")
+  })
+
   // 3. Two simultaneous sessions maintain different engagement identities.
   test("3. two sessions keep independent engagement identities", async () => {
     const sessions = new FakeSessions()

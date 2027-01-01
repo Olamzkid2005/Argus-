@@ -23,6 +23,7 @@
 import { execFile } from "node:child_process"
 import { resolve } from "node:path"
 
+import { resolveDefaultPython } from "../bridge/mcp-client"
 import { PROJECT_ROOT } from "../shared/path"
 import { redactSecrets } from "./redaction"
 import type { RepairRecord } from "./types"
@@ -189,7 +190,7 @@ export async function recordRepairLesson(
   }
 
   const runner = options.runner ?? defaultSpecRunner()
-  const python = options.pythonCommand ?? process.env.ARGUS_PYTHON?.trim() ?? "python3"
+  const python = options.pythonCommand ?? resolveDefaultPython()
   const workersDir = options.workersDir ?? resolve(PROJECT_ROOT, "argus-workers")
   const argv = [
     python,

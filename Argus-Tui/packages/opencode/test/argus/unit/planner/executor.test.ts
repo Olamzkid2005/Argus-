@@ -1,5 +1,10 @@
 import { describe, expect, test, beforeEach } from "bun:test"
 import { InProcessExecutor, CrossToolRateLimiter, ThrottleTracker } from "../../../../src/argus/planner/executor"
+import { ConfigLoader } from "../../../../src/argus/config/loader"
+
+// The configured per-host rate (argus.config.yaml) is the default when no env
+// override is present; tests below read it rather than hardcoding an old fallback.
+const CONFIGURED_LIMIT = ConfigLoader.loadRateLimitingConfig().per_host_requests_per_second
 
 // `executeHybrid` resolves the worker's LLM handoff, and for an `opencode*`
 // provider that means acquiring a real `opencode serve`. Unit tests must not
@@ -1145,7 +1150,7 @@ describe("InProcessExecutor", () => {
 
     test("constructs with default values when no env vars set", () => {
       const limiter = new CrossToolRateLimiter()
-      expect((limiter as any).maxRequests).toBe(50)
+      expect((limiter as any).maxRequests).toBe(CONFIGURED_LIMIT)
       expect((limiter as any).windowMs).toBe(1000)
     })
 
@@ -1156,14 +1161,14 @@ describe("InProcessExecutor", () => {
 
     test("acquire allows up to maxRequests without delay", () => {
       const limiter = new CrossToolRateLimiter()
-      for (let i = 0; i < 50; i++) {
+      for (let i = 0; i < CONFIGURED_LIMIT; i++) {
         expect(limiter.acquire("https://example.com")).toBe(0)
       }
     })
 
     test("acquire returns positive delay when limit is exceeded", () => {
       const limiter = new CrossToolRateLimiter()
-      for (let i = 0; i < 50; i++) {
+      for (let i = 0; i < CONFIGURED_LIMIT; i++) {
         limiter.acquire("https://example.com")
       }
       const delay = limiter.acquire("https://example.com")
@@ -1173,7 +1178,7 @@ describe("InProcessExecutor", () => {
     test("different targets have independent rate limits", () => {
       const limiter = new CrossToolRateLimiter()
       // Saturate target A
-      for (let i = 0; i < 50; i++) {
+      for (let i = 0; i < CONFIGURED_LIMIT; i++) {
         limiter.acquire("target-a")
       }
       // Target B should still get 0 delay
@@ -1184,7 +1189,7 @@ describe("InProcessExecutor", () => {
 
     test("reset clears all windows", () => {
       const limiter = new CrossToolRateLimiter()
-      for (let i = 0; i < 50; i++) {
+      for (let i = 0; i < CONFIGURED_LIMIT; i++) {
         limiter.acquire("example.com")
       }
       expect(limiter.acquire("example.com")).toBeGreaterThanOrEqual(1)
@@ -1257,6 +1262,7 @@ describe("InProcessExecutor", () => {
     })
 
     test("concurrent targets do not interfere with each other", () => {
+      process.env.ARGUS_CROSS_TOOL_RATE_LIMIT = "20"
       const limiter = new CrossToolRateLimiter()
       // Interleave requests to two targets
       for (let i = 0; i < 10; i++) {
@@ -1292,16 +1298,16 @@ describe("InProcessExecutor", () => {
       expect((limiter as any).windowMs).toBe(1000)
     })
 
-    test("invalid limit env var defaults to 50", () => {
+    test("invalid limit env var falls back to configured limit", () => {
       process.env.ARGUS_CROSS_TOOL_RATE_LIMIT = "NaN"
       const limiter = new CrossToolRateLimiter()
-      expect((limiter as any).maxRequests).toBe(50)
+      expect((limiter as any).maxRequests).toBe(CONFIGURED_LIMIT)
     })
 
-    test("negative limit env var defaults to 50", () => {
+    test("negative limit env var falls back to configured limit", () => {
       process.env.ARGUS_CROSS_TOOL_RATE_LIMIT = "-5"
       const limiter = new CrossToolRateLimiter()
-      expect((limiter as any).maxRequests).toBe(50)
+      expect((limiter as any).maxRequests).toBe(CONFIGURED_LIMIT)
     })
 
     test("burst: rapidly acquiring beyond limit is safe", () => {
@@ -1319,7 +1325,7 @@ describe("InProcessExecutor", () => {
       const targets = ["a.com", "b.com", "c.com", "d.com", "e.com"]
       // Saturate all
       for (const t of targets) {
-        for (let i = 0; i < 50; i++) limiter.acquire(t)
+        for (let i = 0; i < CONFIGURED_LIMIT; i++) limiter.acquire(t)
       }
       // All should be delayed
       for (const t of targets) {

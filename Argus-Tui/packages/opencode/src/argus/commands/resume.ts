@@ -893,6 +893,22 @@ export async function resumeCommand(
               })
               if (!begin.started) {
                 if (begin.action === "duplicate") {
+                  // A completed ledger attempt is not proof that THIS phase
+                  // completed. A FAILED/PARTIAL/SKIPPED phase record keeps its
+                  // status: marking it COMPLETED here reported work that never
+                  // ran (F-04).
+                  if (phaseRecord.status === "FAILED" || phaseRecord.status === "PARTIAL" || phaseRecord.status === "SKIPPED") {
+                    const reason = `execution ledger already holds a completed attempt for ${phase.name}, but the phase is ${phaseRecord.status}; refusing to mark it COMPLETED without execution`
+                    const blocked = forceTaskStatus(runtimeTaskStore, engagementId, activeTask.taskId, "BLOCKED", reason)
+                    if (blocked) phaseTasks.set(phase.phaseId, blocked)
+                    phaseRecord.completedAt = new Date().toISOString()
+                    phaseRecord.error = reason
+                    store.savePhase(engagementId, phaseRecord, reexecutes ? { allowReexecution: true, reason } : undefined)
+                    recordDegradation("phase-failed", `${phase.name}: ${reason}`, { phase: phase.name })
+                    emit(`⚠ ${reason}`)
+                    i++
+                    continue
+                  }
                   phaseRecord.status = "COMPLETED"
                   phaseRecord.completedAt = phaseRecord.completedAt ?? new Date().toISOString()
                   store.savePhase(engagementId, phaseRecord, reexecutes ? { allowReexecution: true, reason: "execution already completed" } : undefined)
@@ -1015,8 +1031,13 @@ export async function resumeCommand(
                 evidenceReferences: mergedEvidence,
                 updatedAt: new Date().toISOString(),
               })
+              // The ledger records the outcome the phase actually reached, not
+              // an optimistic COMPLETED for a failed or partial phase (F-04).
               completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
-                status: phaseRecord.status === "SKIPPED" ? "SKIPPED" : "COMPLETED",
+                status: phaseRecord.status === "COMPLETED" ? "COMPLETED" : phaseRecord.status === "SKIPPED" ? "SKIPPED" : "FAILED",
+                ...(phaseRecord.status === "PARTIAL" || phaseRecord.status === "FAILED"
+                  ? { failureDetail: `phase ended ${phaseRecord.status}` }
+                  : {}),
                 resultReference: phase.phaseId,
                 evidenceReferences: mergedEvidence,
               })

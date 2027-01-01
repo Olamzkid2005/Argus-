@@ -95,6 +95,26 @@ export function targetsMatch(a: unknown, b: unknown): boolean {
   return ha === hb
 }
 
+/** Hosts that serve the BB Arena CTF lobby, not a lab instance. */
+const CTF_LOBBY_HOSTS = new Set(["ctf.blackboxarena.ai", "www.ctf.blackboxarena.ai"])
+
+/**
+ * Refuse the BB Arena CTF lobby page as a binding target.
+ *
+ * The lobby page is only where a lab is started. The lab link changes on every
+ * Start, and a session binding is tied to one exact host. Binding the lobby
+ * makes every tool call on the real instance host fail the target check.
+ */
+export function ctfLobbyTargetError(target: unknown): string | undefined {
+  const host = targetHost(target).replace(/:\d+$/, "")
+  if (!CTF_LOBBY_HOSTS.has(host)) return undefined
+  return (
+    `target '${String(target ?? "").trim()}' is the BB Arena CTF lobby page, not a lab instance. ` +
+    "Open the Labs page with browse, start the lab, and pass the live instance URL " +
+    "(https://<20-hex>.ctfbox.net/) as the target instead. If the lab host changed, start a new session."
+  )
+}
+
 function asBindingError(error: unknown): EngagementBindingError {
   return error instanceof EngagementBindingError
     ? error
@@ -344,6 +364,10 @@ export function bindSessionEngagement(
       catch: asBindingError,
     })
     const explicitTarget = typeof input.target === "string" ? input.target.trim() : ""
+    const explicitLobbyError = ctfLobbyTargetError(explicitTarget)
+    if (explicitLobbyError) {
+      return yield* Effect.fail(new EngagementBindingError(explicitLobbyError))
+    }
     const record = lookupRunEngagement(engagementId)
     if (!record.found) {
       return yield* Effect.fail(
@@ -366,6 +390,10 @@ export function bindSessionEngagement(
             "a caller-supplied target cannot substitute for it. Refusing the binding.",
         ),
       )
+    }
+    const recordLobbyError = ctfLobbyTargetError(recordTarget)
+    if (recordLobbyError) {
+      return yield* Effect.fail(new EngagementBindingError(recordLobbyError))
     }
     if (explicitTarget && !targetsMatch(explicitTarget, recordTarget)) {
       return yield* Effect.fail(
@@ -431,6 +459,11 @@ export function ensureSessionBinding(
             "or start a dedicated workflow with /assess.",
         ),
       )
+    }
+    // Free-form binding must name the live lab instance, never the lobby page.
+    const lobbyError = ctfLobbyTargetError(wanted)
+    if (lobbyError) {
+      return yield* Effect.fail(new EngagementBindingError(lobbyError))
     }
     const key = String(sessionID)
     let pending = creationLocks.get(key)

@@ -17,6 +17,8 @@ import { selectSkillsForPhase } from "../skills/planner-bridge"
 import { renderPlanningSkillGuidance } from "../skills/sanitize"
 import type { LoadedSkill, SkillReference } from "../skills/types"
 import { runBlitzPhase, type BlitzObserver } from "./blitz-phase"
+import { ConfigLoader } from "../config/loader"
+import { recordEngagementSkillActivation } from "../engagement/skill-activation"
 import { reportInternalFailure } from "../self-maintenance"
 import { verificationResultFromBlitzProof } from "../engagement/blitz-proof"
 import { proofSupportsVerifiedClaim } from "../browser/proof"
@@ -199,15 +201,30 @@ export class CrossToolRateLimiter {
   private readonly windowMs: number
 
   constructor() {
+    let configuredLimit = 50
+    try {
+      configuredLimit = ConfigLoader.loadRateLimitingConfig().per_host_requests_per_second
+    } catch {
+      // Malformed config is reported by its own loader; keep the default cap.
+    }
     const rawLimit = process.env.ARGUS_CROSS_TOOL_RATE_LIMIT
-    const parsedLimit = rawLimit ? Number(rawLimit) : NaN
-    this.maxRequests = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 50
+    if (rawLimit !== undefined && rawLimit !== "") {
+      const parsedLimit = Number(rawLimit)
+      // A valid non-negative env value wins over YAML; 0 disables limiting.
+      this.maxRequests =
+        Number.isFinite(parsedLimit) && parsedLimit >= 0
+          ? parsedLimit
+          : configuredLimit
+    } else {
+      this.maxRequests = configuredLimit
+    }
     const parsedWindow = Number(process.env.ARGUS_CROSS_TOOL_RATE_WINDOW_MS)
     this.windowMs = Number.isFinite(parsedWindow) && parsedWindow > 0 ? parsedWindow : 1000
   }
 
   /** Acquire a slot for the given target. Returns delay needed (ms), or 0 if allowed. */
   acquire(target: string): number {
+    if (this.maxRequests <= 0) return 0
     const now = Date.now()
     const windowStart = now - this.windowMs
 
@@ -591,6 +608,7 @@ export class InProcessExecutor implements PhaseExecutor {
   private blitzPhaseDegradations: string[] = []
   /** Cross-tool rate limiter (blocker 44). */
   private rateLimiter: CrossToolRateLimiter = new CrossToolRateLimiter()
+  private receiptedSkills = new Set<string>()
   /** Target throttle tracker for 429/503 backoff (blocker 45). */
   private throttleTracker: ThrottleTracker = new ThrottleTracker()
   /** Phase-relative max duration per phase (env ARGUS_MAX_PHASE_DURATION_MS, default 30 min). */
@@ -610,6 +628,15 @@ export class InProcessExecutor implements PhaseExecutor {
   private assessmentStartTime: number = 0
   /** Per-phase deadline (set at phase start). Used in both execute() and executeHybrid(). */
   private phaseDeadline: number = 0
+  /** Per-task wall-clock deadline (epoch ms); 0 means not set. */
+  private taskDeadline: number = 0
+  /** Per-task wall-clock budget (env ARGUS_TASK_WALL_CLOCK_MS, default 30 min). */
+  private maxTaskDurationMs: number = (() => {
+    const raw = process.env.ARGUS_TASK_WALL_CLOCK_MS
+    if (raw === undefined || raw === "") return 1_800_000
+    const n = Number(raw)
+    return Number.isFinite(n) && n > 0 ? n : 1_800_000
+  })()
 
   /**
    * Tool runs that returned unstructured text with no parsed findings. These
@@ -644,6 +671,20 @@ export class InProcessExecutor implements PhaseExecutor {
       return `Phase exceeded ${this.maxPhaseDurationMs}ms timeout`
     }
     return null
+  }
+
+  /** Check if the current task has exceeded its wall-clock deadline. */
+  private checkTaskTimeout(): string | null {
+    if (this.taskDeadline > 0 && Date.now() > this.taskDeadline) {
+      return `Task exceeded ${this.maxTaskDurationMs}ms wall-clock deadline`
+    }
+    return null
+  }
+
+  /** Remaining task wall-clock budget, or null when no deadline is active. */
+  private taskDeadlineRemainingMs(): number | null {
+    if (this.taskDeadline <= 0) return null
+    return this.taskDeadline - Date.now()
   }
 
   /** Cached `agent_init` LLM block; `null` means "resolved as unavailable". */
@@ -791,6 +832,13 @@ export class InProcessExecutor implements PhaseExecutor {
       }
     }      // Phase-level timeout (blocker 35) — set deadline for this phase
     this.phaseDeadline = Date.now() + this.maxPhaseDurationMs
+    // Task-level wall-clock deadline: use the runner-provided absolute deadline
+    // when present so the runner and the tool invocation path share one clock.
+    const configuredDeadline = (phase.config as { deadlineAt?: unknown } | undefined)?.deadlineAt
+    this.taskDeadline =
+      typeof configuredDeadline === "number" && Number.isFinite(configuredDeadline)
+        ? configuredDeadline
+        : Date.now() + this.maxTaskDurationMs
     // Reset cross-tool rate limiter and throttle tracker at phase start (blockers 44, 45)
     this.rateLimiter.reset()
     this.throttleTracker.reset()
@@ -842,6 +890,10 @@ export class InProcessExecutor implements PhaseExecutor {
       if (execOptions.verbose) console.log(`[executor] Phase ${phase.phaseId}: hybrid (LLM-driven) execution`)
       return this.withBlitzDegradations(await this.executeHybrid(phase, execOptions))
     }
+
+    // F-08: deterministic phases receive planner-selected skill guidance too;
+    // persist the load receipt now that the phase passed its gates.
+    await this.recordPhaseSkillReceipts(phase, this.resolvePhaseSkills(phase).skills, "phase skill guidance loaded")
 
     this.phaseCount++
     if (execOptions.verbose) {
@@ -1260,6 +1312,55 @@ export class InProcessExecutor implements PhaseExecutor {
    * as a problem and the phase continues without skill guidance — never with a
    * substituted document.
    */
+  /**
+   * F-08: record `skill_invocations` receipts for library skills the planner /
+   * executor actually loads and delivers for an engagement-bound phase.
+   * Best-effort: a receipt failure never blocks phase execution.
+   */
+  private async recordPhaseSkillReceipts(
+    phase: PhaseExecutionRequest,
+    skills: LoadedSkill[],
+    reason: string,
+  ): Promise<void> {
+    const cfg = phase.config as { engagementId?: unknown; role?: unknown; sessionId?: unknown } | undefined
+    const engagementId = typeof cfg?.engagementId === "string" ? cfg.engagementId.trim() : ""
+    if (!engagementId || skills.length === 0) return
+    const role = typeof cfg?.role === "string" && cfg.role.trim() ? cfg.role.trim() : "authority-coordinator"
+    const sessionId =
+      (typeof cfg?.sessionId === "string" && cfg.sessionId.trim()) ||
+      (process.env.OPENCODE_RUN_ID ?? "").trim() ||
+      engagementId
+    await Promise.all(
+      skills.map(async (skill) => {
+        const key = `${engagementId}:${phase.phaseId}:${skill.ref.id}`
+        if (this.receiptedSkills.has(key)) return
+        this.receiptedSkills.add(key)
+        try {
+          const receipt = await recordEngagementSkillActivation(
+            {
+              engagementId,
+              skillId: skill.ref.id,
+              sessionId,
+              role,
+              phase: phase.phaseId || "recon",
+              reason: skill.ref.reason || reason,
+            },
+            { timeoutMs: 5_000 },
+          )
+          if (!receipt.recorded) {
+            this.receiptedSkills.delete(key)
+            console.warn(`[executor] skill activation receipt failed for ${skill.ref.id}: ${receipt.error ?? "unknown error"}`)
+          }
+        } catch (error) {
+          this.receiptedSkills.delete(key)
+          console.warn(
+            `[executor] skill activation receipt failed for ${skill.ref.id}: ${(error as Error).message}`,
+          )
+        }
+      }),
+    )
+  }
+
   private resolvePhaseSkills(phase: PhaseExecutionRequest): { skills: LoadedSkill[]; problems: string[] } {
     const raw = (phase.config as { skills?: unknown } | undefined)?.skills
     if (!Array.isArray(raw) || raw.length === 0) return { skills: [], problems: [] }
@@ -1530,6 +1631,7 @@ export class InProcessExecutor implements PhaseExecutor {
         durationMs: Date.now() - startTime,
       }
     }
+    await this.recordPhaseSkillReceipts(phase, skillContext.skills, "phase skill delivered")
     const hypotheses = session.hypotheses ?? []
 
     let done = false
@@ -1576,6 +1678,7 @@ export class InProcessExecutor implements PhaseExecutor {
         if (updates.skills.length > 0) {
           skillUpdates = updates.skills.map(toWorkerSkill)
           for (const skill of updates.skills) deliveredSkillIds.add(skill.ref.id)
+          await this.recordPhaseSkillReceipts(phase, updates.skills, "phase skill update delivered")
         }
       }
       skillFingerprint = fingerprint
@@ -1732,8 +1835,8 @@ export class InProcessExecutor implements PhaseExecutor {
         ? ` (planned target '${plannedTarget}' normalized to authorized '${phase.target}')`
         : ""
 
-      // 3b. Check phase timeout before executing next tool (blocker 35)
-      const pto = this.checkPhaseTimeout()
+      // 3b. Check phase and task deadlines before executing next tool.
+      const pto = this.checkTaskTimeout() ?? this.checkPhaseTimeout()
       if (pto) {
         errors.push(pto)
         break
@@ -2380,10 +2483,19 @@ export class InProcessExecutor implements PhaseExecutor {
           }
         }
 
+        // Task wall-clock deadline: never start a tool call with no time left,
+        // and bound the call timeout by the remaining task budget.
+        const taskTimeoutErr = this.checkTaskTimeout()
+        if (taskTimeoutErr) {
+          if (execOptions.verbose) console.log(`[executor]  ⛔ ${taskTimeoutErr} — stopping tool loop`)
+          return { findings, errors: [taskTimeoutErr], failFast: true }
+        }
+        const remainingTaskMs = this.taskDeadlineRemainingMs()
+        const effectiveTimeout = remainingTaskMs === null ? toolTimeout : Math.max(1, Math.min(toolTimeout, remainingTaskMs))
         const result = await this.bridge.callTool(
           tool.name,
           toolArgs,
-          toolTimeout,
+          effectiveTimeout,
           execOptions.cacheMode,
           phase.config?.engagementId as string | undefined,
           { phase: phase.name, capability: String(cap) },
@@ -2393,10 +2505,10 @@ export class InProcessExecutor implements PhaseExecutor {
 
         if (execOptions.verbose) console.log(`[executor]    Result: success=${result.success}, duration=${result.durationMs}ms`)
 
-        // Check phase timeout before processing results (blocker 35)
-        const timeoutErr = this.checkPhaseTimeout()
+        // Check task/phase timeout before processing results (blocker 35)
+        const timeoutErr = this.checkTaskTimeout() ?? this.checkPhaseTimeout()
         if (timeoutErr) {
-          if (execOptions.verbose) console.log(`[executor]  ⛔ Phase timeout reached — stopping tool loop`)
+          if (execOptions.verbose) console.log(`[executor]  ⛔ Timeout reached — stopping tool loop`)
           return { findings, errors: [timeoutErr], failFast: true }
         }
 

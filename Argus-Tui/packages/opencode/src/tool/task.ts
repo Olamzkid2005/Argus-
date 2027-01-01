@@ -12,6 +12,7 @@ import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import { Permission } from "@/permission"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
+import { ConfigLoader } from "@/argus/config/loader"
 import { REGISTRY_TOOL_SPECS } from "./argus-tools.specs.generated"
 import { Cause, Effect, Exit, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
@@ -563,17 +564,92 @@ export const TaskTool = Tool.define(
         }),
       )
 
+    // F-14: unbound sessions have no collaboration authority row, so enforce
+    // the same depth/direct-child caps locally from session rows and config.
+    const localDelegationConfig = () => {
+      let maxDepth = 3
+      let maxChildren = 5
+      try {
+        const cfg = ConfigLoader.loadDelegationConfig()
+        maxDepth = cfg.max_depth
+        maxChildren = cfg.max_direct_children
+      } catch {
+        // Malformed delegation config falls back to defaults; the loader reports it.
+      }
+      const envDepth = process.env.ARGUS_DELEGATION_MAX_DEPTH
+      if (envDepth !== undefined && envDepth.trim() !== "") {
+        const parsed = Number(envDepth)
+        if (Number.isFinite(parsed) && parsed >= 0) maxDepth = Math.floor(parsed)
+      }
+      const envChildren = process.env.ARGUS_DELEGATION_MAX_DIRECT_CHILDREN
+      if (envChildren !== undefined && envChildren.trim() !== "") {
+        const parsed = Number(envChildren)
+        if (Number.isFinite(parsed) && parsed >= 1) maxChildren = Math.floor(parsed)
+      }
+      return { maxDepth, maxChildren }
+    }
+
+    const enforceLocalDelegation = (input: {
+      parentID: SessionID
+      excludeChildID?: string
+    }) =>
+      Effect.gen(function* () {
+        const { maxDepth, maxChildren } = localDelegationConfig()
+        const parent = yield* sessions
+          .get(input.parentID)
+          .pipe(Effect.catch(() => Effect.succeed(undefined)))
+        if (!parent) return
+        let parentDepth = 0
+        let current = parent
+        let guard = 0
+        while (current?.parentID && guard < 100) {
+          const up = yield* sessions
+            .get(current.parentID)
+            .pipe(Effect.catch(() => Effect.succeed(undefined)))
+          if (!up) break
+          parentDepth += 1
+          current = up
+          guard += 1
+        }
+        const childDepth = parentDepth + 1
+        if (childDepth > maxDepth) {
+          return yield* Effect.fail(
+            new Error(
+              `delegation depth ${childDepth} exceeds configured maximum depth ${maxDepth}`,
+            ),
+          )
+        }
+        const children = yield* sessions
+          .children(input.parentID)
+          .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.Info[])))
+        const active = children.filter(
+          (item) =>
+            String(item.id) !== String(input.excludeChildID ?? "") &&
+            !(item as { time?: { archived?: number } }).time?.archived,
+        )
+        if (active.length >= maxChildren) {
+          return yield* Effect.fail(
+            new Error(
+              `parent ${input.parentID} already has ${active.length} direct children; configured maximum is ${maxChildren}`,
+            ),
+          )
+        }
+      })
+
     const startMonitor = Effect.fn("TaskTool.startMonitor")(function* (input: {
       taskId: SessionID
       engagementId: string
       limits: SubagentLimits
       ops?: TaskPromptOps
     }) {
-      if (!input.engagementId || !supervisionEnabled()) return
+      const canSupervise = Boolean(input.engagementId) && supervisionEnabled()
       const heartbeat = input.limits.heartbeatMs > 0 ? input.limits.heartbeatMs : input.limits.evaluationIntervalMs
       const evaluation = input.limits.evaluationIntervalMs > 0 ? input.limits.evaluationIntervalMs : input.limits.heartbeatMs
       const tickMs = Math.max(10, Math.min(heartbeat || 10_000, evaluation || 10_000))
       const loop = Effect.gen(function* () {
+        const startedAt = Date.now()
+        let lastProgressAt = startedAt
+        let lastProgressKey = ""
         while (true) {
           yield* Effect.sleep(`${tickMs} millis`)
           const info = yield* background.get(input.taskId)
@@ -596,53 +672,91 @@ export const TaskTool = Tool.define(
               snapshot.blockers,
               snapshot.flags,
             ].some((items) => items.length > 0)
-          if (hasProgress) {
+          const progressKey = hasProgress ? JSON.stringify(snapshot) : ""
+          if (progressKey && progressKey !== lastProgressKey) {
+            lastProgressKey = progressKey
+            lastProgressAt = Date.now()
+          }
+          const now = Date.now()
+          let localReason = ""
+          if (input.limits.hardRuntimeMs > 0 && now - startedAt >= input.limits.hardRuntimeMs) {
+            localReason = "hard_runtime_limit"
+          } else if (
+            input.limits.stagnationMs > 0 &&
+            now - lastProgressAt >= input.limits.stagnationMs
+          ) {
+            localReason = "stagnation"
+          }
+          if (canSupervise && hasProgress) {
             yield* bridgeBestEffort("progress", {
               engagement_id: input.engagementId,
               task_id: input.taskId,
               snapshot,
             })
           }
-          const supervised = yield* bridgeBestEffort("supervise", {
-            engagement_id: input.engagementId,
-            task_id: input.taskId,
-            limits: limitsPayload(input.limits),
-          })
-          if (!supervised?.found) continue
-          const action = String(supervised.action || "continue")
-          if (action === "checkpoint" && supervised.checkpoint_required) {
-            yield* bridgeBestEffort("checkpoint", {
-              engagement_id: input.engagementId,
-              task_id: input.taskId,
-              reason: String(supervised.reason || "scheduled"),
-              snapshot,
-            })
-            continue
+          const supervised = canSupervise
+            ? yield* bridgeBestEffort("supervise", {
+                engagement_id: input.engagementId,
+                task_id: input.taskId,
+                limits: limitsPayload(input.limits),
+              })
+            : undefined
+          if (canSupervise && supervised?.found) {
+            const action = String(supervised.action || "continue")
+            if (action === "checkpoint" && supervised.checkpoint_required) {
+              yield* bridgeBestEffort("checkpoint", {
+                engagement_id: input.engagementId,
+                task_id: input.taskId,
+                reason: String(supervised.reason || "scheduled"),
+                snapshot,
+              })
+              continue
+            }
+            if (action === "terminate" || action === "replace") {
+              const finalMsgs = yield* sessions
+                .messages({ sessionID: input.taskId, limit: 40 })
+                .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
+              const finalSnapshot = buildProgressSnapshot({ messages: finalMsgs, status: "running" })
+              yield* bridgeBestEffort("checkpoint", {
+                engagement_id: input.engagementId,
+                task_id: input.taskId,
+                reason: String(supervised.reason || action),
+                snapshot: finalSnapshot,
+              })
+              yield* background.cancel(input.taskId).pipe(Effect.ignore)
+              if (input.ops) yield* input.ops.cancel(input.taskId).pipe(Effect.ignore)
+              yield* bridgeBestEffort("terminate", {
+                engagement_id: input.engagementId,
+                task_id: input.taskId,
+                reason: action === "terminate" ? String(supervised.reason || "hard_runtime_limit") : "stagnation",
+                detail: `supervisor action=${action} reason=${String(supervised.reason || "")}`,
+              })
+              yield* collaborationBestEffort("cancelled", {
+                engagement_id: input.engagementId,
+                session_id: input.taskId,
+                reason: action === "terminate" ? String(supervised.reason || "hard_runtime_limit") : "stagnation",
+              })
+              return
+            }
           }
-          if (action === "terminate" || action === "replace") {
-            const finalMsgs = yield* sessions
-              .messages({ sessionID: input.taskId, limit: 40 })
-              .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
-            const finalSnapshot = buildProgressSnapshot({ messages: finalMsgs, status: "running" })
-            yield* bridgeBestEffort("checkpoint", {
-              engagement_id: input.engagementId,
-              task_id: input.taskId,
-              reason: String(supervised.reason || action),
-              snapshot: finalSnapshot,
-            })
+          // Local watchdog: caps always apply, including unbound sessions and
+          // runs where the supervision bridge is unavailable/disabled.
+          if (localReason && !(canSupervise && supervised?.found)) {
             yield* background.cancel(input.taskId).pipe(Effect.ignore)
             if (input.ops) yield* input.ops.cancel(input.taskId).pipe(Effect.ignore)
-            yield* bridgeBestEffort("terminate", {
-              engagement_id: input.engagementId,
-              task_id: input.taskId,
-              reason: action === "terminate" ? String(supervised.reason || "hard_runtime_limit") : "stagnation",
-              detail: `supervisor action=${action} reason=${String(supervised.reason || "")}`,
-            })
-            yield* collaborationBestEffort("cancelled", {
-              engagement_id: input.engagementId,
-              session_id: input.taskId,
-              reason: action === "terminate" ? String(supervised.reason || "hard_runtime_limit") : "stagnation",
-            })
+            if (input.engagementId) {
+              yield* bridgeBestEffort("terminate", {
+                engagement_id: input.engagementId,
+                task_id: input.taskId,
+                reason: localReason,
+                detail: `local watchdog reason=${localReason}`,
+              })
+              yield* collaborationBestEffort("cancelled", {
+                engagement_id: input.engagementId,
+                session_id: input.taskId,
+                reason: localReason,
+              })
+            }
             return
           }
         }
@@ -1240,14 +1354,12 @@ export const TaskTool = Tool.define(
             if (existing.status === "running") {
               const resumed = yield* resolveValidatedEngagement(sessions, ctx.sessionID)
               const resumeEngagement = resumed.kind === "bound" ? resumed.binding.engagementId : ""
-              if (resumeEngagement) {
-                yield* startMonitor({
-                  taskId: SessionID.make(params.task_id),
-                  engagementId: resumeEngagement,
-                  limits: limitsFromParams(params),
-                  ops: ctx.extra?.promptOps as TaskPromptOps | undefined,
-                })
-              }
+              yield* startMonitor({
+                taskId: SessionID.make(params.task_id),
+                engagementId: resumeEngagement,
+                limits: limitsFromParams(params),
+                ops: ctx.extra?.promptOps as TaskPromptOps | undefined,
+              })
               const waited = yield* background.wait({ id: params.task_id, timeout: waitTimeout(params) })
               if (waited.timedOut) {
                 return {
@@ -1354,6 +1466,9 @@ export const TaskTool = Tool.define(
         ...(next.permission.some((rule) => rule.permission === "todowrite") ? {} : { todowrite: false }),
         ...(next.permission.some((rule) => rule.permission === id) ? {} : { task: false }),
         ...Object.fromEntries((cfg.experimental?.primary_tools ?? []).map((item) => [item, false])),
+      }
+      if (!session && !engagementId) {
+        yield* enforceLocalDelegation({ parentID: ctx.sessionID })
       }
       const nextSession =
         session ??

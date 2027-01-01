@@ -1177,7 +1177,32 @@ export function Prompt(props: PromptProps) {
     // Creating one here navigated to the session route 50ms later, which beat
     // the assessment's own navigation to the scan route: the scan then ran to
     // completion with the screen showing an empty chat.
-    const assessment = await argusAssessmentInput(inputText)
+    let assessment = await argusAssessmentInput(inputText)
+    // Natural-language assessment requests are offered, never silently turned
+    // into a chat turn or an unconfirmed scan. The user must confirm first.
+    if (
+      !assessment &&
+      process.env.ARGUS_MODE === "1" &&
+      store.mode !== "shell" &&
+      !inputText.trimStart().startsWith("/")
+    ) {
+      const { classify } = await import("@/argus/intent-classifier")
+      const intent = classify(inputText)
+      if (intent.type === "assessment") {
+        const { DialogConfirm } = await import("@tui/ui/dialog-confirm")
+        const confirmed = await DialogConfirm.show(
+          dialog,
+          "Start security assessment?",
+          `This looks like an assessment request for ${intent.target}. Start an assessment run?`,
+        )
+        if (confirmed) {
+          assessment = {
+            cmd: "assess",
+            arg: `${intent.target}${intent.useLLM ? "" : " --deterministic"}`,
+          }
+        }
+      }
+    }
     if (assessment) {
       const { parseAssessmentArgs } = await import("@/argus/assessment/service")
       if (!parseAssessmentArgs(assessment.arg).target) {

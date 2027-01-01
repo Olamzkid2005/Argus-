@@ -26,6 +26,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "fs"
 import { homedir } from "os"
 import { join } from "path"
 
+import { resolveDefaultPython } from "../bridge/mcp-client"
 import { PROJECT_ROOT } from "../shared/path"
 
 export interface RunContext {
@@ -103,10 +104,15 @@ function runFile(): string {
   return join(dataDir(), "run-engagement.json")
 }
 
-/** Python for the helper: the worker interpreter when one is configured. */
+/**
+ * Python for the helper: the same interpreter the MCP worker uses.
+ *
+ * The scope resolver imports the worker's database layer (psycopg2), so a bare
+ * `python3` without the worker virtualenv makes the authorization record
+ * unreadable and every target is denied.
+ */
 function pythonCommand(): string {
-  const configured = process.env.ARGUS_PYTHON?.trim()
-  return configured && configured.length > 0 ? configured : "python3"
+  return resolveDefaultPython()
 }
 
 function helperEnv(): NodeJS.ProcessEnv {

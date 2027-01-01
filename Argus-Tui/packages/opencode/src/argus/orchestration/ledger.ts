@@ -22,13 +22,21 @@ export interface StartDecisionInput {
   idempotencyKey: string
   existingAttempts: TaskExecutionRecord[]
   sideEffecting?: boolean
+  /**
+   * Total attempt budget across resumes. When set, attempts already recorded
+   * (and the persisted task attempt_count) count against it, so a re-run of
+   * the same task cannot retry forever.
+   */
+  maxAttempts?: number
+  /** Persisted assessment_tasks.attempt_count, when available. */
+  attemptCount?: number
 }
 
 export type ExecutionStartDecision =
   | { action: "execute"; attemptNumber: number }
   | { action: "duplicate"; attempt: TaskExecutionRecord }
   | { action: "reconcile"; attempt?: TaskExecutionRecord; reason: string }
-  | { action: "blocked"; attempt: TaskExecutionRecord; reason: string }
+  | { action: "blocked"; attempt?: TaskExecutionRecord; reason: string }
 
 export function nextAttemptNumber(existingAttempts: TaskExecutionRecord[], idempotencyKey: string): number {
   const matching = existingAttempts.filter((attempt) => attempt.idempotencyKey === idempotencyKey)
@@ -78,6 +86,19 @@ export function decideExecutionStart(input: StartDecisionInput): ExecutionStartD
     }
   }
 
+  // Total attempt budget: attempts persisted from earlier runs (and the task's
+  // persisted attempt_count) count against the budget, so resuming a run
+  // cannot bypass the retry bound.
+  const usedAttempts = Math.max(matching.length, input.attemptCount ?? 0)
+  if (input.maxAttempts !== undefined && input.maxAttempts > 0 && usedAttempts >= input.maxAttempts) {
+    const latest = matching[matching.length - 1] ?? input.existingAttempts[input.existingAttempts.length - 1]
+    return {
+      action: "blocked",
+      ...(latest ? { attempt: latest } : {}),
+      reason: `total attempt budget exhausted (${usedAttempts}/${input.maxAttempts})`,
+    }
+  }
+
   // A side-effecting execution has no external idempotency guarantee: no
   // prior attempt exists for this key, so a first attempt may proceed. Any
   // later attempt only reaches here when earlier ones are known failures.
@@ -103,6 +124,8 @@ export interface BeginExecutionParams {
   idempotencyKey: string
   workerIdentity?: string
   sideEffecting?: boolean
+  /** Total attempt budget across resumes for this task. */
+  maxAttempts?: number
   now?: Date
 }
 
@@ -126,6 +149,8 @@ export function beginTaskExecution(
     idempotencyKey: params.idempotencyKey,
     existingAttempts,
     sideEffecting: params.sideEffecting,
+    maxAttempts: params.maxAttempts,
+    attemptCount: task.attemptCount,
   })
   if (decision.action === "duplicate") {
     return { started: false, action: "duplicate", attempt: decision.attempt, reason: "idempotency key already completed" }
@@ -134,7 +159,12 @@ export function beginTaskExecution(
     return { started: false, action: "reconcile", attempt: decision.attempt, reason: decision.reason }
   }
   if (decision.action === "blocked") {
-    return { started: false, action: "blocked", attempt: decision.attempt, reason: decision.reason }
+    return {
+      started: false,
+      action: "blocked",
+      ...(decision.attempt ? { attempt: decision.attempt } : {}),
+      reason: decision.reason,
+    }
   }
 
   const now = (params.now ?? new Date()).toISOString()

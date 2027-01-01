@@ -57,6 +57,7 @@ import {
   evidenceRefs,
 } from "./orchestration/runtime"
 import { beginTaskExecution, completeTaskExecution } from "./orchestration/ledger"
+import { reconcileTaskLedgersAtRunStart } from "./orchestration/ledger-reconciliation"
 import { classifyFailure, decideRecovery } from "./orchestration/failure"
 import { evaluateCompletionContract, summarizeTaskOutcomes, type TaskEvidenceRecord } from "./orchestration/completion"
 import { selectSchedulableTasks, type ScheduleConstraints } from "./orchestration/scheduler"
@@ -66,6 +67,24 @@ import { acquireEngagementLease, type EngagementLease } from "./orchestration/ow
  * Any response (even 4xx/5xx) counts as alive — only transport failure fails.
  * Bounded by `timeoutMs`; never throws.
  */
+function resolveTaskWallClockMs(): number {
+  const raw = process.env.ARGUS_TASK_WALL_CLOCK_MS
+  if (raw === undefined || raw === "") return 1_800_000
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 1_800_000
+}
+
+function resolveTaskMaxTotalAttempts(): number {
+  const raw = process.env.ARGUS_TASK_MAX_TOTAL_ATTEMPTS
+  if (raw === undefined || raw === "") return 4
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 4
+}
+
+function isTaskDeadlineError(message: string): boolean {
+  return /wall-clock deadline/i.test(message)
+}
+
 async function targetResponds(target: string, timeoutMs: number): Promise<boolean> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
@@ -642,31 +661,41 @@ export class WorkflowRunner {
     emit({ type: "verification_start", phaseId: "", total: toVerify.length })
 
     const runner = new VerificationRunner()
+    const evidenceStore = this.deps?.store ?? new EngagementStore()
+    const ownsEvidenceStore = !this.deps?.store
     const evidenceCollector = new EvidenceCollector(StoragePaths.evidenceDir, ConfigLoader.loadEvidenceConfig())
+    if (typeof evidenceCollector.setEvidenceStore === "function") {
+      evidenceCollector.setEvidenceStore(evidenceStore)
+    }
     // Evidence is protected whenever its engagement database is protected.
     // Without this wiring verification artifacts for an encrypted engagement
     // were still written to disk in plaintext.
-    {
-      const evidenceStore = this.deps?.store ?? new EngagementStore()
-      try {
-        const evidenceEng = evidenceStore.getEngagement(engagementId)
-        if (evidenceEng && evidenceEng.storageVersion >= 3) {
-          evidenceCollector.setEncryption(engagementId)
-        }
-      } finally {
-        if (!this.deps?.store) (evidenceStore as EngagementStore).close?.()
-      }
+    let evidenceEng
+    try {
+      evidenceEng = evidenceStore.getEngagement(engagementId)
+    } catch (error) {
+      if (ownsEvidenceStore) (evidenceStore as EngagementStore).close?.()
+      throw error
+    }
+    if (evidenceEng && evidenceEng.storageVersion >= 3) {
+      evidenceCollector.setEncryption(engagementId)
     }
     // Verification reuses the run's authenticated browser. The engine is
     // authorized by the engagement's resolved scope and, where the platform
     // supports it, confined by the attested egress boundary; both layers get
     // the same entries. The session is stopped in the finally below on every
     // exit path (including a thrown verifier or a cancellation).
-    const managed = await (this.deps?.openManagedBrowser ?? openManagedBrowser)({
-      engagementId,
-      target,
-      targetSource: options?.targetSource ?? "engagement",
-    })
+    let managed: Awaited<ReturnType<typeof openManagedBrowser>> | null = null
+    try {
+      managed = await (this.deps?.openManagedBrowser ?? openManagedBrowser)({
+        engagementId,
+        target,
+        targetSource: options?.targetSource ?? "engagement",
+      })
+    } catch (error) {
+      if (ownsEvidenceStore) (evidenceStore as EngagementStore).close?.()
+      throw error
+    }
     const engine = managed.engine
     const updated: NormalizedFinding[] = []
     try {
@@ -997,7 +1026,11 @@ export class WorkflowRunner {
 
       return updated
     } finally {
-      await managed.stop()
+      try {
+        if (managed) await managed.stop()
+      } finally {
+        if (ownsEvidenceStore) (evidenceStore as EngagementStore).close?.()
+      }
     }
   }
 
@@ -2001,6 +2034,53 @@ export class WorkflowRunner {
         for (const [pid, task] of ensurePhaseTasks(runtimeTaskStore, { engagementId, plan })) {
           phaseTasks.set(pid, task)
         }
+        // C4: reconcile the TS assessment ledger with the coordination
+        // ledger at run start and record per-phase divergence. Read-only.
+        const ledgerReconciliation = await reconcileTaskLedgersAtRunStart({ engagementId })
+        if (ledgerReconciliation.report?.divergent) {
+          const report = ledgerReconciliation.report
+          const phaseSummary = (report.by_phase ?? [])
+            .filter((bucket) => Number(bucket.divergence_count ?? 0) > 0)
+            .map(
+              (bucket) =>
+                `${String(bucket.phase)}: ${Number(bucket.divergence_count ?? 0)} divergence(s)`,
+            )
+            .join("; ")
+          emit(
+            `⚠ Task ledger divergence for ${engagementId}: ${report.divergence_count} divergence(s)` +
+              (phaseSummary ? ` (${phaseSummary})` : ""),
+          )
+          try {
+            store.appendAuditLog(
+              engagementId,
+              "TASK_LEDGER_DIVERGENCE",
+              JSON.stringify({
+                divergence_count: report.divergence_count,
+                phase_divergence_count: report.phase_divergence_count ?? 0,
+                by_phase: (report.by_phase ?? []).filter(
+                  (bucket) => Number(bucket.divergence_count ?? 0) > 0,
+                ),
+                divergences: report.divergences.slice(0, 20),
+              }),
+            )
+          } catch {
+            // audit logging is best-effort
+          }
+        } else if (ledgerReconciliation.error) {
+          Log.Default.warn("task ledger reconciliation failed", {
+            engagement: engagementId,
+            error: ledgerReconciliation.error,
+          })
+          try {
+            store.appendAuditLog(
+              engagementId,
+              "TASK_LEDGER_RECONCILIATION_FAILED",
+              ledgerReconciliation.error.slice(0, 500),
+            )
+          } catch {
+            // audit logging is best-effort
+          }
+        }
       } catch (taskInitErr) {
         // Fail closed: work must not be dispatched without a durable task queue.
         emit(`✗ Task queue initialization failed: ${(taskInitErr as Error).message}`)
@@ -2509,6 +2589,7 @@ export class WorkflowRunner {
         emit(`⠋ Running phase ${i + 1}/${plan.phases.length}: ${phaseName}`)
 
         const record = phaseRecords.get(phase.phaseId)!
+        const statusBeforeAttempt = record.status
         record.status = "RUNNING"
         record.startedAt = new Date().toISOString()
         runningPhaseId = phase.phaseId
@@ -2540,6 +2621,8 @@ export class WorkflowRunner {
                   idempotencyKey: `phase:${phase.phaseId}`,
                   workerIdentity: "workflow-runner",
                   sideEffecting,
+                  // C2: total attempt budget persisted across resumes.
+                  maxAttempts: resolveTaskMaxTotalAttempts(),
                 })
               } catch (ledgerStartErr) {
                 // Fail closed: never dispatch work without a durable attempt.
@@ -2549,9 +2632,21 @@ export class WorkflowRunner {
               if (!begin.started) {
                 if (begin.action === "duplicate") {
                   ledgerDuplicate = true
+                  // The ledger holds a completed attempt for this phase key.
+                  // Do not upgrade a phase that was recorded FAILED/PARTIAL/
+                  // SKIPPED to COMPLETED: no execution runs here, so the stored
+                  // outcome must stay what it was (F-04).
+                  const priorStatus = statusBeforeAttempt
                   result = {
                     phaseId: phase.phaseId,
-                    status: "completed",
+                    status:
+                      priorStatus === "FAILED"
+                        ? "failed"
+                        : priorStatus === "PARTIAL"
+                          ? "partial"
+                          : priorStatus === "SKIPPED"
+                            ? "skipped"
+                            : "completed",
                     findings: [],
                     artifacts: [],
                     errors: [],
@@ -2574,13 +2669,29 @@ export class WorkflowRunner {
               attempt,
               capabilities: phase.requiredCapabilities?.length ?? 0,
             })
-            result = await executor.execute(phase)
+            const taskBudgetMs = resolveTaskWallClockMs()
+            const taskDeadlineAt = Date.now() + taskBudgetMs
+            const deadlineReason = `Task ${phaseName} exceeded ${taskBudgetMs}ms wall-clock deadline`
+            const phaseWithDeadline = {
+              ...phase,
+              config: { ...(phase.config ?? {}), deadlineAt: taskDeadlineAt },
+            }
+            result = await executor.execute(phaseWithDeadline)
+            if (Date.now() > taskDeadlineAt) {
+              result = {
+                ...result,
+                status: result.status === "completed" ? "failed" : result.status,
+                errors: result.errors.includes(deadlineReason) ? result.errors : [...result.errors, deadlineReason],
+              }
+            }
             break
           } catch (execErr) {
             if (planPersistenceFailure) throw execErr
             const message = (execErr as Error).message
             failures.push(message)
-            const failureClass = classifyFailure({ message, sideEffecting })
+            const failureClass = isTaskDeadlineError(message)
+              ? "timeout"
+              : classifyFailure({ message, sideEffecting })
             recoveryResult = decideRecovery(failureClass, {
               attemptCount: activeTask?.attemptCount ?? attempt,
               maxAttempts,
@@ -2589,12 +2700,16 @@ export class WorkflowRunner {
             if (runtimeTaskStore && activeTask && activeExecutionId) {
               try {
                 completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
-                  status: recoveryResult.decision === "reconcile" ? "UNKNOWN_OUTCOME" : "FAILED",
+                  status: isTaskDeadlineError(message)
+                    ? "BLOCKED"
+                    : recoveryResult.decision === "reconcile"
+                      ? "UNKNOWN_OUTCOME"
+                      : "FAILED",
                   failureClass,
                   failureDetail: message,
-                  recoveryDecision: recoveryResult.decision,
+                  recoveryDecision: isTaskDeadlineError(message) ? "block" : recoveryResult.decision,
                 })
-                const targetTaskStatus = recoveryResult.decision === "reconcile" || recoveryResult.decision === "block"
+                const targetTaskStatus = isTaskDeadlineError(message) || recoveryResult.decision === "reconcile" || recoveryResult.decision === "block"
                   ? "BLOCKED"
                   : "FAILED"
                 const failedTask = forceTaskStatus(
@@ -2639,6 +2754,7 @@ export class WorkflowRunner {
             const willRetry =
               autonomousRun &&
               attempt < maxAttempts &&
+              !isTaskDeadlineError(message) &&
               recoveryResult?.retry === true &&
               !recoveryResult.requiresHuman &&
               !recoveryResult.requiresReconciliation
@@ -2921,18 +3037,48 @@ export class WorkflowRunner {
                 updatedAt: new Date().toISOString(),
               })
               phaseTasks.set(phase.phaseId, activeTask)
+              // The ledger records the outcome the phase actually reached. A
+              // FAILED or PARTIAL phase must never be persisted as a COMPLETED
+              // execution: the duplicate-key short-circuit reads that status
+              // and would launder the phase to COMPLETED on resume (F-04).
+              const deadlineReasonHit = result.errors.find(isTaskDeadlineError)
+              if (deadlineReasonHit) {
+                phaseStatus = "FAILED"
+                result.errors.push(deadlineReasonHit)
+              }
               completeTaskExecution(runtimeTaskStore, engagementId, activeExecutionId, {
-                status: phaseStatus === "SKIPPED" ? "SKIPPED" : "COMPLETED",
+                status: deadlineReasonHit
+                  ? "BLOCKED"
+                  : phaseStatus === "COMPLETED"
+                    ? "COMPLETED"
+                    : phaseStatus === "SKIPPED"
+                      ? "SKIPPED"
+                      : "FAILED",
+                ...(deadlineReasonHit
+                  ? { failureClass: "timeout" as const, failureDetail: deadlineReasonHit, recoveryDecision: "block" }
+                  : phaseStatus === "PARTIAL" || phaseStatus === "FAILED"
+                    ? { failureDetail: `phase ended ${phaseStatus}` }
+                    : {}),
                 resultReference: phase.phaseId,
                 evidenceReferences: mergedEvidence,
               })
-              const targetStatus = phaseStatus === "COMPLETED" ? "COMPLETED" : phaseStatus === "SKIPPED" ? "SKIPPED" : "FAILED"
+              const targetStatus = deadlineReasonHit
+                ? "BLOCKED"
+                : phaseStatus === "COMPLETED"
+                  ? "COMPLETED"
+                  : phaseStatus === "SKIPPED"
+                    ? "SKIPPED"
+                    : "FAILED"
               const updatedTask = forceTaskStatus(
                 runtimeTaskStore,
                 engagementId,
                 activeTask.taskId,
                 targetStatus,
-                phaseStatus === "COMPLETED" ? "phase completed" : `phase ended ${phaseStatus}`,
+                deadlineReasonHit
+                  ? deadlineReasonHit
+                  : phaseStatus === "COMPLETED"
+                    ? "phase completed"
+                    : `phase ended ${phaseStatus}`,
               )
               if (updatedTask) phaseTasks.set(phase.phaseId, updatedTask)
             }
@@ -2941,13 +3087,17 @@ export class WorkflowRunner {
             recordPersistenceFailure("task ledger", taskLedgerErr)
           }
         } else if (runtimeTaskStore && activeTask && ledgerDuplicate) {
-          // The ledger already holds a completed attempt for this task.
+          // The ledger already holds a completed attempt for this task. Keep
+          // the task's status truthful when the phase did not complete.
+          const replayStatus = phaseStatus === "COMPLETED" ? "COMPLETED" : phaseStatus === "SKIPPED" ? "SKIPPED" : "FAILED"
           const updatedTask = forceTaskStatus(
             runtimeTaskStore,
             engagementId,
             activeTask.taskId,
-            "COMPLETED",
-            "execution already completed (idempotency key replay)",
+            replayStatus,
+            phaseStatus === "COMPLETED"
+              ? "execution already completed (idempotency key replay)"
+              : `execution ledger replay ended ${phaseStatus}`,
           )
           if (updatedTask) phaseTasks.set(phase.phaseId, updatedTask)
         }

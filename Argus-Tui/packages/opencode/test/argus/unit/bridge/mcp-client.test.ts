@@ -53,7 +53,8 @@ describe("WorkersBridge — static validation", () => {
       delete process.env.ARGUS_PYTHON
       const resolved = resolveDefaultPython()
       // Either the repo venv (usual case in this checkout) or a bare fallback.
-      expect(resolved === "python3" || resolved.includes("argus-workers/venv") || resolved.includes("argus-workers\\venv")).toBe(true)
+      const repoVenv = /argus-workers[\\/]\.?venv[\\/]/.test(resolved)
+      expect(resolved === "python3" || repoVenv).toBe(true)
     } finally {
       if (previous !== undefined) process.env.ARGUS_PYTHON = previous
     }
