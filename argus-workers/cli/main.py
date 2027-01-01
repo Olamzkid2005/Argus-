@@ -13,6 +13,7 @@ from cli.cmd import (
     chain,
     coordination,
     coverage,
+    dashboard,
     diff,
     flows,
     graph_coverage,
@@ -178,7 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report_parser.add_argument(
         "--format", "-f",
-        choices=["json", "html", "pdf", "markdown"],
+        choices=["json", "html", "pdf", "markdown", "sarif"],
         default="json",
         help="Report format (default: json)",
     )
@@ -710,6 +711,30 @@ def build_parser() -> argparse.ArgumentParser:
     coordination_parser.add_argument(
         "--dsn", default=None, help="PostgreSQL DSN for the coordination database"
     )
+    coordination_parser.add_argument(
+        "--reconcile-tasks",
+        metavar="ENGAGEMENT_DB",
+        default=None,
+        help=(
+            "Compare the TUI SQLite assessment_tasks ledger in ENGAGEMENT_DB "
+            "with coord_tasks and report divergence (F-15)"
+        ),
+    )
+
+    # argus dashboard (F-16: source-controlled local-mode dashboard snapshot)
+    dashboard_parser = subparsers.add_parser(
+        "dashboard",
+        help="Show real engagement/finding metrics from local SQLite and PG views",
+    )
+    dashboard_parser.add_argument(
+        "--json", action="store_true", help="Emit the dashboard snapshot as JSON"
+    )
+    dashboard_parser.add_argument(
+        "--limit", type=_positive_int, default=20, help="Recent engagements to include (default: 20)"
+    )
+    dashboard_parser.add_argument(
+        "--db", "-d", default=None, help="Python local SQLite database path"
+    )
 
     # argus supervision
     supervision_parser = subparsers.add_parser(
@@ -925,7 +950,7 @@ def main() -> int:
     # default local database); injecting the generic CLI temp path here would
     # shadow that and point it at an unrelated, usually empty, SQLite file.
     if (
-        getattr(args, "command", "") != "spec"
+        getattr(args, "command", "") not in ("spec", "dashboard")
         and not getattr(args, "db", None)
         and not getattr(args, "local", False)
     ):
@@ -957,6 +982,7 @@ def main() -> int:
         "memory-gc": memory_gc.cmd_memory_gc,
         "timeline": timeline.cmd_timeline,
         "coordination": coordination.cmd_coordination,
+        "dashboard": dashboard.cmd_dashboard,
         "supervision": supervision.cmd_supervision,
         "spec": spec.cmd_spec,
         "business-flows": flows.cmd_flows,

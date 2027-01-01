@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from typing import Any
 
 
 def _open_store(args: argparse.Namespace):
@@ -31,6 +32,20 @@ def _open_store(args: argparse.Namespace):
     return CoordinationStore.from_env()
 
 
+def _reconcile_tasks(
+    engagement_id: str, store: Any, engagement_db: str
+) -> dict[str, Any]:
+    from coordination.ledger_reconciliation import (
+        read_tsqlite_tasks,
+        reconcile_task_ledgers,
+    )
+
+    ts_tasks = read_tsqlite_tasks(engagement_db, engagement_id)
+    limit = int(getattr(getattr(store, "limits", None), "max_tasks_per_engagement", 500) or 500)
+    coord_tasks = store.list_tasks(engagement_id, limit=max(500, limit))
+    return reconcile_task_ledgers(engagement_id, ts_tasks, coord_tasks)
+
+
 def cmd_coordination(args: argparse.Namespace) -> int:
     from coordination.errors import StorageUnavailable
     from coordination.observability import CoordinationObservability
@@ -40,18 +55,32 @@ def cmd_coordination(args: argparse.Namespace) -> int:
         print("error: an engagement id is required", file=sys.stderr)
         return 2
     store = None
+    reconcile_db = getattr(args, "reconcile_tasks", None)
     try:
         store = _open_store(args)
-        observability = CoordinationObservability(store)
-        if getattr(args, "json", False):
-            rendered = json.dumps(
-                observability.snapshot(engagement_id),
-                indent=2,
-                sort_keys=True,
-                default=str,
-            )
+        if reconcile_db:
+            from coordination.ledger_reconciliation import format_reconciliation
+
+            report = _reconcile_tasks(engagement_id, store, str(reconcile_db))
+            report["tsqlite_db"] = str(reconcile_db)
+            report["coordination_dialect"] = str(getattr(store, "dialect", "") or "")
+            if getattr(args, "json", False):
+                rendered = json.dumps(
+                    report, indent=2, sort_keys=True, default=str
+                )
+            else:
+                rendered = format_reconciliation(report)
         else:
-            rendered = observability.markdown(engagement_id)
+            observability = CoordinationObservability(store)
+            if getattr(args, "json", False):
+                rendered = json.dumps(
+                    observability.snapshot(engagement_id),
+                    indent=2,
+                    sort_keys=True,
+                    default=str,
+                )
+            else:
+                rendered = observability.markdown(engagement_id)
     except (StorageUnavailable, ValueError) as exc:
         print(f"error: coordination store unavailable: {exc}", file=sys.stderr)
         return 1

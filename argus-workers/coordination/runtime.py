@@ -185,6 +185,69 @@ def record_tool_run(
         )
         result["note_id"] = str(note.get("note_id") or "")
         result["recorded"] = True
+
+        # Close the task out: claim it, submit this governed run as its landed
+        # deliverable, and let the acceptance gate set the terminal state.
+        # Previously every recorded task stayed READY forever (F-09).
+        try:
+            claimed = api.claim_subtask(ctx, task_id=task_id_value)
+            if claimed is not None:
+                claim_token = str(claimed.get("claim_token") or "")
+                summary_text = (
+                    f"{tool} on {target or 'engagement'}: "
+                    f"{outcome_class or 'unknown'} "
+                    f"({int(finding_count or 0)} finding(s))"
+                )
+                outcome_upper = str(outcome_class or "").upper()
+                if outcome_upper == "EXECUTION_FAILED":
+                    status_value, conclusion_value = "failed", "inconclusive"
+                elif outcome_upper in {"BLOCKED_BY_DEFENSE", "INCONCLUSIVE"}:
+                    status_value, conclusion_value = "blocked", "inconclusive"
+                elif outcome_upper in {"FINDING", "VERIFIED_FINDING"}:
+                    status_value, conclusion_value = "completed", "finding"
+                else:
+                    status_value, conclusion_value = "completed", "no_finding"
+                structured: dict[str, Any] = {
+                    "status": status_value,
+                    "conclusion": conclusion_value,
+                    "summary": summary_text,
+                    "deliverable_summary": summary_text,
+                    "tool": tool,
+                    "outcome_class": outcome_class or "unknown",
+                    "finding_count": int(finding_count or 0),
+                    "target": str(target or ""),
+                }
+                if refs:
+                    action_outcome = (
+                        "failed"
+                        if status_value == "failed"
+                        else "refused"
+                        if status_value == "blocked"
+                        else "success"
+                    )
+                    structured["actions"] = [
+                        {
+                            "tool": tool,
+                            "outcome": action_outcome,
+                            "evidence_refs": list(refs),
+                        }
+                    ]
+                submitted = api.submit_landed_work(
+                    ctx,
+                    task_id_value,
+                    claim_token,
+                    deliverable_summary=summary_text,
+                    structured_output=structured,
+                    evidence_refs=refs,
+                    finding_ids=ids,
+                )
+                result["task_status"] = str(
+                    (submitted.get("task") or {}).get("status") or ""
+                )
+                result["task_accepted"] = bool(submitted.get("accepted"))
+        except Exception as close_exc:  # noqa: BLE001 - the run is already recorded
+            result["task_closeout_error"] = str(close_exc)[:200]
+            logger.debug("coordination task close-out failed: %s", close_exc)
     except Exception as exc:  # noqa: BLE001 - coordination is best-effort
         result["reason"] = str(exc)[:200]
         logger.debug("coordination record_tool_run unavailable: %s", exc)

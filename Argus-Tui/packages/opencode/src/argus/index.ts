@@ -18,27 +18,15 @@ import yargs from "yargs"
 import { hideBin } from "yargs/helpers"
 import { EOL } from "os"
 import { launchTui } from "./launcher"
-import {
-  ArgusAssessCommand,
-  ArgusBlitzCommand,
-  ArgusDoctorCommand,
-  ArgusReportCommand,
-  ArgusResumeCommand,
-  ArgusRecommendCommand,
-  ArgusReconcileCommand,
-  ArgusVerifyCommand,
-  ArgusEvidenceCommand,
-  ArgusConfigCommand,
-  ArgusEncryptionCommand,
-  ArgusSpecCommand,
-  ArgusToolsCommand,
-  ArgusSkillCommand,
-  ArgusFindingsCommand,
-  ArgusEngagementsCommand,
-  ArgusWorkflowsCommand,
-} from "./cli"
+import { ARGUS_CLI_COMMANDS } from "./cli"
+import { assertCommandRegistryParity } from "./commands/registry-check"
+import { Installation } from "../installation"
 import { UI } from "./ui"
 import { formatCliHelp } from "./tui-commands"
+
+if (Installation.isLocal() || process.env.NODE_ENV === "development") {
+  assertCommandRegistryParity()
+}
 
 const args = hideBin(process.argv)
 
@@ -90,23 +78,7 @@ async function main(): Promise<boolean> {
       .version("version", "show version number", "5.0.0")
       .alias("version", "v")
       .usage("")
-      .command(ArgusAssessCommand)
-  .command(ArgusBlitzCommand)
-      .command(ArgusDoctorCommand)
-      .command(ArgusReportCommand)
-      .command(ArgusResumeCommand)
-      .command(ArgusRecommendCommand)
-      .command(ArgusReconcileCommand)
-      .command(ArgusVerifyCommand)
-      .command(ArgusEvidenceCommand)
-      .command(ArgusFindingsCommand)
-      .command(ArgusConfigCommand)
-      .command(ArgusEncryptionCommand)
-      .command(ArgusSpecCommand)
-      .command(ArgusToolsCommand)
-      .command(ArgusSkillCommand)
-      .command(ArgusEngagementsCommand)
-      .command(ArgusWorkflowsCommand)
+      .epilogue("TUI-only commands: /history, /repairs, /stop, /status, /workspace, /open, /help.")
       .fail((msg, err) => {
         if (err) throw err
         // A usage error is a failure: an unattended driver must not read
@@ -116,6 +88,9 @@ async function main(): Promise<boolean> {
         process.exitCode = 1
       })
       .strict()
+    for (const command of ARGUS_CLI_COMMANDS) {
+      cli.command(command as unknown as Parameters<typeof cli.command>[0])
+    }
     await cli.parse()
     return true
   }

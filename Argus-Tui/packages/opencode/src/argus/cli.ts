@@ -26,9 +26,7 @@ export const ArgusAssessCommand = {
       .option("verbose", { describe: "Enable verbose executor logging with detailed tool execution info", type: "boolean", default: false })
       // Autonomous mode: single flag to enable all autonomy features
       .option("autonomous", { describe: "Enable full autonomous mode: fires destructive phases headless (implies ARGUS_AUTO_APPROVE=1). Requires scope.mode allowlist + scope.allowed_targets in argus.config.yaml", type: "boolean", default: undefined })
-      // Task 4.1: Feature flags — all opt-in
-      .option("enable-workflow-registry", { describe: "Enable workflow registry for capability-based planning", type: "boolean", default: undefined })
-      .option("enable-engagement-store", { describe: "Enable SQLite engagement persistence", type: "boolean", default: undefined })
+      // Task 4.1: Feature flags — all opt-in (retired no-op flags removed)
       .option("enable-approval-gates", { describe: "Enable interactive approval prompts for destructive actions", type: "boolean", default: undefined }),
   handler: async (argv: Record<string, unknown>) => {
     const target = argv.target as string
@@ -70,8 +68,6 @@ export const ArgusAssessCommand = {
     // Build feature flag overrides from CLI
     const featureOverrides: Partial<Record<Feature, boolean>> = {}
     const cliFeatureMap: Record<string, Feature> = {
-      "enable-workflow-registry": Feature.WORKFLOW_REGISTRY,
-      "enable-engagement-store": Feature.ENGAGEMENT_STORE,
       "enable-approval-gates": Feature.APPROVAL_GATES,
       // --autonomous handled above via env vars — not a feature flag itself
     }
@@ -683,6 +679,19 @@ export const ArgusSkillCommand = {
   },
 }
 
+export const ArgusFlowsCommand = {
+  command: "flows [args..]",
+  describe: "Approve/run business flows, provisioning, rate limits and promotion gates",
+  builder: (yargs: Argv) =>
+    yargs.positional("args", { describe: "Flow action and arguments", type: "string", array: true }),
+  handler: async (argv: Record<string, unknown>) => {
+    const { flowsCommand } = await import("./commands/flows")
+    const args = ((argv.args as string[] | undefined) ?? []).join(" ")
+    const output = await flowsCommand(args)
+    process.stdout.write(output + "\n")
+  },
+}
+
 export const ArgusToolsCommand = {
   command: "tools",
   describe: "List all registered MCP tools and their capabilities",
@@ -742,3 +751,32 @@ export const ArgusToolsCommand = {
     process.stdout.write(output + "\n")
   },
 }
+
+/**
+ * The single canonical list of Argus CLI commands.
+ *
+ * Every entry point (OpenCode's src/index.ts, argus/index.ts) registers this
+ * list instead of naming commands one by one, so the three surfaces cannot
+ * drift apart again. `assertCommandRegistryParity` verifies that every
+ * exported Argus*Command appears here.
+ */
+export const ARGUS_CLI_COMMANDS = [
+  ArgusAssessCommand,
+  ArgusBlitzCommand,
+  ArgusDoctorCommand,
+  ArgusReportCommand,
+  ArgusResumeCommand,
+  ArgusRecommendCommand,
+  ArgusReconcileCommand,
+  ArgusVerifyCommand,
+  ArgusEvidenceCommand,
+  ArgusConfigCommand,
+  ArgusEncryptionCommand,
+  ArgusSpecCommand,
+  ArgusEngagementsCommand,
+  ArgusFindingsCommand,
+  ArgusWorkflowsCommand,
+  ArgusToolsCommand,
+  ArgusSkillCommand,
+  ArgusFlowsCommand,
+] as const

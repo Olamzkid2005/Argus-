@@ -24,17 +24,8 @@ import { ImportCommand } from "./cli/cmd/import"
 import { AttachCommand } from "./cli/cmd/tui/attach"
 import { TuiThreadCommand } from "./cli/cmd/tui/thread"
 import { AcpCommand } from "./cli/cmd/acp"
-import {
-  ArgusAssessCommand,
-  ArgusBlitzCommand,
-  ArgusDoctorCommand,
-  ArgusReportCommand,
-  ArgusResumeCommand,
-  ArgusRecommendCommand,
-  ArgusReconcileCommand,
-  ArgusSkillCommand,
-  ArgusSpecCommand,
-} from "./argus/cli"
+import { ARGUS_CLI_COMMANDS } from "./argus/cli"
+import { assertCommandRegistryParity } from "./argus/commands/registry-check"
 import { EOL } from "os"
 import { WebCommand } from "./cli/cmd/web"
 import { PrCommand } from "./cli/cmd/pr"
@@ -92,6 +83,10 @@ function fatal(kind: string, e: unknown) {
 
 process.on("unhandledRejection", (e) => fatal("rejection", e))
 process.on("uncaughtException", (e) => fatal("exception", e))
+
+if (Installation.isLocal() || process.env.NODE_ENV === "development") {
+  assertCommandRegistryParity()
+}
 
 const args = hideBin(process.argv)
 
@@ -182,15 +177,7 @@ const cli = yargs(args)
   .command(SessionCommand)
   .command(PluginCommand)
   .command(DbCommand)
-  .command(ArgusAssessCommand)
-  .command(ArgusBlitzCommand)
-  .command(ArgusDoctorCommand)
-  .command(ArgusReportCommand)
-  .command(ArgusResumeCommand)
-  .command(ArgusRecommendCommand)
-  .command(ArgusReconcileCommand)
-  .command(ArgusSkillCommand)
-  .command(ArgusSpecCommand)
+  .epilogue("TUI-only commands: /history, /repairs, /stop, /status, /workspace, /open, /help. Launch the TUI with `argus`.")
   .fail((msg, err) => {
     if (
       msg?.startsWith("Unknown argument") ||
@@ -204,6 +191,10 @@ const cli = yargs(args)
     process.exit(1)
   })
   .strict()
+
+for (const command of ARGUS_CLI_COMMANDS) {
+  cli.command(command as unknown as Parameters<typeof cli.command>[0])
+}
 
 try {
   if (args.includes("-h") || args.includes("--help")) {
