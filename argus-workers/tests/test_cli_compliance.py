@@ -191,11 +191,13 @@ class TestCmdReportCompliance:
 
         cmd_report(mock_report_args)
 
-        mock_generate.assert_called_once_with(
-            standard="owasp_top10",
-            engagement_id="eng-001",
-            findings=sample_findings,
-        )
+        mock_generate.assert_called_once()
+        call_kwargs = mock_generate.call_args.kwargs
+        assert call_kwargs["standard"] == "owasp_top10"
+        assert call_kwargs["engagement_id"] == "eng-001"
+        gated = call_kwargs["findings"]
+        assert [item["id"] for item in gated] == ["f1", "f2"]
+        assert all("verification_gate" in item for item in gated)
 
     @patch("database.sqlite_backend.SQLiteFindingRepo")
     @patch("compliance_reporting.generate_compliance_report")

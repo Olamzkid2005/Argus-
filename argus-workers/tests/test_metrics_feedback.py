@@ -519,7 +519,7 @@ def test_orchestrator_verification_records_metrics_outcome(feedback):
             "id": finding.get("id"),
             "type": "xss",
             "endpoint": finding.get("endpoint", ""),
-            "verification": {"verified": True},
+            "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
         }
 
     with patch("tools.finding_verifier.verify_finding", side_effect=_verified):

@@ -46,6 +46,8 @@ class TestBuildParser:
             "spec",
             # Business flow operator surface
             "business-flows",
+            # Unified dashboard view
+            "dashboard",
         }
 
     def test_main_no_command_prints_help(self):

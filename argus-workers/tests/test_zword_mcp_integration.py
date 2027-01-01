@@ -222,6 +222,8 @@ def test_the_engagement_policy_gate_still_runs_for_non_path_tools(env):
     """
 
     class RefuseEverything:
+        engagement_id = ENG_ID
+
         def validate(self, target, **kwargs):  # noqa: ANN001, ANN003
             raise AssertionError("the path gate must not call the DNS validator")
 

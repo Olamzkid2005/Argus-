@@ -131,7 +131,7 @@ class TestRunVerification:
                 "id": finding.get("id"),
                 "type": "xss",
                 "endpoint": finding.get("endpoint", ""),
-                "verification": {"verified": True},
+                "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
             }
 
         findings = [
@@ -156,7 +156,7 @@ class TestRunVerification:
                 "id": finding.get("id"),
                 "type": "xss",
                 "endpoint": finding.get("endpoint", ""),
-                "verification": {"verified": True},
+                "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
             }
 
         findings = [
@@ -190,7 +190,7 @@ class TestRunVerification:
                 "id": finding.get("id"),
                 "type": "xss",
                 "endpoint": finding.get("endpoint", ""),
-                "verification": {"verified": True},
+                "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
             }
 
         findings = [_finding("f1", SEVERITY_HIGH), _finding("f2", SEVERITY_CRITICAL)]
@@ -211,7 +211,7 @@ class TestRunVerification:
                 "id": finding.get("id"),
                 "type": "xss",
                 "endpoint": finding.get("endpoint", ""),
-                "verification": {"verified": True},
+                "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
             }
 
         findings = [_finding(f"f{i}", SEVERITY_CRITICAL) for i in range(5)]
@@ -229,7 +229,7 @@ class TestRunVerification:
                 "id": finding.get("id"),
                 "type": "xss",
                 "endpoint": finding.get("endpoint", ""),
-                "verification": {"verified": True},
+                "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
             }
 
         findings = [_finding("f2", SEVERITY_MEDIUM), _finding("f3", SEVERITY_HIGH), _finding("f1", SEVERITY_CRITICAL)]
@@ -248,7 +248,7 @@ class TestRunVerification:
                 "id": finding.get("id"),
                 "type": "xss",
                 "endpoint": finding.get("endpoint", ""),
-                "verification": {"verified": True},
+                "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
             }
 
         from streaming import EventType
@@ -278,7 +278,7 @@ class TestRunVerification:
                 "id": finding.get("id"),
                 "type": "xss",
                 "endpoint": finding.get("endpoint", ""),
-                "verification": {"verified": True},
+                "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
             }
 
         findings = [_finding("f_crit", SEVERITY_CRITICAL), _finding("f_high", SEVERITY_HIGH)]
@@ -369,7 +369,7 @@ class TestRunVerification:
                 "id": finding.get("id"),
                 "type": "xss",
                 "endpoint": finding.get("endpoint", ""),
-                "verification": {"verified": True},
+                "verification": {"verified": True, "persisted": True, "verification_result_id": f"vr-{finding.get('id')}"},
             }
 
         with patch("tools.finding_verifier.verify_finding") as mock_vfy:

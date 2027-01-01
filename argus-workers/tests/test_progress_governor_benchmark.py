@@ -9,6 +9,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import pytest
+
 from agent.blitz.metrics import compute_investigation_metrics
 from agent.blitz.models import BlitzLimits
 from agent.blitz.supervisor import PhaseSupervisor
@@ -43,6 +45,16 @@ MANIFEST_PATH = (
 
 JWT_CONTRACT = "jwt-asymmetric-to-hmac-key-confusion-http"
 SQLI_CONTRACT = "sql-injection-differential-response"
+
+
+@pytest.fixture(autouse=True)
+def _persisted_promotions(request, monkeypatch):
+    from tests import spec_authority_support as support
+
+    support.install(monkeypatch)
+    support.wrap_promote_finding(monkeypatch, request.module)
+    yield
+    support.clear()
 
 
 class LocalLoopbackScope:

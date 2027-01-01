@@ -60,12 +60,13 @@ class TestMCPServer:
         The collaboration tools are advertised by name interception, not from
         the subprocess registry, so they are always present in tools/list.
         """
+        from aee.mcp_api import AEE_TOOL_NAMES
         from agent.collaboration.tools import COLLABORATION_TOOL_NAMES
         from mcp_server import MCPServer
 
         server = MCPServer(tools_dir="/tmp/argus_test_tools_empty")
         names = {tool["name"] for tool in server.get_tools()}
-        assert names == set(COLLABORATION_TOOL_NAMES)
+        assert names == set(COLLABORATION_TOOL_NAMES) | set(AEE_TOOL_NAMES)
 
     def test_mcp_register_tool(self):
         """Test registering a tool with MCP server."""
@@ -88,9 +89,13 @@ class TestMCPServer:
         assert "test-tool" in names
         # The subprocess registry holds only the tool just registered; the
         # collaboration tools are advertised separately by name interception.
+        from aee.mcp_api import AEE_TOOL_NAMES
         from agent.collaboration.tools import COLLABORATION_TOOL_NAMES
 
-        assert set(names) - set(COLLABORATION_TOOL_NAMES) == {"test-tool"}
+        assert (
+            set(names) - set(COLLABORATION_TOOL_NAMES) - set(AEE_TOOL_NAMES)
+            == {"test-tool"}
+        )
 
     @patch("subprocess.run")
     def test_mcp_call_tool(self, mock_run):

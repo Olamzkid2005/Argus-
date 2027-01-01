@@ -161,5 +161,12 @@ def test_attach_verify_brief_flow_persists_and_hydrates_state(store):
     assert second["stagnation"]["detected"] is False
 
     # The evidence file exists and records the outcome class and provenance list.
-    evidence_files = list((Path(store).parent / "data" / "evidence" / engagement_id).glob("*.json"))
+    package_root = (
+        Path(store).parent / "data" / "engagements" / engagement_id / "artifacts"
+    )
+    evidence_files = [
+        path
+        for path in package_root.rglob("*.json")
+        if path.name != "manifest.json"
+    ]
     assert evidence_files, "attach_run must write evidence files"

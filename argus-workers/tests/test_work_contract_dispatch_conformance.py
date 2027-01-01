@@ -90,12 +90,18 @@ def test_new_direct_specialist_dispatch_path_must_use_the_contract_validator():
     )
 
 
-def test_runtime_wiring_supplies_canonical_objective_to_swarm_and_blitz():
+def test_runtime_wiring_supplies_canonical_objective_to_the_specialist_executor():
+    """The Python orchestrator has one specialist executor: the swarm.
+
+    Blitz execution moved to the TS WorkflowRunner -> MCP blitz_phase ->
+    agent.blitz.supervisor path, so an orchestrator-level Blitz wiring would be
+    a second executor. The swarm must still receive the canonical objective.
+    """
     source = (ROOT / "orchestrator_pkg" / "orchestrator.py").read_text(
         encoding="utf-8"
     )
-    assert source.count("ensure_primary_objective(") >= 2
-    assert source.count("objective_id=objective_id,") >= 2
+    assert source.count("ensure_primary_objective(") >= 1
+    assert source.count("objective_id=objective_id,") >= 1
 
 
 def test_planner_passes_objective_and_acceptance_context_to_parse_plan():

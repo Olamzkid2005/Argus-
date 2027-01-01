@@ -94,7 +94,10 @@ def test_attach_run_stores_every_finding_and_writes_evidence(store):
 
     evidence_file = Path(attached["evidence_file"])
     assert evidence_file.is_file()
-    assert evidence_file.parent.name == engagement_id
+    # Evidence is written as a package under
+    # <data>/engagements/<engagement_id>/artifacts/<package>/.
+    assert evidence_file.parents[2].name == engagement_id
+    assert Path(attached["manifest_file"]).is_file()
     stored = json.loads(evidence_file.read_text(encoding="utf-8"))
     assert stored["engagement_id"] == engagement_id
     assert len(stored["findings"]) == 2
