@@ -21,6 +21,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .models import TERMINAL_AGENT_STATUSES
+
 TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS collab_agents (
     id TEXT PRIMARY KEY,
@@ -352,9 +354,15 @@ class CollaborationStore:
     def count_children(
         self, conn: sqlite3.Connection, parent_agent_id: str
     ) -> int:
+        # Terminal children (completed/failed/cancelled) no longer occupy a
+        # delegation slot. Counting them leaked capacity: a parent whose
+        # children had all been cancelled stayed permanently at its cap.
+        terminals = sorted(TERMINAL_AGENT_STATUSES)
+        placeholders = ",".join("?" for _ in terminals)
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM collab_agents WHERE parent_agent_id = ?",
-            (parent_agent_id,),
+            f"SELECT COUNT(*) AS n FROM collab_agents "
+            f"WHERE parent_agent_id = ? AND status NOT IN ({placeholders})",
+            (parent_agent_id, *terminals),
         ).fetchone()
         return int(row["n"] if row else 0)
 

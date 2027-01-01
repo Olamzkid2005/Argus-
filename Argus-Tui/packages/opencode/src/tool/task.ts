@@ -83,6 +83,16 @@ const BACKGROUND_DESCRIPTION = [
 
 const DEFAULT_WAIT_TIMEOUT_MS = 120_000
 
+/** Background job statuses that release a delegation capacity slot. */
+export function isTerminalChildJobStatus(status: string | undefined): boolean {
+  return (
+    status === "completed" ||
+    status === "error" ||
+    status === "cancelled" ||
+    status === "persistence_failed"
+  )
+}
+
 function limitsFromParams(params: {
   heartbeat_ms?: number
   evaluation_interval_ms?: number
@@ -622,11 +632,27 @@ export const TaskTool = Tool.define(
         const children = yield* sessions
           .children(input.parentID)
           .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.Info[])))
-        const active = children.filter(
+        const notExcluded = children.filter(
           (item) =>
             String(item.id) !== String(input.excludeChildID ?? "") &&
             !(item as { time?: { archived?: number } }).time?.archived,
         )
+        // Terminal children (cancelled/completed/failed) must not consume a
+        // delegation slot. Every spawned child has a background job keyed by
+        // its session id; the job status is the authoritative terminal state.
+        // A child with no job record is treated as active (fail-closed).
+        const active = (
+          yield* Effect.forEach(notExcluded, (item) =>
+            background
+              .get(String(item.id))
+              .pipe(
+                Effect.catch(() => Effect.succeed(undefined)),
+                Effect.map((info) =>
+                  info && isTerminalChildJobStatus(info.status) ? undefined : item,
+                ),
+              ),
+          )
+        ).filter((item): item is SessionV1.Info => item !== undefined)
         if (active.length >= maxChildren) {
           return yield* Effect.fail(
             new Error(
