@@ -226,16 +226,23 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
       })
       brief = result as Record<string, unknown>
       const verification = record(brief.verification)
-      this.briefVerifiedRefs.set(
-        mission.engagementId,
-        new Set(
-          list(verification.verified_finding_ids)
-            .map((id) => text(id))
-            .filter(Boolean)
-            .map((id) => (id.startsWith("finding:") ? id : `finding:${id}`)),
-        ),
-      )
+      if (verification.available === true) {
+        this.briefVerifiedRefs.set(
+          mission.engagementId,
+          new Set(
+            list(verification.verified_finding_ids)
+              .map((id) => text(id))
+              .filter(Boolean)
+              .map((id) => (id.startsWith("finding:") ? id : `finding:${id}`)),
+          ),
+        )
+      } else {
+        this.briefVerifiedRefs.delete(mission.engagementId)
+      }
     } catch (error) {
+      // A failed/unavailable brief must not keep trusting a previous verified
+      // set from an earlier cycle.
+      this.briefVerifiedRefs.delete(mission.engagementId)
       sources.spec = { status: "error", detail: `intelligence brief failed: ${(error as Error).message}` }
       sources.incremental_intelligence = { status: "error", detail: "intelligence brief failed" }
       sources.asset_graph = { status: "error", detail: "intelligence brief failed" }
@@ -325,6 +332,13 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
       const findingRef = ref.startsWith("finding:") ? ref.slice("finding:".length) : ref
       const finding = store?.getFinding(findingRef) ?? null
       if (finding) {
+        // A finding id from another engagement must never verify this mission's
+        // evidence: getFinding searches across engagement DBs.
+        const owner = (store as { getFindingEngagementId?: (id: string) => string | null } | undefined)?.getFindingEngagementId?.(findingRef)
+        if (owner !== mission.engagementId) {
+          missing.push(ref)
+          continue
+        }
         const status = String(finding.status ?? "")
         const verification = record(finding.verificationResult)
         const proofStatus = text(verification.proofStatus)
@@ -371,8 +385,11 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
     if (record.target && !targetsMatch(record.target, mission.target)) {
       return { authorized: false, reason: "engagement target no longer matches the mission target" }
     }
+    if (!record.target) {
+      return { authorized: false, reason: `engagement ${mission.engagementId} has no recorded target; refusing to continue` }
+    }
     const status = String(record.status ?? "").toLowerCase()
-    if (status === "revoked" || status === "expired" || status === "failed") {
+    if (["revoked", "expired", "failed", "cancelled", "canceled", "archived", "deleted"].includes(status)) {
       return { authorized: false, reason: `engagement ${mission.engagementId} is ${record.status}` }
     }
     const scope = record.scope

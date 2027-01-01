@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { makeHarness, startMission, verifiedCycle, type Harness } from "./helpers"
+import { ScriptedMissionIntelligence } from "../../../../src/argus/mission/intelligence"
 
 let harnesses: Harness[] = []
 
@@ -298,5 +299,113 @@ describe("BT-37 Stop", () => {
     expect(report.text).toContain("stopped by the operator")
     expect(report.text).toContain("Actual elapsed time")
     expect(() => harness.runtime.resume(record.id)).toThrow()
+  })
+})
+
+describe("review regressions: concurrency, control races and recovery", () => {
+  test("stop during an in-flight cycle is never overwritten by the late cycle result", async () => {
+    let runtimeRef: Harness["runtime"] | undefined
+    const harness = track(
+      makeHarness({
+        executor: async (input) => {
+          runtimeRef!.stop(input.missionId)
+          return { ok: true, observations: [{ id: "late", summary: "late result" }] }
+        },
+      }),
+    )
+    runtimeRef = harness.runtime
+    const record = await startMission(harness, { autoRun: false })
+    await harness.runtime.tick(record.id)
+    const final = harness.store.get(record.id)!
+    expect(final.status).toBe("STOPPED")
+    expect(final.report).toBeDefined()
+    expect(harness.store.leaseIsLive(record.id)).toBe(false)
+  })
+
+  test("pause during post-turn intelligence preserves PAUSED and records the completed cycle", async () => {
+    let runtimeRef: Harness["runtime"] | undefined
+    let missionId = ""
+    const intelligence = new ScriptedMissionIntelligence()
+    let retrievals = 0
+    intelligence.onRetrieve = () => {
+      retrievals += 1
+      if (retrievals === 2) runtimeRef!.pause(missionId)
+    }
+    const harness = track(
+      makeHarness({
+        intelligence,
+        executor: async () => ({ ok: true, observations: [{ id: "obs-paused", summary: "captured" }] }),
+      }),
+    )
+    runtimeRef = harness.runtime
+    const record = await startMission(harness, { autoRun: false })
+    missionId = record.id
+    await harness.runtime.tick(record.id)
+    const final = harness.store.get(record.id)!
+    expect(final.status).toBe("PAUSED")
+    expect(final.cycles).toBe(1)
+    expect(final.completedCycles).toBe(1)
+    expect(final.pauseIntervals).toHaveLength(1)
+    expect(final.unverifiedObservations.map((item) => item.id)).toContain("obs-paused")
+  })
+
+  test("interrupted INITIALIZING mission fails closed without leaking its lease", async () => {
+    const first = track(makeHarness())
+    const record = await startMission(first, { autoRun: false })
+    const stored = first.store.get(record.id)!
+    stored.status = "INITIALIZING"
+    first.store.save(stored)
+    first.store.releaseLease(record.id, first.runtime.workerId)
+    const second = track(makeHarness({ dir: first.dir, clock: first.clock, workerId: "worker-two" }))
+    const recovery = await second.runtime.recoverOnStartup({ autoRun: false })
+    expect(recovery.recovered).toHaveLength(0)
+    expect(recovery.skipped.some((item) => item.id === record.id)).toBe(true)
+    expect(second.store.get(record.id)!.status).toBe("FAILED")
+    expect(second.store.leaseIsLive(record.id)).toBe(false)
+  })
+
+  test("resume and recovery reject eligibility that no longer matches mission identity", async () => {
+    const first = track(makeHarness())
+    const record = await startMission(first, { autoRun: false })
+    first.runtime.pause(record.id)
+    const wrong = {
+      eligible: true as const,
+      sessionId: record.sessionId,
+      engagementId: "ENG-other-9",
+      target: record.target,
+    }
+    expect(() => first.runtime.resume(record.id, { eligibility: wrong })).toThrow()
+    expect(first.store.get(record.id)!.status).toBe("PAUSED")
+    // Recovery identity validation applies to a RUNNING mission.
+    const running = await first.runtime.start({
+      sessionId: "ses_running_identity",
+      objective: "identity check",
+      eligibility: {
+        eligible: true,
+        sessionId: "ses_running_identity",
+        engagementId: record.engagementId,
+        target: record.target,
+      },
+      autoRun: false,
+    })
+    first.clock.advance(61_000)
+    const second = track(makeHarness({ dir: first.dir, clock: first.clock, workerId: "worker-two" }))
+    const recovery = await second.runtime.recoverOnStartup({
+      autoRun: false,
+      eligibilityFor: async () => ({
+        eligible: true as const,
+        sessionId: running.sessionId,
+        engagementId: "ENG-other-9",
+        target: running.target,
+      }),
+    })
+    expect(recovery.recovered).toHaveLength(0)
+    expect(second.store.get(running.id)!.status).toBe("FAILED")
+  })
+
+  test("invalid mission ids cannot escape the mission directory", () => {
+    const harness = track(makeHarness())
+    expect(harness.store.get("../../etc/passwd")).toBeUndefined()
+    expect(harness.store.get("MSN-ok")?.id).toBeUndefined()
   })
 })

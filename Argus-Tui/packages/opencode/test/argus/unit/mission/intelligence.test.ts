@@ -48,6 +48,7 @@ describe("BT-12 SPEC update", () => {
       }),
     })
     const record = await startMission(harness, { autoRun: false })
+    harness.intelligence.verifiedEvidence.add("finding:finding-7")
     await harness.runtime.tick(record.id)
     const final = harness.store.get(record.id)!
     expect(final.verifiedFindings.map((item) => item.id)).toContain("finding-7")
@@ -185,6 +186,7 @@ describe("BT-15 Incremental Intelligence governance", () => {
       created: 1,
       updated: 0,
     }
+    intelligence.verifiedEvidence.add("finding:f-ok")
     harness = makeHarness({
       intelligence,
       executor: async () => ({
@@ -220,6 +222,34 @@ describe("BT-15 Incremental Intelligence governance", () => {
     expect(intelligence.incrementalAccumulationCalls).toHaveLength(0)
     expect(final.intelligence.incrementalContribution?.status).toBe("skipped")
     expect(final.verifiedFindings).toHaveLength(0)
+  })
+
+  test("a verified finding is submitted to SPEC/Incremental Intelligence only once across cycles", async () => {
+    const intelligence = new ScriptedMissionIntelligence()
+    intelligence.verifiedEvidence.add("finding:f-once")
+    let cycles = 0
+    harness = makeHarness({
+      intelligence,
+      executor: async () => {
+        cycles += 1
+        return {
+          ok: true,
+          findings: [{ id: "f-once", title: "Verified once", verified: true, evidenceRefs: ["finding:f-once"] }],
+          evidenceRefs: ["finding:f-once"],
+        }
+      },
+    })
+    const record = await startMission(harness, { autoRun: false })
+    await harness.runtime.tick(record.id)
+    const afterFirst = harness.store.get(record.id)!
+    const contributedFirst = intelligence.learnings.contributed
+    await harness.runtime.tick(record.id)
+    const afterSecond = harness.store.get(record.id)!
+    expect(cycles).toBe(2)
+    expect(contributedFirst).toBe(1)
+    expect(intelligence.incrementalAccumulationCalls).toHaveLength(1)
+    expect(afterFirst.knowledgeSubmitted).toContain("f-once")
+    expect(afterSecond.knowledgeSubmitted).toContain("f-once")
   })
 
   test("an unauthorized incremental source is reported unavailable and contributes nothing", async () => {

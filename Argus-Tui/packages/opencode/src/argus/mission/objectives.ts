@@ -101,6 +101,7 @@ export function addObjective(
 export function recordOutOfScope(record: MissionRecord, ref: string, summary: string, cycle: number, now: number): void {
   if (record.outOfScope.some((item) => item.ref === ref)) return
   record.outOfScope.push({ ref, summary, recordedAt: now, cycle })
+  if (record.outOfScope.length > 100) record.outOfScope = record.outOfScope.slice(-100)
 }
 
 export function setObjectiveStatus(

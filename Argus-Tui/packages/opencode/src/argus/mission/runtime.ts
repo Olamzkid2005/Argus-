@@ -43,6 +43,7 @@ import {
   formatMissionReport,
 } from "./report"
 import { hypothesesFromGraph, type MissionIntelligenceAdapter } from "./intelligence"
+import { targetsMatch } from "../engagement/session-binding"
 import type {
   IntelligenceSourceStatus,
   MissionConfig,
@@ -118,7 +119,6 @@ export class MissionRuntime {
   private eventSink?: (event: MissionEvent, record: MissionRecord) => void
   private loops = new Map<string, Promise<void>>()
   private aborts = new Map<string, AbortController>()
-
   constructor(options: MissionRuntimeOptions) {
     this.clock = options.clock ?? systemClock
     this.store = options.store ?? new MissionStore({ ...(options.storeOptions ?? {}), clock: this.clock })
@@ -169,6 +169,23 @@ export class MissionRuntime {
     record.lastCheckpointAt = now
     record.lastHeartbeatAt = now
     this.store.save(record)
+  }
+
+  private configFor(record: MissionRecord): MissionConfig {
+    return record.config ?? this.config
+  }
+
+  private ownsLease(missionId: string): boolean {
+    const lease = this.store.readLease(missionId)
+    return Boolean(lease && lease.holder === this.workerId)
+  }
+
+  /** Validate that an eligibility decision still matches the mission's identity. */
+  private eligibilityMatches(record: MissionRecord, eligibility: MissionEligibility): boolean {
+    if (!eligibility.eligible) return false
+    if (eligibility.sessionId !== record.sessionId) return false
+    if (eligibility.engagementId !== record.engagementId) return false
+    return targetsMatch(eligibility.target, record.target)
   }
 
   private errorMessage(error: unknown): string {
@@ -223,6 +240,7 @@ export class MissionRuntime {
       stagnationCount: 0,
       replanDirectives: [],
       metrics: { toolCalls: 0, modelTokensEstimate: 0, agentAssignments: 0 },
+      config: { ...config },
       workerId: this.workerId,
     }
     // Durable creation before any execution begins (AC-02).
@@ -310,7 +328,8 @@ export class MissionRuntime {
         const record = this.store.get(missionId)
         if (!record) return
         if (record.status !== "RUNNING") return
-        if (!this.store.refreshLease(missionId, this.workerId, this.config.leaseTtlMs)) {
+        const cfg = this.configFor(record)
+        if (!this.store.refreshLease(missionId, this.workerId, cfg.leaseTtlMs)) {
           this.emit(record, "mission.lease_lost", "execution lease is no longer held by this worker")
           this.store.save(record)
           return
@@ -320,8 +339,8 @@ export class MissionRuntime {
         await this.tick(record)
         const after = this.store.get(missionId)
         if (!after || after.status !== "RUNNING") return
-        if (this.config.cycleDelayMs > 0) {
-          await this.clock.sleep(this.config.cycleDelayMs, this.aborts.get(missionId)?.signal)
+        if (cfg.cycleDelayMs > 0) {
+          await this.clock.sleep(cfg.cycleDelayMs, this.aborts.get(missionId)?.signal)
         }
         if (after.status !== "RUNNING") return
       }
@@ -340,23 +359,24 @@ export class MissionRuntime {
       this.terminate(record, "FAILED", reason, "mission.authorization_revoked", reason)
       return true
     }
-    if (elapsedMs(record, now) >= this.config.durationMs) {
-      const reason = `mission duration exceeded (${Math.round(this.config.durationMs / 1000)}s)`
+    const cfg = this.configFor(record)
+    if (elapsedMs(record, now) >= cfg.durationMs) {
+      const reason = `mission duration exceeded (${Math.round(cfg.durationMs / 1000)}s)`
       this.terminate(record, "TIMED_OUT", reason, "mission.timed_out", reason)
       return true
     }
-    if (record.metrics.toolCalls >= this.config.toolBudget) {
-      const reason = `tool budget exhausted (${this.config.toolBudget})`
+    if (record.metrics.toolCalls >= cfg.toolBudget) {
+      const reason = `tool budget exhausted (${cfg.toolBudget})`
       this.terminate(record, "TIMED_OUT", reason, "mission.budget_exhausted", reason)
       return true
     }
-    if (record.metrics.modelTokensEstimate >= this.config.tokenBudget) {
-      const reason = `model token budget exhausted (${this.config.tokenBudget})`
+    if (record.metrics.modelTokensEstimate >= cfg.tokenBudget) {
+      const reason = `model token budget exhausted (${cfg.tokenBudget})`
       this.terminate(record, "TIMED_OUT", reason, "mission.budget_exhausted", reason)
       return true
     }
-    if (record.cycles >= this.config.maxCycles) {
-      const reason = `cycle budget exhausted (${this.config.maxCycles})`
+    if (record.cycles >= cfg.maxCycles) {
+      const reason = `cycle budget exhausted (${cfg.maxCycles})`
       this.terminate(record, "TIMED_OUT", reason, "mission.budget_exhausted", reason)
       return true
     }
@@ -370,6 +390,11 @@ export class MissionRuntime {
     const record = typeof input === "string" ? this.store.get(input) : input
     if (!record) throw new MissionNotFoundError(String(input))
     if (record.status !== "RUNNING") return record
+    if (!this.ownsLease(record.id)) {
+      // Another worker owns execution; never run or overwrite its state.
+      return this.store.get(record.id) ?? record
+    }
+    const cfg = this.configFor(record)
     const authorization = await this.intelligence.checkAuthorization(record)
     if (!authorization.authorized) {
       const reason = `authorization revoked: ${authorization.reason ?? "not authorized"}`
@@ -401,12 +426,13 @@ export class MissionRuntime {
     // A model turn can run longer than the lease TTL. Keep renewing execution
     // ownership while the cycle is in flight so a healthy mission is never
     // reported as stale (and another worker cannot steal a live lease).
-    const heartbeatMs = Math.max(50, Math.min(this.config.heartbeatMs, Math.floor(this.config.leaseTtlMs / 2)))
+    const heartbeatMs = Math.max(50, Math.min(cfg.heartbeatMs, Math.floor(cfg.leaseTtlMs / 2)))
+    let leaseLost = false
     const heartbeat = setInterval(() => {
       try {
-        this.store.refreshLease(record.id, this.workerId, this.config.leaseTtlMs)
+        if (!this.store.refreshLease(record.id, this.workerId, cfg.leaseTtlMs)) leaseLost = true
       } catch {
-        // Lease refresh failure is surfaced by the loop's next ownership check.
+        leaseLost = true
       }
     }, heartbeatMs)
     const rawHeartbeat = heartbeat as unknown as { unref?: () => void }
@@ -431,33 +457,59 @@ export class MissionRuntime {
     }
 
     // Re-read the durable record so an external pause/stop during the turn is
-    // not overwritten by stale in-memory state.
+    // not overwritten by stale in-memory state. If the lease was stolen or a
+    // control command made the mission terminal, stop without writing.
     const latest = this.store.get(record.id)
-    if (latest && latest.status !== "RUNNING" && !isTerminalStatus(latest.status)) {
-      latest.inFlight = undefined
-      this.emit(latest, "mission.cycle_completed_after_control", `cycle ${cycle} finished while mission was ${latest.status}`)
-      this.store.save(latest)
-      return latest
+    if (!latest) return record
+    if (leaseLost || !this.ownsLease(record.id)) return latest
+    if (isTerminalStatus(latest.status)) return latest
+    if (latest.cycles < cycle) {
+      // Preserve cycle counter even if a control command saved concurrently.
+      latest.cycles = cycle
     }
-    const current = latest ?? record
-    current.cycles = Math.max(current.cycles, cycle)
-    current.inFlight = undefined
-    if (result.ok) current.completedCycles += 1
-    current.lastHeartbeatAt = this.clock.now()
+    latest.inFlight = undefined
+    if (result.ok) latest.completedCycles += 1
+    latest.lastHeartbeatAt = this.clock.now()
 
-    await this.applyCycleResult(current, result, cycle)
-    await this.applyPostTurnIntelligence(current, result)
-    if (current.status !== "RUNNING") {
-      this.checkpoint(current)
-      return this.store.get(current.id) ?? current
-    }
+    await this.applyCycleResult(latest, result, cycle)
+    await this.applyPostTurnIntelligence(latest, result)
+    if (isTerminalStatus(latest.status)) return this.store.get(latest.id) ?? latest
 
-    const stalled = await this.evaluateProgress(current, result, cycle)
-    if (stalled) {
-      this.checkpoint(current)
-      return this.store.get(current.id) ?? current
+    if (latest.status === "RUNNING") {
+      const stalled = await this.evaluateProgress(latest, result, cycle)
+      if (stalled) return this.store.get(latest.id) ?? latest
     }
 
+    return this.commitCycle(latest)
+  }
+
+  /**
+   * Save cycle changes while preserving any control changes (pause/stop/steer)
+   * that landed while async intelligence/verification work was in progress.
+   */
+  private commitCycle(current: MissionRecord): MissionRecord {
+    const latest = this.store.get(current.id)
+    if (!latest) return current
+    if (!this.ownsLease(current.id)) return latest
+    if (isTerminalStatus(latest.status)) return latest
+    // Control fields always come from the freshest durable record.
+    current.status = latest.status
+    current.statusReason = latest.statusReason
+    current.endedAt = latest.endedAt
+    current.report = latest.report
+    current.pauseIntervals = latest.pauseIntervals
+    current.steering = latest.steering
+    if (latest.recoveryNotes) current.recoveryNotes = latest.recoveryNotes
+    for (const blocker of latest.blockers) {
+      if (!current.blockers.includes(blocker)) current.blockers.push(blocker)
+    }
+    if (latest.status !== "RUNNING") {
+      this.emit(
+        current,
+        "mission.cycle_completed_after_control",
+        `cycle ${current.cycles} finished while mission was ${latest.status}`,
+      )
+    }
     this.checkpoint(current)
     return this.store.get(current.id) ?? current
   }
@@ -506,7 +558,7 @@ export class MissionRuntime {
         attempt.exhausted = false
       } else {
         attempt.count += 1
-        if (attempt.count > this.config.maxRetries && !attempt.exhausted) {
+        if (attempt.count > this.configFor(record).maxRetries && !attempt.exhausted) {
           attempt.exhausted = true
           record.replanDirectives.push(
             `Action '${signature}' failed ${attempt.count} times and is exhausted. Do not repeat it with identical arguments; select an alternative capability or record an explicit blocker.`,
@@ -536,9 +588,10 @@ export class MissionRuntime {
       })
     }
     for (const finding of result.findings ?? []) {
-      this.recordFinding(record, finding, cycle)
+      await this.recordFinding(record, finding, cycle)
     }
-    for (const ref of result.evidenceRefs ?? []) {
+    const claimedRefs = Array.from(new Set(result.evidenceRefs ?? []))
+    for (const ref of await this.verifiedRefs(record, claimedRefs, cycle, "cycle evidence")) {
       if (!record.evidenceRefs.includes(ref)) record.evidenceRefs.push(ref)
     }
     for (const observation of result.observations ?? []) {
@@ -549,13 +602,13 @@ export class MissionRuntime {
       }
       const id = observation.id ?? `obs-${cycle}-${record.unverifiedObservations.length + 1}`
       if (observation.verified && (observation.evidenceRefs?.length ?? 0) > 0) {
-        this.recordFinding(
+        await this.recordFinding(
           record,
           { id, title: observation.summary, verified: true, evidenceRefs: observation.evidenceRefs },
           cycle,
         )
       } else {
-        record.unverifiedObservations.push({ id, summary: observation.summary, at: now })
+        this.pushUnverified(record, { id, summary: observation.summary, at: now })
       }
     }
     for (const update of result.objectiveUpdates ?? []) {
@@ -574,14 +627,19 @@ export class MissionRuntime {
     }
   }
 
-  private recordFinding(record: MissionRecord, finding: { id: string; title?: string; verified: boolean; evidenceRefs?: string[] }, cycle: number): void {
+  private async recordFinding(
+    record: MissionRecord,
+    finding: { id: string; title?: string; verified: boolean; evidenceRefs?: string[] },
+    cycle: number,
+  ): Promise<void> {
     const now = this.clock.now()
     if (!finding.verified) {
-      record.unverifiedObservations.push({ id: finding.id, summary: finding.title ?? finding.id, at: now })
+      this.pushUnverified(record, { id: finding.id, summary: finding.title ?? finding.id, at: now })
       return
     }
-    if ((finding.evidenceRefs?.length ?? 0) === 0) {
-      record.unverifiedObservations.push({
+    const refs = Array.from(new Set(finding.evidenceRefs ?? []))
+    if (refs.length === 0) {
+      this.pushUnverified(record, {
         id: finding.id,
         summary: `${finding.title ?? finding.id} (claimed verified without evidence)`,
         at: now,
@@ -594,11 +652,59 @@ export class MissionRuntime {
       })
       return
     }
-    if (!record.verifiedFindings.some((item) => item.id === finding.id)) {
-      record.verifiedFindings.push({ id: finding.id, title: finding.title, ref: finding.evidenceRefs![0] })
+    // An executor/model claim is never trusted as verification: the existing
+    // evidence verifier must confirm every reference before it becomes durable.
+    const verification = await this.intelligence.verifyEvidence(record, refs)
+    if (!verification.verified) {
+      this.pushUnverified(record, {
+        id: finding.id,
+        summary: `${finding.title ?? finding.id} (claimed verified; evidence not independently verified)`,
+        at: now,
+      })
+      record.events.push({
+        at: now,
+        kind: "mission.verification_rejected",
+        detail: `finding ${finding.id} evidence failed verification: ${verification.detail ?? ""}`,
+        cycle,
+      })
+      return
     }
-    for (const ref of finding.evidenceRefs!) {
+    if (!record.verifiedFindings.some((item) => item.id === finding.id)) {
+      record.verifiedFindings.push({ id: finding.id, title: finding.title, ref: refs[0] })
+    }
+    for (const ref of refs) {
       if (!record.evidenceRefs.includes(ref)) record.evidenceRefs.push(ref)
+    }
+  }
+
+  /** Return only the references the authoritative verifier confirms. */
+  private async verifiedRefs(
+    record: MissionRecord,
+    refs: string[],
+    cycle: number,
+    label: string,
+  ): Promise<string[]> {
+    if (refs.length === 0) return []
+    const verification = await this.intelligence.verifyEvidence(record, refs)
+    const missing = verification.missing ?? []
+    const verified = refs.filter((ref) => !missing.includes(ref) && (verification.verified || !missing.length))
+    if (!verification.verified) {
+      record.events.push({
+        at: this.clock.now(),
+        kind: "mission.verification_rejected",
+        detail: `${label} references not independently verified: ${missing.join(", ") || verification.detail || "rejected"}`,
+        cycle,
+      })
+    }
+    return verified
+  }
+
+  private pushUnverified(record: MissionRecord, item: { id: string; summary: string; at: number }): void {
+    if (!record.unverifiedObservations.some((existing) => existing.id === item.id && existing.summary === item.summary)) {
+      record.unverifiedObservations.push(item)
+    }
+    if (record.unverifiedObservations.length > 200) {
+      record.unverifiedObservations = record.unverifiedObservations.slice(-200)
     }
   }
 
@@ -611,7 +717,8 @@ export class MissionRuntime {
     const objective = record.objectives.find((item) => item.id === update.id)
     if (!objective) return
     if (update.evidenceRefs?.length) {
-      for (const ref of update.evidenceRefs) {
+      const verified = await this.verifiedRefs(record, Array.from(new Set(update.evidenceRefs)), cycle, `objective ${objective.id}`)
+      for (const ref of verified) {
         if (!objective.evidenceRefs.includes(ref)) objective.evidenceRefs.push(ref)
         if (!record.evidenceRefs.includes(ref)) record.evidenceRefs.push(ref)
       }
@@ -711,7 +818,7 @@ export class MissionRuntime {
           intelligenceRefs: [update.ref],
         },
         now,
-        this.config.maxObjectives,
+        this.configFor(record).maxObjectives,
       )
       objective.priority = 45
       record.events.push({
@@ -723,9 +830,9 @@ export class MissionRuntime {
       })
       this.emit(record, "mission.objective_created", `objective ${objective.id} created: ${objective.description}`)
     } catch (error) {
-      if (error instanceof ObjectiveLimitError) {
-        record.events.push({ at: now, kind: "mission.objective_limit", detail: error.message, cycle })
-      }
+      // Objective limit reached: bounded work is the intended outcome; no
+      // per-cycle event spam and no unbounded growth.
+      if (!(error instanceof ObjectiveLimitError)) throw error
     }
   }
 
@@ -757,9 +864,7 @@ export class MissionRuntime {
     // Contradictory evidence reopens completed objectives linked to it.
     for (const item of unverified) {
       const linked = record.objectives.filter(
-        (objective) =>
-          objective.status === "COMPLETED" &&
-          (objective.intelligenceRefs.includes(item.id) || objective.evidenceRefs.includes(item.id)),
+        (objective) => objective.status === "COMPLETED" && objectiveLinkedToFinding(objective, item.id),
       )
       for (const objective of linked) {
         if (reopenObjective(record, objective.id, `new evidence no longer verifies ${item.id}`, now)) {
@@ -777,7 +882,7 @@ export class MissionRuntime {
         hypotheses: hypothesesFromGraph(snapshot).map((description) => ({ description })),
       },
       now,
-      this.config.maxObjectives,
+      this.configFor(record).maxObjectives,
     )
 
     // Independently verified evidence available for the engagement.
@@ -791,9 +896,7 @@ export class MissionRuntime {
       if (!record.evidenceRefs.includes(ref)) record.evidenceRefs.push(ref)
       const findingId = ref.startsWith("finding:") ? ref.slice("finding:".length) : ref
       const objective = record.objectives.find(
-        (item) =>
-          item.status !== "COMPLETED" &&
-          (item.intelligenceRefs.includes(findingId) || item.description.includes(findingId)),
+        (item) => item.status !== "COMPLETED" && objectiveLinkedToFinding(item, findingId),
       )
       if (objective) await this.verifyObjective(record, objective, [ref], `verified by engagement evidence for ${findingId}`, record.cycles)
       if (
@@ -804,29 +907,42 @@ export class MissionRuntime {
       }
     }
 
-    // Learning loop: only verified findings with persisted evidence are
-    // eligible; unverified observations are explicitly rejected.
+    // Learning loop: only *newly* verified findings with persisted evidence
+    // are eligible; unverified observations are explicitly rejected. Previously
+    // submitted findings are not resubmitted every cycle.
+    const submitted = new Set(record.knowledgeSubmitted ?? [])
+    const newVerified = record.verifiedFindings
+      .filter((item) => !submitted.has(item.id))
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        evidenceRefs: [item.ref, `finding:${item.id}`, item.id].filter(
+          (ref): ref is string => typeof ref === "string" && ref.length > 0 && record.evidenceRefs.includes(ref),
+        ),
+        detail: "verified in mission cycle",
+      }))
+      .filter((item) => item.evidenceRefs.length > 0)
     const learning = await this.intelligence.recordLearnings({
       mission: record,
-      verifiedFindings: record.verifiedFindings
-        .map((item) => ({
-          id: item.id,
-          title: item.title,
-          evidenceRefs: [item.ref, `finding:${item.id}`, item.id].filter(
-            (ref): ref is string => typeof ref === "string" && ref.length > 0 && record.evidenceRefs.includes(ref),
-          ),
-          detail: "verified in mission cycle",
-        }))
-        .filter((item) => item.evidenceRefs.length > 0),
+      verifiedFindings: newVerified,
       observations: [
         ...record.unverifiedObservations.map((item) => ({ id: item.id, summary: item.summary, verified: false })),
         ...(result.observations ?? []).map((item) => ({
           id: item.id,
           summary: item.summary,
-          verified: item.verified === true && (item.evidenceRefs?.length ?? 0) > 0,
+          verified: false,
         })),
       ],
     })
+    const failedIds = new Set(
+      Array.isArray((learning.specLearning as { failed?: unknown }).failed)
+        ? ((learning.specLearning as { failed: unknown[] }).failed.filter((id): id is string => typeof id === "string"))
+        : [],
+    )
+    for (const item of newVerified) {
+      if (!failedIds.has(item.id)) submitted.add(item.id)
+    }
+    record.knowledgeSubmitted = [...submitted].slice(-500)
     record.intelligence = {
       ...record.intelligence,
       specLearning: {
@@ -944,7 +1060,7 @@ export class MissionRuntime {
       return false
     }
     record.stagnationCount += 1
-    const threshold = this.config.stagnationThreshold
+    const threshold = this.configFor(record).stagnationThreshold
     if (record.stagnationCount >= threshold) {
       const attempts = Math.floor(record.stagnationCount / threshold)
       const strategy = record.strategyHistory.at(-1)?.strategy ?? "current investigation strategy"
@@ -955,7 +1071,7 @@ export class MissionRuntime {
           reason: `no meaningful progress for ${record.stagnationCount} cycle(s)`,
         })
       }
-      const maxRecoveries = this.config.maxRetries + 1
+      const maxRecoveries = this.configFor(record).maxRetries + 1
       if (attempts > maxRecoveries) {
         const blocker = `mission is genuinely blocked: no meaningful progress after ${record.stagnationCount} cycles and ${maxRecoveries} replanning attempt(s)`
         record.blockers.push(blocker)
@@ -1010,7 +1126,7 @@ export class MissionRuntime {
       "",
       `Original objective: ${record.objective}`,
       `Authorized target: ${record.target} (engagement ${record.engagementId})`,
-      `Elapsed: ${Math.max(0, Math.round((now - record.startedAt) / 1000))}s of ${Math.round(this.config.durationMs / 1000)}s budget; cycles ${record.cycles}/${this.config.maxCycles}; tools ${record.metrics.toolCalls}/${this.config.toolBudget}`,
+      `Elapsed: ${Math.max(0, Math.round((now - record.startedAt) / 1000))}s of ${Math.round(this.configFor(record).durationMs / 1000)}s budget; cycles ${record.cycles}/${this.configFor(record).maxCycles}; tools ${record.metrics.toolCalls}/${this.configFor(record).toolBudget}`,
       "",
       `Objectives (${counts.completed}/${counts.total} completed, ${counts.requiredCompleted}/${counts.required} required):`,
     ]
@@ -1155,8 +1271,8 @@ export class MissionRuntime {
     if (!record.endedAt) record.endedAt = now
     record.report = buildMissionReport(record, {
       now,
-      maxCycles: this.config.maxCycles,
-      toolBudget: this.config.toolBudget,
+      maxCycles: this.configFor(record).maxCycles,
+      toolBudget: this.configFor(record).toolBudget,
     })
     record.inFlight = undefined
     this.store.save(record)
@@ -1170,8 +1286,8 @@ export class MissionRuntime {
       record.report ??
       buildMissionReport(record, {
         now: this.clock.now(),
-        maxCycles: this.config.maxCycles,
-        toolBudget: this.config.toolBudget,
+        maxCycles: this.configFor(record).maxCycles,
+        toolBudget: this.configFor(record).toolBudget,
       })
     return { report, text: formatMissionReport(report) }
   }
@@ -1190,9 +1306,9 @@ export class MissionRuntime {
         now: this.clock.now(),
         leaseLive,
         config: {
-          maxCycles: this.config.maxCycles,
-          toolBudget: this.config.toolBudget,
-          tokenBudget: this.config.tokenBudget,
+          maxCycles: this.configFor(record).maxCycles,
+          toolBudget: this.configFor(record).toolBudget,
+          tokenBudget: this.configFor(record).tokenBudget,
         },
       }),
     }
@@ -1230,10 +1346,15 @@ export class MissionRuntime {
     if (record.status !== "PAUSED") {
       throw new Error(`mission ${id} is ${record.status}; only a paused mission can be resumed`)
     }
-    if (options.eligibility && !options.eligibility.eligible) {
-      throw new MissionEligibilityError(options.eligibility.kind, options.eligibility.reason)
+    if (options.eligibility && !this.eligibilityMatches(record, options.eligibility)) {
+      throw new MissionEligibilityError(
+        options.eligibility.eligible ? "unbound" : options.eligibility.kind,
+        options.eligibility.eligible
+          ? "session eligibility no longer matches the mission's session/engagement/target identity"
+          : options.eligibility.reason,
+      )
     }
-    const lease = this.store.acquireLease(record.id, this.workerId, this.config.leaseTtlMs)
+    const lease = this.store.acquireLease(record.id, this.workerId, this.configFor(record).leaseTtlMs)
     if (!lease.acquired) {
       throw new Error(`mission ${id} execution lease is held by ${lease.heldBy ?? "another worker"}`)
     }
@@ -1306,67 +1427,102 @@ export class MissionRuntime {
         skipped.push({ id: record.id, reason: "paused by user; not auto-resumed" })
         continue
       }
-      const lease = this.store.acquireLease(record.id, this.workerId, this.config.leaseTtlMs)
+      const cfg = this.configFor(record)
+      const lease = this.store.acquireLease(record.id, this.workerId, cfg.leaseTtlMs)
       if (!lease.acquired) {
         skipped.push({ id: record.id, reason: `lease held by ${lease.heldBy ?? "another worker"}` })
         continue
       }
-      const now = this.clock.now()
-      if (elapsedMs(record, now) >= this.config.durationMs) {
-        const reason = "mission deadline passed during downtime"
-        this.terminate(record, "TIMED_OUT", reason, "mission.timed_out", reason)
-        skipped.push({ id: record.id, reason: "deadline passed during downtime" })
-        continue
-      }
-      const eligibility = options.eligibilityFor ? await options.eligibilityFor(record) : undefined
-      if (eligibility && !eligibility.eligible) {
-        const reason = `recovery rejected: ${eligibility.reason}`
-        record.blockers.push(reason)
-        this.terminate(record, "FAILED", reason, "mission.recovery_rejected", reason)
-        skipped.push({ id: record.id, reason: eligibility.reason })
-        continue
-      }
-      const authorization = await this.intelligence.checkAuthorization(record)
-      if (!authorization.authorized) {
-        const reason = `authorization revalidation failed: ${authorization.reason ?? "not authorized"}`
-        record.blockers.push(reason)
-        this.terminate(record, "FAILED", reason, "mission.recovery_rejected", reason)
-        skipped.push({ id: record.id, reason: "authorization revalidation failed" })
-        continue
-      }
-      if (record.status !== "RECOVERING") {
-        transitionMission(record, "RECOVERING", "recovered after application restart")
-      }
-      if (record.inFlight) {
-        // Do not blindly replay the interrupted cycle. Record the ambiguity,
-        // require reconciliation in the next prompt, and continue with a new
-        // cycle only from persisted state.
-        const interrupted = record.inFlight
-        record.inFlight = undefined
-        // Advance past the interrupted cycle so the next cycle is a fresh
-        // reconciliation cycle, never a blind replay of the ambiguous one.
-        record.cycles = Math.max(record.cycles, interrupted.cycle)
-        record.attempts[`cycle:${interrupted.cycle}:interrupted`] = {
-          signature: `cycle:${interrupted.cycle}:interrupted`,
-          count: 1,
-          lastAt: now,
-          lastOutcome: "failed",
-          exhausted: false,
+      try {
+        const now = this.clock.now()
+        if (record.status === "INITIALIZING") {
+          // Initialization was interrupted before the mission had objectives or
+          // a runnable state. Fail closed instead of reviving a half-created
+          // mission or throwing on an invalid INITIALIZING -> RECOVERING edge.
+          const reason = "mission initialization was interrupted before the mission started"
+          record.blockers.push(reason)
+          this.terminate(record, "FAILED", reason, "mission.recovery_rejected", reason)
+          skipped.push({ id: record.id, reason })
+          continue
         }
-        const note = `Cycle ${interrupted.cycle} was interrupted before completion. Its outcome is ambiguous; do not repeat an ambiguous state-changing action. Reconcile the execution ledger/evidence first, then continue remaining objectives.`
-        record.recoveryNotes = [...(record.recoveryNotes ?? []), note]
-        record.events.push({ at: now, kind: "mission.recovery_reconciled", detail: note, cycle: record.cycles })
+        if (elapsedMs(record, now) >= cfg.durationMs) {
+          const reason = "mission deadline passed during downtime"
+          this.terminate(record, "TIMED_OUT", reason, "mission.timed_out", reason)
+          skipped.push({ id: record.id, reason: "deadline passed during downtime" })
+          continue
+        }
+        const eligibility = options.eligibilityFor ? await options.eligibilityFor(record) : undefined
+        if (eligibility && !this.eligibilityMatches(record, eligibility)) {
+          const reason = `recovery rejected: ${
+            eligibility.eligible
+              ? "session eligibility no longer matches the mission's session/engagement/target identity"
+              : eligibility.reason
+          }`
+          record.blockers.push(reason)
+          this.terminate(record, "FAILED", reason, "mission.recovery_rejected", reason)
+          skipped.push({ id: record.id, reason })
+          continue
+        }
+        const authorization = await this.intelligence.checkAuthorization(record)
+        if (!authorization.authorized) {
+          const reason = `authorization revalidation failed: ${authorization.reason ?? "not authorized"}`
+          record.blockers.push(reason)
+          this.terminate(record, "FAILED", reason, "mission.recovery_rejected", reason)
+          skipped.push({ id: record.id, reason: "authorization revalidation failed" })
+          continue
+        }
+        if (record.status !== "RECOVERING") {
+          transitionMission(record, "RECOVERING", "recovered after application restart")
+        }
+        if (record.inFlight) {
+          // Do not blindly replay the interrupted cycle. Record the ambiguity,
+          // require reconciliation in the next prompt, and continue with a new
+          // cycle only from persisted state.
+          const interrupted = record.inFlight
+          record.inFlight = undefined
+          // Advance past the interrupted cycle so the next cycle is a fresh
+          // reconciliation cycle, never a blind replay of the ambiguous one.
+          record.cycles = Math.max(record.cycles, interrupted.cycle)
+          record.attempts[`cycle:${interrupted.cycle}:interrupted`] = {
+            signature: `cycle:${interrupted.cycle}:interrupted`,
+            count: 1,
+            lastAt: now,
+            lastOutcome: "failed",
+            exhausted: false,
+          }
+          const note = `Cycle ${interrupted.cycle} was interrupted before completion. Its outcome is ambiguous; do not repeat an ambiguous state-changing action. Reconcile the execution ledger/evidence first, then continue remaining objectives.`
+          record.recoveryNotes = [...(record.recoveryNotes ?? []), note]
+          record.events.push({ at: now, kind: "mission.recovery_reconciled", detail: note, cycle: record.cycles })
+        }
+        transitionMission(record, "RUNNING", "recovered after application restart")
+        record.lastResumedAt = now
+        record.lastHeartbeatAt = now
+        this.emit(record, "mission.recovered", `mission ${record.id} recovered from persisted state at cycle ${record.cycles}`)
+        this.checkpoint(record)
+        recovered.push(record.id)
+        if (options.autoRun !== false) this.startLoop(record.id)
+      } catch (error) {
+        // One unrecoverable mission must not leak its lease or abort recovery
+        // for the other missions in the durable store.
+        const latest = this.store.get(record.id)
+        if (latest && !isTerminalStatus(latest.status)) {
+          try {
+            this.store.releaseLease(record.id, this.workerId)
+          } catch {
+            // best effort release
+          }
+        }
+        skipped.push({ id: record.id, reason: `recovery failed: ${this.errorMessage(error)}` })
       }
-      transitionMission(record, "RUNNING", "recovered after application restart")
-      record.lastResumedAt = now
-      record.lastHeartbeatAt = now
-      this.emit(record, "mission.recovered", `mission ${record.id} recovered from persisted state at cycle ${record.cycles}`)
-      this.checkpoint(record)
-      recovered.push(record.id)
-      if (options.autoRun !== false) this.startLoop(record.id)
     }
     return { recovered, skipped }
   }
+}
+
+function objectiveLinkedToFinding(objective: MissionObjective, findingId: string): boolean {
+  const variants = new Set([findingId, `finding:${findingId}`])
+  if (objective.intelligenceRefs.some((ref) => variants.has(ref))) return true
+  return objective.evidenceRefs.some((ref) => variants.has(ref))
 }
 
 function extractOutstandingObjectives(state: MissionIntelligenceState): Array<{ id?: string; description?: string; status?: string }> {

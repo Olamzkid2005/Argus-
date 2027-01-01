@@ -116,11 +116,24 @@ export function resetMissionHost(): void {
 }
 
 export function missionCycleExecutorFromPrompt(
-  prompt: (input: { sessionId: string; text: string }) => Promise<{ ok: boolean; text?: string; error?: string }>,
+  prompt: (input: { sessionId: string; text: string; signal?: AbortSignal }) => Promise<{
+    ok: boolean
+    text?: string
+    error?: string
+    toolCalls?: Array<{ tool: string; signature: string; ok: boolean }>
+    tokensEstimate?: number
+    interrupted?: boolean
+  }>,
 ): MissionCycleExecutor {
   return async (input): Promise<MissionCycleResult> => {
-    const result = await prompt({ sessionId: input.sessionId, text: input.prompt })
+    const result = await prompt({ sessionId: input.sessionId, text: input.prompt, signal: input.signal })
     if (!result.ok) return { ok: false, error: result.error ?? "prompt cycle failed" }
-    return { ok: true, text: result.text }
+    return {
+      ok: true,
+      text: result.text,
+      ...(result.toolCalls ? { toolCalls: result.toolCalls } : {}),
+      ...(typeof result.tokensEstimate === "number" ? { tokensEstimate: result.tokensEstimate } : {}),
+      ...(result.interrupted || input.signal.aborted ? { interrupted: true } : {}),
+    }
   }
 }

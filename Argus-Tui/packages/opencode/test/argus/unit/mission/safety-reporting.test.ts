@@ -192,7 +192,7 @@ describe("BT-43 Actual elapsed time", () => {
     expect(final.report!.activeMs).toBe(80_000)
     const text = formatMissionReport(final.report!)
     expect(text).toContain("Actual elapsed time:** 0h 01m 50s (110000 ms)")
-    expect(text).toContain("Paused/downtime:** 0h 00m 30s (30000 ms)")
+    expect(text).toContain("Explicitly paused time:** 0h 00m 30s (30000 ms)")
   })
 })
 
@@ -279,6 +279,34 @@ describe("BT-46 Partial report", () => {
 })
 
 describe("BT-47 Evidence references", () => {
+  test("executor-claimed evidence that fails verification is never persisted or used for completion", async () => {
+    const intelligence = new ScriptedMissionIntelligence({
+      completion: { available: true, complete: true, status: "COMPLETED", gaps: [] },
+      verification: { available: true, total: 1, verified: 1, unverified: 0, unverifiedFindings: [] },
+    })
+    const harness = track(
+      makeHarness({
+        intelligence,
+        executor: async () => ({
+          ok: true,
+          text: "verified finding claimed",
+          findings: [{ id: "f-fake", title: "fabricated", verified: true, evidenceRefs: ["fake-ref"] }],
+          evidenceRefs: ["fake-ref"],
+          observations: [{ id: "obs-fake", summary: "fake obs", verified: true, evidenceRefs: ["fake-ref"] }],
+          objectiveUpdates: [{ id: "OBJ-001", status: "COMPLETED" as const, evidenceRefs: ["fake-ref"] }],
+        }),
+      }),
+    )
+    const record = await startMission(harness, { autoRun: false })
+    await harness.runtime.tick(record.id)
+    const final = harness.store.get(record.id)!
+    expect(final.verifiedFindings).toHaveLength(0)
+    expect(final.evidenceRefs).not.toContain("fake-ref")
+    expect(final.status).toBe("RUNNING")
+    expect(final.objectives.every((item) => item.status !== "COMPLETED")).toBe(true)
+    expect(final.events.some((event) => event.kind === "mission.verification_rejected")).toBe(true)
+  })
+
   test("report evidence references point to actual persisted verified evidence", async () => {
     const harness = track(
       makeHarness({
@@ -307,7 +335,18 @@ describe("BT-47 Evidence references", () => {
             }
           : id === "f-pending"
             ? { id: "f-pending", status: "PENDING", verificationResult: { passed: false } }
-            : null,
+            : id === "f-foreign"
+              ? {
+                  id: "f-foreign",
+                  status: "CONFIRMED",
+                  verificationResult: { passed: true, authoritative: true, proofStatus: "reproduced" },
+                }
+              : null,
+      getFindingEngagementId: (id: string) => {
+        if (id === "f-ok" || id === "f-pending") return "ENG-abc123-1"
+        if (id === "f-foreign") return "ENG-other-9"
+        return null
+      },
     }
     const adapter = new ProductionMissionIntelligence({
       getStore: () => findingStore as never,
@@ -319,6 +358,8 @@ describe("BT-47 Evidence references", () => {
     const mission = { engagementId: "ENG-abc123-1", target: "https://lab.example.test" } as never
     expect((await adapter.verifyEvidence(mission, ["finding:f-ok"])).verified).toBe(true)
     expect((await adapter.verifyEvidence(mission, ["finding:f-pending"])).verified).toBe(false)
+    // A confirmed finding owned by another engagement must not verify this one.
+    expect((await adapter.verifyEvidence(mission, ["finding:f-foreign"])).verified).toBe(false)
     expect((await adapter.verifyEvidence(mission, ["pkg-ok"])).verified).toBe(true)
     expect((await adapter.verifyEvidence(mission, ["pkg-bad"])).verified).toBe(false)
     expect((await adapter.verifyEvidence(mission, [])).verified).toBe(false)

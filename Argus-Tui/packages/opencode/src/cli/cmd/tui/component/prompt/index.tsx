@@ -95,21 +95,73 @@ async function runArgusAssessmentCommand(
 import { useSDK } from "@tui/context/sdk"
 
 /** Extract the completed assistant text from a session.prompt response. */
-function missionPromptResult(res: { data?: unknown; error?: unknown }): { ok: boolean; text?: string; error?: string } {
+function missionPromptResult(res: { data?: unknown; error?: unknown }): {
+  ok: boolean
+  text?: string
+  error?: string
+  toolCalls?: Array<{ tool: string; signature: string; ok: boolean }>
+  tokensEstimate?: number
+  interrupted?: boolean
+} {
   if (res.error) {
     return {
       ok: false,
       error: typeof res.error === "string" ? res.error : JSON.stringify(res.error),
     }
   }
-  const data = res.data as { parts?: Array<{ type?: string; text?: string }> } | undefined
-  const text = Array.isArray(data?.parts)
-    ? data!.parts
-        .filter((part) => part.type === "text" && typeof part.text === "string")
-        .map((part) => part.text)
-        .join("\n")
-    : undefined
-  return { ok: true, text }
+  const data = res.data as
+    | {
+        info?: { tokens?: { input?: number; output?: number; reasoning?: number } }
+        parts?: Array<{
+          type?: string
+          text?: string
+          tool?: string
+          state?: { status?: string; input?: unknown }
+        }>
+      }
+    | undefined
+  const parts = Array.isArray(data?.parts) ? data!.parts : []
+  const text = parts
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n")
+  const toolCalls = parts
+    .filter((part) => part.type === "tool" && typeof part.tool === "string")
+    .map((part) => {
+      const input = part.state?.input === undefined ? "" : JSON.stringify(part.state.input).slice(0, 500)
+      return { tool: part.tool!, signature: `${part.tool}:${input}`, ok: part.state?.status === "completed" }
+    })
+  const tokens = data?.info?.tokens
+  const tokensEstimate =
+    typeof tokens?.input === "number" || typeof tokens?.output === "number"
+      ? (tokens?.input ?? 0) + (tokens?.output ?? 0) + (tokens?.reasoning ?? 0)
+      : undefined
+  return {
+    ok: true,
+    text,
+    ...(toolCalls.length ? { toolCalls } : {}),
+    ...(tokensEstimate ? { tokensEstimate } : {}),
+    ...(parts.some((part) => part.state?.status === "error") ? { interrupted: false } : {}),
+  }
+}
+
+/** Abort the server-side turn when the mission runtime signals cancellation. */
+function bindMissionAbort(
+  signal: AbortSignal | undefined,
+  sessionId: string,
+  sdk: { client: { session: { abort: (input: { sessionID: string }) => Promise<unknown> } } },
+): () => void {
+  if (!signal) return () => {}
+  const onAbort = () => {
+    try {
+      void sdk.client.session.abort({ sessionID: sessionId }).catch(() => {})
+    } catch {
+      // abort is best-effort; the turn outcome is recorded when it returns
+    }
+  }
+  if (signal.aborted) onAbort()
+  else signal.addEventListener("abort", onAbort, { once: true })
+  return () => signal.removeEventListener("abort", onAbort)
 }
 
 let missionBootstrapStarted = false
@@ -797,6 +849,7 @@ export function Prompt(props: PromptProps) {
       const { configureMissionHost, missionCycleExecutorFromPrompt } = await import("@/argus/mission/host")
       const { checkMissionEligibility } = await import("@/argus/mission/eligibility")
       const executor = missionCycleExecutorFromPrompt(async (input) => {
+        const unbind = bindMissionAbort(input.signal, input.sessionId, sdk)
         try {
           const res = await sdk.client.session.prompt({
             sessionID: input.sessionId,
@@ -807,9 +860,12 @@ export function Prompt(props: PromptProps) {
             variant: local.model.variant.current(),
             parts: [{ id: PartID.ascending(), type: "text" as const, text: input.text }],
           })
-          return missionPromptResult(res)
+          const result = missionPromptResult(res)
+          return { ...result, ...(input.signal?.aborted ? { interrupted: true } : {}) }
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        } finally {
+          unbind()
         }
       })
       const runtime = configureMissionHost({
@@ -1600,6 +1656,7 @@ export function Prompt(props: PromptProps) {
                       return { id: res.data.id, metadata: res.data.metadata }
                     },
                     runMissionCycle: async (input) => {
+                      const unbind = bindMissionAbort(input.signal, input.sessionId, sdk)
                       try {
                         const res = await sdk.client.session.prompt({
                           sessionID: input.sessionId,
@@ -1610,9 +1667,12 @@ export function Prompt(props: PromptProps) {
                           variant,
                           parts: [{ id: PartID.ascending(), type: "text" as const, text: input.prompt }],
                         })
-                        return missionPromptResult(res)
+                        const result = missionPromptResult(res)
+                        return { ...result, ...(input.signal.aborted ? { interrupted: true } : {}) }
                       } catch (err) {
                         return { ok: false, error: err instanceof Error ? err.message : String(err) }
+                      } finally {
+                        unbind()
                       }
                     },
                     notify: async (text: string, record?: unknown) => {

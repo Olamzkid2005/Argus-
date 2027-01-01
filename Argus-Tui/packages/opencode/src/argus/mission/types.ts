@@ -187,6 +187,10 @@ export interface MissionRecord {
   unverifiedObservations: Array<{ id: string; summary: string; at: number }>
   events: MissionEvent[]
   attempts: Record<string, MissionAttempt>
+  /** IDs of verified findings already submitted to SPEC/Incremental Intelligence. */
+  knowledgeSubmitted?: string[]
+  /** Configuration snapshot captured when the mission started. */
+  config?: MissionConfig
   toolActivity: MissionToolActivity[]
   strategyHistory: MissionStrategyDecision[]
   blockers: string[]

@@ -107,6 +107,13 @@ export async function missionCommand(args: string, context?: TuiCommandContext):
         eligibility,
         autoRun: true,
       })
+      if (record.status === "BLOCKED" || record.status === "FAILED") {
+        return [
+          `Mission ${record.id} could not start: ${record.statusReason ?? record.status}`,
+          `  status: ${record.status}`,
+          "No execution cycle was scheduled. Resolve the blocker or authorization issue before starting a mission.",
+        ].join("\n")
+      }
       return [
         `Mission ${record.id} started.`,
         `  objective: ${record.objective}`,
@@ -119,10 +126,15 @@ export async function missionCommand(args: string, context?: TuiCommandContext):
 
     if (action === "status") {
       const target = rest || sessionId
-      const record = rest ? runtime.store.get(rest) : activeMissionFor(sessionId, runtime)
+      const record = rest
+        ? (() => {
+            const found = runtime.store.get(rest)
+            return found && sessionId && found.sessionId === sessionId ? found : undefined
+          })()
+        : activeMissionFor(sessionId, runtime)
       if (!record) {
         return target
-          ? `No mission found for ${target}.`
+          ? `No mission found for ${target} in this session.`
           : "No mission in this session. Start one with /mission start <objective>."
       }
       return runtime.status(record.id).text
@@ -170,8 +182,13 @@ export async function missionCommand(args: string, context?: TuiCommandContext):
     }
 
     if (action === "report") {
-      const record = rest ? runtime.store.get(rest) : activeMissionFor(sessionId, runtime)
-      if (!record) return "No mission found. Start one with /mission start <objective>."
+      const record = rest
+        ? (() => {
+            const found = runtime.store.get(rest)
+            return found && sessionId && found.sessionId === sessionId ? found : undefined
+          })()
+        : activeMissionFor(sessionId, runtime)
+      if (!record) return "No mission found in this session. Start one with /mission start <objective>."
       return runtime.report(record.id).text
     }
 

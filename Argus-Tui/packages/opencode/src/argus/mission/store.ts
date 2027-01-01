@@ -7,7 +7,7 @@
  * file lease created exclusively with `wx`, so two workers (or two recovered
  * processes) cannot own the same mission.
  */
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import { hostname } from "node:os"
 import { randomUUID } from "node:crypto"
@@ -83,14 +83,14 @@ export class MissionStore {
   }
 
   save(record: MissionRecord): void {
+    if (!isValidMissionId(record.id)) throw new Error(`invalid mission id '${record.id}'`)
     record.updatedAt = this.clock.now()
-    const path = this.missionPath(record.id)
-    const tmp = `${path}.${randomUUID().slice(0, 8)}.tmp`
-    writeSyncSafe(tmp, JSON.stringify(record, null, 2))
-    renameSync(tmp, path)
+    if (record.events.length > 200) record.events = record.events.slice(-200)
+    writeAtomic(this.missionPath(record.id), JSON.stringify(record, null, 2))
   }
 
   get(id: string): MissionRecord | undefined {
+    if (!isValidMissionId(id)) return undefined
     const path = this.missionPath(id)
     if (!existsSync(path)) return undefined
     try {
@@ -118,13 +118,21 @@ export class MissionStore {
   appendEvent(record: MissionRecord, event: MissionEvent): void {
     record.events.push(event)
     if (record.events.length > 200) record.events = record.events.slice(-200)
+    let fd: number | undefined
     try {
       const line = `${JSON.stringify({ missionId: record.id, ...event })}\n`
-      const fd = openSync(this.eventLedgerPath(record.id), "a")
+      fd = openSync(this.eventLedgerPath(record.id), "a")
       writeSync(fd, line)
-      closeSync(fd)
     } catch {
       // The in-record event remains authoritative for the active process.
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch {
+          // best effort close
+        }
+      }
     }
   }
 
@@ -148,6 +156,7 @@ export class MissionStore {
   }
 
   readLease(id: string): MissionLease | undefined {
+    if (!isValidMissionId(id)) return undefined
     const path = this.leasePath(id)
     if (!existsSync(path)) return undefined
     try {
@@ -158,84 +167,125 @@ export class MissionStore {
   }
 
   /**
-   * Acquire exclusive execution ownership for a mission.
-   *
-   * Uses exclusive file creation (`wx`) so only one worker can hold the lease.
-   * An expired lease (past its TTL) may be replaced; a live lease owned by a
-   * different holder is never stolen.
+   * Atomic lease mutual exclusion across processes. A short-lived lock
+   * directory serializes read-modify-write of the lease file, so two workers
+   * can never both observe the same expired lease and both acquire it, and a
+   * stale holder cannot overwrite a newer holder's refresh.
    */
-  acquireLease(id: string, holder: string, ttlMs: number): { acquired: boolean; lease?: MissionLease; heldBy?: string } {
-    const path = this.leasePath(id)
-    const now = this.clock.now()
-    const lease: MissionLease = {
-      missionId: id,
-      holder,
-      pid: process.pid,
-      host: hostname(),
-      acquiredAt: now,
-      expiresAt: now + ttlMs,
+  private withLeaseLock<T>(id: string, fallback: T, fn: () => T): T {
+    if (!isValidMissionId(id)) return fallback
+    const lockPath = `${this.leasePath(id)}.lock`
+    try {
+      acquireLockDir(lockPath)
+    } catch {
+      return fallback
     }
     try {
-      const fd = openSync(path, "wx", 0o600)
-      writeSync(fd, JSON.stringify(lease))
-      closeSync(fd)
-      return { acquired: true, lease }
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== "EEXIST") return { acquired: false }
-    }
-    const existing = this.readLease(id)
-    if (!existing) {
-      // Lease file disappeared between the exclusive create and the read.
+      return fn()
+    } finally {
       try {
-        const fd = openSync(path, "wx", 0o600)
-        writeSync(fd, JSON.stringify(lease))
-        closeSync(fd)
-        return { acquired: true, lease }
+        rmSync(lockPath, { recursive: true, force: true })
       } catch {
-        return { acquired: false }
+        // best effort unlock
       }
     }
-    if (existing.holder === holder) {
-      return { acquired: true, lease: { ...existing, expiresAt: now + ttlMs } }
-    }
-    if (existing.expiresAt > now) {
-      // A lease held by a dead process on this host is stale even before its TTL
-      // expires: the crashed worker can never refresh or release it.
-      if (existing.host === lease.host && !isProcessAlive(existing.pid)) {
-        writeSyncSafe(path, JSON.stringify(lease))
+  }
+
+  /**
+   * Acquire exclusive execution ownership for a mission.
+   *
+   * The read-decide-write happens under one cross-process lock. An expired
+   * lease, or a lease held by a dead process on this host, may be replaced; a
+   * live lease owned by a different holder is never stolen.
+   */
+  acquireLease(id: string, holder: string, ttlMs: number): { acquired: boolean; lease?: MissionLease; heldBy?: string } {
+    return this.withLeaseLock(id, { acquired: false } as { acquired: boolean; lease?: MissionLease; heldBy?: string }, (): { acquired: boolean; lease?: MissionLease; heldBy?: string } => {
+      const now = this.clock.now()
+      const lease: MissionLease = {
+        missionId: id,
+        holder,
+        pid: process.pid,
+        host: hostname(),
+        acquiredAt: now,
+        expiresAt: now + ttlMs,
+      }
+      const existing = this.readLease(id)
+      if (!existing) {
+        writeAtomic(this.leasePath(id), JSON.stringify(lease))
         return { acquired: true, lease }
       }
-      return { acquired: false, heldBy: existing.holder }
-    }
-    // Expired lease: replace atomically. A stale worker's later refresh will
-    // see a different holder and stop.
-    writeSyncSafe(path, JSON.stringify(lease))
-    return { acquired: true, lease }
+      if (existing.holder === holder) {
+        const renewed = { ...existing, expiresAt: now + ttlMs }
+        writeAtomic(this.leasePath(id), JSON.stringify(renewed))
+        return { acquired: true, lease: renewed }
+      }
+      if (existing.expiresAt > now) {
+        if (existing.host === lease.host && !isProcessAlive(existing.pid)) {
+          writeAtomic(this.leasePath(id), JSON.stringify(lease))
+          return { acquired: true, lease }
+        }
+        return { acquired: false, heldBy: existing.holder }
+      }
+      writeAtomic(this.leasePath(id), JSON.stringify(lease))
+      return { acquired: true, lease }
+    })
   }
 
   refreshLease(id: string, holder: string, ttlMs: number): boolean {
-    const existing = this.readLease(id)
-    if (!existing || existing.holder !== holder) return false
-    writeSyncSafe(this.leasePath(id), JSON.stringify({ ...existing, expiresAt: this.clock.now() + ttlMs }))
-    return true
+    return this.withLeaseLock(id, false, () => {
+      const existing = this.readLease(id)
+      if (!existing || existing.holder !== holder) return false
+      writeAtomic(this.leasePath(id), JSON.stringify({ ...existing, expiresAt: this.clock.now() + ttlMs }))
+      return true
+    })
   }
 
   releaseLease(id: string, holder: string): boolean {
-    const existing = this.readLease(id)
-    if (!existing) return true
-    if (existing.holder !== holder) return false
-    try {
-      unlinkSync(this.leasePath(id))
-      return true
-    } catch {
-      return false
-    }
+    return this.withLeaseLock(id, false, () => {
+      const existing = this.readLease(id)
+      if (!existing) return true
+      if (existing.holder !== holder) return false
+      try {
+        unlinkSync(this.leasePath(id))
+        return true
+      } catch {
+        return false
+      }
+    })
   }
 
   leaseIsLive(id: string): boolean {
     const lease = this.readLease(id)
     return Boolean(lease && lease.expiresAt > this.clock.now())
+  }
+}
+
+function isValidMissionId(id: string): boolean {
+  return /^MSN-[A-Za-z0-9_-]+$/.test(id)
+}
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const until = Date.now() + ms
+    while (Date.now() < until) {
+      // fallback busy wait when Atomics.wait is unavailable
+    }
+  }
+}
+
+function acquireLockDir(lockPath: string): void {
+  const deadline = Date.now() + 2_000
+  while (true) {
+    try {
+      mkdirSync(lockPath)
+      return
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if (Date.now() > deadline) throw new Error(`lease lock timeout: ${lockPath}`)
+      sleepSync(2)
+    }
   }
 }
 
@@ -249,8 +299,13 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function writeSyncSafe(path: string, content: string): void {
-  const fd = openSync(path, "w", 0o600)
-  writeSync(fd, content)
-  closeSync(fd)
+function writeAtomic(path: string, content: string): void {
+  const tmp = `${path}.${randomUUID().slice(0, 8)}.tmp`
+  const fd = openSync(tmp, "w", 0o600)
+  try {
+    writeSync(fd, content)
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tmp, path)
 }
