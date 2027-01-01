@@ -211,7 +211,7 @@ After final rebase: `bun run typecheck` exit 0; mission/TUI/freeflow/capabilitie
   "encountered no owning tenant; cross-engagement SPEC recall is refused" — honest
   governance refusal, not a claimed contribution.
 - Tests cover verified submission + accumulation, governed skip propagation, unverified
-  exclusion, and report rendering (mission suite 73 pass).
+  exclusion, once-only submission across cycles, and report rendering (mission suite 80 pass).
 
 ### 3. Combined-test failures (root cause)
 
@@ -246,5 +246,54 @@ The capabilities failure seen on base `ed42df85` was fixed by upstream `242e5361
 - That long real-model turn exposed and fixed a lease-heartbeat defect: the lease was
   only renewed between cycles, so a cycle longer than the 60s TTL appeared stale in
   `/mission status`. `runtime.ts` now renews the lease on a heartbeat timer while a
-  cycle is in flight; regression test added; mission suite 73 pass, 0 fail.
+  cycle is in flight; regression test added; mission suite 80 pass, 0 fail.
 - Evidence captures: `/tmp/argus-mission-real/evidence/`.
+
+### 5. Independent review findings and fixes
+
+An independent read-only reviewer inspected the branch. All CRITICAL and HIGH findings
+were fixed and covered by regression tests:
+
+- **Cross-process lease atomicity** — lease acquire/refresh/release now run under a
+  short-lived cross-process lock directory and write the lease atomically
+  (temp file + rename); same-holder refresh persists its expiry. Dead-pid takeover and
+  expiry are decided inside the lock, eliminating split-brain acquisition.
+- **Stale control overwrite** — `tick` rechecks lease ownership, aborts without saving
+  if the lease was lost, never mutates terminal records, and commits through
+  `commitCycle` which reloads the freshest durable record and merges control fields
+  (status, pause intervals, steering, blockers, report) so pause/stop/steer landing
+  during async post-turn intelligence are never overwritten. Paused turns now record
+  their cycle result instead of being discarded.
+- **Verification bypass** — executor/model-claimed findings and evidence references are
+  now verified through `intelligence.verifyEvidence` before entering
+  `verifiedFindings`/`evidenceRefs`; unverified claims are recorded as unverified and
+  rejected. Findings from another engagement can no longer verify evidence
+  (`getFindingEngagementId` must match the mission engagement). Failed brief retrieval
+  clears cached verified refs.
+- **Lease ownership during turns** — heartbeat refresh failure sets a lost-lease flag
+  and stops the cycle without touching durable state.
+- **Recovery edge cases** — interrupted `INITIALIZING` missions fail closed
+  (no invalid transition, lease released); per-record recovery is wrapped so one
+  failure cannot abort others; resume/recovery validate session, engagement and target
+  identity against the persisted mission.
+- **Command/store isolation** — mission ids are validated before path use; status/report
+  lookups are restricted to the originating session; `/mission start` no longer
+  reports "started" when initialization returned BLOCKED/FAILED.
+- **Bounded state / duplicate learning** — verified findings are submitted to
+  SPEC/Incremental Intelligence once (`knowledgeSubmitted`), unverified observations and
+  attempts are bounded, out-of-scope records are capped, objective-limit events no
+  longer spam, and per-mission config is persisted and used after recovery.
+- **TUI executor fidelity** — the prompt executor extracts tool calls and token usage
+  from the completed turn, reports interruption, and aborts the server-side session when
+  the mission runtime signals cancellation. Report wording no longer labels
+  elapsed-minus-explicit-pauses as pure active time (unmeasured downtime is called out).
+- **Regression tests added**: concurrent control races (stop during cycle, pause during
+  post-turn intelligence), interrupted INITIALIZING recovery, eligibility identity
+  mismatch, path traversal, unverified evidence rejection, once-only knowledge
+  submission, lease heartbeat across long turns, cross-engagement finding rejection.
+
+Remaining known limitations (documented, non-blocking): Python-bridge dependence for
+SPEC/II/graph; corrupt mission JSON files are skipped on list (not quarantined); some
+secondary record events are persisted on the record without also being appended to the
+event ledger; control commands from a second process rely on the same whole-record
+commit discipline as the owning worker.
