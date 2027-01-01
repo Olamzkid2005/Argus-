@@ -121,6 +121,14 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # Strict-egress configuration is an authorization decision shared by the
     # workers and the browser; a disagreement is a safety regression.
     "test_strict_mode.py": ("security",),
+    # Delegation capacity reclaim exercises the collaboration authority.
+    "test_delegation_capacity_reclaim.py": ("agent",),
+    # Cross-registry tool alignment covers the planning/execution registries.
+    "test_tool_registry_coverage.py": ("tools",),
+    # Documentation claim checks assert reported counts match the registries.
+    "test_doc_claims_check.py": ("reporting",),
+    # R3 Gate A canary: real verification pipeline against a loopback fixture.
+    "test_r3_canary.py": ("tools", "security", "integration"),
     # Investigation-effectiveness programme: shared target backpressure is
     # transport safety and agent coordination; telemetry time accounting and
     # hypothesis state are agent; the application model and flow generation
