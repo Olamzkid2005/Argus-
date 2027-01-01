@@ -2727,7 +2727,15 @@ class ReActAgent:
                 "\"candidates\": [{\"tool\": \"...\", \"question\": \"...\", "
                 "\"cost\": \"low|medium|high\"}]}"
             )
-            proposal = chat(CANDIDATE_PROPOSAL_SYSTEM_PROMPT, candidate_prompt)
+            proposal_system = CANDIDATE_PROPOSAL_SYSTEM_PROMPT
+            if self._reasoning_profile_directive:
+                proposal_system = (
+                    proposal_system.rstrip()
+                    + "\n\n"
+                    + self._reasoning_profile_directive
+                    + "\n"
+                )
+            proposal = chat(proposal_system, candidate_prompt)
             if not isinstance(proposal, dict) or proposal.get("_fallback"):
                 if isinstance(proposal, dict):
                     logger.warning(
