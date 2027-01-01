@@ -16,9 +16,11 @@ import { SECURITY_ROLES } from "@/argus/agents/security-roles"
 import { BUILTIN_TOOL_IDS } from "@/argus/capabilities/catalog"
 import { REGISTRY_TOOL_SPECS } from "@/tool/argus-tools.specs.generated"
 import {
+  radiochronPortableToolIds,
   radiochronReadToolIds,
   radiochronStateToolIds,
   radiochronToolIds,
+  radiochronWindowsToolIds,
 } from "@/argus/integrations/radiochron"
 import { testEffect } from "../../lib/effect"
 
@@ -81,8 +83,10 @@ describe("Radiochron capability awareness", () => {
       expect(output.integrations.radiochron.ready).toBe(false)
       expect(["server_unavailable", "not_installed"]).toContain(output.integrations.radiochron.state)
       expect(output.integrations.radiochron.mcp_status).toBe("failed")
-      expect(output.integrations.radiochron.expected_tools).toContain("radiochron_wifi_status")
-      expect(output.integrations.radiochron.expected_tools).toHaveLength(17)
+      expect(output.integrations.radiochron.expected_tools).toEqual(radiochronPortableToolIds())
+      expect(output.integrations.radiochron.expected_tools).not.toContain("radiochron_wifi_history")
+      expect(output.integrations.radiochron.windows_only_tools).toEqual(["radiochron_wifi_history"])
+      expect(output.integrations.radiochron.windows_only_tools).toEqual(radiochronWindowsToolIds())
       expect(output.integrations.radiochron.capabilities.active_wireless_attacks).toBe(false)
       expect(output.integrations.radiochron.capabilities.wpa_cracking).toBe(false)
     }),
@@ -149,7 +153,8 @@ describe("Radiochron capability awareness", () => {
       expect(summary.success).toBe(true)
       expect(summary.integrations.radiochron.state).toBe("disabled")
       expect(summary.integrations.radiochron.ready).toBe(false)
-      expect(summary.integrations.radiochron.expected_tools).toContain("radiochron_wifi_status")
+      expect(summary.integrations.radiochron.expected_tools).toEqual(radiochronPortableToolIds())
+      expect(summary.integrations.radiochron.windows_only_tools).toEqual(radiochronWindowsToolIds())
       expect(summary.integrations.twinjar.state).toBe("not_configured")
     }),
   )

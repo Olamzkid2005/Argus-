@@ -11,6 +11,7 @@ import {
   RADIOCHRON_PORTABLE_TOOL_NAMES,
   RADIOCHRON_SERVER_NAME,
   RADIOCHRON_TOOL_NAMES,
+  RADIOCHRON_WINDOWS_TOOL_NAMES,
   applyArgusRadiochronDefaultMcpServer,
   describeRadiochronIntegration,
   isRadiochronTool,
@@ -21,6 +22,7 @@ import {
   radiochronToolId,
   radiochronToolIds,
   radiochronToolName,
+  radiochronWindowsToolIds,
   resetRadiochronProbeCache,
   type RadiochronPrerequisites,
 } from "../../../src/argus/integrations/radiochron"
@@ -81,15 +83,33 @@ const prereqOk: RadiochronPrerequisites = {
 
 describe("Radiochron default MCP registration", () => {
   test("exposes the 17 portable tools plus the Windows-only history tool", () => {
-    expect(RADIOCHRON_PORTABLE_TOOL_NAMES).toHaveLength(17)
-    expect(RADIOCHRON_PORTABLE_TOOL_NAMES).toContain("wifi_status")
-    expect(RADIOCHRON_PORTABLE_TOOL_NAMES).toContain("diagnose_incident")
-    expect(RADIOCHRON_PORTABLE_TOOL_NAMES).not.toContain("wifi_history")
-    expect(RADIOCHRON_TOOL_NAMES).toHaveLength(18)
-    expect(radiochronPortableToolIds()).toHaveLength(17)
-    expect(radiochronPortableToolIds()).toContain("radiochron_wifi_status")
+    expect(RADIOCHRON_PORTABLE_TOOL_NAMES).toEqual([
+      "wifi_status",
+      "wifi_networks",
+      "wifi_analyze",
+      "wifi_sample",
+      "wifi_scan",
+      "connectivity_diagnose",
+      "chronicle_start",
+      "chronicle_stop",
+      "chronicle_status",
+      "chronicle_recent",
+      "ble_scan",
+      "ble_identify",
+      "ble_tracker_reset",
+      "ble_observe",
+      "ble_histories",
+      "ble_evaluate",
+      "diagnose_incident",
+    ])
+    expect(RADIOCHRON_WINDOWS_TOOL_NAMES).toEqual(["wifi_history"])
+    expect(RADIOCHRON_TOOL_NAMES).toEqual([...RADIOCHRON_PORTABLE_TOOL_NAMES, "wifi_history"])
+    expect(radiochronPortableToolIds()).toEqual(
+      RADIOCHRON_PORTABLE_TOOL_NAMES.map((name) => `radiochron_${name}`),
+    )
     expect(radiochronPortableToolIds()).not.toContain("radiochron_wifi_history")
-    expect(radiochronToolIds()).toHaveLength(18)
+    expect(radiochronWindowsToolIds()).toEqual(["radiochron_wifi_history"])
+    expect(radiochronToolIds()).toEqual([...radiochronPortableToolIds(), ...radiochronWindowsToolIds()])
     expect(radiochronToolId("wifi_status")).toBe("radiochron_wifi_status")
     expect(radiochronToolName("radiochron_diagnose_incident")).toBe("diagnose_incident")
     expect(radiochronToolName("radiochron_wifi_history")).toBe("wifi_history")
@@ -162,8 +182,9 @@ describe("Radiochron availability classification", () => {
     const ready = describeRadiochronIntegration({ configured: true, status: "connected" }, prereqOk)
     expect(ready.state).toBe("ready")
     expect(ready.ready).toBe(true)
-    expect(ready.expected_tools).toHaveLength(17)
-    expect(ready.expected_tools).toContain("radiochron_wifi_status")
+    expect(ready.expected_tools).toEqual(radiochronPortableToolIds())
+    expect(ready.expected_tools).not.toContain("radiochron_wifi_history")
+    expect(ready.windows_only_tools).toEqual(radiochronWindowsToolIds())
     expect(ready.next_step).toContain("radiochron_wifi_status")
     expect(ready.capabilities).toEqual({
       wifi_diagnostics: true,

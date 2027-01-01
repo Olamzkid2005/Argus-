@@ -19,13 +19,17 @@ import {
   mcpadSnapshotFromMcpStatus,
   mcpadToolId,
   mcpadToolName,
+  resetMcpadProbeCache,
   type McpadPrerequisites,
   type McpadToolName,
 } from "../../../src/argus/integrations/mcpad"
 import {
+  MCPAD_TARGET_ENV,
   buildMcpadObservation,
   captureMcpadObservation,
+  resolveMcpadAdTarget,
   validateMcpadCall,
+  type McpadScopeLookup,
 } from "../../../src/argus/integrations/mcpad-runtime"
 import { EvidenceCollector } from "../../../src/argus/evidence/collector"
 import type { EngagementBinding } from "../../../src/argus/engagement/session-binding"
@@ -36,6 +40,34 @@ const binding: EngagementBinding = {
   boundAt: 0,
   source: "freeform",
 }
+
+const AD_ENV_KEYS = [MCPAD_TARGET_ENV, "MSAD_HOST", "MSAD_DOMAIN", "MSAD_BASE"] as const
+
+function withAdEnv<T>(
+  env: Partial<Record<(typeof AD_ENV_KEYS)[number], string>>,
+  fn: () => T,
+): T {
+  const saved = Object.fromEntries(AD_ENV_KEYS.map((key) => [key, process.env[key]])) as Record<
+    string,
+    string | undefined
+  >
+  for (const key of AD_ENV_KEYS) delete process.env[key]
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined) process.env[key] = value
+  }
+  resetMcpadProbeCache()
+  try {
+    return fn()
+  } finally {
+    for (const key of AD_ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+    resetMcpadProbeCache()
+  }
+}
+
+const inScopeEnv = { [MCPAD_TARGET_ENV]: "app.example.com" }
 
 const prereqOk: McpadPrerequisites = {
   uv: { ok: true, version: "uv 0.11.6" },
@@ -158,39 +190,173 @@ describe("mcpAD engagement governance", () => {
   })
 
   test("read tools require only the binding; setup diagnostics skip evidence", () => {
-    const read = validateMcpadCall({ binding, tool: "find_users", args: { enabled: true } })
-    expect(read.ok).toBe(true)
-    if (read.ok) {
-      expect(read.context).toMatchObject({
-        action: "read",
-        targets: [],
-        evidence: true,
-        engagementId: binding.engagementId,
-        engagementTarget: binding.target,
-      })
-    }
-    for (const setupTool of ["health", "test_connection", "whoami", "get_rootdse_info"] as const) {
-      const setup = validateMcpadCall({ binding, tool: setupTool, args: {} })
-      expect(setup.ok).toBe(true)
-      if (setup.ok) expect(setup.context.evidence).toBe(false)
-    }
+    withAdEnv(inScopeEnv, () => {
+      const read = validateMcpadCall({ binding, tool: "find_users", args: { enabled: true } })
+      expect(read.ok).toBe(true)
+      if (read.ok) {
+        expect(read.context).toMatchObject({
+          action: "read",
+          targets: [],
+          evidence: true,
+          engagementId: binding.engagementId,
+          engagementTarget: binding.target,
+        })
+      }
+      for (const setupTool of ["health", "test_connection", "whoami", "get_rootdse_info"] as const) {
+        const setup = validateMcpadCall({ binding, tool: setupTool, args: {} })
+        expect(setup.ok).toBe(true)
+        if (setup.ok) expect(setup.context.evidence).toBe(false)
+      }
+    })
   })
 
   test("optional write tools are labelled write and stay server-opt-in gated", () => {
-    for (const tool of MCPAD_OPTIONAL_WRITE_TOOL_NAMES) {
-      const write = validateMcpadCall({ binding, tool: tool as McpadToolName, args: {} })
-      expect(write.ok).toBe(true)
-      if (write.ok) {
-        expect(write.context.action).toBe("write")
-        expect(write.context.evidence).toBe(true)
+    withAdEnv(inScopeEnv, () => {
+      for (const tool of MCPAD_OPTIONAL_WRITE_TOOL_NAMES) {
+        const write = validateMcpadCall({ binding, tool: tool as McpadToolName, args: {} })
+        expect(write.ok).toBe(true)
+        if (write.ok) {
+          expect(write.context.action).toBe("write")
+          expect(write.context.evidence).toBe(true)
+        }
       }
-    }
+    })
   })
 
   test("unknown tool names are refused even with a binding", () => {
     const decision = validateMcpadCall({ binding, tool: "not_a_tool" as any, args: {} })
     expect(decision.ok).toBe(false)
     if (!decision.ok) expect(decision.error).toContain("not a registered mcpAD tool")
+  })
+})
+
+describe("mcpAD AD target authorization", () => {
+  const scope = (domains: string[], extra: { authorized?: boolean; unscopedAllowed?: boolean } = {}) =>
+    ({
+      status: "found",
+      scope: {
+        policy: "allowlist",
+        source: "test",
+        authorized: true,
+        domains,
+        ipRanges: [],
+        unscopedAllowed: false,
+        ...extra,
+      },
+    }) satisfies ReturnType<McpadScopeLookup>
+
+  const scopeLookupOf =
+    (result: ReturnType<McpadScopeLookup>): McpadScopeLookup =>
+    () =>
+      result
+
+  test("resolves the AD target with explicit binding priority and DN normalization", () => {
+    expect(
+      resolveMcpadAdTarget({
+        [MCPAD_TARGET_ENV]: "ad.app.example.com",
+        MSAD_HOST: "dc.other.example",
+        MSAD_DOMAIN: "other.example",
+      }),
+    ).toEqual({ raw: "ad.app.example.com", host: "ad.app.example.com", source: MCPAD_TARGET_ENV })
+
+    expect(resolveMcpadAdTarget({ MSAD_HOST: "ldap://dc1.app.example.com:389" })).toEqual({
+      raw: "ldap://dc1.app.example.com:389",
+      host: "dc1.app.example.com",
+      source: "MSAD_HOST",
+    })
+    expect(resolveMcpadAdTarget({ MSAD_DOMAIN: "APP.EXAMPLE.COM" })).toEqual({
+      raw: "APP.EXAMPLE.COM",
+      host: "app.example.com",
+      source: "MSAD_DOMAIN",
+    })
+    expect(resolveMcpadAdTarget({ MSAD_BASE: "DC=app,DC=example,DC=com" })).toEqual({
+      raw: "DC=app,DC=example,DC=com",
+      host: "app.example.com",
+      source: "MSAD_BASE",
+    })
+    expect(resolveMcpadAdTarget({})).toBeUndefined()
+  })
+
+  test("allows an AD target that matches the engagement host", () => {
+    withAdEnv(inScopeEnv, () => {
+      const decision = validateMcpadCall({ binding, tool: "find_users", args: {} })
+      expect(decision.ok).toBe(true)
+    })
+    withAdEnv({ MSAD_HOST: "app.example.com" }, () => {
+      const decision = validateMcpadCall({ binding, tool: "whoami", args: {} })
+      expect(decision.ok).toBe(true)
+    })
+  })
+
+  test("allows an AD target authorized by the engagement scope domains", () => {
+    withAdEnv({ [MCPAD_TARGET_ENV]: "dc1.corp.example.com" }, () => {
+      const decision = validateMcpadCall({
+        binding,
+        tool: "find_users",
+        args: {},
+        scopeLookup: scopeLookupOf(scope(["corp.example.com"])),
+      })
+      expect(decision.ok).toBe(true)
+    })
+  })
+
+  test("refuses an out-of-scope AD target for reads and writes", () => {
+    withAdEnv({ [MCPAD_TARGET_ENV]: "dc.other.example" }, () => {
+      const lookup = scopeLookupOf(scope(["app.example.com"]))
+      for (const tool of ["find_users", ...MCPAD_OPTIONAL_WRITE_TOOL_NAMES] as const) {
+        const decision = validateMcpadCall({
+          binding,
+          tool: tool as McpadToolName,
+          args: {},
+          scopeLookup: lookup,
+        })
+        expect(decision.ok).toBe(false)
+        if (!decision.ok) {
+          expect(decision.error).toContain("refusing mcpad_")
+          expect(decision.error).toContain("the AD target 'dc.other.example' is not authorized")
+          expect(decision.error).toContain(binding.engagementId)
+          expect(decision.error).toContain(MCPAD_TARGET_ENV)
+        }
+      }
+    })
+  })
+
+  test("refuses when the engagement scope is explicitly not authorized", () => {
+    withAdEnv({ [MCPAD_TARGET_ENV]: "dc.app.example.com" }, () => {
+      const decision = validateMcpadCall({
+        binding,
+        tool: "find_users",
+        args: {},
+        scopeLookup: scopeLookupOf(scope(["app.example.com"], { authorized: false })),
+      })
+      expect(decision.ok).toBe(false)
+      if (!decision.ok) expect(decision.error).toContain("is not authorized")
+    })
+  })
+
+  test("refuses when the AD target cannot be determined", () => {
+    withAdEnv({}, () => {
+      const decision = validateMcpadCall({
+        binding,
+        tool: "find_users",
+        args: {},
+        scopeLookup: scopeLookupOf(scope(["app.example.com"])),
+      })
+      expect(decision.ok).toBe(false)
+      if (!decision.ok) {
+        expect(decision.error).toContain("cannot determine the Active Directory target")
+        expect(decision.error).toContain(MCPAD_TARGET_ENV)
+      }
+      for (const tool of MCPAD_OPTIONAL_WRITE_TOOL_NAMES) {
+        const write = validateMcpadCall({
+          binding,
+          tool: tool as McpadToolName,
+          args: {},
+          scopeLookup: scopeLookupOf(scope(["app.example.com"])),
+        })
+        expect(write.ok).toBe(false)
+      }
+    })
   })
 })
 
@@ -204,11 +370,13 @@ describe("mcpAD evidence capture", () => {
   test("persists a redacted observed-evidence log with provenance", async () => {
     baseDir = mkdtempSync(join(tmpdir(), "argus-mcpad-evidence-"))
     const collector = new EvidenceCollector(baseDir)
-    const decision = validateMcpadCall({
-      binding,
-      tool: "find_users",
-      args: { search: "svc", limit: 25 },
-    })
+    const decision = withAdEnv(inScopeEnv, () =>
+      validateMcpadCall({
+        binding,
+        tool: "find_users",
+        args: { search: "svc", limit: 25 },
+      }),
+    )
     expect(decision.ok).toBe(true)
     if (!decision.ok) return
     const captured = await captureMcpadObservation({
@@ -245,7 +413,9 @@ describe("mcpAD evidence capture", () => {
   })
 
   test("build observation redacts secret-looking strings", () => {
-    const decision = validateMcpadCall({ binding, tool: "health", args: {} })
+    const decision = withAdEnv(inScopeEnv, () =>
+      validateMcpadCall({ binding, tool: "health", args: {} }),
+    )
     expect(decision.ok).toBe(true)
     if (!decision.ok) return
     const observation = buildMcpadObservation({

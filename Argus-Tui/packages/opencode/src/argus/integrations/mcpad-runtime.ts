@@ -1,12 +1,18 @@
 /**
  * mcpAD runtime integration — engagement governance and evidence capture.
  *
- * Every mcpAD call requires a validated engagement binding. The server itself
- * owns the AD/LDAP connection from ~/.msad.toml or MSAD_* environment
- * variables; Argus never supplies or stores credentials. Read-only audit
+ * Every mcpAD call requires a validated engagement binding and, because the
+ * server owns the AD/LDAP connection from ~/.msad.toml or MSAD_* environment
+ * variables, the AD target that connection points at must be authorized for
+ * that engagement. Argus never supplies or stores credentials. Read-only audit
  * results and optional writes are persisted as observed evidence.
  */
-import type { EngagementBinding } from "@/argus/engagement/session-binding"
+import {
+  lookupEngagementScope,
+  targetHost,
+  type EngagementBinding,
+  type EngagementScopeLookup,
+} from "@/argus/engagement/session-binding"
 import {
   MCPAD_EVIDENCE_TOOLS,
   MCPAD_READ_TOOLS,
@@ -26,6 +32,92 @@ import {
 export { mcpResultText }
 
 export type McpadAction = "read" | "write"
+
+/**
+ * Operator binding for the AD target mcpAD talks to. Takes priority over the
+ * server-side MSAD_* settings so an engagement can explicitly pin its AD target.
+ * `~/.msad.toml` is not parsed here; set this variable when the server uses it.
+ */
+export const MCPAD_TARGET_ENV = "ARGUS_MCPAD_TARGET"
+
+const MCPAD_TARGET_ENV_ORDER = [
+  MCPAD_TARGET_ENV,
+  "MSAD_HOST",
+  "MSAD_DOMAIN",
+  "MSAD_BASE",
+] as const
+
+export type McpadAdTargetSource = (typeof MCPAD_TARGET_ENV_ORDER)[number]
+
+export interface McpadAdTarget {
+  raw: string
+  host: string
+  source: McpadAdTargetSource
+}
+
+export type McpadScopeLookup = (engagementId: string) => EngagementScopeLookup
+
+function normalizeMcpadAdHost(raw: string): string {
+  const text = raw.trim()
+  if (!text) return ""
+  // MSAD_BASE is often an LDAP DN (DC=corp,DC=local); compare the domain form.
+  if (/(^|,)\s*dc\s*=/i.test(text)) {
+    const dc = text
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => /^dc\s*=/i.test(part))
+      .map((part) => part.replace(/^dc\s*=\s*/i, "").trim().toLowerCase())
+      .filter(Boolean)
+    if (dc.length > 0) return dc.join(".")
+  }
+  return targetHost(text).replace(/:\d+$/, "")
+}
+
+/**
+ * Determine the AD target the mcpAD server will use, preferring the explicit
+ * operator binding over the MSAD_* connection environment.
+ */
+export function resolveMcpadAdTarget(
+  env: Record<string, string | undefined> = process.env,
+): McpadAdTarget | undefined {
+  for (const source of MCPAD_TARGET_ENV_ORDER) {
+    const raw = String(env[source] ?? "").trim()
+    if (!raw) continue
+    const host = normalizeMcpadAdHost(raw)
+    if (!host) continue
+    return { raw, host, source }
+  }
+  return undefined
+}
+
+function hostAuthorizedByDomain(host: string, domain: string): boolean {
+  const normalized = normalizeMcpadAdHost(domain.replace(/^\*\./, ""))
+  if (!normalized) return false
+  return host === normalized || host.endsWith(`.${normalized}`)
+}
+
+function checkMcpadAdTarget(
+  binding: EngagementBinding,
+  host: string,
+  scopeLookup: McpadScopeLookup,
+): { ok: true } | { ok: false; reason: string } {
+  const unauthorized =
+    `the AD target '${host}' is not authorized for engagement ${binding.engagementId}; ` +
+    `set ${MCPAD_TARGET_ENV} or add the domain to the engagement scope`
+  const bindingHost = normalizeMcpadAdHost(binding.target)
+  if (bindingHost && host === bindingHost) return { ok: true }
+
+  const lookup = scopeLookup(binding.engagementId)
+  if (lookup.status === "found" && lookup.scope) {
+    const scope = lookup.scope
+    if (!scope.authorized && !scope.unscopedAllowed) return { ok: false, reason: unauthorized }
+    if (scope.domains.some((domain) => hostAuthorizedByDomain(host, domain))) return { ok: true }
+    if (scope.unscopedAllowed && scope.authorized && scope.domains.length === 0) {
+      return { ok: true }
+    }
+  }
+  return { ok: false, reason: unauthorized }
+}
 
 export interface McpadCallContext {
   action: McpadAction
@@ -55,6 +147,7 @@ export function validateMcpadCall(input: {
   binding: EngagementBinding | undefined
   tool: McpadToolName
   args: Record<string, unknown> | undefined
+  scopeLookup?: McpadScopeLookup
 }): McpadCallDecision {
   const tool = input.tool
   const args = { ...(input.args ?? {}) } as Record<string, unknown>
@@ -73,6 +166,20 @@ export function validateMcpadCall(input: {
     )
   }
   const active = binding as EngagementBinding
+  const adTarget = resolveMcpadAdTarget()
+  if (!adTarget) {
+    return refuse(
+      tool,
+      `cannot determine the Active Directory target for engagement ${active.engagementId}; ` +
+        `set ${MCPAD_TARGET_ENV} (or MSAD_HOST, MSAD_DOMAIN or MSAD_BASE) to the authorized AD target`,
+    )
+  }
+  const authorization = checkMcpadAdTarget(
+    active,
+    adTarget.host,
+    input.scopeLookup ?? lookupEngagementScope,
+  )
+  if (!authorization.ok) return refuse(tool, authorization.reason)
   const action: McpadAction = MCPAD_WRITE_TOOLS.has(tool) ? "write" : "read"
   return {
     ok: true,

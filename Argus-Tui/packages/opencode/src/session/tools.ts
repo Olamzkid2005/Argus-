@@ -114,6 +114,56 @@ function mcpTextResult(text: string, isError: boolean) {
   }
 }
 
+/**
+ * Integration-owned MCP tool id prefixes. An id under one of these namespaces
+ * must resolve to a known integration tool; otherwise the upstream tool list
+ * drifted (renamed/added tool) or an operator overrode Pentester's tool set,
+ * and running it raw would skip binding validation, target/scope checks and
+ * evidence capture.
+ */
+const INTEGRATION_TOOL_PREFIXES = [
+  { prefix: `${TWINJAR_SERVER_NAME}_`, integration: "twinjar" },
+  { prefix: `${RADIOCHRON_SERVER_NAME}_`, integration: "radiochron" },
+  { prefix: `${MCPAD_SERVER_NAME}_`, integration: "mcpAD" },
+  { prefix: `${PENTESTER_SERVER_NAME}_`, integration: "Pentester-MCP" },
+] as const
+
+/** Refusal text for an integration-prefixed tool id no resolver recognised. */
+export function integrationGovernanceRefusal(toolId: string): string | undefined {
+  const integration = INTEGRATION_TOOL_PREFIXES.find((entry) => toolId.startsWith(entry.prefix))?.integration
+  if (!integration) return undefined
+  return `refusing ${toolId}: not a recognised ${integration} tool id; the integration's tool list changed and this call needs an Argus update`
+}
+
+/**
+ * Execute an MCP tool that none of the integration resolvers claimed. A plain
+ * non-integration id runs unchanged; an id under an integration prefix fails
+ * closed instead of bypassing that integration's governance.
+ */
+export function executeUnclaimedMcpTool(input: {
+  key: string
+  execute: (args: any, opts: any) => Promise<any>
+  args: unknown
+  opts: unknown
+  engagement?: EngagementBinding
+}): Effect.Effect<any, never, never> {
+  return Effect.gen(function* () {
+    const refusal = integrationGovernanceRefusal(input.key)
+    if (refusal) {
+      recordNativeToolActivity({
+        engagementId: input.engagement?.engagementId ?? "",
+        tool: input.key,
+        target: input.engagement?.target,
+        success: false,
+        error: refusal,
+        kind: "blocked",
+      })
+      return mcpTextResult(refusal, true) as any
+    }
+    return yield* Effect.promise(() => input.execute(input.args, input.opts))
+  })
+}
+
 export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
   model: Provider.Model
@@ -449,6 +499,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       run.promise(
         Effect.gen(function* () {
           const ctx = context(args, opts)
+          const mcpStartedAt = Date.now()
           // Repair-session boundary applies to MCP tools too (Milestone 5).
           yield* enforceRepairBoundary(
             { get: (id) => Session.use.get(id) as any },
@@ -464,7 +515,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.gen(function* () {
             yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
             if (!twinjarName && !radiochronName && !mcpadName && !pentesterName) {
-              return yield* Effect.promise(() => execute(args, opts))
+              return yield* executeUnclaimedMcpTool({ key, execute, args, opts, engagement })
             }
 
             if (twinjarName) {
@@ -474,6 +525,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 recordNativeToolActivity({
                   engagementId: engagement?.engagementId ?? "",
                   tool: key,
+                  durationMs: Date.now() - mcpStartedAt,
                   target: engagement?.target,
                   success: false,
                   error: decision.error,
@@ -494,6 +546,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                   recordNativeToolActivity({
                     engagementId: engagement?.engagementId ?? "",
                     tool: key,
+                    durationMs: Date.now() - mcpStartedAt,
                     target: decision.context.url ?? decision.context.engagementTarget,
                     success: false,
                     error: scope.error,
@@ -531,6 +584,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               recordNativeToolActivity({
                 engagementId: engagement?.engagementId ?? "",
                 tool: key,
+                durationMs: Date.now() - mcpStartedAt,
                 target: decision.context.url ?? decision.context.engagementTarget,
                 success: !failed,
                 error: failed ? rawText.slice(0, 300) : undefined,
@@ -546,6 +600,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                   recordNativeToolActivity({
                     engagementId: engagement?.engagementId ?? "",
                     tool: key,
+                    durationMs: Date.now() - mcpStartedAt,
                     target: engagement?.target,
                     success: false,
                     error: decision.error,
@@ -584,6 +639,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 recordNativeToolActivity({
                   engagementId: engagement?.engagementId ?? "",
                   tool: key,
+                  durationMs: Date.now() - mcpStartedAt,
                   target: decision.context.targets[0] ?? decision.context.engagementTarget,
                   success: !failed,
                   error: failed ? rawText.slice(0, 300) : undefined,
@@ -598,6 +654,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                   recordNativeToolActivity({
                     engagementId: engagement?.engagementId ?? "",
                     tool: key,
+                    durationMs: Date.now() - mcpStartedAt,
                     target: engagement?.target,
                     success: false,
                     error: decision.error,
@@ -636,6 +693,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 recordNativeToolActivity({
                   engagementId: engagement?.engagementId ?? "",
                   tool: key,
+                  durationMs: Date.now() - mcpStartedAt,
                   target: decision.context.targets[0] ?? decision.context.engagementTarget,
                   success: !failed,
                   error: failed ? rawText.slice(0, 300) : undefined,
@@ -651,6 +709,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               recordNativeToolActivity({
                 engagementId: engagement?.engagementId ?? "",
                 tool: key,
+                durationMs: Date.now() - mcpStartedAt,
                 target: engagement?.target,
                 success: false,
                 error: decision.error,
@@ -689,6 +748,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             recordNativeToolActivity({
               engagementId: engagement?.engagementId ?? "",
               tool: key,
+              durationMs: Date.now() - mcpStartedAt,
               target: decision.context.targets[0] ?? decision.context.engagementTarget,
               success: !failed,
               error: failed ? rawText.slice(0, 300) : undefined,

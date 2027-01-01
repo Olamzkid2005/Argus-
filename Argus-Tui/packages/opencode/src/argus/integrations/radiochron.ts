@@ -142,6 +142,11 @@ export function radiochronPortableToolIds(): string[] {
   return RADIOCHRON_PORTABLE_TOOL_NAMES.map(radiochronToolId)
 }
 
+/** Windows-only ids (present only when the server runs on Windows). */
+export function radiochronWindowsToolIds(): string[] {
+  return RADIOCHRON_WINDOWS_TOOL_NAMES.map(radiochronToolId)
+}
+
 /** Read-only ids for role permissions. */
 export function radiochronReadToolIds(): string[] {
   return [...RADIOCHRON_READ_TOOLS].map(radiochronToolId)
@@ -329,6 +334,7 @@ export interface RadiochronIntegrationDescription {
   reason: string
   next_step: string
   expected_tools: string[]
+  windows_only_tools: string[]
   prerequisites: RadiochronPrerequisites
   capabilities: {
     wifi_diagnostics: boolean
@@ -350,6 +356,7 @@ export function describeRadiochronIntegration(
   const base = {
     server: RADIOCHRON_SERVER_NAME,
     expected_tools: radiochronPortableToolIds(),
+    windows_only_tools: radiochronWindowsToolIds(),
     capabilities: {
       wifi_diagnostics: true,
       ble_observation: true,

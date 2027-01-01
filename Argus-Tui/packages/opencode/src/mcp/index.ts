@@ -294,7 +294,10 @@ export const layer = Layer.effect(
           Effect.tryPromise({
             try: () => {
               const client = new Client({ name: "opencode", version: InstallationVersion })
-              return withTimeout(client.connect(t), timeout).then(() => client)
+              // Pass the timeout into the SDK request too. The SDK default
+              // request timeout is 60s, which cuts off a first-time uvx
+              // install even when the server config allows 300s.
+              return withTimeout(client.connect(t, { timeout }), timeout).then(() => client)
             },
             catch: (e) => (e instanceof Error ? e : new Error(String(e))),
           }),
