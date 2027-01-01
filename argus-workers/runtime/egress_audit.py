@@ -257,25 +257,32 @@ class NetworkAuditRecorder:
         http_exchange_id: str = "",
         enforcement_source: str = "",
         visibility: str = "connection",
+        http_method: str = "",
+        http_path: str = "",
         required: bool = True,
     ) -> None:
         """Write that a connection was about to be attempted (no verdict yet)."""
+        payload = {
+            "host": host,
+            "port": int(port),
+            "destination_known": True,
+            "addresses": list(addresses),
+            "candidate_address": candidate_address,
+            "scheme": scheme,
+            "protocol": protocol,
+            "invocation_id": invocation_id,
+            "http_exchange_id": http_exchange_id,
+            "enforcement_source": enforcement_source,
+            "visibility": visibility,
+        }
+        if http_method:
+            payload["http_method"] = http_method
+        if http_path:
+            payload["http_path"] = http_path
         self._append(
             network_request_id,
             "attempted",
-            {
-                "host": host,
-                "port": int(port),
-                "destination_known": True,
-                "addresses": list(addresses),
-                "candidate_address": candidate_address,
-                "scheme": scheme,
-                "protocol": protocol,
-                "invocation_id": invocation_id,
-                "http_exchange_id": http_exchange_id,
-                "enforcement_source": enforcement_source,
-                "visibility": visibility,
-            },
+            payload,
             suffix="attempt",
             required=required,
         )
@@ -297,28 +304,35 @@ class NetworkAuditRecorder:
         enforcement_source: str = "",
         visibility: str = "connection",
         scope_rule: str = "",
+        http_method: str = "",
+        http_path: str = "",
         required: bool = True,
     ) -> None:
         """Write the allow/deny decision. Must precede the effect it decides."""
+        payload = {
+            "host": host,
+            "port": int(port),
+            "destination_known": True,
+            "decision": "allow" if allowed else "deny",
+            "reason": reason,
+            "addresses": list(addresses),
+            "candidate_address": candidate_address,
+            "scheme": scheme,
+            "protocol": protocol,
+            "invocation_id": invocation_id,
+            "http_exchange_id": http_exchange_id,
+            "enforcement_source": enforcement_source,
+            "visibility": visibility,
+            "scope_rule": scope_rule,
+        }
+        if http_method:
+            payload["http_method"] = http_method
+        if http_path:
+            payload["http_path"] = http_path
         self._append(
             network_request_id,
             "allowed" if allowed else "denied",
-            {
-                "host": host,
-                "port": int(port),
-                "destination_known": True,
-                "decision": "allow" if allowed else "deny",
-                "reason": reason,
-                "addresses": list(addresses),
-                "candidate_address": candidate_address,
-                "scheme": scheme,
-                "protocol": protocol,
-                "invocation_id": invocation_id,
-                "http_exchange_id": http_exchange_id,
-                "enforcement_source": enforcement_source,
-                "visibility": visibility,
-                "scope_rule": scope_rule,
-            },
+            payload,
             suffix="decision",
             required=required,
         )

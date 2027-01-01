@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import socket
 import ssl
 import tempfile
@@ -25,6 +26,8 @@ from urllib.parse import urlsplit
 from tool_core.base import AbstractTool, ToolContext
 from tool_core.result import ToolStatus, UnifiedToolResult
 from utils.logging_utils import REDACTED, redact_string
+
+logger = logging.getLogger(__name__)
 
 _MAX_BODY_CHARS = 16000
 _SENSITIVE_MARKERS = (
@@ -193,6 +196,7 @@ class HttpRequestTool(AbstractTool):
         if not target or urlsplit(target).scheme.lower() not in ("http", "https"):
             return self._failure(target, "target must be an http(s) URL")
 
+        traffic = self._begin_traffic(ctx, extra, target, method)
         tls = _tls_observations(target, timeout=min(timeout, 5.0)) if urlsplit(target).scheme.lower() == "https" else {}
         request = urllib.request.Request(
             target,
@@ -212,6 +216,7 @@ class HttpRequestTool(AbstractTool):
         response_headers: dict[str, str] = {}
         response_body = ""
         error_message = ""
+        raw_body = b""
         try:
             try:
                 with opener.open(request, timeout=timeout) as response:
@@ -241,6 +246,12 @@ class HttpRequestTool(AbstractTool):
 
         duration_ms = int((time.monotonic() - started) * 1000)
         if not status and error_message:
+            self._finish_traffic(
+                traffic,
+                outcome="failed",
+                duration_ms=duration_ms,
+                error=error_message,
+            )
             return self._failure(
                 target,
                 error_message,
@@ -248,6 +259,13 @@ class HttpRequestTool(AbstractTool):
                 headers=_sanitize_headers(request_headers),
                 duration_ms=duration_ms,
             )
+        self._finish_traffic(
+            traffic,
+            outcome="response_received",
+            status_code=status,
+            bytes_count=len(raw_body),
+            duration_ms=duration_ms,
+        )
 
         redirects = []
         location = ""
@@ -280,6 +298,8 @@ class HttpRequestTool(AbstractTool):
             "redirect_followed": False,
             "duration_ms": duration_ms,
         }
+        if traffic.get("error"):
+            payload["traffic_audit_error"] = traffic["error"]
         result = UnifiedToolResult(
             tool_name=self.tool_name,
             target=target,
@@ -288,6 +308,93 @@ class HttpRequestTool(AbstractTool):
         )
         result.findings_count = 0
         return result
+
+    def _begin_traffic(
+        self, ctx: ToolContext, extra: dict[str, Any], target: str, method: str
+    ) -> dict[str, Any]:
+        engagement_id = str(
+            getattr(ctx, "engagement_id", "") or extra.get("engagement_id") or ""
+        ).strip()
+        if not engagement_id:
+            return {"active": False}
+        parsed = urlsplit(target)
+        host = parsed.hostname or ""
+        scheme = parsed.scheme.lower()
+        port = int(parsed.port or (443 if scheme == "https" else 80))
+        try:
+            from runtime.egress_audit import (
+                NetworkAuditRecorder,
+                new_network_request_id,
+            )
+
+            recorder = NetworkAuditRecorder(engagement_id, tool=self.tool_name)
+            request_id = new_network_request_id()
+            recorder.attempted(
+                request_id,
+                host=host,
+                port=port,
+                scheme=scheme,
+                protocol=scheme,
+                enforcement_source="http_request",
+                visibility="http_metadata",
+                http_method=method,
+                http_path=parsed.path or "/",
+                required=False,
+            )
+            recorder.decision(
+                request_id,
+                allowed=True,
+                reason="authorized by tool dispatch policy",
+                host=host,
+                port=port,
+                scheme=scheme,
+                protocol=scheme,
+                enforcement_source="http_request",
+                visibility="http_metadata",
+                http_method=method,
+                http_path=parsed.path or "/",
+                required=False,
+            )
+            return {
+                "active": True,
+                "recorder": recorder,
+                "request_id": request_id,
+                "host": host,
+                "port": port,
+            }
+        except Exception as exc:  # noqa: BLE001 - report audit failure, do not hide it
+            logger.warning("http_request traffic audit could not start: %s", exc)
+            return {"active": False, "error": str(exc)}
+
+    def _finish_traffic(
+        self,
+        traffic: dict[str, Any],
+        *,
+        outcome: str,
+        status_code: int | None = None,
+        bytes_count: int | None = None,
+        duration_ms: int = 0,
+        error: Any = None,
+    ) -> None:
+        if not traffic.get("active"):
+            return
+        try:
+            traffic["recorder"].result(
+                traffic["request_id"],
+                outcome=outcome,
+                status_code=status_code,
+                bytes_count=bytes_count,
+                duration_ms=duration_ms,
+                host=traffic.get("host", ""),
+                port=int(traffic.get("port") or 0),
+                enforcement_source="http_request",
+                visibility="http_metadata",
+                error=error,
+                required=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - surfaced on result payload/log
+            logger.warning("http_request traffic audit result could not be recorded: %s", exc)
+            traffic["error"] = str(exc)
 
     def _failure(
         self,

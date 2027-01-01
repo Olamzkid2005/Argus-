@@ -36,6 +36,8 @@ TOOL_NAMES = (
     "aee_inspect_session",
     "aee_collect_artifacts",
     "aee_finalize_task",
+    "aee_traffic",
+    "aee_replay_request",
 )
 
 
@@ -275,6 +277,58 @@ def aee_finalize_task(
     return _ok(tool, payload)
 
 
+def aee_traffic(engagement_id: str = "", limit: int = 50) -> AgentResult:
+    """Return egress enforcement status and recent recorded network activity."""
+    tool = "aee_traffic"
+    try:
+        if not str(engagement_id or "").strip():
+            raise PolicyViolation("engagement identity is required")
+        from .traffic import traffic_snapshot
+
+        snapshot = traffic_snapshot(engagement_id, limit=int(limit or 50))
+    except AEEError as exc:
+        return _fail(tool, str(exc), retryable=False)
+    except Exception as exc:  # noqa: BLE001 - surfaced as a tool failure
+        return _fail(tool, str(exc), retryable=False)
+    return _ok(tool, snapshot)
+
+
+def aee_replay_request(
+    engagement_id: str = "",
+    network_request_id: str = "",
+    path: str = "",
+    method: str = "GET",
+    timeout_seconds: int = 10,
+) -> AgentResult:
+    """Replay one recorded HTTP GET/HEAD request under the current policy."""
+    tool = "aee_replay_request"
+    try:
+        if not str(engagement_id or "").strip():
+            raise PolicyViolation("engagement identity is required")
+        from .traffic import replay_captured_request
+
+        result = replay_captured_request(
+            engagement_id,
+            network_request_id,
+            path=path,
+            method=method,
+            timeout_seconds=int(timeout_seconds or 10),
+        )
+    except AEEError as exc:
+        return _fail(tool, str(exc), retryable=False)
+    except Exception as exc:  # noqa: BLE001 - surfaced as a tool failure
+        return _fail(tool, str(exc), retryable=False)
+    if not result.get("replayed"):
+        return AgentResult(
+            tool=tool,
+            success=False,
+            output=json.dumps(result, default=str),
+            error=str(result.get("error") or "replay refused"),
+            retryable=False,
+        )
+    return _ok(tool, result)
+
+
 def _parameters(*specs: tuple[str, str, str, bool]) -> list[dict[str, Any]]:
     return [
         {"name": name, "type": kind, "description": description, "required": required}
@@ -381,6 +435,42 @@ def build_aee_tools() -> dict[str, tuple[Any, dict[str, Any]]]:
                 "parameters": _parameters(
                     ("engagement_id", "string", "Engagement id", True),
                     ("session_id", "string", "Session id", True),
+                ),
+            },
+        ),
+        "aee_traffic": (
+            aee_traffic,
+            {
+                "name": "aee_traffic",
+                "description": (
+                    "Read recorded assessment traffic: path egress statuses and "
+                    "recent network requests as a readable list with method, URL, "
+                    "host, port, allow/deny verdict, outcome and network_request_id "
+                    "for replay."
+                ),
+                "parameters": _parameters(
+                    ("engagement_id", "string", "Engagement id", True),
+                    ("limit", "integer", "Maximum recorded requests to return", False),
+                ),
+            },
+        ),
+        "aee_replay_request": (
+            aee_replay_request,
+            {
+                "name": "aee_replay_request",
+                "description": (
+                    "Replay one recorded network request as an idempotent GET/HEAD "
+                    "under the current engagement policy and target scope. Limits: "
+                    "only recorded HTTP GET/HEAD requests that were allowed are "
+                    "replayable; CONNECT tunnels and denied attempts are refused, "
+                    "and other methods must use the governed http_request tool."
+                ),
+                "parameters": _parameters(
+                    ("engagement_id", "string", "Engagement id", True),
+                    ("network_request_id", "string", "Recorded network request id", True),
+                    ("path", "string", "URL path to replay (default: captured path)", False),
+                    ("method", "string", "GET or HEAD (default: GET)", False),
+                    ("timeout_seconds", "integer", "Request timeout", False),
                 ),
             },
         ),

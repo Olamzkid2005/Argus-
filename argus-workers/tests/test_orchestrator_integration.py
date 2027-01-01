@@ -107,7 +107,9 @@ class TestMCPServer:
         )
         server.register_tool(tool)
 
-        result = server.call_tool("echo-test", {"message": "hello"})
+        result = server.call_tool(
+            "echo-test", {"message": "hello"}, engagement_id="test-engagement"
+        )
         assert not result.get("isError", False)
         assert "hello" in str(result)
 

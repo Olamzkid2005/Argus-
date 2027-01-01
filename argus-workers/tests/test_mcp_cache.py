@@ -6,8 +6,54 @@ and REFRESH modes, cache hit/miss logic, stale duration zeroing,
 and ensuring error/timeout results are never cached.
 """
 
+import pytest
+
 from mcp_server import MCPServer, ToolDefinition, _mcp_cache_key
 from tools.bounded_process import BoundedProcessResult
+
+
+class _AllowAllScope:
+    """Explicit authorization context for cache unit tests."""
+
+    engagement_id = "test-engagement"
+
+    def validate_target(self, _target: str) -> None:
+        return None
+
+    def validate_safe_target(self, _target: str) -> None:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _authorized_tool_calls(monkeypatch):
+    original = MCPServer.call_tool
+
+    def call_tool(
+        self,
+        name,
+        arguments=None,
+        timeout=None,
+        cache_mode=None,
+        engagement_id=None,
+        scope_validator=None,
+        worker_id=None,
+        task_id=None,
+    ):
+        if engagement_id is None and scope_validator is None:
+            scope_validator = _AllowAllScope()
+        return original(
+            self,
+            name,
+            arguments,
+            timeout,
+            cache_mode,
+            engagement_id=engagement_id,
+            scope_validator=scope_validator,
+            worker_id=worker_id,
+            task_id=task_id,
+        )
+
+    monkeypatch.setattr(MCPServer, "call_tool", call_tool)
 
 
 def _bounded_result(returncode: int = 0, stdout: str = "", stderr: str = "", *, timed_out: bool = False, cancelled: bool = False):

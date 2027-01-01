@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("cli.local_mode")
@@ -55,7 +54,9 @@ def _apply_local_mode(local: bool, db_path: str) -> str:
     if local:
         os.environ["ARGUS_LOCAL_MODE"] = "1"
         if not db_path:
-            db_dir = Path.home() / ".argus" / "assessments"
+            from utils.argus_paths import argus_data_dir
+
+            db_dir = argus_data_dir() / "assessments"
             db_dir.mkdir(parents=True, exist_ok=True)
             db_path = str(db_dir / "assessments.db")
         logger.info("Local mode: assessments use SQLite at %s", db_path)
@@ -393,6 +394,47 @@ def _persist_phase_checkpoint(
 
 
 def _run_phases(
+    orch: Any,
+    target: str,
+    *,
+    engagement_id: str,
+    **kwargs: Any,
+) -> tuple[int, list[dict]]:
+    """Run assessment phases with automatic traffic recording bounds.
+
+    Recording starts before the first phase and stops in ``finally`` for every
+    outcome (completed, refused, failed or raised), so recorded HTTP traffic
+    is available to the agent and to replay for the whole run.
+    """
+    from aee.traffic import begin_traffic_recording, end_traffic_recording
+
+    recording_started = False
+    if str(engagement_id or "").strip():
+        try:
+            begin_traffic_recording(engagement_id)
+            recording_started = True
+        except Exception as exc:  # noqa: BLE001 - surfaced, never silent
+            logger.warning("Traffic recording could not start for %s: %s", engagement_id, exc)
+    try:
+        return _run_phases_impl(orch, target, engagement_id=engagement_id, **kwargs)
+    finally:
+        if recording_started:
+            try:
+                summary = end_traffic_recording(engagement_id)
+                logger.info(
+                    "Traffic recording stopped for %s: %d request(s) recorded",
+                    engagement_id,
+                    int(summary.get("recorded", 0)),
+                )
+            except Exception as exc:  # noqa: BLE001 - surfaced, never silent
+                logger.warning(
+                    "Traffic recording could not stop cleanly for %s: %s",
+                    engagement_id,
+                    exc,
+                )
+
+
+def _run_phases_impl(
     orch: Any,
     target: str,
     *,

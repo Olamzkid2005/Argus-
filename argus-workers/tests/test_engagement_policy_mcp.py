@@ -266,6 +266,76 @@ class TestCallToolRefusesBeforeTheHandler:
         assert calls == []
 
 
+class TestCallToolRequiresAuthorizationContext:
+    """F-01/F-02: no engagement id and no validator means no dispatch.
+
+    The gate is one refusal in ``MCPServer.call_tool`` shared by every dispatch
+    category. These negative tests call the method directly, without the
+    test-suite allow-all wrapper, and prove the handler never runs.
+    """
+
+    def test_subprocess_tool_is_refused_without_context(self, monkeypatch):
+        calls = _record_handler(monkeypatch)
+
+        result = _server().call_tool(
+            "httpx",
+            {"target": "https://app.example.com"},
+            cache_mode="no_cache",
+        )
+
+        assert result["isError"] is True
+        text = result["content"][0]["text"]
+        assert "Authorization required" in text
+        assert "engagement_id or a scope validator" in text
+        assert calls == []
+
+    def test_every_aee_tool_is_refused_without_context(self, monkeypatch):
+        from aee import mcp_api
+
+        dispatched: list[str] = []
+        monkeypatch.setattr(
+            mcp_api,
+            "dispatch_aee_tool",
+            lambda name, params=None: dispatched.append(name) or {},
+        )
+
+        for name in sorted(mcp_api.AEE_TOOL_NAMES):
+            result = _server().call_tool(name, {})
+            assert result["isError"] is True, name
+            assert "Authorization required" in result["content"][0]["text"], name
+        assert dispatched == []
+
+    def test_every_collaboration_tool_is_refused_without_context(self, monkeypatch):
+        from agent.collaboration import tools as collaboration_tools
+
+        dispatched: list[str] = []
+        monkeypatch.setattr(
+            collaboration_tools,
+            "dispatch_collaboration_tool",
+            lambda handle, name, payload: dispatched.append(name) or {},
+        )
+
+        for name in sorted(collaboration_tools.COLLABORATION_TOOL_NAMES):
+            result = _server().call_tool(name, {})
+            assert result["isError"] is True, name
+            assert "Authorization required" in result["content"][0]["text"], name
+        assert dispatched == []
+
+    def test_empty_engagement_id_is_refused(self, monkeypatch):
+        calls = _record_handler(monkeypatch)
+
+        result = _server().call_tool(
+            "httpx",
+            {"target": "https://app.example.com"},
+            engagement_id="   ",
+            cache_mode="no_cache",
+        )
+
+        assert result["isError"] is True
+        assert "Authorization required" in result["content"][0]["text"]
+        assert calls == []
+
+
 class TestCallToolStillExecutesWhenPermitted:
     def test_a_valid_policy_permits_the_tool(self, monkeypatch):
         monkeypatch.setattr(

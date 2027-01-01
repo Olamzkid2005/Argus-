@@ -1454,6 +1454,43 @@ class MCPServer:
             tools.extend(collaboration_tool_definitions())
         except Exception as e:  # pragma: no cover - defensive
             logger.debug("Collaboration tool definitions unavailable: %s", e)
+        # AEE structured capabilities (traffic snapshot, replay, environment
+        # and script tools) are dispatched by name in call_tool and must be
+        # discoverable through tools/list so an investigating agent can read
+        # recorded traffic instead of only seeing subprocess scanners.
+        try:
+            from aee.agent_tools import build_aee_tools
+
+            for aee_name, (_fn, meta) in build_aee_tools().items():
+                params = meta.get("parameters") or []
+                properties = {
+                    str(item.get("name")): {
+                        "type": item.get("type", "string"),
+                        "description": item.get("description", ""),
+                    }
+                    for item in params
+                    if isinstance(item, dict) and item.get("name")
+                }
+                tools.append(
+                    {
+                        "name": aee_name,
+                        "description": meta.get("description", ""),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": properties,
+                            "required": [
+                                str(item.get("name"))
+                                for item in params
+                                if isinstance(item, dict) and item.get("required")
+                            ],
+                        },
+                        "available": True,
+                        "disabled": False,
+                        "source": "aee",
+                    }
+                )
+        except Exception as e:  # pragma: no cover - defensive
+            logger.debug("AEE tool definitions unavailable: %s", e)
         return tools
 
     def _tool_is_available(self, tool: ToolDefinition) -> bool:
@@ -1586,21 +1623,107 @@ class MCPServer:
         # share this route so a caller that already speaks call_tool can use
         # them, while the planner's tool list stays free of execution tools.
         from aee.mcp_api import AEE_TOOL_NAMES, dispatch_aee_tool
-
-        if name in AEE_TOOL_NAMES:
-            payload = dict(arguments or {})
-            if engagement_id:
-                payload.setdefault("engagement_id", engagement_id)
-            return dispatch_aee_tool(name, payload)
-
         from agent.collaboration.tools import (
             COLLABORATION_TOOL_NAMES,
             dispatch_collaboration_tool,
         )
 
+        arguments = arguments if isinstance(arguments, dict) else (arguments or {})
+        # Resolve the authorization context before ANY dispatch category runs.
+        # Subprocess tools, AEE capabilities and collaboration tools all pass
+        # the same policy gate. A caller that supplies only a scope validator
+        # names its engagement through it; a caller that supplies neither has
+        # no authorization decision and is refused.
+        policy_engagement_id = str(
+            engagement_id
+            or arguments.get("engagement_id")
+            or getattr(scope_validator, "engagement_id", "")
+            or ""
+        ).strip()
+
+        def _authorization_refusal(tool_signal_quality=None) -> dict | None:
+            """Return a refusal when the call has no authorization decision."""
+            stats = getattr(self, "_execution_stats", {}).get(name)
+
+            def _count_refusal() -> None:
+                if stats is not None:
+                    stats["calls"] += 1
+                    stats["failures"] += 1
+
+            if not policy_engagement_id:
+                _count_refusal()
+                logger.warning(
+                    "Refusing tool '%s': no engagement_id or scope validator "
+                    "was supplied",
+                    name,
+                )
+                return MCPToolResult(
+                    success=False,
+                    error=(
+                        f"Authorization required for tool '{name}': a tool call "
+                        "needs an engagement_id or a scope validator bound to an "
+                        "engagement."
+                    ),
+                    tool=name,
+                    signal_quality=tool_signal_quality,
+                ).to_dict()
+            try:
+                from runtime.engagement_policy import evaluate_execution_gate
+
+                _, policy_decision = evaluate_execution_gate(
+                    policy_engagement_id, tool=name, scope="mcp_server.call_tool"
+                )
+            except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
+                logger.error(
+                    "Refusing tool '%s': the engagement policy could not be "
+                    "evaluated for %s (%s)",
+                    name,
+                    policy_engagement_id,
+                    exc,
+                )
+                _count_refusal()
+                return MCPToolResult(
+                    success=False,
+                    error=(
+                        f"Engagement policy refused tool '{name}': the policy "
+                        f"could not be evaluated ({exc})"
+                    ),
+                    tool=name,
+                    signal_quality=tool_signal_quality,
+                ).to_dict()
+            if not policy_decision.allowed:
+                _count_refusal()
+                logger.warning(
+                    "Engagement policy refused tool '%s' on engagement %s: %s",
+                    name,
+                    policy_engagement_id,
+                    policy_decision.reason,
+                )
+                return MCPToolResult(
+                    success=False,
+                    error=(
+                        f"Engagement policy refused tool '{name}': "
+                        f"{policy_decision.reason}"
+                    ),
+                    tool=name,
+                    signal_quality=tool_signal_quality,
+                ).to_dict()
+            return None
+
+        if name in AEE_TOOL_NAMES:
+            refusal = _authorization_refusal()
+            if refusal is not None:
+                return refusal
+            payload = dict(arguments)
+            payload.setdefault("engagement_id", policy_engagement_id)
+            return dispatch_aee_tool(name, payload)
+
         if name in COLLABORATION_TOOL_NAMES:
-            payload = dict(arguments or {})
-            eng = engagement_id or payload.pop("engagement_id", None)
+            refusal = _authorization_refusal()
+            if refusal is not None:
+                return refusal
+            payload = dict(arguments)
+            eng = policy_engagement_id or payload.pop("engagement_id", None)
             if not eng:
                 return MCPToolResult(
                     success=False,
@@ -1704,64 +1827,14 @@ class MCPServer:
             ).to_dict()
 
         # ── Engagement policy: the one pre-execution gate ──
-        # Every engagement-scoped execution reaches the same evaluator here,
-        # whichever caller arrived: Blitz calls this method directly, the
-        # verification agent arrives through orchestrator.mcp_run, and a resumed
-        # run through the bridge. Checking before the claim lookup, scope
-        # resolution and any subprocess means expiry, a closed window, a missing
-        # authenticated session and a prohibited method all refuse before the
-        # tool handler runs. ``deny_all`` (nothing recorded) adds no refusal, so
-        # legacy engagements keep the scope authority as their only decision.
-        # A caller may supply only a scope validator. That validator already
-        # names its engagement, and using it here closes the "validator but no
-        # engagement_id" route instead of treating it as policy-free.
-        policy_engagement_id = engagement_id or str(
-            getattr(scope_validator, "engagement_id", "") or ""
-        )
-        if policy_engagement_id:
-            try:
-                from runtime.engagement_policy import evaluate_execution_gate
-
-                _, policy_decision = evaluate_execution_gate(
-                    policy_engagement_id, tool=name, scope="mcp_server.call_tool"
-                )
-            except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
-                logger.error(
-                    "Refusing tool '%s': the engagement policy could not be "
-                    "evaluated for %s (%s)",
-                    name,
-                    policy_engagement_id,
-                    exc,
-                )
-                self._execution_stats[name]["calls"] += 1
-                self._execution_stats[name]["failures"] += 1
-                return MCPToolResult(
-                    success=False,
-                    error=(
-                        f"Engagement policy refused tool '{name}': the policy "
-                        f"could not be evaluated ({exc})"
-                    ),
-                    tool=name,
-                    signal_quality=tool_signal_quality,
-                ).to_dict()
-            if not policy_decision.allowed:
-                self._execution_stats[name]["calls"] += 1
-                self._execution_stats[name]["failures"] += 1
-                logger.warning(
-                    "Engagement policy refused tool '%s' on engagement %s: %s",
-                    name,
-                    policy_engagement_id,
-                    policy_decision.reason,
-                )
-                return MCPToolResult(
-                    success=False,
-                    error=(
-                        f"Engagement policy refused tool '{name}': "
-                        f"{policy_decision.reason}"
-                    ),
-                    tool=name,
-                    signal_quality=tool_signal_quality,
-                ).to_dict()
+        # Every execution category (subprocess tools, AEE capabilities and
+        # collaboration tools) reaches the same evaluator in
+        # _authorization_refusal above, before the tool handler runs. Nothing
+        # recorded (``deny_all``) adds no refusal, so legacy engagements keep
+        # the scope authority as their only decision.
+        refusal = _authorization_refusal(tool_signal_quality)
+        if refusal is not None:
+            return refusal
 
         # A worker inside a claimed intent runs tools *for that intent's goal*.
         # Resolving it here means attribution cannot be forgotten by the agent.
@@ -1771,22 +1844,22 @@ class MCPServer:
         # An engagement-scoped call must carry an enforcement decision. Resolving
         # authorization here if the caller passed none means a caller cannot
         # reach execution by simply omitting the validator.
-        if engagement_id and scope_validator is None:
+        if policy_engagement_id and scope_validator is None:
             try:
-                scope_validator = scope_validator_for_engagement(engagement_id)
+                scope_validator = scope_validator_for_engagement(policy_engagement_id)
             except Exception as exc:
                 logger.error(
                     "Refusing tool '%s': authorization for engagement %s could not "
                     "be resolved (%s)",
                     name,
-                    engagement_id,
+                    policy_engagement_id,
                     exc,
                 )
                 return MCPToolResult(
                     success=False,
                     error=(
                         "Authorization could not be resolved for engagement "
-                        f"{engagement_id}: {exc}"
+                        f"{policy_engagement_id}: {exc}"
                     ),
                     tool=name,
                     signal_quality=tool_signal_quality,
@@ -1833,9 +1906,9 @@ class MCPServer:
                         record_policy_decision,
                     )
 
-                    if engagement_id:
+                    if policy_engagement_id:
                         record_policy_decision(
-                            engagement_id,
+                            policy_engagement_id,
                             PolicyDecision(
                                 False,
                                 "scope.violation",
@@ -2872,8 +2945,18 @@ class MCPServer:
             except Exception as e:
                 logger.debug("Could not load hypotheses for agent_init: %s", e)
 
+        # F-13: make egress path enforcement facts readable by the agent at
+        # phase start (the same vocabulary used by AEE capabilities).
+        try:
+            from runtime.egress_report import egress_report_dict
+
+            egress_report = egress_report_dict()
+        except Exception:  # noqa: BLE001 - optional intelligence
+            egress_report = {}
+
         return {
             "session_id": session_id,
+            "egress_report": egress_report,
             "continuity_id": (
                 continuity.identity.continuity_id if continuity is not None else ""
             ),
@@ -3988,6 +4071,9 @@ class MCPServer:
             finding_count=params.get("findingCount", 0),
             summary=params.get("summary", ""),
             identity=identity if isinstance(identity, str) else "",
+            target=str(params.get("target") or ""),
+            outcome_class=str(params.get("outcomeClass") or params.get("outcome_class") or ""),
+            error=str(params.get("error") or ""),
         )
         self.session_store.add_execution(session_id, execution)
         self.session_store.add_observation(session_id, params.get("summary", ""))
@@ -5310,6 +5396,16 @@ def main():
                 if isinstance(entry, dict)
                 else getattr(entry, "description", "")
             )
+            # Unavailable or disabled tools are not advertised to standard MCP
+            # clients: a model must not select a tool that cannot run (F-10).
+            # The worker's own registry still lists them with their flags so
+            # the planner can plan around a capability gap.
+            if isinstance(entry, dict) and (
+                entry.get("disabled") is True
+                or entry.get("available") is False
+                or entry.get("pipeline_step") is True
+            ):
+                continue
             standard.append(
                 {
                     "name": name,
@@ -5339,6 +5435,8 @@ def main():
                 result = dict(result)
                 result["structuredContent"] = meta["data"]
             return result
+        # A handler that returns a non-MCP-shaped value failed the protocol
+        # contract; the fallback must not report it as a success (F-11).
         return {
             "content": [
                 {
@@ -5346,7 +5444,7 @@ def main():
                     "text": result if isinstance(result, str) else json.dumps(result, default=str),
                 }
             ],
-            "isError": False,
+            "isError": True,
         }
 
     def handle_mcp_initialized_notification(params):
@@ -5361,10 +5459,20 @@ def main():
 
     # Structured AEE capabilities: request/execute/inspect/collect/finalize.
     # Registered as first-class methods in addition to the call_tool route.
-    from aee.mcp_api import aee_mcp_handlers
+    # Each handler goes through handle_call_tool, so the engagement binding and
+    # the policy gate apply to this surface exactly as they do to tools/call.
+    from aee.mcp_api import AEE_TOOL_NAMES
 
-    for aee_name, aee_handler in aee_mcp_handlers().items():
-        transport.register(aee_name, aee_handler)
+    def _aee_transport_handler(tool_name: str):
+        def handle(params: dict) -> dict:
+            return handle_call_tool(
+                {"name": tool_name, "arguments": params or {}}
+            )
+
+        return handle
+
+    for aee_name in AEE_TOOL_NAMES:
+        transport.register(aee_name, _aee_transport_handler(aee_name))
 
     def handle_agent_init(params):
         return server.handle_agent_init(params)
