@@ -224,13 +224,19 @@ def _request_response_ok(refs: Any) -> bool:
 
 
 def _validate_evidence_hashes(
-    entries: Any, evidence_root: Path
+    entries: Any, evidence_root: Path | list[Path]
 ) -> tuple[list[dict[str, str]], list[str]]:
     errors: list[str] = []
     normalized: list[dict[str, str]] = []
     if not isinstance(entries, list) or not entries:
         return [], ["missing evidence_hashes"]
-    root = evidence_root.resolve()
+    roots = (
+        [Path(item) for item in evidence_root]
+        if isinstance(evidence_root, (list, tuple))
+        else [evidence_root]
+    )
+    resolved_roots = [item.resolve() for item in roots]
+    root = resolved_roots[0]
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             errors.append(f"evidence_hashes[{index}] is not an object")
@@ -251,7 +257,7 @@ def _validate_evidence_hashes(
         except OSError as exc:
             errors.append(f"could not resolve evidence path {raw_path}: {exc}")
             continue
-        if not resolved.is_relative_to(root):
+        if not any(resolved.is_relative_to(item) for item in resolved_roots):
             errors.append(
                 f"evidence file is outside the engagement evidence directory: {raw_path}"
             )
@@ -276,7 +282,7 @@ def _validate_evidence_hashes(
 def _proof_errors(
     record: dict[str, Any],
     *,
-    evidence_root: Path,
+    evidence_root: Path | list[Path],
     contract_identifiers: set[str],
 ) -> tuple[list[dict[str, str]], list[str]]:
     errors: list[str] = []
@@ -359,7 +365,7 @@ def evaluate_item(
     record: dict[str, Any] | None,
     *,
     engagement_id: str,
-    evidence_root: Path,
+    evidence_root: Path | list[Path],
     contract_identifiers: set[str],
 ) -> dict[str, Any]:
     """Compute one item's outcome from its stored record."""
@@ -576,9 +582,12 @@ def run_regression(
         run_engagement_id = run_engagement.ensure_engagement(
             str(engagement_id or ""), target, db_path=db_path
         )
-    root = (
-        Path(data_dir) if data_dir is not None else run_engagement.data_dir()
-    ) / "evidence" / run_engagement_id
+    base_dir = Path(data_dir) if data_dir is not None else run_engagement.data_dir()
+    root = base_dir / "evidence" / run_engagement_id
+    # Evidence packages written through ArtifactStore live under the
+    # engagement's artifacts directory, not the legacy evidence directory.
+    artifacts_root = base_dir / "engagements" / run_engagement_id / "artifacts"
+    evidence_roots = [root, artifacts_root]
 
     run_errors: list[str] = []
     by_item: dict[str, dict[str, Any]] = {}
@@ -617,7 +626,7 @@ def run_regression(
                 item,
                 by_item.get(item_id),
                 engagement_id=run_engagement_id,
-                evidence_root=root,
+                evidence_root=evidence_roots,
                 contract_identifiers=contract_identifiers,
             )
         results.append(result)
