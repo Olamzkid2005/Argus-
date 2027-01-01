@@ -121,6 +121,26 @@ describe("BT-31 No duplicate execution on recovery", () => {
   })
 })
 
+describe("lease heartbeat during a long cycle", () => {
+  test("a long-running model turn keeps its execution lease alive", async () => {
+    const harness = track(
+      makeHarness({
+        config: { leaseTtlMs: 60, heartbeatMs: 10 },
+        executor: async () => {
+          // The turn runs past the original TTL; the heartbeat must renew it.
+          harness.clock.advance(100)
+          await new Promise((resolve) => setTimeout(resolve, 70))
+          return { ok: true }
+        },
+      }),
+    )
+    const record = await startMission(harness, { autoRun: false })
+    await harness.runtime.tick(record.id)
+    expect(harness.store.leaseIsLive(record.id)).toBe(true)
+    expect(harness.runtime.status(record.id).text).not.toContain("stale")
+  })
+})
+
 describe("BT-32 Lease contention", () => {
   test("only one worker obtains execution ownership of a mission", async () => {
     const first = track(makeHarness({ workerId: "worker-a" }))

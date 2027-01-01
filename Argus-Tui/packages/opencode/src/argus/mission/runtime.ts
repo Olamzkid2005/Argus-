@@ -398,6 +398,19 @@ export class MissionRuntime {
 
     const abort = new AbortController()
     this.aborts.set(record.id, abort)
+    // A model turn can run longer than the lease TTL. Keep renewing execution
+    // ownership while the cycle is in flight so a healthy mission is never
+    // reported as stale (and another worker cannot steal a live lease).
+    const heartbeatMs = Math.max(50, Math.min(this.config.heartbeatMs, Math.floor(this.config.leaseTtlMs / 2)))
+    const heartbeat = setInterval(() => {
+      try {
+        this.store.refreshLease(record.id, this.workerId, this.config.leaseTtlMs)
+      } catch {
+        // Lease refresh failure is surfaced by the loop's next ownership check.
+      }
+    }, heartbeatMs)
+    const rawHeartbeat = heartbeat as unknown as { unref?: () => void }
+    rawHeartbeat.unref?.()
     let result: MissionCycleResult
     try {
       result = await executor({
@@ -413,6 +426,7 @@ export class MissionRuntime {
     } catch (error) {
       result = { ok: false, error: this.errorMessage(error) }
     } finally {
+      clearInterval(heartbeat)
       this.aborts.delete(record.id)
     }
 
