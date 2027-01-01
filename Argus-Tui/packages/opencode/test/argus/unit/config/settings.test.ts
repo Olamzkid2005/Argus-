@@ -238,7 +238,7 @@ describe("writeSetting", () => {
       [
         "# Project configuration",
         "features:",
-        "  workflow_registry: true  # keep me",
+        "  deterministic_fallback: true  # keep me",
         "custom_plugin:",
         "  api_base: https://example.test",
         "",
@@ -253,15 +253,15 @@ describe("writeSetting", () => {
     expect(contents).toContain("api_base: https://example.test")
     const parsed = parse(contents)
     expect(parsed.features.approval_gates).toBe(false)
-    expect(parsed.features.workflow_registry).toBe(true)
+    expect(parsed.features.deterministic_fallback).toBe(true)
   })
 
   it("creates nested maps for a missing section", () => {
-    writeProject("features:\n  workflow_registry: true\n")
+    writeProject("features:\n  deterministic_fallback: true\n")
     writeSetting(setting("storage.encryption.enabled"), "project", "false", paths().project)
     const parsed = parse(readFileSync(paths().project, "utf-8"))
     expect(parsed.storage.encryption.enabled).toBe(false)
-    expect(parsed.features.workflow_registry).toBe(true)
+    expect(parsed.features.deterministic_fallback).toBe(true)
   })
 
   it("writes the SPEC setting as a boolean feature flag", () => {

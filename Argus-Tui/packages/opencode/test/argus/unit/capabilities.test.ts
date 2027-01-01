@@ -779,7 +779,18 @@ describe("runtime capability catalogue", () => {
       const result = runRegistryInvocation(
         spec,
         { target: "https://probe.example" },
-        { engagementId: "ENG-probe-test", target: "https://probe.example" },
+        {
+          engagementId: "ENG-probe-test",
+          target: "https://probe.example",
+          scope: {
+            policy: "allowlist",
+            source: "test_scope",
+            authorized: true,
+            domains: ["probe.example"],
+            ipRanges: [],
+            unscopedAllowed: false,
+          },
+        },
       )
       expect(result.error).toBe("")
       expect(result.success).toBe(true)
