@@ -84,10 +84,9 @@ def conclude_proven_goals(
 
     try:
         if dispatcher is None:
-            from database.dispatcher_graph import DispatcherGraph
-            from database.graph_repository import ExplorationGraphRepository
+            from database.graph_backend import create_dispatcher_graph
 
-            dispatcher = DispatcherGraph(ExplorationGraphRepository())
+            dispatcher = create_dispatcher_graph()
         overview = dispatcher.planner_overview(engagement_id)
     except Exception as exc:  # graph unreachable/missing must not fail a scan
         logger.debug(

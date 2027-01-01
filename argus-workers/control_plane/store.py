@@ -29,8 +29,8 @@ from control_plane.intelligence_submission import (
 )
 from database.connection import get_db
 from database.dispatcher_graph import DispatcherGraph
+from database.graph_backend import create_dispatcher_graph
 from database.graph_errors import GraphClaimLostError, GraphMutationError
-from database.graph_repository import ExplorationGraphRepository
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +187,7 @@ def _implicated_item_indices(errors: Any, items: list[Any]) -> set[int]:
 
 class PostgresControlPlaneStore:
     def __init__(self, graph: DispatcherGraph | None = None) -> None:
-        self._graph = graph or DispatcherGraph(ExplorationGraphRepository())
+        self._graph = graph or create_dispatcher_graph()
 
     @property
     def graph(self) -> DispatcherGraph:

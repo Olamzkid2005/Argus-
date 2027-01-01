@@ -56,6 +56,16 @@ DB_AVAILABLE = _db_available()
 
 SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
 
+
+@pytest.fixture(autouse=True)
+def _persisted_promotions(request, monkeypatch):
+    from tests import spec_authority_support as support
+
+    support.install(monkeypatch)
+    support.wrap_promote_finding(monkeypatch, request.module)
+    yield
+    support.clear()
+
 pytestmark = pytest.mark.skipif(
     not DB_AVAILABLE, reason="DATABASE_URL not reachable in this environment"
 )

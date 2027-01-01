@@ -172,10 +172,11 @@ class EngagementIntelligenceRuntime:
     @staticmethod
     def _default_graph() -> Any:
         try:
-            from database.dispatcher_graph import DispatcherGraph
-            from database.graph_repository import ExplorationGraphRepository
+            # Local runs use the SQLite adapter; PostgreSQL runs use the
+            # dispatcher-owned repository (G1 backend factory).
+            from database.graph_backend import create_dispatcher_graph
 
-            return DispatcherGraph(ExplorationGraphRepository())
+            return create_dispatcher_graph()
         except Exception as exc:  # noqa: BLE001 - graph is optional planning data
             logger.debug("Dual graph unavailable for planning: %s", exc)
             return None

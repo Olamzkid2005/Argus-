@@ -89,14 +89,57 @@ class AttackGraphRepository:
         # graph is already parameter of type AttackGraph
 
         if local_mode_active():
-            # attack_paths is a Postgres store and local runs have no Postgres
-            # engagement. The graph itself is kept in memory by the caller.
+            from database.sqlite_graph import replace_attack_paths
+
+            rows: list[dict] = []
+            for path in graph.get_all_paths_with_chains():
+                risk = graph.compute_risk(path)
+                path_nodes = {
+                    "nodes": [
+                        {
+                            "id": node.id,
+                            "type": node.type,
+                            "data": node.data,
+                            "cvss": node.cvss,
+                            "confidence": node.confidence,
+                            "prerequisites": list(
+                                getattr(node, "prerequisites", [])
+                            ),
+                            "downstream_impacts": list(
+                                getattr(node, "downstream_impacts", [])
+                            ),
+                        }
+                        for node in path.nodes
+                    ],
+                    "edges": [
+                        {
+                            "from_node": edge.from_node,
+                            "to_node": edge.to_node,
+                            "type": edge.type,
+                            "correlation_factor": edge.correlation_factor,
+                            "relationship_type": str(
+                                getattr(edge, "relationship_type", "independent")
+                            ),
+                        }
+                        for edge in path.edges
+                    ],
+                }
+                rows.append(
+                    {
+                        "path_nodes": path_nodes,
+                        "risk_score": round(risk, 2),
+                        "normalized_severity": self._risk_to_normalized_severity(
+                            risk
+                        ),
+                    }
+                )
+            saved_count = replace_attack_paths(engagement_id, rows)
             logger.info(
-                "Local mode: attack paths for %s are in-memory only "
-                "(attack_paths is a Postgres store).",
+                "Local mode: saved %d attack paths for engagement %s to SQLite",
+                saved_count,
                 engagement_id,
             )
-            return 0
+            return saved_count
 
         conn = None
         cursor = None
@@ -263,6 +306,11 @@ class AttackGraphRepository:
         Returns:
             AttackGraph instance with restored nodes/edges, or None if no paths exist
         """
+        if local_mode_active():
+            from database.sqlite_graph import load_local_attack_graph
+
+            return load_local_attack_graph(engagement_id)
+
         from attack_graph import AttackGraph, Edge, Node
         from utils.validation import is_uuid
 
@@ -373,6 +421,10 @@ class AttackGraphRepository:
         Returns:
             True if any rows were deleted
         """
+        if local_mode_active():
+            from database.sqlite_graph import delete_attack_paths
+
+            return delete_attack_paths(engagement_id)
         conn = None
         cursor = None
         try:
@@ -422,6 +474,10 @@ class AttackGraphRepository:
         Returns:
             Number of attack paths
         """
+        if local_mode_active():
+            from database.sqlite_graph import count_attack_paths
+
+            return count_attack_paths(engagement_id)
         conn = None
         cursor = None
         try:

@@ -12,12 +12,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from database.dispatcher_graph import DispatcherGraph
-from database.graph_repository import ExplorationGraphRepository
+from database.graph_backend import create_dispatcher_graph as _create_graph
 
 
-def _dispatcher() -> DispatcherGraph:
-    return DispatcherGraph(ExplorationGraphRepository())
+def _dispatcher():
+    return _create_graph()
 
 
 def claim_intent(

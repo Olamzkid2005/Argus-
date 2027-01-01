@@ -636,10 +636,9 @@ def _max_plan_retries() -> int:
 
 def _default_graph() -> Any | None:
     try:
-        from database.dispatcher_graph import DispatcherGraph
-        from database.graph_repository import ExplorationGraphRepository
+        from database.graph_backend import create_dispatcher_graph
 
-        return DispatcherGraph(ExplorationGraphRepository())
+        return create_dispatcher_graph()
     except Exception as exc:  # noqa: BLE001 - callers turn None into StageGateError
         logger.debug("Todo gate graph unavailable: %s", exc)
         return None

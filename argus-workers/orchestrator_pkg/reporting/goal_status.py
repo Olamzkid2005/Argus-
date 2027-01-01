@@ -16,12 +16,9 @@ def goal_report(engagement_id: str) -> dict:
     if not engagement_id:
         return summarise([])
     try:
-        from database.dispatcher_graph import DispatcherGraph
-        from database.graph_repository import ExplorationGraphRepository
+        from database.graph_backend import create_dispatcher_graph
 
-        overview = DispatcherGraph(ExplorationGraphRepository()).planner_overview(
-            engagement_id
-        )
+        overview = create_dispatcher_graph().planner_overview(engagement_id)
     except Exception as exc:  # graph unavailable must not fail a report
         block = summarise([])
         block["unavailable"] = str(exc)[:200]

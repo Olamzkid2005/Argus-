@@ -148,8 +148,8 @@ def _snapshot(dispatcher, engagement_id: str) -> dict:
 
 
 def _run_scenario(conn, *, scenario: str, schedule_gaps: bool) -> dict:
-    from database.dispatcher_graph import DispatcherGraph
-    from database.graph_repository import ExplorationGraphRepository, GraphNodeKind
+    from database.graph_backend import create_dispatcher_graph
+    from database.graph_repository import GraphNodeKind
     from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
     from tasks.graph_ingestion import ingest_recon_outcomes
     from tasks.graph_planner import (
@@ -158,7 +158,7 @@ def _run_scenario(conn, *, scenario: str, schedule_gaps: bool) -> dict:
     )
 
     engagement_id = ENGAGEMENT_IDS[scenario]
-    dispatcher = DispatcherGraph(ExplorationGraphRepository())
+    dispatcher = create_dispatcher_graph()
 
     _reset_scratch_engagement(conn, engagement_id)
     _create_engagement(conn, engagement_id)

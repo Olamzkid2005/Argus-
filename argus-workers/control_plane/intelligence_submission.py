@@ -1057,10 +1057,9 @@ class SharedIntelligenceSubmitter:
 
     @staticmethod
     def _default_graph() -> Any:
-        from database.dispatcher_graph import DispatcherGraph
-        from database.graph_repository import ExplorationGraphRepository
+        from database.graph_backend import create_dispatcher_graph
 
-        return DispatcherGraph(ExplorationGraphRepository())
+        return create_dispatcher_graph()
 
     @staticmethod
     def _default_findings() -> Any:

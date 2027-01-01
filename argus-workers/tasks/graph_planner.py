@@ -23,7 +23,7 @@ from dataclasses import replace
 from typing import Any
 
 from database.dispatcher_graph import DispatcherGraph
-from database.graph_repository import ExplorationGraphRepository
+from database.graph_backend import create_dispatcher_graph
 from orchestrator_pkg.planning.evidence_engine import EvidenceDrivenPlanningEngine
 from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
 from orchestrator_pkg.planning.llm_exploration_planner import (
@@ -133,7 +133,7 @@ def dispatch_next_coverage_gap(
     if not engagement_id or not worker_id:
         return {"status": "error", "reason": "engagement_id and worker_id required"}
 
-    dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
+    dispatcher = dispatcher or create_dispatcher_graph()
     todo = dispatcher.claim_recon_todo(
         engagement_id,
         owner=worker_id,
@@ -229,7 +229,7 @@ def complete_coverage_gap(
     This is called by the recon task itself, so the completion always reuses the
     same dispatcher-owned path that claimed the todo, including its fencing token.
     """
-    dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
+    dispatcher = dispatcher or create_dispatcher_graph()
     return dispatcher.complete_recon_todo(
         engagement_id,
         todo_id,
@@ -287,6 +287,286 @@ def _norm_objective(value: Any) -> str:
     return " ".join(str(value or "").lower().split())[:300]
 
 
+def _persist_local_investigation_reasoning(
+    engagement_id: str,
+    overview: dict[str, Any],
+    proposals: list[Any],
+    hypotheses: list[Any] | None = None,
+    *,
+    trigger: str = "outbox",
+    planner_kind: str = "deterministic",
+) -> dict[str, Any]:
+    """Persist hypotheses, plan revision and decision for a local-mode turn (H1).
+
+    Local runs do not have the PostgreSQL investigation store, so reasoning
+    produced by the exploration planner was only present in the graph turn.
+    This writes the same reasoning to the local investigation.db repository:
+    observations revise hypotheses, proposals become a versioned plan, and the
+    turn records its selection decision.
+    """
+    from database.connection import local_mode_active
+
+    if not local_mode_active() or not engagement_id:
+        return {}
+    try:
+        import hashlib
+        import json
+
+        from database.investigation_repository import InvestigationRepository
+        from investigation_intelligence.contracts import ObjectiveContract
+        from investigation_intelligence.offensive_hypotheses import (
+            deterministic_hypotheses,
+        )
+        from investigation_intelligence.plan_service import InvestigationPlanService
+
+        repo = InvestigationRepository()
+        summary: dict[str, Any] = {
+            "hypotheses_created": 0,
+            "hypotheses_revised": 0,
+            "plan_id": "",
+            "decision_id": "",
+        }
+
+        observations = repo.list_observations(engagement_id, limit=1000)
+        drafts = deterministic_hypotheses(observations, engagement_id)
+        for draft in drafts:
+            canonical_key = draft.canonical_key(engagement_id)
+            existing = repo.find_hypothesis_by_canonical_key(
+                engagement_id, canonical_key
+            )
+            source_ids = list(draft.source_observation_ids or ())
+            evidence_refs = list(draft.supporting_evidence_refs or ())
+            if existing is not None:
+                if str(existing.get("status") or "") in {"REFUTED", "SUPERSEDED"}:
+                    continue
+                merged = dict(existing)
+                merged_sources = list(
+                    dict.fromkeys(
+                        [*(existing.get("source_observation_ids") or ()), *source_ids]
+                    )
+                )
+                merged_refs = list(
+                    dict.fromkeys(
+                        [
+                            *(existing.get("supporting_evidence_refs") or ()),
+                            *evidence_refs,
+                        ]
+                    )
+                )
+                changed = (
+                    merged_sources != list(existing.get("source_observation_ids") or ())
+                    or merged_refs
+                    != list(existing.get("supporting_evidence_refs") or ())
+                )
+                confidence = max(
+                    float(existing.get("confidence") or 0.0), float(draft.confidence)
+                )
+                if confidence != float(existing.get("confidence") or 0.0):
+                    changed = True
+                merged["source_observation_ids"] = merged_sources
+                merged["supporting_evidence_refs"] = merged_refs
+                merged["confidence"] = confidence
+                # Observations revise the hypothesis lifecycle: enough supporting
+                # evidence promotes a proposed hypothesis to supported.
+                if confidence >= 0.7 and str(merged.get("status") or "").upper() in {
+                    "PROPOSED",
+                    "UNVERIFIED",
+                }:
+                    merged["status"] = "SUPPORTED"
+                    changed = True
+                if changed:
+                    repo.save_hypothesis(engagement_id, merged)
+                    summary["hypotheses_revised"] += 1
+                continue
+            hypothesis_id = "hyp-" + hashlib.sha256(
+                canonical_key.encode("utf-8")
+            ).hexdigest()[:20]
+            repo.save_hypothesis(
+                engagement_id,
+                {
+                    "hypothesis_id": hypothesis_id,
+                    "statement": draft.statement,
+                    "security_question": draft.security_question,
+                    "suspected_behavior": draft.suspected_behavior,
+                    "explanation": draft.explanation,
+                    "target_entities": list(draft.target_entities),
+                    "source_observation_ids": source_ids,
+                    "supporting_evidence_refs": evidence_refs,
+                    "supporting_criteria": list(draft.supporting_criteria),
+                    "disconfirming_criteria": list(draft.disconfirming_criteria),
+                    "uncertainty": draft.uncertainty,
+                    "confidence": float(draft.confidence),
+                    "status": "SUPPORTED" if draft.confidence >= 0.7 else "PROPOSED",
+                    "canonical_key": canonical_key,
+                    "created_by": draft.created_by,
+                },
+            )
+            summary["hypotheses_created"] += 1
+
+        # Persist a versioned plan revision for the objectives the planner
+        # proposed this turn. Objectives already present are left untouched so
+        # repeated turns do not duplicate work.
+        existing_ids = {
+            str(row.get("objective_id") or "")
+            for row in repo.list_objectives(engagement_id)
+            if row.get("objective_id")
+        }
+        latest = repo.latest_plan(engagement_id)
+        contracts: list[ObjectiveContract] = []
+        selected_objectives: list[str] = []
+        candidates: list[dict[str, Any]] = []
+        for proposal in proposals or []:
+            if isinstance(proposal, dict):
+                objective = str(proposal.get("objective") or "")
+                target_ids = [str(item) for item in proposal.get("target_asset_ids") or ()]
+                goal_id = str(proposal.get("goal_node_id") or "")
+                priority_raw = proposal.get("priority", 0)
+                rationale = str(proposal.get("rationale") or "")
+            else:
+                objective = str(getattr(proposal, "objective", "") or "")
+                target_ids = [
+                    str(item) for item in getattr(proposal, "target_asset_ids", ()) or ()
+                ]
+                goal_id = str(getattr(proposal, "goal_node_id", "") or "")
+                priority_raw = getattr(proposal, "priority", 0)
+                rationale = str(getattr(proposal, "rationale", "") or "")
+            if not objective:
+                continue
+            candidates.append(
+                {
+                    "objective": objective,
+                    "target_asset_ids": target_ids,
+                    "goal_node_id": goal_id,
+                    "rationale": rationale,
+                }
+            )
+            digest = hashlib.sha256(
+                json.dumps(
+                    [engagement_id, objective], sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).hexdigest()[:20]
+            objective_id = "obj:" + digest
+            if objective_id in existing_ids:
+                continue
+            try:
+                priority = float(priority_raw or 0)
+            except (TypeError, ValueError):
+                priority = 0.0
+            if priority > 1.0:
+                priority = priority / 100.0
+            priority = max(0.0, min(1.0, priority))
+            target_refs = target_ids or ([goal_id] if goal_id else [engagement_id])
+            contracts.append(
+                ObjectiveContract(
+                    objective_id=objective_id,
+                    engagement_id=engagement_id,
+                    plan_id="",
+                    title=objective[:200],
+                    description=rationale or objective,
+                    objective_type="coverage_satisfaction",
+                    target_refs=tuple(target_refs),
+                    priority=priority,
+                    confidence=0.5,
+                    status="PROPOSED",
+                    evidence_requirements=(
+                        {"evidence_type": "observation"},
+                    ),
+                    provenance={
+                        "source": "exploration_planner",
+                        "engagement_id": engagement_id,
+                        "goal_node_id": goal_id,
+                    },
+                )
+            )
+            selected_objectives.append(objective_id)
+        plan_id = str((latest or {}).get("plan_id") or "")
+        if contracts:
+            service = InvestigationPlanService(repo)
+            committed = service.commit_plan(
+                engagement_id,
+                contracts,
+                parent_plan_id=plan_id or None,
+                trigger_event="exploration_planner_turn",
+                reason=f"exploration planner ({trigger}, {planner_kind})",
+                evidence_refs=[
+                    str(item.get("evidence_ref") or "")
+                    for item in observations
+                    if item.get("evidence_ref")
+                ][:50],
+                emit_events=False,
+            )
+            plan_id = str(committed.get("plan_id") or plan_id)
+        summary["plan_id"] = plan_id
+
+        # Also keep LLM-proposed hypotheses (if any) in the local store.
+        for item in hypotheses or []:
+            if not isinstance(item, dict):
+                continue
+            statement = str(
+                item.get("statement") or item.get("description") or ""
+            ).strip()
+            if not statement:
+                continue
+            hypothesis_id = str(
+                item.get("hypothesis_id")
+                or item.get("id")
+                or ("hyp-" + hashlib.sha256(statement.encode("utf-8")).hexdigest()[:20])
+            )
+            if repo.get_hypothesis(engagement_id, hypothesis_id) is None:
+                repo.save_hypothesis(
+                    engagement_id,
+                    {
+                        **item,
+                        "hypothesis_id": hypothesis_id,
+                        "statement": statement,
+                        "created_by": str(item.get("created_by") or "exploration_planner"),
+                    },
+                )
+                summary["hypotheses_created"] += 1
+
+        decision = repo.record_decision(
+            engagement_id,
+            {
+                "trigger_event": f"exploration_planner_turn:{trigger}",
+                "plan_id": plan_id,
+                "candidates": candidates,
+                "selected": {
+                    "planner_kind": planner_kind,
+                    "plan_id": plan_id,
+                    "objectives": selected_objectives,
+                    "proposals": len(candidates),
+                },
+                "rejected": [],
+                "priority_calculation": {
+                    "untested_assets": len(overview.get("untested_assets") or []),
+                    "open_intents": len(overview.get("open_intents") or []),
+                },
+                "evidence_refs": [
+                    str(item.get("id") or "")
+                    for item in overview.get("untested_assets") or []
+                    if item.get("id")
+                ][:50],
+                "policy_decisions": [
+                    {
+                        "gate": "planning",
+                        "allowed": True,
+                        "note": "reasoning recorded only; execution requires policy and scope gates",
+                    }
+                ],
+            },
+        )
+        summary["decision_id"] = str(decision.get("decision_id") or "")
+        return summary
+    except Exception as exc:  # noqa: BLE001 - planning must survive, but log loudly
+        logger.warning(
+            "Local investigation reasoning persistence failed for engagement %s: %s",
+            engagement_id,
+            exc,
+            exc_info=True,
+        )
+        return {"error": str(exc)}
+
+
 def _shadow_comparison(
     deterministic: list[Any], outcome: Any
 ) -> dict[str, Any]:
@@ -313,7 +593,7 @@ def planner_status(
     """Report the ACTUAL planner state for an engagement (not just the flag)."""
     from orchestrator_pkg.planning.flags import llm_graph_planner_mode
 
-    dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
+    dispatcher = dispatcher or create_dispatcher_graph()
     mode = llm_graph_planner_mode()
     turns = dispatcher.find_planner_turns(engagement_id, limit=1)
     latest = turns[0] if turns else None
@@ -401,6 +681,14 @@ def _run_exploration_planner_turn(
 
         overview = dispatcher.planner_overview(engagement_id)
         proposals = planner.plan(overview)
+        local_reasoning = _persist_local_investigation_reasoning(
+            engagement_id,
+            overview,
+            proposals,
+            [],
+            trigger=trigger,
+            planner_kind=planner_mode,
+        )
         deterministic_proposals: list = []
         shadow_comparison: dict[str, Any] | None = None
         retained_proposals: dict[str, Any] | None = None
@@ -478,6 +766,8 @@ def _run_exploration_planner_turn(
         "deferred_to_reason": bool(applied.get("deferred_to_reason", False)),
         "planner_mode": planner_mode,
     }
+    if local_reasoning:
+        result["local_reasoning"] = local_reasoning
     if shadow_comparison is not None:
         result["shadow_comparison"] = shadow_comparison
         if retained_proposals is not None:
@@ -510,7 +800,7 @@ def run_planner_turn(
     the turn failed before re-raising, so a bad turn is visible rather than a
     silent no-op.
     """
-    dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
+    dispatcher = dispatcher or create_dispatcher_graph()
     if defer_intent_creation is None:
         defer_intent_creation = protocol_owns_intent_creation()
     from orchestrator_pkg.planning.flags import llm_planner_mode as _expl_mode
@@ -703,6 +993,15 @@ def run_planner_turn(
                 for proposal in proposals
             ]
 
+        local_reasoning = _persist_local_investigation_reasoning(
+            engagement_id,
+            overview,
+            proposals,
+            hypotheses,
+            trigger=trigger,
+            planner_kind=planner_kind,
+        )
+
         # Apply hypothesis creations/reassessments before intents (the reason
         # path owns both when intent creation is deferred).
         if hypotheses and not shadow and not defer_intent_creation:
@@ -792,6 +1091,7 @@ def run_planner_turn(
         "latency_ms": latency_ms,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
+        **({"local_reasoning": local_reasoning} if local_reasoning else {}),
     }
 
 
@@ -816,7 +1116,7 @@ def run_planner_loop(
     """
     if max_turns < 1:
         raise ValueError("max_turns must be at least 1")
-    dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
+    dispatcher = dispatcher or create_dispatcher_graph()
 
     turns = 0
     events_consumed = 0
@@ -928,7 +1228,7 @@ def drain_planner_outbox(
             "skipped": True,
         }
 
-    dispatcher = dispatcher or DispatcherGraph(ExplorationGraphRepository())
+    dispatcher = dispatcher or create_dispatcher_graph()
 
     results: list[dict[str, Any]] = []
     total_turns = 0

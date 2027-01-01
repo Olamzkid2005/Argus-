@@ -26,10 +26,9 @@ def cmd_graph_coverage(args: argparse.Namespace) -> int:
         )
         return 2
 
-    from database.dispatcher_graph import DispatcherGraph
-    from database.graph_repository import ExplorationGraphRepository
+    from database.graph_backend import create_dispatcher_graph
 
-    dispatcher = DispatcherGraph(ExplorationGraphRepository())
+    dispatcher = create_dispatcher_graph()
     try:
         report = dispatcher.coverage_report(engagement_id)
     except Exception as exc:  # noqa: BLE001 - surface as a CLI failure
