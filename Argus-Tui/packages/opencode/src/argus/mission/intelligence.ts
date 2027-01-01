@@ -15,6 +15,7 @@
  * governance or authorization.
  */
 import type {
+  MissionIncrementalContribution,
   MissionIntelligenceState,
   MissionRecord,
   IntelligenceSourceStatus,
@@ -43,6 +44,7 @@ export interface MissionLearningInput {
 export interface MissionLearningResult {
   specLearning: Record<string, unknown>
   incremental: unknown
+  incrementalContribution?: MissionIncrementalContribution
   contributed: number
   rejected: Array<{ id: string; reason: string }>
   note?: string
@@ -198,6 +200,8 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
       capabilityBuilder?: typeof import("../capabilities/catalog").buildCapabilityCatalogue
       registeredTools?: readonly string[]
       specSubmitter?: (input: { engagementId: string; phrase: string; meaning: string }) => Promise<boolean>
+      /** Injectable seam for tests; defaults to the existing closeout accumulation hook. */
+      incrementalAccumulator?: (engagementId: string) => Promise<MissionIncrementalContribution>
     } = {},
   ) {}
 
@@ -398,6 +402,21 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
       if (ok) contributed += 1
       else failures.push(finding.id)
     }
+    // Contribute eligible verified knowledge through the existing governed
+    // Incremental Intelligence accumulation pathway. It enforces feature flags,
+    // read/share authorization and SPEC provenance; this adapter never writes
+    // cross-engagement records directly.
+    const accumulator = this.options.incrementalAccumulator ?? defaultIncrementalAccumulator
+    const incrementalContribution: MissionIncrementalContribution =
+      verified.length > 0
+        ? await accumulator(input.mission.engagementId).catch((error) => ({
+            status: "error" as const,
+            reason: `Incremental Intelligence accumulation failed: ${(error as Error).message}`,
+          }))
+        : {
+            status: "skipped" as const,
+            reason: "no newly verified findings eligible for cross-engagement contribution",
+          }
     const mission = input.mission
     return {
       specLearning: {
@@ -407,10 +426,11 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
         failed: failures,
         note:
           contributed > 0
-            ? "verified findings submitted through the existing SPEC remember CLI; cross-engagement promotion remains subject to the Incremental Intelligence gate"
+            ? "verified findings submitted through the existing SPEC remember CLI; cross-engagement promotion goes through the existing Incremental Intelligence accumulation gate"
             : "no new verified learning submitted this cycle",
       },
       incremental: mission.intelligence?.incrementalIntelligence,
+      incrementalContribution,
       contributed,
       rejected,
     }
@@ -469,6 +489,77 @@ async function defaultSpecSubmitter(input: {
   }
 }
 
+/**
+ * Invoke the existing Incremental Intelligence contribution hook
+ * (`runtime.closeout._step_incremental_intelligence`), the same lifecycle step
+ * engagement closeout and the orchestrator use. It enforces feature-flag
+ * enablement, engagement read/share access and SPEC verification provenance; a
+ * disabled, unauthorized or unavailable service is reported as such and never
+ * becomes knowledge.
+ */
+async function defaultIncrementalAccumulator(engagementId: string): Promise<MissionIncrementalContribution> {
+  try {
+    const { execFile } = await import("node:child_process")
+    const { join } = await import("node:path")
+    const { PROJECT_ROOT } = await import("../shared/path")
+    const { buildIntelligenceEnv, resolveIntelligencePython } = await import("../../tool/argus-intelligence")
+    const workers = join(PROJECT_ROOT, "argus-workers")
+    const env = buildIntelligenceEnv(process.env, workers)
+    const python = resolveIntelligencePython(env, workers)
+    const script =
+      "import json,sys; from runtime.closeout import _step_incremental_intelligence as step; print(json.dumps(step(sys.argv[1]).to_dict()))"
+    const stdout = await new Promise<string>((resolvePromise, reject) => {
+      execFile(
+        python,
+        ["-c", script, engagementId],
+        { cwd: workers, timeout: 20_000, maxBuffer: 2 * 1024 * 1024, env },
+        (error, out, stderr) => {
+          if (error) {
+            reject(new Error(`Incremental Intelligence hook failed: ${String(stderr || error.message).slice(0, 300)}`))
+            return
+          }
+          resolvePromise(String(out ?? ""))
+        },
+      )
+    })
+    return parseIncrementalStep(stdout)
+  } catch (error) {
+    return {
+      status: "error",
+      reason: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+function parseIncrementalStep(stdout: string): MissionIncrementalContribution {
+  const line = stdout.trim().split("\n").filter(Boolean).at(-1) ?? ""
+  let parsed: Record<string, unknown>
+  try {
+    parsed = JSON.parse(line) as Record<string, unknown>
+  } catch {
+    return { status: "error", reason: "Incremental Intelligence hook returned unreadable output" }
+  }
+  const detail = record(parsed.detail)
+  const status = text(parsed.status)
+  const available = detail.available === undefined ? undefined : detail.available === true
+  const authorized = detail.authorized === undefined ? undefined : detail.authorized === true
+  const created = typeof detail.created === "number" ? detail.created : undefined
+  const updated = typeof detail.updated === "number" ? detail.updated : undefined
+  const reason = text(detail.reason) || list(parsed.problems).map(text).filter(Boolean).join("; ") || undefined
+  if (status === "completed") {
+    return { status: "completed", available, authorized, created, updated, reason, raw: parsed }
+  }
+  return {
+    status: available === false ? "unavailable" : "skipped",
+    available,
+    authorized,
+    created,
+    updated,
+    reason: reason ?? (status === "skipped" ? "accumulation skipped by governance or lifecycle" : `unexpected status '${status}'`),
+    raw: parsed,
+  }
+}
+
 /** Deterministic in-memory adapter used by behavioural tests. */
 export class ScriptedMissionIntelligence implements MissionIntelligenceAdapter {
   state: MissionIntelligenceState = {
@@ -483,8 +574,20 @@ export class ScriptedMissionIntelligence implements MissionIntelligenceAdapter {
   learnings: MissionLearningResult = {
     specLearning: { available: true, verifiedSubmissions: 0 },
     incremental: undefined,
+    incrementalContribution: {
+      status: "skipped",
+      reason: "scripted adapter: no Incremental Intelligence accumulation",
+    },
     contributed: 0,
     rejected: [],
+  }
+  incrementalAccumulationCalls: string[] = []
+  nextIncrementalContribution: MissionIncrementalContribution = {
+    status: "completed",
+    available: true,
+    authorized: true,
+    created: 0,
+    updated: 0,
   }
   retrieved: MissionIntelligenceRequest[] = []
   onRetrieve?: (request: MissionIntelligenceRequest) => Promise<void> | void
@@ -522,6 +625,10 @@ export class ScriptedMissionIntelligence implements MissionIntelligenceAdapter {
       .filter((item) => (item.evidenceRefs?.length ?? 0) === 0)
       .map((item) => ({ id: item.id, reason: "no persisted evidence reference — not promoted to knowledge" }))
     const contributed = input.verifiedFindings.filter((item) => (item.evidenceRefs?.length ?? 0) > 0).length
+    const contribution =
+      contributed > 0
+        ? (this.incrementalAccumulationCalls.push(input.mission.engagementId), this.nextIncrementalContribution)
+        : { status: "skipped" as const, reason: "no newly verified knowledge to contribute" }
     this.learnings = {
       specLearning: {
         available: true,
@@ -530,6 +637,7 @@ export class ScriptedMissionIntelligence implements MissionIntelligenceAdapter {
         note: "scripted intelligence adapter for behavioural tests",
       },
       incremental: this.state.incrementalIntelligence,
+      incrementalContribution: contribution,
       contributed,
       rejected,
     }

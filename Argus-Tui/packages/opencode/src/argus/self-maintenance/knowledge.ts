@@ -254,7 +254,7 @@ export async function recordVerifiedSpecNote(
   const meaning = redactSecrets(input.meaning, 1_500)
   if (!engagementId || !phrase || !meaning) return false
   const runner = options.runner ?? defaultSpecRunner()
-  const python = options.pythonCommand ?? process.env.ARGUS_PYTHON?.trim() ?? "python3"
+  const python = options.pythonCommand ?? resolveDefaultPython()
   const workersDir = options.workersDir ?? resolve(PROJECT_ROOT, "argus-workers")
   const argv = [
     python,

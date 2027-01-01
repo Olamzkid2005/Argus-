@@ -95,11 +95,22 @@ export interface MissionPauseInterval {
 
 export type IntelligenceSourceStatus = "connected" | "unavailable" | "not_configured" | "error"
 
+export interface MissionIncrementalContribution {
+  status: "completed" | "skipped" | "unavailable" | "error"
+  available?: boolean
+  authorized?: boolean
+  created?: number
+  updated?: number
+  reason?: string
+  raw?: unknown
+}
+
 export interface MissionIntelligenceState {
   retrievedAt?: number
   sources: Record<string, { status: IntelligenceSourceStatus; detail?: string }>
   specRecall?: unknown
   incrementalIntelligence?: unknown
+  incrementalContribution?: MissionIncrementalContribution
   assetGraph?: unknown
   investigationGraph?: unknown
   skills?: {
@@ -222,6 +233,7 @@ export interface MissionReport {
   graphDiscoveries: string[]
   specLearning: Record<string, unknown>
   incrementalIntelligence: unknown
+  incrementalContribution?: MissionIncrementalContribution
   delegation: { assignments: number; note: string }
   toolsExercised: string[]
   failedStrategies: Array<{ cycle: number; strategy: string; reason: string }>

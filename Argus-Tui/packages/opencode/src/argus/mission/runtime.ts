@@ -820,6 +820,9 @@ export class MissionRuntime {
         ...learning.specLearning,
       },
       incrementalIntelligence: record.intelligence.incrementalIntelligence ?? learning.incremental,
+      ...(learning.incrementalContribution
+        ? { incrementalContribution: learning.incrementalContribution }
+        : {}),
     }
     this.emit(
       record,

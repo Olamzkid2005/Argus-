@@ -114,6 +114,9 @@ export function buildMissionReport(
     graphDiscoveries,
     specLearning: record.intelligence.specLearning ?? { available: false, reason: "no SPEC learning recorded" },
     incrementalIntelligence: record.intelligence.incrementalIntelligence ?? { available: false },
+    ...(record.intelligence.incrementalContribution
+      ? { incrementalContribution: record.intelligence.incrementalContribution }
+      : {}),
     delegation: {
       assignments: record.metrics.agentAssignments,
       note:
@@ -193,7 +196,10 @@ export function formatMissionReport(report: MissionReport): string {
     `- ${JSON.stringify(report.specLearning)}`,
     "",
     "## Incremental Intelligence",
-    `- ${JSON.stringify(report.incrementalIntelligence)}`,
+    `- recall/use: ${JSON.stringify(report.incrementalIntelligence)}`,
+    ...(report.incrementalContribution
+      ? [`- governed contribution: ${JSON.stringify(report.incrementalContribution)}`]
+      : ["- governed contribution: not attempted (no newly verified knowledge)"]),
     "",
     "## Delegated agent activity",
     `- assignments: ${report.delegation.assignments} — ${report.delegation.note}`,

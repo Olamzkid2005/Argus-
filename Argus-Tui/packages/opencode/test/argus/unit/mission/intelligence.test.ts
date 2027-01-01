@@ -57,10 +57,15 @@ describe("BT-12 SPEC update", () => {
 
   test("ProductionMissionIntelligence submits only evidence-backed verified findings", async () => {
     const submitted: Array<{ engagementId: string; phrase: string; meaning: string }> = []
+    const accumulated: string[] = []
     const adapter = new ProductionMissionIntelligence({
       specSubmitter: async (input) => {
         submitted.push(input)
         return true
+      },
+      incrementalAccumulator: async (engagementId) => {
+        accumulated.push(engagementId)
+        return { status: "completed" as const, available: true, authorized: true, created: 1, updated: 0 }
       },
       briefRunner: async () =>
         ({
@@ -90,6 +95,45 @@ describe("BT-12 SPEC update", () => {
     expect(result.rejected.map((item) => item.id)).toEqual(["f-unverified"])
     expect(submitted).toHaveLength(1)
     expect(submitted[0].engagementId).toBe("ENG-abc123-1")
+    expect(accumulated).toEqual(["ENG-abc123-1"])
+    expect(result.incrementalContribution?.status).toBe("completed")
+    expect(result.incrementalContribution?.created).toBe(1)
+  })
+
+  test("Incremental Intelligence contribution uses the governed accumulation hook and reports skips", async () => {
+    const calls: string[] = []
+    const adapter = new ProductionMissionIntelligence({
+      specSubmitter: async () => true,
+      incrementalAccumulator: async (engagementId) => {
+        calls.push(engagementId)
+        return {
+          status: "skipped" as const,
+          available: true,
+          authorized: false,
+          reason: "intelligence sharing is disabled for this engagement",
+        }
+      },
+    })
+    const missionRecord = { id: "MSN-ii", engagementId: "ENG-abc123-1" } as never
+    const verified = await adapter.recordLearnings({
+      mission: missionRecord,
+      verifiedFindings: [{ id: "f-1", title: "Verified", evidenceRefs: ["finding:f-1"] }],
+      observations: [],
+    })
+    expect(calls).toEqual(["ENG-abc123-1"])
+    expect(verified.incrementalContribution?.status).toBe("skipped")
+    expect(verified.incrementalContribution?.authorized).toBe(false)
+    expect(verified.incrementalContribution?.reason).toContain("sharing is disabled")
+
+    const unverified = await adapter.recordLearnings({
+      mission: missionRecord,
+      verifiedFindings: [{ id: "f-2", title: "Unproven", evidenceRefs: [] }],
+      observations: [],
+    })
+    expect(calls).toEqual(["ENG-abc123-1"])
+    expect(unverified.incrementalContribution?.status).toBe("skipped")
+    expect(unverified.contributed).toBe(0)
+    expect(unverified.rejected.map((item) => item.id)).toEqual(["f-2"])
   })
 })
 
@@ -130,6 +174,54 @@ describe("BT-14 Incremental Intelligence retrieval", () => {
 })
 
 describe("BT-15 Incremental Intelligence governance", () => {
+  test("verified mission findings are contributed through the existing governed pathway and reported", async () => {
+    const intelligence = new ScriptedMissionIntelligence({
+      incrementalIntelligence: { available: true, authorized: true, recommendations: [] },
+    })
+    intelligence.nextIncrementalContribution = {
+      status: "completed",
+      available: true,
+      authorized: true,
+      created: 1,
+      updated: 0,
+    }
+    harness = makeHarness({
+      intelligence,
+      executor: async () => ({
+        ok: true,
+        findings: [{ id: "f-ok", title: "Verified", verified: true, evidenceRefs: ["finding:f-ok"] }],
+        evidenceRefs: ["finding:f-ok"],
+      }),
+    })
+    const record = await startMission(harness, { autoRun: false })
+    await harness.runtime.tick(record.id)
+    const final = harness.store.get(record.id)!
+    expect(intelligence.incrementalAccumulationCalls).toEqual([final.engagementId])
+    expect(final.intelligence.incrementalContribution?.status).toBe("completed")
+    const built = harness.runtime.report(record.id)
+    expect(built.report.incrementalContribution?.created).toBe(1)
+    const { formatMissionReport } = await import("../../../../src/argus/mission/report")
+    expect(formatMissionReport(built.report)).toContain("governed contribution")
+  })
+
+  test("unverified findings never trigger an Incremental Intelligence contribution", async () => {
+    const intelligence = new ScriptedMissionIntelligence()
+    harness = makeHarness({
+      intelligence,
+      executor: async () => ({
+        ok: true,
+        findings: [{ id: "f-claim", title: "Claimed", verified: true, evidenceRefs: [] }],
+        observations: [{ id: "obs-1", summary: "unproven observation", verified: false }],
+      }),
+    })
+    const record = await startMission(harness, { autoRun: false })
+    await harness.runtime.tick(record.id)
+    const final = harness.store.get(record.id)!
+    expect(intelligence.incrementalAccumulationCalls).toHaveLength(0)
+    expect(final.intelligence.incrementalContribution?.status).toBe("skipped")
+    expect(final.verifiedFindings).toHaveLength(0)
+  })
+
   test("an unauthorized incremental source is reported unavailable and contributes nothing", async () => {
     const brief = normalizeIntelligenceBrief({
       incremental_intelligence: { available: true, authorized: false, reason: "sharing policy denies cross-engagement use" },
