@@ -111,6 +111,25 @@ const ROOT_TABLE_SQL = `CREATE TABLE IF NOT EXISTS engagements (
   )`
 
 /**
+ * Root-DB tool activity index. The Gate-1 spine contract requires
+ * tool_execution_log rows in argus.db, and a host-level read of recent tool
+ * activity needs them even when the per-engagement DB has not been opened.
+ * Rows are still written to the per-engagement DB as the primary record.
+ */
+const ROOT_TOOL_EXECUTION_TABLE_SQL = [
+  `CREATE TABLE IF NOT EXISTS tool_execution_log (
+    id TEXT PRIMARY KEY, engagement_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL, target_type TEXT NOT NULL, capability TEXT NOT NULL,
+    succeeded INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+    target TEXT NOT NULL DEFAULT '', outcome_class TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tool_exec_engagement ON tool_execution_log(engagement_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tool_exec_tool ON tool_execution_log(tool_name)`,
+  `CREATE INDEX IF NOT EXISTS idx_tool_exec_capability ON tool_execution_log(capability)`,
+]
+
+/**
  * Self-maintenance repair records. These are host-level facts (an internal
  * defect of the Argus source tree), so they live in the root DB next to the
  * engagement index rather than inside one engagement's database — a defect can
@@ -1389,6 +1408,9 @@ export class EngagementStore implements IEngagementStore {
 
   private  _ensureRootTables(): void {
     this._rootSqlite.exec(ROOT_TABLE_SQL)
+    for (const stmt of ROOT_TOOL_EXECUTION_TABLE_SQL) {
+      this._rootSqlite.exec(stmt)
+    }
     this._rootSqlite.exec(REPAIR_TABLE_SQL)
     this._rootSqlite.exec(ORCHESTRATION_ROOT_SQL)
     // Migration: owner identity columns for dead-owner-only stale recovery.
@@ -2092,7 +2114,7 @@ export class EngagementStore implements IEngagementStore {
     if (!entry.engagementId || !entry.toolName) return
     const pe = this._ensureEngagementDb(entry.engagementId)
     const now = Date.now()
-    pe.drizzle.insert(tool_execution_log).values({
+    const row = {
       id: `texec-${now.toString(36)}-${(_toolExecSeq++).toString(36)}`,
       engagement_id: entry.engagementId,
       tool_name: entry.toolName.slice(0, 200),
@@ -2104,7 +2126,10 @@ export class EngagementStore implements IEngagementStore {
       outcome_class: (entry.outcomeClass ?? "").slice(0, 100),
       error: (entry.error ?? "").slice(0, 1000),
       created_at: now,
-    }).run()
+    }
+    pe.drizzle.insert(tool_execution_log).values(row).run()
+    // Root-DB copy for the Gate-1 spine contract (M5) and host-level reads.
+    this.rootDb.insert(tool_execution_log).values(row).run()
   }
 
   listToolExecutions(
