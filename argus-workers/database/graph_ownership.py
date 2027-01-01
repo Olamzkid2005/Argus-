@@ -88,6 +88,9 @@ _ALLOWED_REFERENCES = frozenset(
         # Worker-facing RPC facade: dispatcher-backed claim/heartbeat/complete
         # calls, so worker runtimes never import the write surface directly.
         "database/graph_worker_rpc.py",
+        # Backend factory: constructs the PostgreSQL DispatcherGraph or the
+        # local adapter. It never mutates graph state directly.
+        "database/graph_backend.py",
         "tasks/graph_ingestion.py",
         # Coverage-gap planner: claims/dispatches/completes recon work through
         # DispatcherGraph rather than committing graph state itself.
