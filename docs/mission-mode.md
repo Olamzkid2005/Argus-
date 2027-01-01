@@ -89,8 +89,12 @@ source as `connected` / `unavailable` / `error`:
   `self-maintenance/knowledge.ts`); the brief's `spec_learning` sweep is recorded.
   Observations without evidence are never promoted.
 - **Incremental Intelligence** — retrieved as the governed cross-engagement block
-  from the same brief; unauthorized sources are reported unavailable; promotion is
-  left to the existing accumulation gate (not bypassed here).
+  from the same brief; unauthorized sources are reported unavailable. Verified findings
+  are contributed through the existing governed accumulation hook
+  (`runtime.closeout._step_incremental_intelligence` → `accumulate_for_engagement`),
+  which enforces feature flags, read/share access and SPEC provenance; the mission
+  never writes cross-engagement records directly, and a governed refusal/unavailability
+  is recorded and reported.
 - **Dual Graph** — asset/infrastructure graph and investigation graph data come
   from the brief (`graph`, `hypotheses`); graph discoveries in a cycle create
   linked child objectives idempotently, and out-of-scope discoveries are recorded
@@ -122,9 +126,11 @@ Contradictory evidence reopens a previously completed objective.
 
 Pause stops scheduling and records a pause interval; the in-flight turn receives a
 cooperative abort signal and the actual outcome is recorded honestly when the turn
-ends. Resume revalidates eligibility, re-acquires the lease and continues from
-persisted state. Steering appends instructions included in subsequent cycle briefs
-without discarding prior evidence or decisions.
+ends. The execution lease is renewed on a heartbeat while a cycle turn is running so
+a long model response is not reported as stale. Resume revalidates eligibility,
+re-acquires the lease and continues from persisted state. Steering appends
+instructions included in subsequent cycle briefs without discarding prior evidence or
+decisions.
 
 ## Restart recovery
 

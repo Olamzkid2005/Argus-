@@ -1,6 +1,6 @@
 # `/mission` Implementation Report
 
-Base commit (at branch time): `8cedc82d07da03bd0606f983f7127f6e467d57ed`; rebased onto current `master` `ed42df858b0aeaf1357433158a913875d8df7ad6`.
+Base commit (at branch time): `8cedc82d07da03bd0606f983f7127f6e467d57ed`; rebased onto current `master` `242e53617d25a48c12a2bfcd5c4257bfad51ee88`.
 Branch: `feat/freeflow-persistent-mission-mode`.
 Worktree: `../Argus-mission-worktree`.
 Nothing was merged into master; the branch was rebased onto current master and pushed to origin. The primary working tree was not modified by this work.
@@ -39,7 +39,7 @@ TUI prompt (src/cli/cmd/tui/component/prompt/index.tsx)
 | Runtime capability awareness | Implemented and connected | `buildCapabilityCatalogue` (tool `argus-capabilities`) | registry + permissions + probes | — | `ProductionMissionIntelligence.retrieve` builds the catalogue and puts executable/unavailable/requires-approval into each cycle brief | `mission/intelligence.ts`; BT-21 |
 | Skill discovery/loading | Implemented and connected | `loadSkillGuidanceForPlanning` | skill library + policy | — | Retrieved and refreshed per cycle; newly relevant skills appear in later cycle briefs | BT-20 |
 | SPEC | Implemented and connected (Python bridge) | `run_intel_brief.py` (`spec_recall`, `spec_learning`); `argus spec remember` CLI | brief | verified findings submitted via existing CLI | `ProductionMissionIntelligence.retrieve/recordLearnings`; unverified observations rejected | BT-11/12/13; live brief/skills/todos |
-| Incremental Intelligence | Implemented and connected (governed) | `run_intel_brief.py` `incremental_intelligence` | brief | left to existing accumulation gate | Retrieved each cycle; unauthorized source reported unavailable; no promotion bypass | BT-14/15 |
+| Incremental Intelligence | Implemented and connected (governed) | `run_intel_brief.py` `incremental_intelligence`; existing `runtime.closeout._step_incremental_intelligence` → `accumulate_for_engagement` | brief; governed contribution hook | verified findings submitted through existing accumulation gate | Retrieved each cycle; authorized source only; verified findings contributed via existing governance; unverified never promoted | BT-14/15 |
 | Asset/infrastructure graph | Implemented and connected (brief) | `run_intel_brief.py` `graph` | brief | graph discovery objectives linked via reconciliation | Asset graph placed in cycle brief; discoveries create linked objectives idempotently | BT-16/18/19 |
 | Investigation graph | Implemented and connected (brief) | `run_intel_brief.py` `graph.hypotheses`/`hypotheses` | brief | mission objectives reference hypotheses | Hypotheses seed optional objectives and influence priority/prompt | BT-17 |
 | Evidence capture / verification | Implemented and connected | `EngagementStore` findings + `evidence/integrity.verifyPackage`; brief verification block | findings/packages | evidence refs in mission record/report | Completion requires verified evidence; report refs point to persisted items | `mission/intelligence.ts` `verifyEvidence`; BT-41/42/47 |
@@ -170,7 +170,81 @@ paused, steered, resumed, recovered, stopped) and durable mission records under
 
 ## H. Git
 
-- Base after rebase: `ed42df858b0aeaf1357433158a913875d8df7ad6`
+- Current base after final rebase: `242e53617d25a48c12a2bfcd5c4257bfad51ee88`
 - Branch: `feat/freeflow-persistent-mission-mode`
 - Worktree: `/Users/mac/Documents/Argus-mission-worktree`
+- Commits after final rebase: `87422cc9` (mission mode), `d22f6178` (Incremental Intelligence contribution), plus the lease-heartbeat fix and this report update.
 - Push status: pushed to `origin/feat/freeflow-persistent-mission-mode`; master untouched.
+
+## I. Pre-approval verification addendum
+
+### 1. Branch integration with the newer primary checkout
+
+The `8cedc82d..origin/master` range contained 30 commits (then `242e5361`). Only two
+upstream-touched files overlap this branch: `src/argus/self-maintenance/knowledge.ts`
+and `src/cli/cmd/tui/component/prompt/index.tsx`.
+
+- `knowledge.ts`: upstream switched Python resolution to `resolveDefaultPython()`.
+  The rebase kept that for `recordRepairLesson`; this branch's `recordVerifiedSpecNote`
+  now uses `resolveDefaultPython()` too.
+- `prompt/index.tsx`: upstream added natural-language assessment confirmation in
+  `submitInner`; the merge kept that block, and mission bootstrap only sets up the
+  mission host/recovery before it, so assessment confirmation behaviour is unchanged.
+- `intent-classifier.ts` conflict: master moved to registry-derived `SLASH_COMMANDS`;
+  we kept master's implementation (automatically includes `/mission`) and dropped the
+  fixed-size assertion.
+
+After final rebase: `bun run typecheck` exit 0; mission/TUI/freeflow/capabilities batch
+174 pass, 0 fail.
+
+### 2. Incremental Intelligence contribution
+
+- `ProductionMissionIntelligence.recordLearnings` now invokes the existing governed
+  accumulation hook (`runtime.closeout._step_incremental_intelligence` →
+  `accumulate_for_engagement`) when verified findings with evidence exist.
+- The hook enforces feature flags, read/share access, tenant boundary and SPEC
+  verification provenance; the adapter never writes cross-engagement records directly.
+- Outcome (`completed` / `skipped` / `unavailable` / `error`, counts, reason) persists in
+  `mission.intelligence.incrementalContribution` and appears in the report under
+  Incremental Intelligence as governed contribution.
+- Live local hook check returned `status: "skipped"`, `authorized: false` with reason
+  "encountered no owning tenant; cross-engagement SPEC recall is refused" — honest
+  governance refusal, not a claimed contribution.
+- Tests cover verified submission + accumulation, governed skip propagation, unverified
+  exclusion, and report rendering (mission suite 73 pass).
+
+### 3. Combined-test failures (root cause)
+
+Pre-existing test isolation bug, not caused by mission changes:
+
+- `test/preload.ts` sets `ARGUS_ALLOW_PLAINTEXT_FALLBACK=1` for the whole test process.
+- `test/argus/unit/engagement-store.test.ts` deletes that env var in `afterAll` instead
+  of restoring the prior value (same pattern in several other suites).
+- Later `EngagementStore` writes then fail closed with `requireWriteKey`.
+
+Proof:
+- `dual-db-store.test.ts` alone: 13 pass, 0 fail.
+- A preload that only deletes `ARGUS_ALLOW_PLAINTEXT_FALLBACK` reproduces 11 failures
+  with the same missing-master-key error.
+- Same combined failure exists on clean upstream `master` `242e5361`
+  (`engagement-store + dual-db`: 55 pass, 11 fail).
+- Combined batch without `engagement-store.test.ts`: 364 pass, 0 fail.
+
+The capabilities failure seen on base `ed42df85` was fixed by upstream `242e5361`.
+
+### 4. Real-provider smoke test
+
+- `refuseless` / `deepseek-v4.1-flash-fast` (user's configured model): TUI and direct
+  API both returned HTTP 403 Forbidden — provider-side rejection.
+- With the user's approval, used working real model `openrouter/free` via the configured
+  OpenAI-compatible endpoint in a real tmux TUI: real model performed a complete
+  Free-flow turn with tool calls (read fixtures, shell/project inspection, 24 session
+  steps logged), then mission `MSN-mydlmw10-1-1a3f2e58` was started interactively and
+  the real model ran mission cycle 1 (tools/thoughts observed; record `cycles: 1`).
+  The cycle was stopped early with `/mission stop` (STOPPED + report persisted) because
+  free-model reasoning turns exceed the smoke-test budget.
+- That long real-model turn exposed and fixed a lease-heartbeat defect: the lease was
+  only renewed between cycles, so a cycle longer than the 60s TTL appeared stale in
+  `/mission status`. `runtime.ts` now renews the lease on a heartbeat timer while a
+  cycle is in flight; regression test added; mission suite 73 pass, 0 fail.
+- Evidence captures: `/tmp/argus-mission-real/evidence/`.
