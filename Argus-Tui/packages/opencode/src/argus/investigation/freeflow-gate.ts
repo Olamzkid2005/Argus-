@@ -10,7 +10,7 @@
  * a deterministic limitation after bounded corrections).
  */
 
-export type FreeflowGateKind = "replan" | "verification" | "completion"
+export type FreeflowGateKind = "replan" | "verification" | "completion" | "state"
 
 export interface FreeflowGateBlock {
   action: "block"
@@ -132,7 +132,29 @@ function replanBlock(
     : hasKeys(activeStrategy)
       ? activeStrategy
       : active
-  if (!hasKeys(selected)) return undefined
+  if (!hasKeys(selected)) {
+    // A detected replan with no strategy is still a mandatory replan: allowing
+    // it would let the coordinator finish on a stagnation signal.
+    const reasons = strings(evaluation.reasons)
+    const reason =
+      reasons.slice(0, 3).join("; ") ||
+      text(evaluation.reason) ||
+      "investigation is not making material progress"
+    return {
+      action: "block",
+      kind: "replan",
+      reason,
+      directive: [
+        "[Runtime free-flow gate: replan required]",
+        "The investigation is stagnating and the runtime requires a strategy change before this turn can finish.",
+        `Stagnation evidence: ${reason}`,
+        ...(text(replan.trigger_reason) ? [`replan trigger: ${text(replan.trigger_reason).slice(0, 300)}`] : []),
+        "No replacement strategy has been selected yet. Select one, execute it with the available tools and produce new evidence (or record an explicit blocker). Do not stop or report completion until this replan has been carried out.",
+      ].join("\n"),
+      gaps: [`replan required: ${reason}`, "no replacement strategy selected"],
+      signature: `replan:unselected:${text(evaluation.evidence_fingerprint) || reason}`,
+    }
+  }
   const reasons = strings(evaluation.reasons)
   const reason =
     reasons.slice(0, 3).join("; ") ||
@@ -238,7 +260,23 @@ export function evaluateFreeflowGate(
   brief: Record<string, unknown> | undefined,
   assistantText: string,
 ): FreeflowGateDecision {
-  if (!brief || typeof brief !== "object") return { action: "allow" }
+  // Unreadable gate state is unknown, not permission to finish. The prompt loop
+  // already handles an unavailable brief explicitly; this keeps the pure
+  // evaluator fail-closed for any other caller.
+  if (!brief || typeof brief !== "object") {
+    return {
+      action: "block",
+      kind: "state",
+      reason: "free-flow gate state is unavailable",
+      directive: [
+        "[Runtime free-flow gate: state unavailable]",
+        "The runtime could not read this engagement's verification and completion state, so this turn cannot finish as a clean completion.",
+        "Re-read the engagement brief and retry; if it stays unavailable, record an explicit blocker instead of claiming completion.",
+      ].join("\n"),
+      gaps: ["gate state unavailable"],
+      signature: "state:unavailable",
+    }
+  }
   const completion = record(brief.completion)
   const verification = record(brief.verification)
   const evaluation = record(brief.evaluation)

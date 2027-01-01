@@ -17,6 +17,7 @@ check, so the connection goes exactly where the decision said.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import logging
 import threading
 from typing import Any
@@ -28,6 +29,78 @@ logger = logging.getLogger(__name__)
 #: is used by one thread at a time, so a thread-local pin cannot leak from one
 #: request to another or from one origin to another.
 _pin_state = threading.local()
+
+#: The address the current async task may dial instead of resolving the host.
+#: A context variable keeps concurrent requests on one client from sharing a pin.
+_pinned_dial_address: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "argus_pinned_dial_address", default=""
+)
+
+
+def _wrap_network_backend(backend: Any) -> Any:
+    """Wrap an httpcore backend so ``connect_tcp`` dials the pinned address."""
+    import httpcore
+
+    class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+        def __init__(self, wrapped: Any) -> None:
+            self._wrapped = wrapped
+
+        async def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> Any:
+            pinned = _pinned_dial_address.get()
+            dial_host = pinned or host
+            return await self._wrapped.connect_tcp(
+                dial_host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        async def connect_unix_socket(
+            self, path: str, timeout: float | None = None, socket_options: Any = None
+        ) -> Any:
+            return await self._wrapped.connect_unix_socket(
+                path, timeout=timeout, socket_options=socket_options
+            )
+
+        async def sleep(self, seconds: float) -> None:
+            return await self._wrapped.sleep(seconds)
+
+    return _PinnedAsyncNetworkBackend(backend)
+
+
+def pinned_async_client(*, timeout: float = 10.0, verify: Any = True) -> Any:
+    """Return an ``httpx.AsyncClient`` whose connections honor the current pin."""
+    import httpx
+
+    client = httpx.AsyncClient(timeout=timeout, verify=verify)
+    transport = getattr(client, "_transport", None)
+    pool = getattr(transport, "_pool", None)
+    backend = getattr(pool, "_network_backend", None)
+    if backend is None:
+        raise RuntimeError(
+            "the HTTP client transport does not expose a network backend to pin"
+        )
+    pool._network_backend = _wrap_network_backend(backend)
+    return client
+
+
+async def pinned_httpx_request(
+    client: Any, method: str, url: str, pinned_address: str, **kwargs: Any
+) -> Any:
+    """Send one request with its TCP connection pinned to *pinned_address*."""
+    token = _pinned_dial_address.set(str(pinned_address or ""))
+    try:
+        return await client.request(method, url, **kwargs)
+    finally:
+        _pinned_dial_address.reset(token)
 
 
 def pinned_connection_scope(host: str, port: int, address: str):
@@ -166,17 +239,33 @@ class PinnedAsyncTransport:
     def supports_pinning(self) -> bool:
         return self.pinned_request is not None
 
+    async def aclose(self) -> None:
+        close = getattr(self.client, "aclose", None)
+        if callable(close):
+            await close()
+
     async def request(self, method: str, url: str, **kwargs: Any) -> Any:
         from runtime.egress_audit import new_network_request_id
         from runtime.egress_authority import (
             EgressAuthority,
             EgressRequest,
+            EgressVerdict,
             strict_egress_enabled,
         )
         from tools.verification.http_guard import VerificationBlocked
 
         parsed = self.guard.authorize(url)
-        authority = EgressAuthority(getattr(self.guard, "engagement_id", None))
+        if parsed is None:
+            from urllib.parse import urlsplit
+
+            parsed = urlsplit(url)
+        authority = EgressAuthority(
+            getattr(self.guard, "engagement_id", None),
+            mode=getattr(self.guard, "mode", "allowlist"),
+            allowed_targets=getattr(self.guard, "allowed_targets", None),
+            blocked_targets=getattr(self.guard, "blocked_targets", None),
+            allow_internal=bool(getattr(self.guard, "allow_internal", False)),
+        )
         host = getattr(parsed, "hostname", "") or ""
         scheme = getattr(parsed, "scheme", "") or (
             "https" if url.startswith("https") else "http"
@@ -196,6 +285,41 @@ class PinnedAsyncTransport:
         verdict = authority.evaluate(
             EgressRequest(host, int(port), scheme, "tcp", source="verification")
         )
+        engagement_id = getattr(self.guard, "engagement_id", None)
+        allow_internal = bool(getattr(self.guard, "allow_internal", False))
+        if not verdict.allowed and not engagement_id and allow_internal:
+            # Without an engagement the guard's explicit allowlist and its
+            # internal-target opt-in are the authority (the same rule
+            # guarded_request applies). Resolve one snapshot for pinning and
+            # still refuse cloud metadata endpoints.
+            from runtime.egress_authority import (
+                METADATA_ADDRESSES,
+                normalize_address,
+                resolve_snapshot,
+            )
+            from tools.scope_validator import ScopeValidator
+
+            addresses = tuple(
+                normalize_address(address)
+                for address in resolve_snapshot(host, int(port))
+            )
+            if not addresses:
+                raise VerificationBlocked(verdict.reason)
+            for address in addresses:
+                if address in METADATA_ADDRESSES or ScopeValidator.is_always_blocked_target(
+                    host, address
+                ):
+                    raise VerificationBlocked(
+                        f"resolved address {address} is a cloud metadata endpoint "
+                        "and is never target scope"
+                    )
+            verdict = EgressVerdict(
+                True,
+                "destination authorized by the verification guard",
+                "hostname+address",
+                addresses=addresses,
+                candidate_address=addresses[0],
+            )
         if not verdict.allowed:
             raise VerificationBlocked(verdict.reason)
         if required_address and required_address not in verdict.addresses:
@@ -239,7 +363,7 @@ class PinnedAsyncTransport:
                 ),
                 host=host,
                 port=int(port),
-                peer_address=verdict.candidate_address if self.supports_pinning() else "",
+                peer_address=connect_address if self.supports_pinning() else "",
                 enforcement_source="verification_pinned_transport",
                 required=False,
             )

@@ -4,30 +4,47 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import tempfile
 import time
+import uuid
 from pathlib import Path
+
+_SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _default_output_dir() -> Path:
+    configured = os.getenv("ARGUS_EVIDENCE_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(tempfile.gettempdir()) / "argus_evidence"
 
 
 class VerificationEvidenceCollector:
     """Collects and packages evidence from verification attempts."""
 
     def __init__(self, output_dir: str | None = None):
-        self._output_dir = (
-            Path(output_dir) if output_dir else Path("/tmp/argus_evidence")
-        )
+        base = output_dir if output_dir else _default_output_dir()
+        self._output_dir = Path(base)
         self._output_dir.mkdir(parents=True, exist_ok=True)
 
     def collect(self, finding: dict, reproduction_result: dict) -> dict:
         """Collect evidence from a verification attempt.
 
+        Each attempt gets its own artifact directory, so a later check for the
+        same finding never overwrites an earlier attempt's files.
+
         Returns evidence package with hash, artifacts, and metadata.
         """
+        finding_id = finding.get("id", "unknown")
+        artifact_dir = self._new_artifact_dir(finding_id)
         artifacts = []
 
         evidence_data = reproduction_result.get("evidence", {})
         if evidence_data:
             artifact_path = self._write_artifact(
-                finding.get("id", "unknown"),
+                artifact_dir,
                 "evidence.json",
                 json.dumps(evidence_data, indent=2, default=str),
             )
@@ -55,9 +72,7 @@ class VerificationEvidenceCollector:
                 if not isinstance(value, str)
                 else value
             )
-            artifact_path = self._write_artifact(
-                finding.get("id", "unknown"), filename, content
-            )
+            artifact_path = self._write_artifact(artifact_dir, filename, content)
             artifacts.append(
                 {
                     "path": str(artifact_path),
@@ -74,7 +89,7 @@ class VerificationEvidenceCollector:
             if not value:
                 continue
             artifact_path = self._write_artifact(
-                finding.get("id", "unknown"),
+                artifact_dir,
                 filename,
                 json.dumps(value, indent=2, default=str),
             )
@@ -90,7 +105,7 @@ class VerificationEvidenceCollector:
         # an error artifact: it records that no reproduction was established.
         if reproduction_result.get("error") and not reproduction_result.get("blocked"):
             artifact_path = self._write_artifact(
-                finding.get("id", "unknown"),
+                artifact_dir,
                 "error.txt",
                 reproduction_result["error"],
             )
@@ -104,7 +119,7 @@ class VerificationEvidenceCollector:
 
         if reproduction_result.get("blocked_reason"):
             artifact_path = self._write_artifact(
-                finding.get("id", "unknown"),
+                artifact_dir,
                 "blocked.txt",
                 str(reproduction_result["blocked_reason"]),
             )
@@ -119,7 +134,7 @@ class VerificationEvidenceCollector:
         evidence_hash = self._compute_evidence_hash(artifacts)
 
         return {
-            "finding_id": finding.get("id", "unknown"),
+            "finding_id": finding_id,
             "reproduced": reproduction_result.get("reproduced", False),
             "proof_status": reproduction_result.get("proof_status", ""),
             "contract_id": reproduction_result.get("contract_id", ""),
@@ -132,11 +147,26 @@ class VerificationEvidenceCollector:
             "collector": "verification_agent",
         }
 
-    def _write_artifact(self, finding_id: str, filename: str, content: str) -> Path:
-        safe_id = finding_id.replace("/", "_").replace(":", "_")[:64]
-        artifact_dir = self._output_dir / safe_id
+    def _new_artifact_dir(self, finding_id: object) -> Path:
+        root = self._output_dir.resolve()
+        raw = str(finding_id if finding_id not in (None, "") else "unknown")
+        safe = _SAFE_COMPONENT.sub("_", raw)[:48].strip("._-") or "unknown"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        attempt_id = uuid.uuid4().hex[:12]
+        artifact_dir = (root / f"{safe}-{digest}" / attempt_id).resolve()
+        if root not in artifact_dir.parents:
+            raise ValueError("evidence artifact directory escaped the output root")
         artifact_dir.mkdir(parents=True, exist_ok=True)
-        path = artifact_dir / filename
+        return artifact_dir
+
+    def _write_artifact(self, artifact_dir: Path, filename: str, content: str) -> Path:
+        if Path(filename).name != filename or filename in (".", ".."):
+            raise ValueError(f"invalid evidence artifact filename: {filename!r}")
+        root = self._output_dir.resolve()
+        path = (Path(artifact_dir) / filename).resolve()
+        if root not in path.parents:
+            raise ValueError("evidence artifact path escaped the output root")
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         return path
 

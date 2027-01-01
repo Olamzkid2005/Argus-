@@ -6,12 +6,12 @@ complete-looking metadata bundle is only experience if the row it names actually
 exists in that store, belongs to the same engagement/tenant, and still says what
 the submission claims.
 
-PostgreSQL is the production authority. Local (SQLite) mode normally has no
-``verification_results`` table, so lookups return *unresolved* there and callers
-fail closed (a local submission may be recorded as diagnostic history, never
-promoted to reusable experience). As a read-only compatibility path, a local
-database provisioned with the PostgreSQL-shaped ``verification_results`` table
-is read directly and SQLite boolean columns are normalised before validation.
+PostgreSQL is the production authority. Local (SQLite) mode has the same
+production-shaped ``verification_results`` table (``database/sqlite_backend``),
+written by :class:`VerificationRepository`; this module reads that table
+directly and normalises SQLite boolean columns before validation. A local
+database without the table (or without the row) is still unresolved, so the
+caller fails closed.
 """
 
 from __future__ import annotations
@@ -61,12 +61,11 @@ def _local_path() -> str:
 
 
 def _local_record(verification_result_id: str) -> dict[str, Any] | None:
-    """Read a local ``verification_results`` row when the table exists.
+    """Read a local ``verification_results`` row, or ``None`` when absent.
 
-    The table does not exist in the supported local schema, so this returns
-    ``None`` there. It is kept as a read-only compatibility path for a local
-    database that was provisioned with the PostgreSQL schema, never as a place
-    SPEC writes proof.
+    The local schema creates this table with the production column shape, so a
+    row written by the verification pipeline resolves here. A database that
+    predates that schema returns ``None`` and the caller fails closed.
     """
     import sqlite3
     from pathlib import Path
@@ -153,7 +152,16 @@ def load_verification_for_finding(
             VerificationRepository,
         )
 
-        return VerificationRepository().latest_for_finding(engagement, finding)
+        repo = VerificationRepository()
+        try:
+            return repo.latest_for_finding(engagement, finding)
+        finally:
+            close = getattr(repo, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - close failure is non-fatal
+                    logger.debug("Verification repository close failed", exc_info=True)
     except Exception as exc:  # noqa: BLE001 - unreadable store is unresolved
         logger.warning("verification lookup failed for %s/%s: %s", engagement, finding, exc)
         return None
@@ -188,7 +196,16 @@ def load_verification_record(verification_result_id: str) -> dict[str, Any]:
             VerificationRepository,
         )
 
-        record = VerificationRepository().load_by_id(identifier)
+        repo = VerificationRepository()
+        try:
+            record = repo.load_by_id(identifier)
+        finally:
+            close = getattr(repo, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - close failure is non-fatal
+                    logger.debug("Verification repository close failed", exc_info=True)
     except Exception as exc:  # noqa: BLE001 - unreadable authority is a refusal
         raise VerificationRecordUnavailable(
             f"the verification store could not be read: {exc}"

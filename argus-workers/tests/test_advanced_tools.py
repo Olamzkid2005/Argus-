@@ -19,8 +19,20 @@ Tests cover:
 """
 
 
+import pytest
+
 from tool_core.base import ToolContext
 from tool_core.result import ToolStatus
+
+
+@pytest.fixture(autouse=True)
+def _persisted_promotions(request, monkeypatch):
+    from tests import spec_authority_support as support
+
+    support.install(monkeypatch)
+    support.wrap_promote_finding(monkeypatch, request.module)
+    yield
+    support.clear()
 
 # ═══════════════════════════════════════════════════════════════
 # Finding Correlation Engine

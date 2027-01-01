@@ -419,15 +419,32 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 if not original:
                     continue
                 try:
+                    evidence = {
+                        **(original.get("evidence") or {}),
+                        "remediation_verification": _remediation_evidence(entry),
+                    }
+                    original_id = str(original.get("id") or "").strip()
+                    update = getattr(finding_repo, "update_finding", None)
+                    if original_id and callable(update):
+                        # Attach the re-check to the original finding row; a
+                        # new insert would duplicate it.
+                        updated = update(
+                            original_id,
+                            engagement_id=engagement_id,
+                            evidence=evidence,
+                            confidence=confidence,
+                        )
+                        if not updated:
+                            logger.debug(
+                                "Finding %s was not updated", original_id[:8]
+                            )
+                        continue
                     finding_repo.create_finding(
                         engagement_id=engagement_id,
                         finding_type=original.get("type", ""),
                         severity=original.get("severity", "INFO"),
                         endpoint=original.get("endpoint", ""),
-                        evidence={
-                            **(original.get("evidence") or {}),
-                            "remediation_verification": _remediation_evidence(entry),
-                        },
+                        evidence=evidence,
                         confidence=confidence,
                         source_tool=original.get("source_tool", "verification"),
                     )

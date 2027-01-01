@@ -131,6 +131,88 @@ def install(monkeypatch: Any) -> None:
     monkeypatch.setattr(authority, "load_verification_record", load)
 
 
+def wrap_promote_finding(
+    monkeypatch: Any,
+    module: Any = None,
+    *,
+    engagement_id: str = "eng-test",
+) -> None:
+    """Make direct promoter calls behave like the production verification path.
+
+    The verification pipeline persists a ``verification_results`` row before it
+    promotes a finding. Older unit tests called ``promote_finding`` directly
+    with proof arguments only. This wrapper supplies the missing persistence
+    inputs (engagement id, result id, lookup) and registers a matching row, then
+    calls the real promoter unchanged, so every other gate (contract, evidence
+    refs, real-HTTP attestation, CVE association) still applies.
+    """
+    import uuid as _uuid
+    from types import SimpleNamespace
+
+    import tools.verification.finding_promoter as promoter
+
+    original = promoter.promote_finding
+
+    def promote(finding: dict, confidence: float, reproduced: Any, *args: Any, **kwargs: Any) -> dict:
+        contract = kwargs.get("contract")
+        if contract is not None:
+            eng = str(kwargs.get("engagement_id") or engagement_id)
+            identifier = str(
+                kwargs.get("verification_result_id") or f"vr-{_uuid.uuid4()}"
+            )
+            refs = [
+                str(ref)
+                for ref in (
+                    list(kwargs.get("evidence_refs") or ())
+                    + list(kwargs.get("control_refs") or ())
+                )
+                if ref
+            ]
+            finding_id = str(
+                finding.get("id")
+                or finding.get("_saved_id")
+                or finding.get("finding_id")
+                or ""
+            )
+            proof = SimpleNamespace(
+                engagement_id=eng,
+                evidence_engagement_id=eng,
+                evidence_refs=refs,
+                verification_contract_id=contract.contract_id,
+                verification_contract_version=contract.version,
+                verifier_id=contract.verifier_id,
+                verifier_version=(
+                    kwargs.get("verifier_version") or contract.verifier_version
+                ),
+                proof_status=(
+                    "reproduced" if reproduced is True else "not_reproduced"
+                ),
+                verification_result_id=identifier,
+            )
+            real_http = kwargs.get("real_http") is True or (
+                (finding.get("evidence") or {}).get("real_http") is True
+                if isinstance(finding.get("evidence"), dict)
+                else False
+            )
+            RECORDS[identifier] = persisted_record(
+                proof,
+                verified=reproduced is True,
+                real_http=real_http,
+                finding_id=finding_id,
+            )
+            kwargs.setdefault("engagement_id", eng)
+            kwargs.setdefault("verification_result_id", identifier)
+            kwargs.setdefault(
+                "verification_lookup",
+                lambda **_: RECORDS.get(identifier),
+            )
+        return original(finding, confidence, reproduced, *args, **kwargs)
+
+    monkeypatch.setattr(promoter, "promote_finding", promote)
+    if module is not None and hasattr(module, "promote_finding"):
+        monkeypatch.setattr(module, "promote_finding", promote)
+
+
 def clear() -> None:
     RECORDS.clear()
 

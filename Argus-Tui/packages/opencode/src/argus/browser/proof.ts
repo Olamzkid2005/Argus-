@@ -262,6 +262,7 @@ export function browserProofPayload(proof: BrowserProof): Record<string, unknown
     verifier: proof.verifier,
     proof_status: proof.result.proofStatus,
     passed: proof.result.passed,
+    real_http: true,
     confidence: proof.result.confidence,
     summary: proof.result.summary,
     verified_at: proof.result.verifiedAt,

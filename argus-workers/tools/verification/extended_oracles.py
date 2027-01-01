@@ -32,6 +32,25 @@ EXTENDED_CATEGORIES = frozenset(
     }
 )
 
+#: Contract verifier identity -> extended oracle category. The engine uses this
+#: map to decide whether a contract's named verifier can actually run.
+EXTENDED_VERIFIERS: dict[str, str] = {
+    "bola.BOLAVerifier": "bola",
+    "security_verification.bola.verify_bopla": "bopla",
+    "security_verification.flows.verify_flow_result": "business_flow",
+    "security_verification.session_lifecycle.verify_session_lifecycle": "session_lifecycle",
+    "security_verification.upload.verify_upload": "upload",
+    "security_verification.graphql_authz.verify_graphql_authz": "graphql_authz",
+    "security_verification.ai_security.verify_ai_security": "ai_prompt_injection",
+    "security_verification.mass_assignment.verify_mass_assignment": "mass_assignment",
+    "security_verification.rate_limit.verify_rate_limit": "rate_limit",
+    "security_verification.static_proofs.verify_plaintext_credential_storage": "static_credential_storage",
+    "security_verification.static_proofs.verify_code_sqli": "static_code_sqli",
+    "security_verification.static_proofs.verify_hardcoded_secret": "static_secret",
+    "security_verification.static_proofs.verify_client_controlled_currency": "static_client_currency",
+    "security_verification.static_proofs.verify_ai_prompt_config_exposure": "static_ai_config",
+}
+
 STATIC_VERIFIERS = {
     "static_credential_storage": (
         "security_verification.static_proofs",

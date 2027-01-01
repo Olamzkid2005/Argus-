@@ -354,18 +354,26 @@ class TestCliWrapper:
         assert wrapper._canonical_finding_type("open_redirect") == "open-redirect"
         assert wrapper._canonical_finding_type("sql_injection") == "sql-injection"
         assert wrapper._canonical_finding_type("cross-site-scripting") == "xss"
+        # Aliases come from the shared catalogue, not a local table.
+        assert wrapper._canonical_finding_type("lfi") == "lfi"
+        assert wrapper._canonical_finding_type("local-file-inclusion") == "lfi"
+        assert wrapper._canonical_finding_type("csrf_token") == "csrf"
+        assert wrapper._canonical_finding_type("jwt") == "jwt"
+        assert wrapper._canonical_finding_type("jwt-key-confusion") == "jwt-key-confusion"
 
         unknown = await wrapper._run_verification(
             finding_type="bogus", target="https://app.example.test", endpoint="", payload="", engagement_id="ENG-canon-1"
         )
-        assert unknown["verified"] is False
+        assert unknown["verified"] is None
+        assert unknown["state"] == "execution_failed"
         assert unknown["persisted"] is False
         assert "No verifier" in unknown["reason"]
 
         bad_endpoint = await wrapper._run_verification(
             finding_type="sqli", target="ftp://app.example.test", endpoint="", payload="", engagement_id="ENG-canon-1"
         )
-        assert bad_endpoint["verified"] is False
+        assert bad_endpoint["verified"] is None
+        assert bad_endpoint["state"] == "malformed"
         assert bad_endpoint["persisted"] is False
         assert "Invalid or missing HTTP(S) endpoint" in bad_endpoint["reason"]
         assert _repo().load_for_engagement("ENG-canon-1") == []
@@ -479,6 +487,7 @@ class TestCliWrapper:
         output = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
         assert output["success"] is False
         assert output["persisted"] is False
+        assert output["authoritative"] is False
         assert output["persistence_error"]
 
     def test_unbound_reproduced_result_is_a_failed_diagnostic(self, local_store, fake_evidence, monkeypatch, capsys):
@@ -563,6 +572,7 @@ class TestCliWrapper:
         assert proc.returncode == 1, proc.stderr[-1000:]
         output = json.loads(proc.stdout.strip().splitlines()[-1])
         assert output["success"] is False
-        assert output["verified"] is False
+        assert output["verified"] is None
+        assert output["state"] == "execution_failed"
         assert output["persisted"] is False
         assert "No verifier" in output["reason"]

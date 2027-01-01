@@ -152,6 +152,35 @@ def redact_body(body: str, *, limit: int = 4000) -> str:
     return bounded
 
 
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    """Return the (scheme, host, port) origin of *url*, or ``None``."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        return None
+    return (parts.scheme.lower(), (parts.hostname or "").lower(), port)
+
+
+def _headers_for_redirect(
+    headers: dict[str, str], source_url: str, target_url: str
+) -> dict[str, str]:
+    """Drop secret headers when a redirect changes origin.
+
+    A redirect to another origin is a new destination; the credentials and
+    cookies meant for the first origin must not travel with the request.
+    """
+    source = _origin_key(source_url)
+    target = _origin_key(target_url)
+    if source is not None and source == target:
+        return headers
+    return {
+        name: value
+        for name, value in headers.items()
+        if name.lower() not in REDACTED_HEADERS
+    }
+
+
 def _literal_host_blocked(hostname: str) -> str | None:
     """Refuse internal/cloud-metadata hosts before scope matching."""
     if not hostname:
@@ -444,6 +473,9 @@ async def guarded_request(
             target = urljoin(current, location)
             history.append(current)
             guard.authorize(target)  # raises VerificationBlocked before following
+            request_headers = _headers_for_redirect(
+                request_headers, current, target
+            )
             if response.status_code == 303 or (
                 response.status_code in (301, 302) and request_method not in ("GET", "HEAD")
             ):

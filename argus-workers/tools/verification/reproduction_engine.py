@@ -84,6 +84,18 @@ DEFAULT_BENIGN_VALUE = "arguscontrol123"
 #: the only thing that may unlock loopback/private targets for verification.
 TEST_ENVIRONMENT_VARIABLE = "ARGUS_VERIFICATION_TEST_ENV"
 
+#: Contract verifier identity -> engine oracle. Dispatch must use the contract's
+#: named verifier, never its category alone: two contracts can share a category
+#: (for example "jwt") while naming different procedures.
+PYTHON_CONTRACT_DISPATCH: dict[str, str] = {
+    "finding_verifier.sqli_differential": "sql_injection",
+    "finding_verifier.open_redirect_chain": "open_redirect",
+    "finding_verifier.lfi_differential": "lfi",
+    "finding_verifier.jwt_none_algorithm": "jwt_none_algorithm",
+    "finding_verifier.jwt_key_confusion": "jwt_key_confusion",
+    "finding_verifier.csrf_token_boundary": "csrf",
+}
+
 
 @dataclass(frozen=True)
 class ReproductionOutcome:
@@ -565,6 +577,33 @@ class ReproductionEngine:
                 evidence={"unsupported_type": str(finding_type)},
             ).to_dict()
 
+        # Resolve the capability before authorization or any request: a
+        # contract whose named verifier has no engine oracle is UNSUPPORTED,
+        # never a request made under a different procedure.
+        handler = PYTHON_CONTRACT_DISPATCH.get(contract.verifier_id)
+        extended_category = None
+        if handler is None:
+            from tools.verification.extended_oracles import EXTENDED_VERIFIERS
+
+            extended_category = EXTENDED_VERIFIERS.get(contract.verifier_id)
+        if handler is None and extended_category is None:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=False,
+                completed=True,
+                blocked=False,
+                reason=(
+                    f"contract {contract.contract_id!r} names verifier "
+                    f"{contract.verifier_id!r}, which has no oracle in the "
+                    "Python reproduction engine"
+                ),
+                evidence={
+                    "contract_id": contract.contract_id,
+                    "unsupported_verifier": contract.verifier_id,
+                },
+                contract=contract,
+            ).to_dict()
+
         endpoint = (
             finding.get("endpoint")
             or finding.get("url")
@@ -597,21 +636,21 @@ class ReproductionEngine:
             return self._blocked(contract, exc.reason, endpoint)
 
         try:
-            if contract.category == "sql_injection":
+            if handler == "sql_injection":
                 return await self._reproduce_sqli(contract, finding, endpoint, guard)
-            if contract.category == "open_redirect":
+            if handler == "open_redirect":
                 return await self._reproduce_open_redirect(
                     contract, finding, endpoint, guard
                 )
-            if contract.category == "lfi":
+            if handler == "lfi":
                 return await self._reproduce_lfi(contract, finding, endpoint, guard)
-            if contract.category == "jwt":
+            if handler == "jwt_none_algorithm":
                 return await self._reproduce_jwt(contract, finding, endpoint, guard)
-            if contract.category == "jwt_key_confusion":
+            if handler == "jwt_key_confusion":
                 return await self._reproduce_jwt_key_confusion(
                     contract, finding, endpoint, guard
                 )
-            if contract.category == "csrf":
+            if handler == "csrf":
                 evidence_in = finding.get("evidence") or {}
                 if finding.get("readback_url") or evidence_in.get("readback_url"):
                     from tools.verification.extended_oracles import reproduce_extended
@@ -626,17 +665,18 @@ class ReproductionEngine:
                     if extended is not None:
                         return extended
                 return await self._reproduce_csrf(contract, finding, endpoint, guard)
-            from tools.verification.extended_oracles import reproduce_extended
+            if extended_category is not None:
+                from tools.verification.extended_oracles import reproduce_extended
 
-            extended = reproduce_extended(
-                contract,
-                finding,
-                endpoint,
-                guard,
-                bounded_allow_internal=self._allow_internal,
-            )
-            if extended is not None:
-                return extended
+                extended = reproduce_extended(
+                    contract,
+                    finding,
+                    endpoint,
+                    guard,
+                    bounded_allow_internal=self._allow_internal,
+                )
+                if extended is not None:
+                    return extended
         except VerificationBlocked as exc:
             return self._blocked(contract, exc.reason, endpoint)
         except Exception as exc:  # a failed attempt is never a negative
@@ -691,13 +731,26 @@ class ReproductionEngine:
             allow_internal=self._allow_internal,
         )
 
-    async def _client(self, timeout: float):
-        """Return (client, owns_client) for one attempt."""
+    async def _client(self, timeout: float, guard: VerificationTargetGuard):
+        """Return (client, owns_client) for one attempt.
+
+        The production client pins each connection to the address the guard
+        validated (DNS rebinding protection). An injected test client is
+        returned unchanged and keeps its own ``real_http=False`` attestation.
+        """
         if self._http_client is not None:
             return self._http_client, False
-        import httpx
+        from tools.verification.pinned_transport import (
+            PinnedAsyncTransport,
+            pinned_async_client,
+            pinned_httpx_request,
+        )
 
-        return httpx.AsyncClient(timeout=timeout, verify=True), True
+        raw = pinned_async_client(timeout=timeout, verify=True)
+        return (
+            PinnedAsyncTransport(raw, guard, pinned_request=pinned_httpx_request),
+            True,
+        )
 
     # ── SQL injection ──────────────────────────────────────────────────
 
@@ -713,7 +766,7 @@ class ReproductionEngine:
         benign = _benign_for(payload)
         timeout = self._per_request_timeout or contract.per_request_timeout
 
-        client, owns = await self._client(timeout)
+        client, owns = await self._client(timeout, guard)
         try:
             injection = await self._send(
                 client,
@@ -836,7 +889,7 @@ class ReproductionEngine:
         control_url = _with_parameter(endpoint, parameter, "/")
         injection_url = _with_parameter(endpoint, parameter, declared)
 
-        client, owns = await self._client(timeout)
+        client, owns = await self._client(timeout, guard)
         try:
             control = await self._send(
                 client, guard, control_url, contract=contract, timeout=timeout
@@ -939,7 +992,7 @@ class ReproductionEngine:
         benign = DEFAULT_LFI_BENIGN
         timeout = self._per_request_timeout or contract.per_request_timeout
 
-        client, owns = await self._client(timeout)
+        client, owns = await self._client(timeout, guard)
         try:
             injection = await self._send(
                 client,
@@ -1091,7 +1144,7 @@ class ReproductionEngine:
             ).to_dict()
 
         timeout = self._per_request_timeout or contract.per_request_timeout
-        client, owns = await self._client(timeout)
+        client, owns = await self._client(timeout, guard)
         try:
             injection = await self._send(
                 client,
@@ -1113,8 +1166,15 @@ class ReproductionEngine:
             if owns:
                 await client.aclose()
 
-        forged_accepted = injection.status_code < 400
-        control_accepted = control.status_code < 400
+        forged_http_success = 200 <= injection.status_code < 300
+        control_http_success = 200 <= control.status_code < 300
+        # A followed redirect ends at a login page (often HTTP 200), which is
+        # not acceptance of the protected resource.
+        forged_redirect = (
+            300 <= injection.status_code < 400 or bool(injection.history)
+        )
+        forged_accepted = forged_http_success and not forged_redirect
+        control_accepted = control_http_success
 
         evidence = {
             "contract_id": contract.contract_id,
@@ -1135,6 +1195,9 @@ class ReproductionEngine:
                 "headers": control.headers,
                 "body": control.body,
             },
+            "forged_http_success": forged_http_success,
+            "control_http_success": control_http_success,
+            "forged_redirect": forged_redirect,
             "forged_accepted": forged_accepted,
             "control_accepted": control_accepted,
         }
@@ -1165,6 +1228,22 @@ class ReproductionEngine:
                 reason=(
                     "both the alg:none token and the invalid-signature control "
                     "were accepted; the endpoint does not validate signatures"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        if forged_redirect:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=True,
+                completed=True,
+                blocked=False,
+                inconclusive=True,
+                reason=(
+                    "the alg:none token response was an HTTP redirect; "
+                    "acceptance of the protected resource was not proven"
                 ),
                 evidence=evidence,
                 control_refs=tuple(control_refs),
@@ -1271,7 +1350,7 @@ class ReproductionEngine:
         forged, control_token = pair
 
         timeout = self._per_request_timeout or contract.per_request_timeout
-        client, owns = await self._client(timeout)
+        client, owns = await self._client(timeout, guard)
         try:
             injection = await self._send(
                 client,
@@ -1297,8 +1376,12 @@ class ReproductionEngine:
         # responses do not prove the protected resource accepted the identity.
         forged_http_success = 200 <= injection.status_code < 300
         control_http_success = 200 <= control.status_code < 300
-        forged_redirect = 300 <= injection.status_code < 400
-        forged_accepted = forged_http_success
+        # A followed redirect ends at a login page (often HTTP 200), which is
+        # not acceptance of the protected resource.
+        forged_redirect = (
+            300 <= injection.status_code < 400 or bool(injection.history)
+        )
+        forged_accepted = forged_http_success and not forged_redirect
         control_accepted = control_http_success
         returned_subject = _response_subject(injection.body)
         subject_matches: bool | None = None
@@ -1481,7 +1564,7 @@ class ReproductionEngine:
         form, success_marker = _csrf_form(finding)
         timeout = self._per_request_timeout or contract.per_request_timeout
 
-        client, owns = await self._client(timeout)
+        client, owns = await self._client(timeout, guard)
         try:
             injection = await self._send(
                 client,
@@ -1506,7 +1589,13 @@ class ReproductionEngine:
                 await client.aclose()
 
         injection_body = injection.body.lower()
-        injection_ok = injection.status_code < 400 and (
+        injection_http_success = 200 <= injection.status_code < 300
+        # A followed redirect ends at a login page (often HTTP 200), which is
+        # not acceptance of the state-changing request.
+        injection_redirect = (
+            300 <= injection.status_code < 400 or bool(injection.history)
+        )
+        injection_ok = injection_http_success and not injection_redirect and (
             not success_marker or success_marker.lower() in injection_body
         )
         control_rejected = control.status_code >= 400 or (
@@ -1534,6 +1623,7 @@ class ReproductionEngine:
                 "headers": control.headers,
                 "body": control.body,
             },
+            "tokenless_redirected": injection_redirect,
             "tokenless_accepted": injection_ok,
             "invalid_token_rejected": control_rejected,
         }
@@ -1564,6 +1654,22 @@ class ReproductionEngine:
                 reason=(
                     "both the tokenless request and the invalid-token control "
                     "were accepted; token enforcement could not be established"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        if injection_redirect:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=True,
+                completed=True,
+                blocked=False,
+                inconclusive=True,
+                reason=(
+                    "the tokenless state-changing request was redirected; "
+                    "acceptance was not proven"
                 ),
                 evidence=evidence,
                 control_refs=tuple(control_refs),

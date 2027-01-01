@@ -6,19 +6,29 @@ import {
 
 describe("verification result contract (F-10)", () => {
   test("parses the canonical worker envelope", () => {
+    // Exact shape emitted by argus-workers/tools/verification/result_contract.py
+    // build_result: snake_case keys, including proof_status and success.
     const result = parseVerificationResult(
       {
-        contractVersion: 1,
+        contract_version: 1,
+        finding_id: "f-1",
+        engagement_id: "e-1",
+        verifier: "finding_verifier",
+        verifier_version: "2.0",
         state: "verified",
         verified: true,
-        findingId: "f-1",
-        engagementId: "e-1",
-        verifier: "finding_verifier",
-        verifierVersion: "2.0",
         confidence: "high",
         reason: "reflected payload",
-        durationMs: 12.9,
-        evidenceRefs: ["evidence/a.json"],
+        duration_ms: 12.9,
+        evidence_refs: ["evidence/a.json"],
+        error: "",
+        data: {},
+        persisted: true,
+        verification_result_id: "vr-1",
+        authoritative: true,
+        diagnostic: false,
+        proof_status: "reproduced",
+        success: true,
       },
       { findingId: "f-1", engagementId: "e-1" },
     )
@@ -26,19 +36,23 @@ describe("verification result contract (F-10)", () => {
     expect(result.verified).toBe(true)
     expect(result.findingId).toBe("f-1")
     expect(result.engagementId).toBe("e-1")
+    expect(result.verifierVersion).toBe("2.0")
     expect(result.evidenceRefs).toEqual(["evidence/a.json"])
     expect(result.durationMs).toBe(12)
+    expect(result.verificationResultId).toBe("vr-1")
+    expect(result.proofStatus).toBe("reproduced")
+    expect(result.success).toBe(true)
   })
 
   test("keeps a genuine negative distinct from execution failure", () => {
     const negative = parseVerificationResult(
-      { contractVersion: 1, state: "negative", verified: false, reason: "not reflected" },
+      { contract_version: 1, state: "negative", verified: false, reason: "not reflected" },
       { findingId: "f-1" },
     )
     expect(negative.state).toBe("negative")
     expect(negative.verified).toBe(false)
     const failed = parseVerificationResult({
-      contractVersion: 1,
+      contract_version: 1,
       state: "execution_failed",
       verified: null,
       error: "timeout",
@@ -48,9 +62,26 @@ describe("verification result contract (F-10)", () => {
     expect(failed.error).toBe("timeout")
   })
 
+  test("normalizes verified to null for an execution failure", () => {
+    // The producer overwrites verified from state, so an execution failure can
+    // never carry a boolean outcome even if the envelope claims one.
+    const failed = parseVerificationResult({
+      contract_version: 1,
+      state: "execution_failed",
+      verified: false,
+      error: "verifier crashed",
+      proof_status: "",
+      success: false,
+    })
+    expect(failed.state).toBe("execution_failed")
+    expect(failed.verified).toBeNull()
+    expect(failed.error).toBe("verifier crashed")
+    expect(failed.success).toBe(false)
+  })
+
   test("rejects contradictory state/verified pairs as malformed", () => {
     const result = parseVerificationResult({
-      contractVersion: 1,
+      contract_version: 1,
       state: "verified",
       verified: false,
     })
@@ -78,10 +109,37 @@ describe("verification result contract (F-10)", () => {
     expect(
       parseVerificationResult({ contractVersion: 2, state: "verified", verified: true }).state,
     ).toBe("malformed")
+    expect(
+      parseVerificationResult({ contract_version: 2, state: "verified", verified: true }).state,
+    ).toBe("malformed")
     expect(parseVerificationResult("{not json").state).toBe("malformed")
     expect(parseVerificationResult("").state).toBe("malformed")
     expect(parseVerificationResult(null).state).toBe("malformed")
     expect(parseVerificationResult([1, 2]).state).toBe("malformed")
+  })
+
+  test("still accepts the internal camelCase envelope", () => {
+    const result = parseVerificationResult({
+      contractVersion: 1,
+      state: "verified",
+      verified: true,
+      findingId: "f-1",
+      engagementId: "e-1",
+      verifierVersion: "3.0",
+      durationMs: 5,
+      evidenceRefs: ["evidence/b.json"],
+      verificationResultId: "vr-2",
+      proofStatus: "reproduced",
+      success: true,
+    })
+    expect(result.state).toBe("verified")
+    expect(result.findingId).toBe("f-1")
+    expect(result.verifierVersion).toBe("3.0")
+    expect(result.durationMs).toBe(5)
+    expect(result.evidenceRefs).toEqual(["evidence/b.json"])
+    expect(result.verificationResultId).toBe("vr-2")
+    expect(result.proofStatus).toBe("reproduced")
+    expect(result.success).toBe(true)
   })
 
   test("accepts the legacy envelope only when unambiguous", () => {
@@ -97,6 +155,36 @@ describe("verification result contract (F-10)", () => {
       data: { verified: false },
     })
     expect(contradictory.state).toBe("malformed")
+  })
+
+  test("classifies a legacy error without an explicit success as an execution failure", () => {
+    const failed = parseVerificationResult({ verified: false, error: "timeout" })
+    expect(failed.state).toBe("execution_failed")
+    expect(failed.verified).toBeNull()
+    expect(failed.error).toBe("timeout")
+
+    // Nested payload error is the same execution failure.
+    const nested = parseVerificationResult({ data: { verified: false, error: "connection reset" } })
+    expect(nested.state).toBe("execution_failed")
+    expect(nested.verified).toBeNull()
+
+    // A genuine negative without an error stays negative.
+    expect(parseVerificationResult({ verified: false, reason: "not reflected" }).state).toBe("negative")
+  })
+
+  test("keeps proof_status and success on the legacy envelope", () => {
+    const legacy = parseVerificationResult({
+      success: false,
+      data: {
+        verified: true,
+        reason: "diagnostic only",
+        proof_status: "reproduced",
+        proofStatus: "ignored",
+      },
+    })
+    expect(legacy.state).toBe("verified")
+    expect(legacy.proofStatus).toBe("reproduced")
+    expect(legacy.success).toBe(false)
   })
 
   test("requires every authority field for an authoritative verification", () => {

@@ -50,14 +50,28 @@ class TestScoreValues:
 
         assert score == pytest.approx(0.5)
 
-    def test_a_supported_attempt_with_artifacts_earns_a_bonus(self):
+    def test_a_supported_negative_with_artifacts_gets_no_bonus(self):
         score = score_confidence(
             {"confidence": 0.5},
             {"reproduced": False, "supported": True},
             {"artifacts": [{"path": "response.html"}]},
         )
 
-        assert score == pytest.approx(0.55)
+        assert score == pytest.approx(0.3)
+
+    def test_an_inconclusive_attempt_with_artifacts_holds_confidence(self):
+        score = score_confidence(
+            {"confidence": 0.5},
+            {
+                "reproduced": None,
+                "supported": True,
+                "inconclusive": True,
+                "completed": True,
+            },
+            {"artifacts": [{"path": "response.html"}]},
+        )
+
+        assert score == pytest.approx(0.5)
 
     def test_a_supported_negative_without_evidence_loses_confidence(self):
         score = score_confidence(

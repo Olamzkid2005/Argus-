@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from database.verification_provenance import verifier_provenance_error
 from orchestrator_pkg.persistence.finding_persistence_service import (
     FindingPersistenceService,
@@ -26,6 +28,16 @@ from tools.verification.verifier_registry import has_real_verifier
 CONTRACT_ID = "jwt-asymmetric-to-hmac-key-confusion-http"
 CONTRACT = contract_by_id(CONTRACT_ID)
 JWT_NONE_CONTRACT = contract_by_id("jwt-none-algorithm-http")
+
+
+@pytest.fixture(autouse=True)
+def _persisted_promotions(request, monkeypatch):
+    from tests import spec_authority_support as support
+
+    support.install(monkeypatch)
+    support.wrap_promote_finding(monkeypatch, request.module)
+    yield
+    support.clear()
 
 
 def _engine(**kwargs) -> ReproductionEngine:

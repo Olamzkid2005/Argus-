@@ -50,15 +50,22 @@ def score_confidence(finding: dict, reproduction_result: dict, evidence: dict) -
         # error artifacts are not evidence, so the score stays where it was.
         return base_confidence
 
-    if reproduction_result.get("reproduced"):
+    if reproduction_result.get("reproduced") is True:
         return min(1.0, base_confidence + 0.3)
 
     if reproduction_result.get("error"):
         return base_confidence
 
-    evidence_count = len(evidence.get("artifacts", []))
-    if evidence_count > 0:
-        evidence_bonus = min(0.15, evidence_count * 0.05)
-        return min(0.9, base_confidence + evidence_bonus)
+    if reproduction_result.get("inconclusive") or reproduction_result.get("completed") is False:
+        # The check could not establish an outcome. Artifacts do not make an
+        # unknown result more likely, so the score is held where it was.
+        return base_confidence
 
-    return max(0.1, base_confidence - 0.2)
+    if reproduction_result.get("reproduced") is False:
+        # A completed negative is evidence against the finding. Artifacts from
+        # the attempt must not turn that negative into a bonus.
+        return max(0.1, base_confidence - 0.2)
+
+    # No reproduction signal (for example a supported check that only reported
+    # artifacts): hold the score.
+    return base_confidence

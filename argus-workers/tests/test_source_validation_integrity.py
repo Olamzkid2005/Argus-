@@ -35,9 +35,15 @@ SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
 
 
 @pytest.fixture(autouse=True)
-def _test_environment(monkeypatch):
+def _test_environment(request, monkeypatch):
     """Declare this process a verification test run (production never does)."""
+    from tests import spec_authority_support as support
+
     monkeypatch.setenv("ARGUS_VERIFICATION_TEST_ENV", "1")
+    support.install(monkeypatch)
+    support.wrap_promote_finding(monkeypatch, request.module)
+    yield
+    support.clear()
 
 
 def _engine(**kwargs) -> ReproductionEngine:

@@ -98,3 +98,31 @@ class TestSupportedCategoriesRequireAuthorization:
         assert result["reproduced"] is None
         assert result["proof_status"] == ProofStatus.BLOCKED.value
         assert result["blocked_reason"]
+
+
+class TestContractVerifierDispatch:
+    def test_jwt_secret_forgery_does_not_run_the_alg_none_oracle(self):
+        engine = ReproductionEngine()
+
+        result = engine.reproduce(
+            {"type": "jwt-secret-forgery", "endpoint": "https://example.com"},
+            "https://example.com",
+        )
+
+        assert result["supported"] is False
+        assert result["reproduced"] is None
+        assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
+        assert "verify_jwt_secret_forgery" in result["reason"]
+
+    @pytest.mark.parametrize("finding_type", ["password_reset", "ai_config_exposure"])
+    def test_stage_only_contract_is_unsupported_before_authorization(self, finding_type):
+        engine = ReproductionEngine()
+
+        result = engine.reproduce(
+            {"type": finding_type, "endpoint": "https://example.com"},
+            "https://example.com",
+        )
+
+        assert result["supported"] is False
+        assert result["reproduced"] is None
+        assert result["proof_status"] == ProofStatus.UNSUPPORTED.value

@@ -14,6 +14,16 @@ import pytest
 from tools.verification.contracts import contract_by_id
 from tools.verification.finding_promoter import promote_finding
 
+
+@pytest.fixture(autouse=True)
+def _persisted_promotions(request, monkeypatch):
+    from tests import spec_authority_support as support
+
+    support.install(monkeypatch)
+    support.wrap_promote_finding(monkeypatch, request.module)
+    yield
+    support.clear()
+
 SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
 #: A hand-built copy of the SQLi contract relabelled as a Log4Shell procedure.
 #: This is exactly what a scanner or an LLM could fabricate, so no test may

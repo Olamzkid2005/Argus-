@@ -45,6 +45,16 @@ from tools.verification.contracts import (
     supported_categories,
 )
 from tools.verification.finding_promoter import promote_finding
+
+
+@pytest.fixture(autouse=True)
+def _persisted_promotions(request, monkeypatch):
+    from tests import spec_authority_support as support
+
+    support.install(monkeypatch)
+    support.wrap_promote_finding(monkeypatch, request.module)
+    yield
+    support.clear()
 from tools.verification.proof_status import ProofStatus, proof_status_for
 from tools.verification.reproduction_engine import ReproductionEngine
 from tools.verification.submission_gate import (

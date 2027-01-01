@@ -243,6 +243,7 @@ def test_a_browser_proof_is_persisted_with_contract_provenance_and_evidence(data
             "verifier": contract.verifier_id,
             "proof_status": "reproduced",
             "passed": True,
+            "real_http": True,
             "summary": "accessor received owner's data",
             "verified_at": "2026-01-01T00:00:00+00:00",
             "identity": [

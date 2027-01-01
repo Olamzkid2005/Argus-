@@ -35,23 +35,43 @@ from urllib.parse import urlparse
 # Ensure the parent directory is on the path so tools/ can be imported
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from tools.verification.contracts import resolve_contract  # noqa: E402
 from tools.verification.proof_status import ProofStatus  # noqa: E402
 from tools.verification.result_contract import build_result, failure_result  # noqa: E402
 
-#: Finding-type aliases accepted by this tool. Values are the canonical
-#: contract categories resolved by `tools.verification.contracts`.
-_TYPE_ALIASES = {
-    "sqli": "sql-injection",
-    "sql-injection": "sql-injection",
-    "xss": "xss",
-    "cross-site-scripting": "xss",
-    "open-redirect": "open-redirect",
-}
+#: Legacy spelling kept for callers that still send it; the catalogue has no
+#: such alias.
+_LEGACY_ALIASES = {"cross-site-scripting": "xss"}
+
+
+def _normalise_type(value: str) -> str:
+    return (value or "").strip().lower().replace(" ", "-").replace("_", "-")
 
 
 def _canonical_finding_type(raw: str) -> str:
-    text = str(raw or "").strip().lower().replace("_", "-")
-    return _TYPE_ALIASES.get(text, "")
+    """Resolve *raw* through the shared contract catalogue.
+
+    Returns a spelling that resolves back to the same contract, so every
+    catalogue alias (lfi, jwt, csrf, and so on) is accepted without a local
+    alias table.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    contract = resolve_contract(text, implementation="python")
+    if contract is None:
+        contract = resolve_contract(text, implementation="typescript")
+    if contract is None:
+        return _LEGACY_ALIASES.get(_normalise_type(text), "")
+    for alias in (*contract.aliases, contract.category):
+        spelling = _normalise_type(alias)
+        if not spelling:
+            continue
+        if resolve_contract(spelling, implementation="python") == contract:
+            return spelling
+        if resolve_contract(spelling, implementation="typescript") == contract:
+            return spelling
+    return _normalise_type(text)
 
 
 def _valid_http_endpoint(endpoint: str) -> bool:
@@ -60,9 +80,11 @@ def _valid_http_endpoint(endpoint: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
-def _failure_payload(reason: str) -> dict:
+def _failure_payload(reason: str, *, state: str = "execution_failed") -> dict:
+    """Wrapper failure is not a negative verdict; it returns no proof claim."""
     return {
-        "verified": False,
+        "verified": None,
+        "state": state,
         "confidence": "low",
         "reason": reason,
         "proof_status": ProofStatus.UNSUPPORTED.value,
@@ -91,7 +113,10 @@ async def _run_verification(
         return _failure_payload(f"No verifier for finding type: {finding_type}")
     destination = str(endpoint or target or "").strip()
     if not _valid_http_endpoint(destination):
-        return _failure_payload(f"Invalid or missing HTTP(S) endpoint: {destination or '<empty>'}")
+        return _failure_payload(
+            f"Invalid or missing HTTP(S) endpoint: {destination or '<empty>'}",
+            state="malformed",
+        )
 
     finding: dict = {
         "type": canonical,
@@ -131,7 +156,8 @@ def _envelope(args: argparse.Namespace, raw: dict) -> dict:
         str(args.engagement_id or "").strip()
         and str(args.finding_id or "").strip()
     )
-    persisted = bool(raw.get("persisted") or raw.get("verification_result_id"))
+    result_id = str(raw.get("verification_result_id") or "").strip()
+    persisted = bool(raw.get("persisted") or result_id)
     output = build_result(
         verified=raw.get("verified"),
         confidence=raw.get("confidence", "low"),
@@ -145,13 +171,16 @@ def _envelope(args: argparse.Namespace, raw: dict) -> dict:
         evidence_refs=raw.get("evidence_refs") or [],
         error=str(raw.get("error") or ""),
         state=(
-            "execution_failed"
-            if raw.get("error") and raw.get("verified") is not True
-            else None
+            raw.get("state")
+            or (
+                "execution_failed"
+                if raw.get("error") and raw.get("verified") is not True
+                else None
+            )
         ),
         persisted=persisted,
-        verification_result_id=str(raw.get("verification_result_id") or ""),
-        authoritative=identity_complete,
+        verification_result_id=result_id,
+        authoritative=bool(identity_complete and persisted and result_id),
         diagnostic=not identity_complete,
         proof_status=str(raw.get("proof_status") or ""),
     )
@@ -166,7 +195,7 @@ def main() -> None:
     parser.add_argument(
         "--finding-type",
         required=True,
-        help="Finding type (sqli, xss, open_redirect, or a contract alias)",
+        help="Finding type or contract alias resolved through the contract catalogue",
     )
     parser.add_argument("--payload", default="", help="Payload from original finding")
     parser.add_argument("--endpoint", default="", help="Specific endpoint URL")

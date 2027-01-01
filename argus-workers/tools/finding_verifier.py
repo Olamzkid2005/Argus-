@@ -96,6 +96,13 @@ def _verification_payload(outcome: dict, *, endpoint: str) -> dict:
         "real_http": (outcome.get("evidence") or {}).get("real_http") is True,
         "contract_id": outcome.get("contract_id", ""),
         "contract_version": outcome.get("contract_version", ""),
+        # Two vocabularies read one verifier result: the persisted
+        # ``verification_results`` row and the brief use ``contract_id``, while
+        # the Blitz supervisor and the assessment-side proof reader require the
+        # prefixed ``verification_contract_*`` spelling. Emit both so a real
+        # reproduction cannot be silently rejected as "missing contract".
+        "verification_contract_id": outcome.get("contract_id", ""),
+        "verification_contract_version": outcome.get("contract_version", ""),
         "verifier_id": outcome.get("verifier_id", ""),
         "verifier_version": outcome.get("verifier_version", ""),
         # Captured references travel with the verdict. The persisted verifier
@@ -697,6 +704,8 @@ async def verify_finding(finding: dict, engagement_id: str = "") -> dict:
             "real_http": False,
             "contract_id": "",
             "contract_version": "",
+            "verification_contract_id": "",
+            "verification_contract_version": "",
             "verifier_id": "",
             "verifier_version": "",
             "evidence_refs": [],

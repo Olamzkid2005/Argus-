@@ -26,6 +26,38 @@ describe("free-flow runtime gate", () => {
     expect(decision.action).toBe("allow")
   })
 
+  test("blocks instead of allowing when the gate state is unavailable", () => {
+    const decision = evaluateFreeflowGate(undefined, "Investigation complete.")
+    expect(decision.action).toBe("block")
+    if (decision.action !== "block") return
+    expect(decision.kind).toBe("state")
+    expect(decision.reason).toContain("unavailable")
+    expect(decision.directive).toContain("Runtime free-flow gate: state unavailable")
+  })
+
+  test("blocks a detected replan even when no replacement strategy is selected", () => {
+    const decision = evaluateFreeflowGate(
+      {
+        evaluation: {
+          detected: true,
+          waiting: false,
+          recommended_action: "replan",
+          reasons: ["three consecutive tool execution failures prevented progress"],
+          evidence_fingerprint: "fp-unselected",
+        },
+        replan: { replanned: false, trigger_reason: "no material progress" },
+        strategy: {},
+        completion: { available: true, complete: false, status: "COMPLETED_WITH_GAPS", gaps: ["assessment goal still open"] },
+      },
+      "Investigation complete.",
+    )
+    expect(decision.action).toBe("block")
+    if (decision.action !== "block") return
+    expect(decision.kind).toBe("replan")
+    expect(decision.gaps).toContain("no replacement strategy selected")
+    expect(decision.directive).toContain("Select one, execute it")
+  })
+
   test("blocks finish and requires executing the selected replan strategy", () => {
     const decision = evaluateFreeflowGate(
       {

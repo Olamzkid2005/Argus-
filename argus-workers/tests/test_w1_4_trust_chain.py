@@ -138,6 +138,7 @@ def _proof_payload(contract, engagement_id: str, finding_id: str, target: str) -
         "verifier": contract.verifier_id,
         "proof_status": "reproduced",
         "passed": True,
+        "real_http": True,
         "summary": "accessor received the owner's object",
         "verified_at": "2026-01-01T00:00:00+00:00",
         "identity": [

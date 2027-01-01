@@ -57,6 +57,7 @@ def _payload(contract=BOLA, **overrides):
         "verifier": contract.verifier_id,
         "proof_status": "reproduced",
         "passed": True,
+        "real_http": True,
         "confidence": 0.9,
         "summary": "accessor received owner's protected data",
         "verified_at": VERIFIED_AT,
@@ -149,6 +150,17 @@ def test_a_reproduced_proof_requires_evidence_identity_and_provenance():
         validate_browser_proof(_payload(identity=[]))
     with pytest.raises(BrowserProofError, match="passed: true"):
         validate_browser_proof(_payload(passed=False))
+
+
+def test_reproduced_proof_without_real_http_attestation_is_refused():
+    payload = _payload()
+    payload.pop("real_http")
+    with pytest.raises(BrowserProofError, match="real_http"):
+        validate_browser_proof(payload)
+    repo = RecordingRepo()
+    result = persist_browser_proof(payload, repo=repo)
+    assert result["persisted"] is False
+    assert repo.calls == []
 
 
 def test_bare_passed_true_without_contract_or_identity_is_refused():

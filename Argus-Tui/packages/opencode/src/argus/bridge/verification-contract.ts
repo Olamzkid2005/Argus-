@@ -36,6 +36,10 @@ export interface VerificationResult {
   authoritative?: boolean
   diagnostic?: boolean
   verificationResultId?: string
+  /** Proof classification reported by the worker (`proof_status`). */
+  proofStatus?: string
+  /** Worker summary flag; true only for an authoritative persisted proof. */
+  success?: boolean
 }
 
 const VALID_STATES = new Set<VerificationState>([
@@ -162,6 +166,10 @@ export function parseVerificationResult(
     if (payload !== undefined && payload !== null && (typeof payload !== "object" || Array.isArray(payload))) {
       return malformed("'data' must be an object", expected)
     }
+    // The producer overwrites `verified` from the final state, so an execution
+    // failure is always `verified: null` regardless of what was sent.
+    const normalizedVerified = state === "execution_failed" ? null : (verified as boolean | null)
+    const proofStatus = asString(obj.proof_status ?? obj.proofStatus)
     return {
       contractVersion: 1,
       findingId: findingId || asString(expected?.findingId),
@@ -169,7 +177,7 @@ export function parseVerificationResult(
       verifier: asString(obj.verifier),
       verifierVersion: asString(obj.verifierVersion ?? obj.verifier_version),
       state,
-      verified: verified as boolean | null,
+      verified: normalizedVerified,
       confidence: asString(obj.confidence || "low"),
       reason: asString(obj.reason),
       durationMs: Number.isFinite(Number(obj.durationMs ?? obj.duration_ms))
@@ -184,6 +192,8 @@ export function parseVerificationResult(
       ...(typeof (obj.verificationResultId ?? obj.verification_result_id) === "string"
         ? { verificationResultId: asString(obj.verificationResultId ?? obj.verification_result_id) }
         : {}),
+    ...(proofStatus ? { proofStatus } : {}),
+      ...(typeof obj.success === "boolean" ? { success: obj.success } : {}),
     }
   }
 
@@ -226,30 +236,40 @@ export function parseVerificationResult(
     return malformed("verification response engagement_id does not match the request", expected)
   }
   const state: VerificationState =
-    verified === true ? "verified" : verified === false ? "negative" : "inconclusive"
+    asString(obj.error ?? source.error).trim().length > 0 && verified !== true
+      ? "execution_failed"
+      : verified === true
+        ? "verified"
+        : verified === false
+          ? "negative"
+          : "inconclusive"
   const persisted = obj.persisted ?? source.persisted
   const authoritative = obj.authoritative ?? source.authoritative
   const diagnostic = obj.diagnostic ?? source.diagnostic
   const verificationResultId = obj.verificationResultId ?? obj.verification_result_id ?? source.verificationResultId ?? source.verification_result_id
+  const success = obj.success ?? source.success
+  const proofStatus = asString(source.proof_status ?? source.proofStatus ?? obj.proof_status ?? obj.proofStatus)
   return {
     contractVersion: 1,
     findingId: findingId || asString(expected?.findingId),
     engagementId: engagementId || asString(expected?.engagementId),
     verifier: asString(obj.verifier ?? source.verifier),
-    verifierVersion: asString(obj.verifierVersion ?? source.verifier_version),
+    verifierVersion: asString(obj.verifierVersion ?? obj.verifier_version ?? source.verifier_version ?? source.verifierVersion),
     state,
-    verified: verified as boolean | null,
+    verified: state === "execution_failed" ? null : (verified as boolean | null),
     confidence: asString(source.confidence ?? obj.confidence ?? "low"),
     reason: asString(obj.reason ?? source.reason),
-    durationMs: Number.isFinite(Number(obj.durationMs ?? source.duration_ms ?? source.durationMs))
-      ? Math.max(0, Math.trunc(Number(obj.durationMs ?? source.duration_ms ?? source.durationMs)))
+    durationMs: Number.isFinite(Number(obj.durationMs ?? obj.duration_ms ?? source.duration_ms ?? source.durationMs))
+      ? Math.max(0, Math.trunc(Number(obj.durationMs ?? obj.duration_ms ?? source.duration_ms ?? source.durationMs)))
       : 0,
-    evidenceRefs: asRefs(obj.evidenceRefs ?? source.evidence_refs ?? source.evidenceRefs),
+    evidenceRefs: asRefs(obj.evidenceRefs ?? obj.evidence_refs ?? source.evidence_refs ?? source.evidenceRefs),
     error: asString(obj.error ?? source.error),
     data: source,
     ...(typeof persisted === "boolean" ? { persisted } : {}),
     ...(typeof authoritative === "boolean" ? { authoritative } : {}),
     ...(typeof diagnostic === "boolean" ? { diagnostic } : {}),
     ...(typeof verificationResultId === "string" ? { verificationResultId } : {}),
+    ...(proofStatus ? { proofStatus } : {}),
+    ...(typeof success === "boolean" ? { success } : {}),
   }
 }

@@ -187,6 +187,48 @@ describe("Blitz verification proof preservation", () => {
     expect(findingHasProof(finding)).toBe(true)
   })
 
+  test("a reproduced status with no proof refs is not a verification result", () => {
+    const noRefs = withoutKeys(verifiedBlitzRaw(), "proof_control_refs", "proof_evidence_refs")
+    expect(verificationResultFromBlitzProof(noRefs)).toBeUndefined()
+
+    for (const raw of [noRefs, verifiedBlitzRaw({ proof_control_refs: [], proof_evidence_refs: [] })]) {
+      const finding = promoteAll(normalizeParsedFinding(raw, "sqlmap", "phase-scan"))
+      // The finding stays PENDING so the report proof ledger cannot count it.
+      expect(finding.verificationResult).toBeUndefined()
+      expect(finding.status).toBe("PENDING")
+      expect(findingHasProof(finding)).toBe(false)
+      expect(goalConclusionForFinding(finding)).toBeNull()
+      expect(verificationAccounting([finding])).toEqual({ attempted: 0, confirmed: 0 })
+    }
+  })
+
+  test("a single evidence ref or a single control ref still proves the finding", () => {
+    const evidenceOnly = verificationResultFromBlitzProof(
+      verifiedBlitzRaw({ proof_control_refs: [] }),
+    )
+    expect(evidenceOnly).toBeDefined()
+    expect(evidenceOnly!.proofStatus).toBe(ProofStatus.REPRODUCED)
+    expect(evidenceOnly!.controls).toEqual([])
+    expect(evidenceOnly!.evidenceRefs).toEqual(["artifacts/vr-1111/response.json"])
+
+    const controlOnly = verificationResultFromBlitzProof(
+      withoutKeys(verifiedBlitzRaw(), "proof_evidence_refs"),
+    )
+    expect(controlOnly).toBeDefined()
+    expect(controlOnly!.controls.map((control) => control.reference)).toEqual(["control-baseline"])
+    expect(controlOnly!.evidenceRefs).toBeUndefined()
+
+    for (const raw of [
+      verifiedBlitzRaw({ proof_control_refs: [] }),
+      withoutKeys(verifiedBlitzRaw(), "proof_evidence_refs"),
+    ]) {
+      const finding = promoteAll(normalizeParsedFinding(raw, "sqlmap", "phase-scan"))
+      expect(finding.verificationResult).toBeDefined()
+      expect(finding.status).toBe("CONFIRMED")
+      expect(findingHasProof(finding)).toBe(true)
+    }
+  })
+
   test("missing or malformed result ids do not promote a finding", () => {
     const variants: Array<Record<string, unknown>> = [
       withoutKeys(verifiedBlitzRaw(), "verification_result_id"),

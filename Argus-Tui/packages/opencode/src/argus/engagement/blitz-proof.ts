@@ -94,6 +94,10 @@ export function verificationResultFromBlitzProof(
   const controlRefs = proofRefs(raw, "proof_control_refs")
   const evidenceRefs = proofRefs(raw, "proof_evidence_refs")
   if (!controlRefs.ok || !evidenceRefs.ok) return undefined
+  // A `reproduced` status with nothing to show is not proof. Storing it would
+  // leave the finding PENDING (proofSupportsVerifiedClaim needs a control or an
+  // artifact) while the report proof ledger counts it as reproduced.
+  if (controlRefs.refs.length === 0 && evidenceRefs.refs.length === 0) return undefined
 
   const controls: ControlReference[] = controlRefs.refs.map((ref) => ({
     kind: "blitz-control",

@@ -99,6 +99,23 @@ def _submission_from_finding(
 
 def _promoted(contract) -> dict:
     """The real, confirmed output of the canonical promoter."""
+    from types import SimpleNamespace
+
+    identifier = f"vr-promoted-{contract.contract_id}"
+    proof = SimpleNamespace(
+        engagement_id="ENG-a",
+        evidence_engagement_id="ENG-a",
+        evidence_refs=["evidence/live/proof.json"],
+        verification_contract_id=contract.contract_id,
+        verification_contract_version=contract.version,
+        verifier_id=contract.verifier_id,
+        verifier_version=contract.verifier_version,
+        proof_status="reproduced",
+        verification_result_id=identifier,
+    )
+    support.RECORDS[identifier] = support.persisted_record(
+        proof, finding_id="FIND-1"
+    )
     finding = {
         "id": "FIND-1",
         "type": contract.category,
@@ -115,6 +132,8 @@ def _promoted(contract) -> dict:
         contract=contract,
         verifier_version=contract.verifier_version,
         real_http=True,
+        engagement_id="ENG-a",
+        verification_result_id=identifier,
     )
 
 

@@ -240,18 +240,19 @@ def promote_finding(
         if isinstance(updated.get("evidence"), dict)
         else None
     )
-    authority_error = None
-    if engagement_id is not None or verification_result_id is not None:
-        authority_error = _authoritative_verification_error(
-            finding=finding,
-            proof=proof,
-            engagement_id=engagement_id,
-            verification_result_id=verification_result_id,
-            verification_timestamp=str(updated.get("verification_timestamp") or ""),
-            lookup=verification_lookup,
-        )
-        if authority_error is None and verification_result_id:
-            updated["verification_result_id"] = str(verification_result_id).strip()
+    # A persisted verification row is always required for confirmation.
+    # Omitting both ids used to skip this check and confirm without proof
+    # (F-12); the resolver now fails closed on a missing id or engagement.
+    authority_error = _authoritative_verification_error(
+        finding=finding,
+        proof=proof,
+        engagement_id=engagement_id,
+        verification_result_id=verification_result_id,
+        verification_timestamp=str(updated.get("verification_timestamp") or ""),
+        lookup=verification_lookup,
+    )
+    if authority_error is None and verification_result_id:
+        updated["verification_result_id"] = str(verification_result_id).strip()
     mocked_error = None
     if real_http is False or evidence_real_http is False:
         mocked_error = (
@@ -378,9 +379,8 @@ def _authoritative_verification_error(
 ) -> str | None:
     """Explain why no authoritative persisted verification row backs a confirmation.
 
-    Called only when the caller declared an engagement or result id. Pure
-    function callers without persistence context keep their historical
-    behaviour; every production promotion path passes both.
+    Called for every promotion. A caller without persistence context gets a
+    refusal: confirmation always needs a persisted row (F-12).
     """
     engagement = str(engagement_id or "").strip()
     if not engagement:

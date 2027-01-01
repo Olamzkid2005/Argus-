@@ -414,5 +414,42 @@ def test_attach_helper_uses_shared_gate_and_disables_submission_without_spec(mon
     assert disabled.spec_learning_enabled is False
 
 
+def test_real_verifier_payload_is_accepted_by_blitz_proof_gate():
+    """The production verifier payload must satisfy the Blitz acceptance gate.
+
+    Regression: the verifier published ``contract_id`` while
+    ``apply_verification_result`` required ``verification_contract_id``, so every
+    real reproduction was rejected and Blitz never submitted to SPEC. The old
+    test injected a fake verifier with the other spelling, hiding the mismatch.
+    """
+    from agent.blitz import objectives
+    from tools.finding_verifier import _verification_payload
+
+    payload = _verification_payload(
+        {
+            "reproduced": True,
+            "completed": True,
+            "supported": True,
+            "contract_id": "sql-injection-differential-response",
+            "contract_version": "1.0.0",
+            "verifier_id": "SQLiVerifier",
+            "verifier_version": "1.0.0",
+            "evidence_refs": ["artifact://verification/http-1"],
+            "control_refs": ["control://baseline-200"],
+            "evidence": {"real_http": True},
+        },
+        endpoint="https://target.test/item?id=1",
+    )
+    payload["verification_result_id"] = "vr-blitz-1"
+    payload["persisted"] = True
+
+    finding = {"title": "SQL injection in item lookup", "type": "sqli"}
+    assert objectives.apply_verification_result(finding, payload) is True
+    assert finding["proof_status"] == "reproduced"
+    assert finding["verification_result_id"] == "vr-blitz-1"
+    assert finding["verification_contract_id"] == "sql-injection-differential-response"
+    assert finding["verification_status"] == "confirmed"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-q"])

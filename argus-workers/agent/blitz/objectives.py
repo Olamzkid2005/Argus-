@@ -126,16 +126,30 @@ def apply_verification_result(
         return False
     proof_status = str(verification.get("proof_status") or "").strip().lower()
     result_id = str(verification.get("verification_result_id") or "").strip()
-    contract_id = str(verification.get("verification_contract_id") or "").strip()
+    # ``tools.finding_verifier`` publishes the contract as ``contract_id``
+    # (matching the persisted verification_results row); older readers used the
+    # prefixed spelling. Accept either so a real reproduction is not rejected
+    # over a field name.
+    contract_id = str(
+        verification.get("verification_contract_id")
+        or verification.get("contract_id")
+        or ""
+    ).strip()
     if proof_status != "reproduced" or not result_id or not contract_id:
         return False
+    contract_version = str(
+        verification.get("verification_contract_version")
+        or verification.get("contract_version")
+        or ""
+    ).strip()
     trusted = {
         "proof_status": "reproduced",
         "verification_result_id": result_id,
         "verification_contract_id": contract_id,
     }
+    if contract_version:
+        trusted["verification_contract_version"] = contract_version
     for key in (
-        "verification_contract_version",
         "verifier_id",
         "verifier_version",
         "verification_timestamp",

@@ -10,6 +10,8 @@ promoter — with the same wiring, and shows that:
   not a blanket refusal.
 """
 
+import pytest
+
 from tools.verification.confidence_scorer import score_confidence
 from tools.verification.contracts import contract_by_id
 from tools.verification.evidence_collector import VerificationEvidenceCollector
@@ -17,6 +19,16 @@ from tools.verification.finding_promoter import promote_finding
 from tools.verification.reproduction_engine import ReproductionEngine
 
 SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
+
+
+@pytest.fixture(autouse=True)
+def _persisted_promotions(request, monkeypatch):
+    from tests import spec_authority_support as support
+
+    support.install(monkeypatch)
+    support.wrap_promote_finding(monkeypatch, request.module)
+    yield
+    support.clear()
 
 
 def run_pipeline(engine, collector, finding, reproduction, *, contract=None):

@@ -281,6 +281,7 @@ def validate_browser_proof(
         or []
     )
 
+    real_http = payload.get("real_http") is True
     if status is ProofStatus.REPRODUCED:
         if not (evidence_refs or control_refs or artifacts):
             raise BrowserProofError(
@@ -289,6 +290,10 @@ def validate_browser_proof(
         if not identity:
             raise BrowserProofError(
                 "a reproduced browser proof must record the identity it used"
+            )
+        if not real_http:
+            raise BrowserProofError(
+                "a reproduced browser proof must attest real_http: true"
             )
 
     authorization_context = _dict(
@@ -363,7 +368,7 @@ def validate_browser_proof(
         "verification_contract_version": contract_version,
         "verifier_id": verifier_id,
         "verifier_version": verifier_version,
-        "real_http": payload.get("real_http") is not False,
+        "real_http": real_http,
     }
     if error_text:
         evidence["error"] = error_text
@@ -430,6 +435,7 @@ def persist_browser_proof(payload: Any, *, repo: Any | None = None) -> dict:
     supported = contract is not None and status is not ProofStatus.UNSUPPORTED
     completed = status not in (ProofStatus.INCONCLUSIVE, ProofStatus.BLOCKED)
 
+    owns_repo = False
     if repo is None:
         try:
             from database.repositories.verification_repository import (
@@ -437,6 +443,7 @@ def persist_browser_proof(payload: Any, *, repo: Any | None = None) -> dict:
             )
 
             repo = VerificationRepository()
+            owns_repo = True
         except Exception as exc:  # pragma: no cover - import/config failure
             logger.debug("Verification persistence unavailable: %s", exc)
             return {
@@ -479,6 +486,14 @@ def persist_browser_proof(payload: Any, *, repo: Any | None = None) -> dict:
             "contract_id": normalized["contract_id"],
             "error": f"verification persistence failed: {exc}",
         }
+    finally:
+        if owns_repo:
+            close = getattr(repo, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - close failure is non-fatal
+                    logger.debug("Verification repository close failed", exc_info=True)
 
     result_id = str(result_id or "")
     if not result_id:

@@ -2412,6 +2412,7 @@ def _record_flow_verdict(
     verification_repo,
 ) -> None:
     repo = verification_repo
+    owns_repo = False
     if repo is None:
         if (
             not os.environ.get("DATABASE_URL")
@@ -2425,6 +2426,7 @@ def _record_flow_verdict(
             )
 
             repo = VerificationRepository()
+            owns_repo = True
         except Exception as exc:  # noqa: BLE001
             result["verification_error"] = f"{type(exc).__name__}: {exc}"
             return
@@ -2460,6 +2462,14 @@ def _record_flow_verdict(
         result["verification_recorded"] = any(row is not None for row in rows)
     except Exception as exc:  # noqa: BLE001 - persistence failure is visible
         result["verification_error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if owns_repo:
+            close = getattr(repo, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - close failure is non-fatal
+                    pass
 
 
 def flow_result_to_regression_record(

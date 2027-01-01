@@ -2384,10 +2384,22 @@ class IncrementalIntelligenceService:
                     VerificationRepository,
                 )
 
-                for row in VerificationRepository().load_for_engagement(
-                    boundary.engagement_id, limit=1000
-                ):
-                    consider(row)
+                repo = VerificationRepository()
+                try:
+                    rows = repo.load_for_engagement(
+                        boundary.engagement_id, limit=1000
+                    )
+                    for row in rows:
+                        consider(row)
+                finally:
+                    close = getattr(repo, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:  # noqa: BLE001 - close failure is non-fatal
+                            logger.debug(
+                                "Verification repository close failed", exc_info=True
+                            )
             except Exception:  # noqa: BLE001 - optional repository
                 pass
         validated: set[str] = set()
