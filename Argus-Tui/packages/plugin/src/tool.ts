@@ -42,10 +42,10 @@ export type ToolResult =
       attachments?: ToolAttachment[]
     }
 
-export function tool<Args extends z.ZodRawShape>(input: {
+export type ToolDefinition = {
   description: string
-  args: Args
-  execute(args: z.infer<z.ZodObject<Args>>, context: ToolContext): Promise<ToolResult>
+  args: z.ZodRawShape
+  execute(args: any, context: ToolContext): Promise<ToolResult>
   /**
    * Maps the validated tool arguments to the concrete permission input
    * patterns the host must check before running `execute`.
@@ -55,10 +55,15 @@ export function tool<Args extends z.ZodRawShape>(input: {
    * If the ruleset has pattern-scoped rules for the tool id and this mapping is
    * absent, the host fails closed.
    */
+  permissionPatterns?: (args: any) => string[]
+}
+
+export function tool<Args extends z.ZodRawShape>(input: {
+  description: string
+  args: Args
+  execute(args: z.infer<z.ZodObject<Args>>, context: ToolContext): Promise<ToolResult>
   permissionPatterns?: (args: z.infer<z.ZodObject<Args>>) => string[]
-}) {
+}): ToolDefinition {
   return input
 }
 tool.schema = z
-
-export type ToolDefinition = ReturnType<typeof tool>
