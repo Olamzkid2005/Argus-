@@ -115,6 +115,38 @@ describe("evidence flow: create artifacts and package", () => {
     expect(diskManifest.package_hash).toBe(manifest.package_hash)
     expect(diskManifest.artifacts).toHaveLength(3)
   })
+
+  test("wired collector records the package in the engagement store", async () => {
+    const eng = store.createEngagement("https://recorded-evidence.com", "assessment")
+    const recordedFindingId = `find-recorded-${Date.now()}`
+    store.saveFindings(eng.id, [{
+      id: recordedFindingId,
+      title: "Recorded evidence finding",
+      severity: 2,
+      confidence: 1,
+      status: "PENDING",
+      description: "test",
+      tool: "scanner",
+      phase: "phase-1",
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }])
+
+    const wired = new EvidenceCollector(evidenceBaseDir)
+    wired.setEvidenceStore(store)
+    const req = await wired.saveRequest(eng.id, recordedFindingId, "GET /recorded HTTP/1.1")
+    const manifest = await wired.createPackage(eng.id, recordedFindingId, [req])
+
+    const packages = store.getEvidencePackages(recordedFindingId)
+    expect(packages).toHaveLength(1)
+    expect(packages[0].id).toBe(manifest.package_id)
+    expect(packages[0].packageHash).toBe(manifest.package_hash)
+
+    const byEngagement = store.getEvidenceByEngagement(eng.id)
+    const findingRecord = byEngagement.find((item) => item.findingId === recordedFindingId)
+    expect(findingRecord?.packages).toHaveLength(1)
+    expect(findingRecord?.packages[0].id).toBe(manifest.package_id)
+  })
 })
 
 describe("evidence flow: verify integrity", () => {

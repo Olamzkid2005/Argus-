@@ -3,7 +3,8 @@ import { join, extname } from "path"
 import { existsSync, readFileSync } from "fs"
 import { createHash, randomBytes } from "crypto"
 import type { ChainOfCustodyContext, EvidenceManifest, ArtifactEntry } from "./types"
-import { buildManifest, type ManifestBuildOptions } from "./custody"
+import type { ManifestBuildOptions } from "./custody"
+import { ArtifactStore } from "./store"
 import { Confidence } from "../shared/types"
 import { EncryptedFileHandle } from "../storage/encrypted-file"
 import { EncryptionManager } from "../storage/encryption"
@@ -25,10 +26,16 @@ const DEFAULT_CONFIG: CollectorConfig = {
   capture_threshold: Confidence.HIGH,
 }
 
+export interface EvidencePackageRecorder {
+  saveEvidencePackage(id: string, findingId: string, packageHash: string): void
+}
+
 export class EvidenceCollector {
   private config: CollectorConfig
   /** When set, binary evidence files are encrypted at rest using this engagement's derived key. */
   private encryptionEngagementId: string | null = null
+  /** When set, package metadata is recorded in the engagement database. */
+  private evidenceStore: EvidencePackageRecorder | null = null
 
   constructor(
     private baseDir: string,
@@ -47,6 +54,14 @@ export class EvidenceCollector {
    */
   setEncryption(engagementId: string): void {
     this.encryptionEngagementId = engagementId
+  }
+
+  /**
+   * Record every package written by this collector in the engagement store.
+   * Production callers set this so evidence_packages is not left empty.
+   */
+  setEvidenceStore(store: EvidencePackageRecorder | null): void {
+    this.evidenceStore = store
   }
 
   /**
@@ -440,13 +455,13 @@ export class EvidenceCollector {
     this.validateId(engagementId, "engagementId")
     this.validateId(findingId, "findingId")
     if (!(await this.checkStorageLimit(engagementId))) throw new Error(`Storage limit exceeded for engagement ${engagementId}`)
-    // Provenance and the hash algorithm are written before the hash, which covers them.
-    const manifest = await buildManifest(this.baseDir, engagementId, findingId, artifacts, custody, options)
-
-    const manifestDir = join(this.baseDir, engagementId, "artifacts", findingId)
-    await this.ensureDir(manifestDir)
-    await writeFile(join(manifestDir, "manifest.json"), JSON.stringify(manifest, null, 2), { mode: 0o600 })
-
+    // Single package writer: ArtifactStore builds the manifest, custody chain
+    // link and 0600 manifest on disk so collector and store cannot drift.
+    const store = new ArtifactStore(this.baseDir)
+    const manifest = await store.createPackage(engagementId, findingId, artifacts, custody, options)
+    if (this.evidenceStore) {
+      this.evidenceStore.saveEvidencePackage(manifest.package_id, findingId, manifest.package_hash)
+    }
     return manifest
   }
 }

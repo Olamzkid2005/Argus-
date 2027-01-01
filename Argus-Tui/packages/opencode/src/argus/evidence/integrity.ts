@@ -1,4 +1,4 @@
-import { readFileSync, existsSync, createReadStream, statSync } from "fs"
+import { readFileSync, existsSync, createReadStream, statSync, readdirSync } from "fs"
 import { createHash, timingSafeEqual } from "crypto"
 import { join } from "path"
 import type {
@@ -93,6 +93,11 @@ export interface VerifyPackageOptions {
    * their cryptographic hashes checked.
    */
   checkPermissions?: boolean
+  /**
+   * Walk the previous_package_hash chain (default true). Internal recursive
+   * verification of predecessor packages passes false to avoid re-walking.
+   */
+  verifyChain?: boolean
 }
 
 function checkPrivateFile(filePath: string, label: string, errors: string[]): void {
@@ -153,6 +158,13 @@ export async function verifyPackage(
   const manifestPath = join(baseDir, engagementId, "artifacts", packageId, "manifest.json")
 
   if (!existsSync(manifestPath)) {
+    const pkgDir = join(baseDir, engagementId, "artifacts", packageId)
+    if (existsSync(pkgDir)) {
+      return unreadableReport(
+        packageId,
+        "Legacy bare evidence package has no manifest.json — UNVERIFIABLE",
+      )
+    }
     return unreadableReport(packageId, "Manifest file not found")
   }
 
@@ -313,6 +325,17 @@ export async function verifyPackage(
     }
   }
 
+  // Enforce the previous_package_hash chain. The manifest records the hash of
+  // the most recent other package in the engagement; verify that predecessor
+  // exists, verifies, and recursively link back. A broken chain is not intact.
+  if (options?.verifyChain !== false && typeof manifest.previous_package_hash === "string" && manifest.previous_package_hash.length > 0) {
+    const chainErrors = await verifyChainFrom(baseDir, engagementId, manifest, options)
+    if (chainErrors.length > 0) {
+      errors.push(...chainErrors)
+      integrity = "failed"
+    }
+  }
+
   // A key-configured environment only accepts signed packages. Integrity alone
   // is not enough to call an unsigned package trustworthy there, but it is
   // reported as intact rather than tampered.
@@ -333,4 +356,87 @@ export async function verifyPackage(
     errors,
     warnings,
   }
+}
+
+/**
+ * Walk previous_package_hash links back to the start of the engagement's chain.
+ * A missing predecessor, a predecessor that does not verify, or a cycle makes
+ * the chain broken: the package cannot be reported as INTACT.
+ */
+async function verifyChainFrom(
+  baseDir: string,
+  engagementId: string,
+  manifest: EvidenceManifest,
+  options?: VerifyPackageOptions,
+): Promise<string[]> {
+  const errors: string[] = []
+  const seen = new Set<string>()
+  if (typeof manifest.package_hash === "string" && manifest.package_hash.length > 0) {
+    seen.add(manifest.package_hash)
+  }
+  let cursor = typeof manifest.previous_package_hash === "string" ? manifest.previous_package_hash : ""
+  let depth = 0
+
+  while (cursor.length > 0 && depth < 1000) {
+    if (seen.has(cursor)) {
+      errors.push("previous_package_hash chain contains a cycle")
+      break
+    }
+    seen.add(cursor)
+
+    const artifactsDir = join(baseDir, engagementId, "artifacts")
+    let predecessor: { packageId: string; packageHash: string; previousHash?: string } | null = null
+    if (existsSync(artifactsDir)) {
+      let names: string[] = []
+      try {
+        names = readdirSync(artifactsDir).sort()
+      } catch (err) {
+        errors.push(`Could not read artifacts directory for chain verification: ${(err as Error).message}`)
+        break
+      }
+      for (const name of names) {
+        if (name === manifest.package_id) continue
+        const candidatePath = join(artifactsDir, name, "manifest.json")
+        if (!existsSync(candidatePath)) continue
+        try {
+          const candidate = JSON.parse(readFileSync(candidatePath, "utf-8")) as Partial<EvidenceManifest>
+          if (candidate.package_hash === cursor) {
+            predecessor = {
+              packageId: typeof candidate.package_id === "string" ? candidate.package_id : name,
+              packageHash: cursor,
+              previousHash:
+                typeof candidate.previous_package_hash === "string"
+                  ? candidate.previous_package_hash
+                  : undefined,
+            }
+            break
+          }
+        } catch {
+          // Corrupt sibling manifest cannot satisfy the link; keep looking.
+        }
+      }
+    }
+
+    if (!predecessor) {
+      errors.push(
+        `previous_package_hash ${cursor.slice(0, 12)}… does not match any package manifest in this engagement — chain broken`,
+      )
+      break
+    }
+
+    const report = await verifyPackage(baseDir, engagementId, predecessor.packageId, {
+      ...options,
+      verifyChain: false,
+    })
+    if (report.integrity !== "verified") {
+      const detail = report.errors[0] ?? "integrity not verified"
+      errors.push(`Previous package ${predecessor.packageId} failed verification: ${detail}`)
+      break
+    }
+
+    cursor = predecessor.previousHash ?? ""
+    depth++
+  }
+
+  return errors
 }

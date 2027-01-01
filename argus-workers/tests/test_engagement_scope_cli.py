@@ -121,6 +121,30 @@ def test_missing_engagement_reports_found_false(tmp_path, monkeypatch):
     assert payload["authorized"] is False
 
 
+def test_missing_engagement_never_falls_back_to_the_environment_allowlist(tmp_path, monkeypatch):
+    """A named engagement that does not exist is unresolved, not permission.
+
+    Regression: ``resolve_effective_scope`` deliberately lets a *missing* record
+    fall through to the environment allowlist, and this wrapper called it even
+    when the engagement lookup returned no row — so a nonexistent engagement
+    came back ``authorized: True`` whenever ARGUS_ALLOWED_TARGETS was set.
+    """
+    _no_scope_env(monkeypatch)
+    monkeypatch.setenv("ARGUS_RUN_DB", str(tmp_path / "engagements.db"))
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+    monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "https://scope-lab.example")
+
+    payload = resolve_engagement_scope("ENG-does-not-exist-2")
+
+    assert payload["found"] is False
+    assert payload["policy"] == "deny_all"
+    assert payload["source"] == "authorization_unavailable"
+    assert payload["authorized"] is False
+    assert "not found" in payload["error"]
+    assert payload["scope"] == {"domains": [], "ipRanges": []}
+
+
 def test_scope_cli_prints_the_snapshot(tmp_path):
     env = dict(os.environ)
     for name in ("ARGUS_SCOPE_MODE", "ARGUS_ALLOWED_TARGETS", "ARGUS_ALLOW_UNSCOPED", "ARGUS_PYTHON"):

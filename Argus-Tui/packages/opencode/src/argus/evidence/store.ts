@@ -42,6 +42,7 @@ export class ArtifactStore {
     await writeFile(
       join(pkgDir, "manifest.json"),
       JSON.stringify(manifest, null, 2),
+      { mode: 0o600 },
     )
 
     return manifest

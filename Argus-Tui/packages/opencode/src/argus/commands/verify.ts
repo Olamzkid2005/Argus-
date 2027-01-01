@@ -90,6 +90,10 @@ export async function verifyCommand(
   // The collector reads the operator's validated evidence settings, so
   // capture_har / capture_threshold / retention apply to verification too.
   const evidenceCollector = options?.collectorOverride ?? new EvidenceCollector(evidenceBaseDir, ConfigLoader.loadEvidenceConfig())
+  // Production packages must be recorded in evidence_packages, not only on disk.
+  if (typeof evidenceCollector.setEvidenceStore === "function") {
+    evidenceCollector.setEvidenceStore(store)
+  }
   // An encrypted engagement's verification evidence must also be encrypted at
   // rest. The collector's encryption context is per-engagement, so wire it from
   // the engagement's storage version before any artifact is written.
@@ -329,7 +333,7 @@ export async function verifyCommand(
       await page.goto(targetUrl, { waitUntil: "networkidle", timeout: 30000 })
       const shot = await engine.captureScreenshot(page)
       const screenshotArtifact = await evidenceCollector.captureScreenshot(engagementId, findingId, shot)
-      await evidenceCollector.createPackage(
+      const manifest = await evidenceCollector.createPackage(
         engagementId,
         findingId,
         screenshotArtifact ? [screenshotArtifact] : [],
@@ -340,6 +344,11 @@ export async function verifyCommand(
           parent_finding_id: findingId,
         },
       )
+      // Collectors without a store hook (for example test doubles) are
+      // recorded here so every verify path produces the database row.
+      if (typeof evidenceCollector.setEvidenceStore !== "function" && manifest?.package_id && manifest?.package_hash) {
+        store.saveEvidencePackage(manifest.package_id, findingId, manifest.package_hash)
+      }
       await page.close()
       await ctx.close()
       lines.push(`[Argus] Evidence captured for ${findingId}`)

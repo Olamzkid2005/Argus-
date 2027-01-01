@@ -53,7 +53,7 @@ AGENT_PATH_NOTE = (
     "auto-verification and the MCP finding_verifier wrapper."
 )
 
-REASON_LOCAL_MODE = "local_mode_has_no_verification_results"
+REASON_LOCAL_MODE = "local_mode_has_no_verification_results"  # kept for API compatibility
 REASON_ENGAGEMENT_MISSING = "engagement_id_missing"
 REASON_ENGAGEMENT_NOT_UUID = "engagement_id_not_uuid"
 REASON_ENGAGEMENT_NOT_FOUND = "engagement_not_found"
@@ -433,9 +433,9 @@ def compute_assessment_metrics(
     Args:
         engagement_id: The engagement to report on. A local (non-UUID) id has no
             PostgreSQL rows, so it returns an unavailable report.
-        local_mode: Override for ``local_mode_active()``. A local run has no
-            ``verification_results`` table, so it returns unavailable rather
-            than a zero.
+        local_mode: Override for ``local_mode_active()``. These aggregates are
+            computed from the PostgreSQL schema (UUID engagement ids), so a
+            local SQLite run returns unavailable rather than a zero.
         cursor_factory: Cursor context manager, for tests. Production uses the
             shared pool; nothing here writes.
 

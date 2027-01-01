@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import time
 
 import cli._local_mode as local_mode
 
@@ -268,12 +267,14 @@ def cmd_report(args: argparse.Namespace) -> int:
     if compliance_standard:
         try:
             from compliance_reporting import generate_compliance_report
-            from reporting.exporter import save_report
+            from reporting.exporter import gate_findings_for_export, save_report
 
             result = generate_compliance_report(
                 standard=compliance_standard,
                 engagement_id=args.engagement_id,
-                findings=findings,
+                findings=gate_findings_for_export(
+                    findings, engagement_id=args.engagement_id
+                ),
             )
 
             html = result["html"]
@@ -308,12 +309,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     # Report-time verification gate: every format below receives gated rows,
     # so no export path can present an unproven claim as confirmed (P0.2).
     from reporting.verification_gate import gate_report_findings
-    from reporting.verification_gate import (
-        verification_summary as _verification_summary,
-    )
 
     findings = gate_report_findings(findings, engagement_id=args.engagement_id)
-    verification_counts = _verification_summary(findings)
 
     fmt = (args.format or "json").lower()
 
@@ -360,56 +357,45 @@ def cmd_report(args: argparse.Namespace) -> int:
             "%s report saved: %s (%d bytes)",
             fmt.upper(), result.path, result.size_bytes,
         )
+    elif fmt == "sarif":
+        from reporting.exporter import render_sarif_report, save_report
+
+        content = render_sarif_report(
+            findings,
+            engagement_id=args.engagement_id,
+            target=summary.get("target_url", "") if summary else "",
+            workflow="assessment",
+        )
+        result = save_report(
+            content,
+            path=args.output,
+            fmt="sarif",
+            target_slug=summary.get("target_url", "") if summary else args.engagement_id,
+        )
+        logger.info(
+            "SARIF report saved: %s (%d bytes)",
+            result.path, result.size_bytes,
+        )
     else:
         # Default: JSON or plain text output
-        report = {
-            "engagement_id": args.engagement_id,
-            "generated_at": time.time(),
-            "total_findings": total,
-            "verification_summary": verification_counts,
-            "summary": summary,
-            "findings": findings,
-        }
+        from reporting.exporter import (
+            render_json_report,
+            render_markdown_report,
+            save_report,
+        )
+
         threat = _threat_section(
             _threat_footprint(args.engagement_id, summary, findings)
         )
-        if threat is not None:
-            report["threat"] = threat
 
         if fmt == "markdown":
-            from reporting.exporter import save_report
-
-            md_lines = [
-                f"# Security Assessment Report — {args.engagement_id[:8]}",
-                "",
-                f"**Total findings:** {total}",
-                "",
-                "## Findings",
-                "",
-            ]
-            for i, f in enumerate(findings, 1):
-                sev = (f.get("severity") or "INFO").upper()
-                title = f.get("title") or f.get("finding_type") or "Unknown"
-                endpoint = f.get("endpoint") or "N/A"
-                desc = f.get("description") or ""
-                state = str(f.get("reported_status") or "unverified").upper()
-                md_lines.append(f"### {i}. [{sev}] {title}")
-                md_lines.append(f"**Verification:** {state}")
-                md_lines.append(f"**Endpoint:** {endpoint}")
-                if desc:
-                    md_lines.append(f"**Description:** {desc}")
-                refs = f.get("verification_evidence_refs") or []
-                if refs:
-                    md_lines.append(
-                        "**Evidence references:** " + ", ".join(str(r) for r in refs)
-                    )
-                md_lines.append("")
-
-            content = "\n".join(md_lines)
+            content = render_markdown_report(
+                findings, engagement_id=args.engagement_id
+            )
             result = save_report(
                 content,
                 path=args.output,
-                fmt="markdown",  # type: ignore[arg-type]
+                fmt="markdown",
                 target_slug=summary.get("target_url", "") if summary else args.engagement_id,
             )
             logger.info(
@@ -418,6 +404,12 @@ def cmd_report(args: argparse.Namespace) -> int:
             )
         else:
             # JSON output (default)
+            report = render_json_report(
+                findings,
+                engagement_id=args.engagement_id,
+                summary=summary,
+                threat=threat,
+            )
             report_json = json.dumps(report, indent=2, default=str)
             if args.output:
                 with open(args.output, "w") as f:

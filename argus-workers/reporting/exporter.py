@@ -38,7 +38,7 @@ from tool_core._compat import utc
 
 logger = logging.getLogger(__name__)
 
-ReportFormat = Literal["html", "markdown", "json", "pdf"]
+ReportFormat = Literal["html", "markdown", "json", "pdf", "sarif"]
 
 # Default output directory relative to CWD
 DEFAULT_REPORT_DIR = "reports"
@@ -113,6 +113,7 @@ def _generate_filename(
         "markdown": "md",
         "json": "json",
         "pdf": "pdf",
+        "sarif": "sarif",
     }
 
     if target_slug:
@@ -130,6 +131,94 @@ def _generate_filename(
         return f"assessment-{slug}-{date_str}.{ext_map[fmt]}"
 
     return f"assessment-report-{date_str}.{ext_map[fmt]}"
+
+
+def gate_findings_for_export(
+    findings: list[dict] | None, *, engagement_id: str = ""
+) -> list[dict]:
+    """Apply the report-time verification gate at the export boundary."""
+    from reporting.verification_gate import gate_report_findings
+
+    return gate_report_findings(findings or [], engagement_id=engagement_id)
+
+
+def render_json_report(
+    findings: list[dict] | None,
+    *,
+    engagement_id: str = "",
+    summary: dict | None = None,
+    threat: dict | None = None,
+) -> dict:
+    """Build the JSON report payload with the verification gate applied."""
+    from reporting.verification_gate import verification_summary
+
+    gated = gate_findings_for_export(findings, engagement_id=engagement_id)
+    report: dict = {
+        "engagement_id": engagement_id,
+        "generated_at": datetime.datetime.now(utc).timestamp(),
+        "total_findings": len(gated),
+        "verification_summary": verification_summary(gated),
+        "summary": summary,
+        "findings": gated,
+    }
+    if threat is not None:
+        report["threat"] = threat
+    return report
+
+
+def render_markdown_report(
+    findings: list[dict] | None,
+    *,
+    engagement_id: str = "",
+) -> str:
+    """Build the Markdown report with the verification gate applied."""
+    gated = gate_findings_for_export(findings, engagement_id=engagement_id)
+    md_lines = [
+        f"# Security Assessment Report — {engagement_id[:8]}",
+        "",
+        f"**Total findings:** {len(gated)}",
+        "",
+        "## Findings",
+        "",
+    ]
+    for index, finding in enumerate(gated, 1):
+        sev = str(finding.get("severity") or "INFO").upper()
+        title = finding.get("title") or finding.get("finding_type") or "Unknown"
+        endpoint = finding.get("endpoint") or "N/A"
+        description = finding.get("description") or ""
+        state = str(
+            finding.get("reported_status") or "unverified"
+        ).upper()
+        md_lines.append(f"### {index}. [{sev}] {title}")
+        md_lines.append(f"**Verification:** {state}")
+        md_lines.append(f"**Endpoint:** {endpoint}")
+        if description:
+            md_lines.append(f"**Description:** {description}")
+        refs = finding.get("verification_evidence_refs") or []
+        if refs:
+            md_lines.append(
+                "**Evidence references:** " + ", ".join(str(ref) for ref in refs)
+            )
+        md_lines.append("")
+    return "\n".join(md_lines)
+
+
+def render_sarif_report(
+    findings: list[dict] | None,
+    *,
+    engagement_id: str = "",
+    target: str = "",
+    workflow: str = "",
+) -> str:
+    """Build a SARIF 2.1.0 report with the verification gate applied."""
+    from reporting.sarif_report import render_sarif_report as _render_sarif
+
+    return _render_sarif(
+        gate_findings_for_export(findings, engagement_id=engagement_id),
+        engagement_id=engagement_id,
+        target=target,
+        workflow=workflow,
+    )
 
 
 def save_report(

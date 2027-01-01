@@ -118,7 +118,9 @@ def default_db_path() -> Path:
         configured = (os.getenv(name) or "").strip()
         if configured:
             return Path(configured)
-    return Path.home() / ".argus" / "assessments" / "assessments.db"
+    from utils.argus_paths import argus_data_dir
+
+    return argus_data_dir() / "assessments" / "assessments.db"
 
 
 def _open(db_path: Path) -> sqlite3.Connection:
@@ -225,9 +227,9 @@ def resolve_engagement_scope(
 
     Uses the same authority the Python worker's ``scope_validator_for_engagement``
     reads, so the TypeScript native runner and the MCP worker cannot disagree
-    about which targets an engagement may touch. Returns a JSON-serializable
-    snapshot; an unreadable authority is reported as ``authorization_unavailable``
-    and never falls back to a wider environment allowlist.
+    about which targets an engagement may touch. A missing engagement, an empty
+    id and an unreadable authority all deny; none of them falls back to a wider
+    environment allowlist.
     """
     engagement_id = str(engagement_id or "").strip()
     row = lookup_engagement(engagement_id, db_path=db_path) if engagement_id else None
@@ -242,6 +244,19 @@ def resolve_engagement_scope(
             "unscoped_allowed": False,
             "fingerprint": "",
             "error": "engagement id is required",
+        }
+    if row is None:
+        # A named engagement that does not exist is unresolved authorization,
+        # not permission to use the ambient operator allowlist.
+        return {
+            **base,
+            "policy": "deny_all",
+            "source": "authorization_unavailable",
+            "authorized": False,
+            "scope": {"domains": [], "ipRanges": []},
+            "unscoped_allowed": False,
+            "fingerprint": "",
+            "error": "engagement not found",
         }
     try:
         from tools.effective_scope import resolve_effective_scope
@@ -275,10 +290,22 @@ def resolve_engagement_scope(
 
 
 def evidence_path(engagement_id: str, tool: str) -> Path:
-    """Where one tool's raw output for *engagement_id* is kept."""
+    """Path of one tool's evidence artifact inside its new package directory.
+
+    New writes live in ``engagements/<engagement>/artifacts/<package>/`` and
+    are written only through :class:`evidence.artifact_store.ArtifactStore`.
+    """
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    safe_tool = "".join(c if c.isalnum() or c in "-_." else "_" for c in tool)
-    return data_dir() / "evidence" / engagement_id / f"{safe_tool}-{stamp}.json"
+    safe_tool = "".join(c if c.isalnum() or c in "-_" else "_" for c in tool)
+    package_id = f"{safe_tool}-{stamp}"
+    return (
+        data_dir()
+        / "engagements"
+        / engagement_id
+        / "artifacts"
+        / package_id
+        / f"{safe_tool}-{stamp}.json"
+    )
 
 
 OUTCOME_CLASSES = frozenset(
@@ -674,28 +701,51 @@ def attach_run(
     resolved_outcome = _tool_outcome_class(
         rows, outcome_class=outcome_class, error=error
     )
-    evidence_file.parent.mkdir(parents=True, exist_ok=True)
-    evidence_file.write_text(
-        json.dumps(
+    payload = json.dumps(
+        {
+            "engagement_id": engagement_id,
+            "tool": tool,
+            "target": target,
+            "outcome_class": resolved_outcome,
+            "error": str(error or ""),
+            "response_provenance": response_provenance,
+            "finding_count": len(rows),
+            "non_finding_records": non_finding_records,
+            "hypotheses": list(hypotheses or []),
+            "recorded_at": datetime.now(UTC).isoformat(),
+            "findings": findings,
+        },
+        indent=2,
+        sort_keys=True,
+        default=str,
+    ).encode("utf-8")
+    from evidence.artifact_store import ArtifactStore
+
+    package_dir = evidence_file.parent
+    package_id = package_dir.name
+    artifact_name = evidence_file.name
+    store = ArtifactStore(data_dir() / "engagements")
+    manifest = store.create_package(
+        engagement_id=engagement_id,
+        package_id=package_id,
+        artifacts=[
             {
-                "engagement_id": engagement_id,
-                "tool": tool,
-                "target": target,
-                "outcome_class": resolved_outcome,
-                "error": str(error or ""),
-                "response_provenance": response_provenance,
-                "finding_count": len(rows),
-                "non_finding_records": non_finding_records,
-                "hypotheses": list(hypotheses or []),
-                "recorded_at": datetime.now(UTC).isoformat(),
-                "findings": findings,
-            },
-            indent=2,
-            sort_keys=True,
-            default=str,
-        ),
-        encoding="utf-8",
+                "path": artifact_name,
+                "content": payload,
+                "type": "log",
+            }
+        ],
+        custody={
+            "source_tool": tool,
+            "phase": "run_engagement",
+            "target_url": target,
+            "parent_finding_id": (
+                str(rows[0].get("id") or "") if len(rows) == 1 else ""
+            ),
+        },
     )
+    manifest_file = str(package_dir / "manifest.json")
+    package_hash = str(manifest.get("package_hash") or "")
     hypotheses_saved = 0
     if hypotheses:
         try:
@@ -849,6 +899,8 @@ def attach_run(
     return {
         "engagement_id": engagement_id,
         "evidence_file": str(evidence_file),
+        "manifest_file": manifest_file,
+        "package_hash": package_hash,
         "outcome_class": resolved_outcome,
         "outcome_id": outcome_id,
         "findings": len(rows),
@@ -874,8 +926,30 @@ def main() -> int:
         default="",
         help="Print the engagement's resolved effective scope as JSON (read-only)",
     )
+    parser.add_argument(
+        "--metrics",
+        default="",
+        help="Print the engagement's assessment metrics as JSON (read-only)",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON")
     args = parser.parse_args()
+
+    if args.metrics:
+        engagement_id = str(args.metrics or "").strip()
+        from dataclasses import asdict
+
+        from metrics.assessment_metrics import compute_assessment_metrics
+
+        try:
+            payload = asdict(compute_assessment_metrics(engagement_id))
+        except Exception as exc:  # noqa: BLE001 - a report must not crash the CLI
+            payload = {
+                "engagement_id": engagement_id,
+                "available": False,
+                "reason": f"metrics_unavailable: {exc}",
+            }
+        print(json.dumps(payload))
+        return 0
 
     if args.scope:
         print(json.dumps(resolve_engagement_scope(args.scope)))
@@ -893,7 +967,7 @@ def main() -> int:
         return 0
 
     if not args.target:
-        parser.error("--target is required unless --lookup is used")
+        parser.error("--target is required unless --lookup, --scope or --metrics is used")
 
     engagement_id = create_engagement(args.target, engagement_id=args.engagement_id or None)
     payload = {

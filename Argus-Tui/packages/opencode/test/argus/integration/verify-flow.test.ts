@@ -395,6 +395,10 @@ describe("verifyCommand full-pipeline integration", () => {
 
     expect(output).toContain("Evidence captured")
     expect(output).toContain(findingId)
+    const packages = store.getEvidencePackages(findingId)
+    expect(packages).toHaveLength(1)
+    expect(packages[0].id).toBe("pkg-1")
+    expect(packages[0].packageHash).toBe("abc")
   })
 
   test("handles engine crash gracefully during verification", async () => {
