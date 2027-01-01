@@ -32,6 +32,22 @@ except ImportError:
 _SCRIPT_DIR = Path(__file__).resolve().parent.parent
 
 PYTHON_DEFS_DIR = _SCRIPT_DIR / "tools" / "definitions"
+
+#: Runnable Python tools that the TUI planner deliberately does not plan.
+#: Each entry is reviewed; a name that stops being runnable must be removed.
+NON_PLANNABLE_PYTHON_TOOLS: frozenset[str] = frozenset(
+    {
+        "ai_surface_detected",
+        "coverage_report",
+        "http_request",
+        "list",
+        "source_map_extractor",
+    }
+)
+
+#: Purely-virtual TS planning tools with no runnable Python backing. Must stay
+#: smaller than the eight virtual tools the Python registry carries inline.
+PURELY_VIRTUAL_PLANNING_TOOLS: frozenset[str] = frozenset()
 TUI_DEFS_PATH = (
     _SCRIPT_DIR
     / ".."
@@ -98,6 +114,55 @@ def load_tui_definitions() -> dict:
     return tools
 
 
+def load_python_registry_names() -> set[str]:
+    """Names in the runnable Python execution registry (tool_definitions.TOOLS)."""
+    if str(_SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPT_DIR))
+    try:
+        from tool_definitions import TOOLS  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001 - fall back to the YAML names
+        return set(load_python_definitions().keys())
+    return set(TOOLS.keys())
+
+
+def validate_registry_coverage(
+    python_names: set[str],
+    tui_names: set[str],
+    *,
+    non_plannable: frozenset[str] = NON_PLANNABLE_PYTHON_TOOLS,
+    virtual: frozenset[str] = PURELY_VIRTUAL_PLANNING_TOOLS,
+) -> list[str]:
+    """Check both registries agree in both directions.
+
+    - Every TS planning entry must map to a runnable Python registry entry,
+      unless it is a declared purely-virtual tool.
+    - Every runnable Python tool must be planned, unless it is explicitly
+      declared non-plannable.
+    """
+    errors: list[str] = []
+    unbacked = sorted(tui_names - python_names - virtual)
+    for name in unbacked:
+        errors.append(
+            f"PLANNING_WITHOUT_EXECUTION [{name}]: TUI plans it but no runnable "
+            "Python registry entry exists"
+        )
+    unplanned = sorted(python_names - tui_names - non_plannable)
+    for name in unplanned:
+        errors.append(
+            f"RUNNABLE_NOT_PLANNED [{name}]: Python can run it but it is neither "
+            "planned nor declared non-plannable"
+        )
+    for name in sorted(non_plannable & tui_names):
+        errors.append(
+            f"STALE_NON_PLANNABLE [{name}]: declared non-plannable but is planned"
+        )
+    for name in sorted(virtual & python_names):
+        errors.append(
+            f"STALE_VIRTUAL [{name}]: declared purely virtual but has a runnable entry"
+        )
+    return errors
+
+
 def validate() -> list[str]:
     """Check consistency between Python execution YAMLs and TUI workflow YAML.
 
@@ -128,6 +193,11 @@ def validate() -> list[str]:
     if not common_names:
         errors.append("No overlapping tool names between Python and TUI definitions")
         return errors
+
+    # Bidirectional registry coverage: planning <-> runnable execution.
+    errors.extend(
+        validate_registry_coverage(load_python_registry_names(), tui_names)
+    )
 
     for name in sorted(common_names):
         py = python_tools[name]
@@ -200,7 +270,8 @@ def main():
             sys.exit(1)
     else:
         print(
-            "Tool alignment validation PASSED — all overlapping fields are consistent"
+            "Tool alignment validation PASSED — overlapping fields and bidirectional "
+          "registry coverage are consistent"
         )
         sys.exit(0)
 
