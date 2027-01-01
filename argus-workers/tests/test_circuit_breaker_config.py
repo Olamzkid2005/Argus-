@@ -10,7 +10,7 @@ class TestCircuitBreakerConfigFromConfig:
     """from_config reads max_failures/cooldown_ms YAML keys."""
 
     def test_reads_max_failures_and_cooldown_ms(self):
-        """from_config reads the YAML keys max_failures and cooldown_ms."""
+        """from_config converts cooldown_ms milliseconds to cooldown_seconds."""
         mock_cm = MagicMock()
         mock_cm.get.side_effect = lambda key, default: {
             "tools.circuit_breaker.max_failures": 7,
@@ -20,7 +20,7 @@ class TestCircuitBreakerConfigFromConfig:
         cfg = CircuitBreakerConfig.from_config(config_manager=mock_cm)
 
         assert cfg.failure_threshold == 7
-        assert cfg.cooldown_seconds == 600000
+        assert cfg.cooldown_seconds == 600
 
     def test_fallback_defaults_when_missing_keys(self):
         """Missing YAML keys fall back to dataclass defaults."""

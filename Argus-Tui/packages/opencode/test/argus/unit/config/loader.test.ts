@@ -53,9 +53,9 @@ describe("ConfigLoader", () => {
 
   it("loadFrom() validates with Zod and returns typed config", () => {
     const dir = makeDir()
-    const filePath = makeFile(dir, 'features:\n  browser_verification: true')
+    const filePath = makeFile(dir, 'features:\n  approval_gates: true')
     const result = ConfigLoader.loadFrom(filePath)
-    expect(result.features?.browser_verification).toBe(true)
+    expect(result.features?.approval_gates).toBe(true)
   })
 
   it("loadFrom() applies default values for missing evidence fields", () => {
@@ -102,7 +102,7 @@ describe("ConfigLoader", () => {
 
   it("loadFrom() defaults storage to undefined when not in config", () => {
     const dir = makeDir()
-    const filePath = makeFile(dir, 'features:\n  x: true')
+    const filePath = makeFile(dir, 'features:\n  incremental_intelligence: true')
     const result = ConfigLoader.loadFrom(filePath)
     expect(result.storage).toBeUndefined()
   })

@@ -13,11 +13,8 @@ describe("FeatureFlags", () => {
   })
 
   test("autonomy features default to true", () => {
-    expect(flags.isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
-    expect(flags.isEnabled(Feature.ENGAGEMENT_STORE)).toBe(true)
     expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(true)
     expect(flags.isEnabled(Feature.LLM_FINDING_ANALYSIS)).toBe(true)
-    expect(flags.isEnabled(Feature.ENCRYPTION_AT_REST)).toBe(false)
     expect(flags.isEnabled(Feature.SPEC_SELF_LEARNING)).toBe(true)
     expect(flags.isEnabled(Feature.INCREMENTAL_INTELLIGENCE)).toBe(true)
   })
@@ -27,81 +24,81 @@ describe("FeatureFlags", () => {
   })
 
   test("constructor overrides enable features", () => {
-    const f = new FeatureFlags({ [Feature.WORKFLOW_REGISTRY]: false })
-    expect(f.isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(false)
-    expect(f.isEnabled(Feature.ENGAGEMENT_STORE)).toBe(true)
+    const f = new FeatureFlags({ [Feature.APPROVAL_GATES]: false })
+    expect(f.isEnabled(Feature.APPROVAL_GATES)).toBe(false)
+    expect(f.isEnabled(Feature.LLM_FINDING_ANALYSIS)).toBe(true)
   })
 
   test("applyOverrides updates features and records source", () => {
-    flags.applyOverrides({ [Feature.WORKFLOW_REGISTRY]: true }, "config")
-    expect(flags.isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
+    flags.applyOverrides({ [Feature.APPROVAL_GATES]: true }, "config")
+    expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(true)
     const dump = flags.dump()
-    expect(dump["workflow_registry"].source).toBe("config")
+    expect(dump["approval_gates"].source).toBe("config")
   })
 
   test("allEnabled returns true only when all features are enabled", () => {
     const f = new FeatureFlags({
-      [Feature.WORKFLOW_REGISTRY]: true,
-      [Feature.ENGAGEMENT_STORE]: true,
       [Feature.APPROVAL_GATES]: true,
+      [Feature.LLM_FINDING_ANALYSIS]: true,
+      [Feature.DETERMINISTIC_FALLBACK]: false,
     })
-    expect(f.allEnabled(Feature.WORKFLOW_REGISTRY, Feature.ENGAGEMENT_STORE)).toBe(true)
-    expect(f.allEnabled(Feature.WORKFLOW_REGISTRY, Feature.ENCRYPTION_AT_REST)).toBe(false)
+    expect(f.allEnabled(Feature.APPROVAL_GATES, Feature.LLM_FINDING_ANALYSIS)).toBe(true)
+    expect(f.allEnabled(Feature.APPROVAL_GATES, Feature.DETERMINISTIC_FALLBACK)).toBe(false)
   })
 
   test("anyEnabled returns true when any feature is enabled", () => {
-    const f = new FeatureFlags({ [Feature.WORKFLOW_REGISTRY]: false, [Feature.ENGAGEMENT_STORE]: false })
-    expect(f.anyEnabled(Feature.WORKFLOW_REGISTRY, Feature.ENGAGEMENT_STORE)).toBe(false)
-    expect(f.anyEnabled(Feature.ENGAGEMENT_STORE, Feature.APPROVAL_GATES)).toBe(true)
+    const f = new FeatureFlags({ [Feature.APPROVAL_GATES]: false, [Feature.LLM_FINDING_ANALYSIS]: false })
+    expect(f.anyEnabled(Feature.APPROVAL_GATES, Feature.LLM_FINDING_ANALYSIS)).toBe(false)
+    expect(f.anyEnabled(Feature.LLM_FINDING_ANALYSIS, Feature.SPEC_SELF_LEARNING)).toBe(true)
   })
 
   test("loadFromEnv reads ARGUS_FEATURE_* environment variables", () => {
-    process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"] = "1"
+    process.env["ARGUS_FEATURE_APPROVAL_GATES"] = "0"
     flags.loadFromEnv()
-    expect(flags.isEnabled(Feature.ENCRYPTION_AT_REST)).toBe(true)
-    expect(flags.isEnabled(Feature.ENGAGEMENT_STORE)).toBe(true)
-    delete process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"]
+    expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(false)
+    expect(flags.isEnabled(Feature.LLM_FINDING_ANALYSIS)).toBe(true)
+    delete process.env["ARGUS_FEATURE_APPROVAL_GATES"]
   })
 
   test("loadFromEnv parses the same boolean spellings as the Python worker", () => {
     process.env["ARGUS_FEATURE_SPEC_SELF_LEARNING"] = "enabled"
     process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"] = "0.0"
-    process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"] = "ture"
+    process.env["ARGUS_FEATURE_DETERMINISTIC_FALLBACK"] = "ture"
     process.env["ARGUS_FEATURE_APPROVAL_GATES"] = "2"
     try {
       flags.loadFromEnv()
       expect(flags.isEnabled(Feature.SPEC_SELF_LEARNING)).toBe(true)
       expect(flags.isEnabled(Feature.INCREMENTAL_INTELLIGENCE)).toBe(false)
-      // Unknown value leaves the built-in default (false) in place.
-      expect(flags.isEnabled(Feature.ENCRYPTION_AT_REST)).toBe(false)
-      expect(flags.dump()["encryption_at_rest"].source).toBe("default")
+      // Unknown value leaves the built-in default (true) in place.
+      expect(flags.isEnabled(Feature.DETERMINISTIC_FALLBACK)).toBe(true)
+      expect(flags.dump()["deterministic_fallback"].source).toBe("default")
       expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(true)
     } finally {
       delete process.env["ARGUS_FEATURE_SPEC_SELF_LEARNING"]
       delete process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"]
-      delete process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"]
+      delete process.env["ARGUS_FEATURE_DETERMINISTIC_FALLBACK"]
       delete process.env["ARGUS_FEATURE_APPROVAL_GATES"]
     }
   })
 
   test("loadFromConfig reads feature config object", () => {
-    flags.loadFromConfig({ "workflow_registry": true })
-    expect(flags.isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
+    flags.loadFromConfig({ "approval_gates": true })
+    expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(true)
   })
 
   test("precedence: CLI overrides env overrides config over defaults", () => {
     // config sets it false
-    flags.loadFromConfig({ "workflow_registry": false })
+    flags.loadFromConfig({ "approval_gates": false })
     // env overrides to true
-    process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"] = "true"
+    process.env["ARGUS_FEATURE_APPROVAL_GATES"] = "true"
     flags.loadFromEnv()
-    // CLI overrides back to false
+    // CLI overrides back to true
     flags.applyOverrides({ [Feature.DETERMINISTIC_FALLBACK]: true }, "cli")
 
-    expect(flags.isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
-    expect(flags.dump()["workflow_registry"].source).toBe("env")
+    expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(true)
+    expect(flags.dump()["approval_gates"].source).toBe("env")
 
-    delete process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"]
+    delete process.env["ARGUS_FEATURE_APPROVAL_GATES"]
   })
 
   test("dump returns all features with current state", () => {
@@ -121,14 +118,14 @@ describe("FeatureFlags", () => {
 
     beforeEach(() => {
       dir = mkdtempSync(join(tmpdir(), "feature-flags-precedence-"))
-      writeFileSync(join(dir, "argus.config.yaml"), "features:\n  workflow_registry: true\n")
-      writeFileSync(join(dir, "user.yaml"), "features:\n  workflow_registry: false\n")
+      writeFileSync(join(dir, "argus.config.yaml"), "features:\n  approval_gates: true\n")
+      writeFileSync(join(dir, "user.yaml"), "features:\n  approval_gates: false\n")
       resetFeatureFlags()
     })
 
     afterEach(() => {
       resetFeatureFlags()
-      delete process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"]
+      delete process.env["ARGUS_FEATURE_APPROVAL_GATES"]
       rmSync(dir, { recursive: true, force: true })
     })
 
@@ -138,32 +135,32 @@ describe("FeatureFlags", () => {
     }
 
     test("project config overrides user config", () => {
-      expect(load().isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
-      expect(load().dump()["workflow_registry"].source).toBe("project_config")
+      expect(load().isEnabled(Feature.APPROVAL_GATES)).toBe(true)
+      expect(load().dump()["approval_gates"].source).toBe("project_config")
     })
 
     test("environment overrides both config files", () => {
-      process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"] = "false"
-      expect(load().isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(false)
-      expect(load().dump()["workflow_registry"].source).toBe("env")
+      process.env["ARGUS_FEATURE_APPROVAL_GATES"] = "false"
+      expect(load().isEnabled(Feature.APPROVAL_GATES)).toBe(false)
+      expect(load().dump()["approval_gates"].source).toBe("env")
     })
   })
 
   describe("boolean env grammar parity with Python", () => {
     test("blank/unknown values keep the built-in default", () => {
       process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"] = ""
-      process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"] = "   "
-      process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"] = "unknown"
+      process.env["ARGUS_FEATURE_APPROVAL_GATES"] = "   "
+      process.env["ARGUS_FEATURE_SPEC_SELF_LEARNING"] = "unknown"
       try {
         flags.loadFromEnv()
         expect(flags.isEnabled(Feature.INCREMENTAL_INTELLIGENCE)).toBe(true)
-        expect(flags.isEnabled(Feature.ENCRYPTION_AT_REST)).toBe(false)
-        expect(flags.isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
-        expect(flags.dump()["workflow_registry"].source).toBe("default")
+        expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(true)
+        expect(flags.isEnabled(Feature.SPEC_SELF_LEARNING)).toBe(true)
+        expect(flags.dump()["spec_self_learning"].source).toBe("default")
       } finally {
         delete process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"]
-        delete process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"]
-        delete process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"]
+        delete process.env["ARGUS_FEATURE_APPROVAL_GATES"]
+        delete process.env["ARGUS_FEATURE_SPEC_SELF_LEARNING"]
       }
     })
 

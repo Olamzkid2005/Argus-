@@ -162,8 +162,6 @@ function featureEnv(feature: Feature): SettingDefinition["env"] {
     const isAutonomous = isAutonomousMode()
     if (!isAutonomous) return undefined
     const profileFeatures = [
-      Feature.WORKFLOW_REGISTRY,
-      Feature.ENGAGEMENT_STORE,
       Feature.APPROVAL_GATES,
       Feature.LLM_FINDING_ANALYSIS,
     ]
@@ -202,11 +200,10 @@ function workerFlagFallback(envName: string): () => string | undefined {
 /**
  * Every editable setting, in display order within each category.
  *
- * Only entries with a real runtime consumer belong here. `workflow_registry`,
- * `engagement_store` and `encryption_at_rest` are deliberately absent: their
- * Feature enum members are accepted in YAML and on the CLI for compatibility,
- * but nothing in the runtime branches on them, so an editable control would
- * promise a change that never happens. Encryption is controlled by
+ * Only entries with a real runtime consumer belong here. The retired flags
+ * `workflow_registry`, `engagement_store` and `encryption_at_rest` are no
+ * longer accepted in YAML or on the CLI (features schema is strict): the first
+ * two are always-on core behaviour and encryption is controlled by
  * `storage.encryption.enabled` below, which EngagementStore reads.
  *
  * The remaining entries mirror the fields of ArgusConfigSchema.
@@ -443,7 +440,8 @@ export function readScopeValue(setting: SettingDefinition, scope: ConfigScope, c
 function readFromConfig(setting: SettingDefinition, config: Parsed): string | undefined {
   if (setting.id.startsWith("features.")) {
     const key = setting.id.slice("features.".length)
-    const value = config.features?.[key]
+    const features: Record<string, boolean | undefined> = config.features ?? {}
+    const value = features[key]
     return value === undefined ? undefined : String(value)
   }
 

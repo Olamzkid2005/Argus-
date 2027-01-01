@@ -7,8 +7,6 @@
 # user approval and never merge automatically.
 
 features:
-  workflow_registry: true
-  engagement_store: true
   approval_gates: true
   llm_finding_analysis: true
 

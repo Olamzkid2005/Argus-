@@ -821,10 +821,52 @@ class PerHostRateLimiter:
                 pass
 
 
+def _configured_per_host_rps(default: int = 10) -> int:
+    """Resolve the cross-tool per-host rate from env or YAML config.
+
+    M1: honours ARGUS_CROSS_TOOL_RATE_LIMIT first (same variable as the TS
+    executor), then rate_limiting.per_host_requests_per_second from the
+    merged argus.config.yaml / argus-workers config. 0 disables limiting.
+    """
+    raw = os.getenv("ARGUS_CROSS_TOOL_RATE_LIMIT")
+    if raw is not None and raw.strip() != "":
+        try:
+            value = int(raw.strip())
+            if value >= 0:
+                return value
+            logger.warning(
+                "ARGUS_CROSS_TOOL_RATE_LIMIT=%r is negative; ignoring", raw
+            )
+        except ValueError:
+            logger.warning(
+                "ARGUS_CROSS_TOOL_RATE_LIMIT=%r is not an integer; ignoring", raw
+            )
+    try:
+        from config.config_manager import get_config
+
+        value = get_config().get("rate_limiting.per_host_requests_per_second")
+        if value is not None:
+            parsed = int(value)
+            if parsed >= 0:
+                return parsed
+            logger.warning(
+                "rate_limiting.per_host_requests_per_second=%r is negative; using %d",
+                value,
+                default,
+            )
+    except (ImportError, RuntimeError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Could not read rate_limiting.per_host_requests_per_second: %s; using %d",
+            exc,
+            default,
+        )
+    return default
+
+
 # Module-level singleton — shared across all tools (blocker 44).
 # Persistence is on for the singleton so a restarted process keeps respecting
 # the target's backpressure until it demonstrably recovers.
-PER_HOST_LIMITER = PerHostRateLimiter(persist=True)
+PER_HOST_LIMITER = PerHostRateLimiter(_configured_per_host_rps(), persist=True)
 
 
 #: True while an outer layer (``ExecutionEngine``) already took this

@@ -5,7 +5,7 @@
  * v5 behaves identically to v4 until explicitly configured.
  *
  * Precedence (highest to lowest):
- *   1. CLI flags (--enable-workflow-registry)
+ *   1. CLI flags (--enable-approval-gates)
  *   2. Environment variables (ARGUS_FEATURE_*)
  *   3. Project config (./argus.config.yaml → features: {})
  *   4. User config (~/.argus/config.yaml → features: {})
@@ -49,24 +49,22 @@ export function isAutonomousMode(): boolean {
   return parseEnvBoolean(process.env["ARGUS_AUTONOMOUS"]) === true
 }
 
+// M2: every feature here must be read by a runtime consumer. workflow_registry,
+// engagement_store and encryption_at_rest were removed: the first two are
+// always-on core behaviour and encryption is controlled by
+// storage.encryption.enabled (read by EngagementStore).
 export enum Feature {
-  WORKFLOW_REGISTRY = "workflow_registry",
-  ENGAGEMENT_STORE = "engagement_store",
   DETERMINISTIC_FALLBACK = "deterministic_fallback",
   APPROVAL_GATES = "approval_gates",
   LLM_FINDING_ANALYSIS = "llm_finding_analysis",
-  ENCRYPTION_AT_REST = "encryption_at_rest",
   SPEC_SELF_LEARNING = "spec_self_learning",
   INCREMENTAL_INTELLIGENCE = "incremental_intelligence",
 }
 
 const DEFAULT_FEATURES: Record<Feature, boolean> = {
-  [Feature.WORKFLOW_REGISTRY]: true,
-  [Feature.ENGAGEMENT_STORE]: true,
   [Feature.DETERMINISTIC_FALLBACK]: true,        // Auto-fallback when no LLM key available
   [Feature.APPROVAL_GATES]: true,
   [Feature.LLM_FINDING_ANALYSIS]: true,
-  [Feature.ENCRYPTION_AT_REST]: false,
   // On by default; /config exposes it as features.spec_self_learning and the
   // worker receives the resolved value as ARGUS_FF_SPEC_SELF_LEARNING.
   [Feature.SPEC_SELF_LEARNING]: true,
@@ -122,8 +120,6 @@ export class FeatureFlags implements IFeatureFlags {
     const isAutonomous = isAutonomousMode()
     if (isAutonomous) {
       const autonomousFeatures: Feature[] = [
-        Feature.WORKFLOW_REGISTRY,
-        Feature.ENGAGEMENT_STORE,
         Feature.APPROVAL_GATES,
         Feature.LLM_FINDING_ANALYSIS,
       ]
@@ -152,8 +148,6 @@ export class FeatureFlags implements IFeatureFlags {
     if (!this.isAutonomousMode()) return
 
     const required: { feature: Feature; label: string }[] = [
-      { feature: Feature.WORKFLOW_REGISTRY, label: "workflow_registry" },
-      { feature: Feature.ENGAGEMENT_STORE, label: "engagement_store" },
       { feature: Feature.APPROVAL_GATES, label: "approval_gates" },
       { feature: Feature.LLM_FINDING_ANALYSIS, label: "llm_finding_analysis" },
     ]

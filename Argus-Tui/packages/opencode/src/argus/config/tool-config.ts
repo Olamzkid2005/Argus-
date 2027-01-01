@@ -1,4 +1,4 @@
-import { StoragePaths } from "../storage/paths"
+import { ConfigLoader } from "./loader"
 
 export interface ToolSettings {
   enabled?: string[]
@@ -36,27 +36,11 @@ export class ToolConfig implements ResolvedToolConfig {
 
   static async load(): Promise<ToolConfig> {
     try {
-      const { readFileSync } = await import("fs")
-      const { join } = await import("path")
-      const { parse } = await import("yaml")
-
-      const paths = [
-        join(process.cwd(), "argus.config.yaml"),
-        StoragePaths.config,
-      ]
-
-      for (const configPath of paths) {
-        try {
-          const raw = readFileSync(configPath, "utf-8")
-          const parsed = parse(raw)
-          if (parsed?.tools) {
-            return new ToolConfig(parsed.tools)
-          }
-        } catch (e) { console.warn(`[tool-config] Could not read ${configPath}:`, (e as Error).message) }
-      }
-    } catch (e) { console.warn(`[tool-config] Dynamic imports failed:`, (e as Error).message) }
-
-    return new ToolConfig({})
+      return new ToolConfig(ConfigLoader.loadToolsConfig())
+    } catch (e) {
+      console.warn(`[tool-config] Could not load tools config:`, (e as Error).message)
+      return new ToolConfig({})
+    }
   }
 
   isEnabled(toolName: string): boolean {

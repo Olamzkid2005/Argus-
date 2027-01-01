@@ -59,7 +59,18 @@ const EvidenceConfigSchema = z.object({
   capture_threshold: CaptureThresholdSchema.default(Confidence.HIGH),
 })
 
-const FeaturesConfigSchema = z.record(z.string(), z.boolean())
+// M2: only feature flags with a real runtime consumer are accepted. Retired
+// keys (workflow_registry, engagement_store, encryption_at_rest) are rejected
+// loudly instead of silently promising behaviour that never happens.
+const FeaturesConfigSchema = z
+  .object({
+    deterministic_fallback: z.boolean().optional(),
+    approval_gates: z.boolean().optional(),
+    llm_finding_analysis: z.boolean().optional(),
+    spec_self_learning: z.boolean().optional(),
+    incremental_intelligence: z.boolean().optional(),
+  })
+  .strict()
 
 const EncryptionConfigSchema = z.object({
   enabled: z.boolean().default(true),
@@ -82,13 +93,43 @@ const ScopeConfigSchema = z.object({
   allowed_git_hosts: z.array(z.string()).default([]),
 })
 
+// F-17: settings that argus.config.yaml accepts must survive validation.
+const RateLimitingConfigSchema = z.object({
+  // 0 disables cross-tool rate limiting.
+  per_host_requests_per_second: z.number().int().min(0).default(50),
+})
+
+const ToolsConfigSchema = z.object({
+  enabled: z.array(z.string()).default([]),
+  disabled: z.array(z.string()).default([]),
+  paths: z.record(z.string(), z.string()).default({}),
+  timeouts: z.record(z.string(), z.number().positive()).default({}),
+  circuit_breaker: z
+    .object({
+      max_failures: z.number().int().min(1).default(8),
+      cooldown_ms: z.number().int().min(0).default(120_000),
+    })
+    .default({ max_failures: 8, cooldown_ms: 120_000 }),
+})
+
+// Kept optional without defaults so environment/CLI limits can still apply
+// when a field is absent from both config files.
+const ReplanConfigSchema = z.object({
+  max_cycles: z.number().int().min(0).optional(),
+  llm_max_cycles: z.number().int().min(0).optional(),
+})
+
 const ArgusConfigSchema = z.object({
   features: FeaturesConfigSchema.optional(),
   evidence: EvidenceConfigSchema.optional(),
   storage: StorageConfigSchema.optional(),
   delegation: DelegationConfigSchema.optional(),
+  rate_limiting: RateLimitingConfigSchema.optional(),
+  tools: ToolsConfigSchema.optional(),
+  replan: ReplanConfigSchema.optional(),
   security: z.object({
     scope: ScopeConfigSchema.optional(),
+    allowed_git_hosts: z.array(z.string()).default([]),
   }).optional(),
 })
 
@@ -139,6 +180,33 @@ export class ConfigLoader {
       ...ConfigLoader.readRaw(ConfigLoader.PROJECT_CONFIG_PATH).evidence,
     }
     return EvidenceConfigSchema.parse(merged)
+  }
+
+  /** Effective rate limiting settings (user config under project config). */
+  static loadRateLimitingConfig(): NonNullable<ArgusConfig["rate_limiting"]> {
+    const merged = {
+      ...ConfigLoader.readRaw(ConfigLoader.USER_CONFIG_PATH).rate_limiting,
+      ...ConfigLoader.readRaw(ConfigLoader.PROJECT_CONFIG_PATH).rate_limiting,
+    }
+    return RateLimitingConfigSchema.parse(merged)
+  }
+
+  /** Effective tool settings (user config under project config). */
+  static loadToolsConfig(): NonNullable<ArgusConfig["tools"]> {
+    const merged = {
+      ...ConfigLoader.readRaw(ConfigLoader.USER_CONFIG_PATH).tools,
+      ...ConfigLoader.readRaw(ConfigLoader.PROJECT_CONFIG_PATH).tools,
+    }
+    return ToolsConfigSchema.parse(merged)
+  }
+
+  /** Effective replan settings; absent fields stay undefined for env fallback. */
+  static loadReplanConfig(): NonNullable<ArgusConfig["replan"]> {
+    const merged = {
+      ...ConfigLoader.readRaw(ConfigLoader.USER_CONFIG_PATH).replan,
+      ...ConfigLoader.readRaw(ConfigLoader.PROJECT_CONFIG_PATH).replan,
+    }
+    return ReplanConfigSchema.parse(merged)
   }
 
   /**

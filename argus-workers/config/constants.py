@@ -248,26 +248,38 @@ class CircuitBreakerConfig:
             # Support both naming conventions:
             #   YAML: max_failures / cooldown_ms  (legacy)
             #   YAML: failure_threshold / cooldown_seconds  (direct)
-            threshold = cm.get(
-                "tools.circuit_breaker.failure_threshold",
-                cm.get("tools.circuit_breaker.max_failures",
-                       cls.failure_threshold),
+            threshold = cm.get("tools.circuit_breaker.failure_threshold", None)
+            if threshold is None:
+                threshold = cm.get(
+                    "tools.circuit_breaker.max_failures", cls.failure_threshold
+                )
+
+            # cooldown_ms is milliseconds (argus.config.yaml); cooldown_seconds
+            # is seconds (argus-workers/config/argus_config.yaml). Never treat
+            # a millisecond value as seconds.
+            cooldown_seconds = cm.get(
+                "tools.circuit_breaker.cooldown_seconds", None
             )
-            cooldown = cm.get(
-                "tools.circuit_breaker.cooldown_seconds",
-                cm.get("tools.circuit_breaker.cooldown_ms",
-                       cls.cooldown_seconds),
-            )
+            if cooldown_seconds is not None:
+                cooldown = int(cooldown_seconds)
+            else:
+                cooldown_ms = cm.get("tools.circuit_breaker.cooldown_ms", None)
+                cooldown = (
+                    int(cooldown_ms) // 1000
+                    if cooldown_ms is not None
+                    else cls.cooldown_seconds
+                )
 
             return cls(
                 failure_threshold=int(threshold),
-                cooldown_seconds=int(cooldown),
+                cooldown_seconds=cooldown,
             )
         except (ImportError, RuntimeError, ValueError):
             logger.warning(
                 "CircuitBreakerConfig.from_config(): ConfigManager unavailable — "
                 "using default circuit breaker settings (threshold=%d, cooldown=%ds). "
-                "Configure tools.circuit_breaker in argus.config.yaml to customize.",
+                "Configure tools.circuit_breaker in argus-workers/config/argus_config.yaml "
+                "or argus.config.yaml to customize.",
                 cls.failure_threshold,
                 cls.cooldown_seconds,
             )
@@ -400,8 +412,8 @@ def _git_ssrf_factory() -> GitSSRFConfig:
         logger.error(
             "GitSSRFConfig.from_config() failed: %s — "
             "using default host allowlist. The YAML config at "
-            "argus.config.yaml was NOT loaded; git SSRF protection "
-            "may not reflect configured policies.",
+            "argus-workers/config/argus_config.yaml and argus.config.yaml "
+            "was NOT loaded; git SSRF protection may not reflect configured policies.",
             e,
         )
         return GitSSRFConfig()

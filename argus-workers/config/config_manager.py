@@ -81,38 +81,66 @@ class ConfigManager:
         self._config_path = config_path or os.path.join(
             os.path.dirname(__file__), "argus_config.yaml"
         )
+        # Only the default worker config overlays the repository-root
+        # argus.config.yaml. Explicit config paths (tests, alternate
+        # deployments) stay self-contained.
+        self._load_project_root_config = config_path is None
         self._config: dict[str, Any] = {}
         self._last_mtime: float = 0
         self._reload()
 
+    @staticmethod
+    def _read_yaml(path: Path) -> dict[str, Any] | None:
+        import yaml
+
+        with open(path) as f:
+            loaded = yaml.safe_load(f)
+        return loaded if isinstance(loaded, dict) else None
+
     def _reload(self):
         """Load or reload configuration from YAML file."""
+        base = _default_config()
         path = Path(self._config_path)
+
+        # M1: repository-root argus.config.yaml is read first so values such as
+        # tools.circuit_breaker and rate_limiting.per_host_requests_per_second
+        # reach the Python runtime. The worker config overlays it.
+        root_path = Path(__file__).resolve().parents[2] / "argus.config.yaml"
+        if self._load_project_root_config and root_path.exists() and root_path != path:
+            try:
+                root_loaded = self._read_yaml(root_path)
+                if root_loaded:
+                    base = self._deep_merge(base, root_loaded)
+                    logger.info("Project configuration loaded from %s", root_path)
+            except ImportError:
+                logger.warning("PyYAML not installed, using default configuration")
+                self._config = base
+                return
+            except Exception as e:
+                logger.error("Failed to load project config %s: %s", root_path, e)
+
         if not path.exists():
             logger.warning(
                 "Config file not found at %s, using defaults", self._config_path
             )
-            self._config = _default_config()
+            self._config = base
             return
 
         try:
-            import yaml
-
-            with open(path) as f:
-                loaded = yaml.safe_load(f)
-            if loaded and isinstance(loaded, dict):
+            loaded = self._read_yaml(path)
+            if loaded:
                 # Deep merge with defaults so missing keys fall back
-                self._config = self._deep_merge(_default_config(), loaded)
+                self._config = self._deep_merge(base, loaded)
                 self._last_mtime = path.stat().st_mtime
                 logger.info("Configuration loaded from %s", self._config_path)
             else:
-                self._config = _default_config()
+                self._config = base
         except ImportError:
             logger.warning("PyYAML not installed, using default configuration")
-            self._config = _default_config()
+            self._config = base
         except Exception as e:
             logger.error("Failed to load config: %s, using defaults", e)
-            self._config = _default_config()
+            self._config = base
 
     def _deep_merge(self, base: dict, override: dict) -> dict:
         """Deep merge two dictionaries (override wins)."""
