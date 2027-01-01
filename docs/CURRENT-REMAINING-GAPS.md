@@ -888,12 +888,11 @@ landed with #53/#54),
 TUI slash surface (17 commands), migration count (48), capabilities enum (37),
 and the TUI/report/visualizer/composite-engine sections above.
 
-**Re-counted 2026-12-16 at `cc15e76d`:** 85 YAML tool definitions / 93 registered tools
-(`tool_definitions.TOOLS`), 15 CLI commands (`src/argus/cli.ts`), 21 TUI slash commands, 60 SQL
-migration files (`001`–`058`; `049` and `050` each have two files sharing a prefix), 38
-`Capability` enum members (`src/argus/shared/capabilities.ts`), 9 TUI route components, and the
-seven browser verifiers (`jwt`, `bola`, `ssrf`, `lfi`, `secrets`, `xss`, `priv-esc`). The
-2026-12-05 figures are historical.
+**Re-counted 2027-01-01:** 88 YAML tool definitions / 96 registered tools
+(`tool_definitions.TOOLS`), 18 CLI commands (`src/argus/cli.ts`), 25 TUI slash commands, 84 SQL
+migration files (`001_base_schema.sql`–`079_freeflow_investigation_tasks.sql`), and 38
+`Capability` enum members (`src/argus/shared/capabilities.ts`). The 2026-12-05 and 2026-12-16
+figures are historical.
 
 What is still true of this item: older documents keep their own dated test-run
 numbers (for example "4,908 passed"), which are historical evidence and not

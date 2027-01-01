@@ -21,7 +21,10 @@ Radiochron. An explicit config entry always wins. Disable one with `enabled: fal
 Missing prerequisites or a failed server are reported as warnings and never block unrelated
 MCP servers or Argus tools. `argus-capabilities` (`integrations.mcpad`,
 `integrations.pentester`) reports one of `not_configured`, `disabled`, `not_installed`,
-`server_unavailable` or `ready`. `argus doctor` adds an optional check for each integration.
+`server_unavailable` or `ready`, plus the declared tool ids and the connection state from the
+live MCP snapshot. `argus doctor` adds an optional local-prerequisite check for each
+integration (`uv`/`uvx`, AD settings for mcpAD, the bundled Pentester config); it does not
+start or query the MCP servers or read their tool lists.
 
 ---
 
@@ -95,7 +98,7 @@ config that enables all 217 wrappers (312 MCP tool functions):
       "type": "local",
       "command": [
         "uvx", "--from",
-        "git+https://github.com/halilkirazkaya/pentester-mcp.git@f0b678efadadcf0c2e0f3267601b94f80b5001b8",
+        "https://github.com/halilkirazkaya/pentester-mcp/archive/f0b678efadadcf0c2e0f3267601b94f80b5001b8.tar.gz",
         "pentester-mcp",
         "/absolute/path/to/Argus-Tui/packages/opencode/src/argus/integrations/pentester-mcp-full.yaml"
       ],
@@ -104,6 +107,10 @@ config that enables all 217 wrappers (312 MCP tool functions):
   }
 }
 ```
+
+Argus installs the pinned commit from the GitHub archive, not `git+https://`: a git checkout
+makes `uv` clone the repo's `src/exegol-images` submodule (a large repository the Python
+server does not use), which can make a first start hang for many minutes.
 
 The bundled config path is resolved automatically; Argus passes an absolute path because the
 upstream default config path is relative. Two optional environment variables help with local
@@ -164,15 +171,20 @@ findings.
 
 ---
 
-## Verification notes
+## Verification notes and limits
 
-These versions were live-probed with the MCP SDK against the real servers:
+The tool counts and names in this document are declared values for the pinned upstream
+versions; they are not automatically verified against the real servers:
 
-- mcpAD `0.10.0`: 81 read-only tools discovered, no write tools exposed without
-  `MCPAD_ALLOW_WRITE`; with `MCPAD_ALLOW_WRITE=1`, 84 tools discovered including
-  `add_group_member`, `remove_group_member` and `unlock_account`.
-- Pentester MCP at the pinned commit with the bundled full config: 217 wrappers loaded and
-  312 tools discovered, including `run_john`, `john_prepare`, `run_sqlmap` and `run_nmap`.
+- `argus doctor` only probes local prerequisites — `uv`/`uvx` on `PATH`, the AD connection
+  settings (`~/.msad.toml` or `MSAD_*`) for mcpAD, and the bundled Pentester config file. It
+  does not start or query either MCP server and does not fetch their tool lists.
+- `argus-capabilities` (`integrations.mcpad`, `integrations.pentester`) reports the declared
+  `expected_tools` ids (`optional_write_tools` for mcpAD) and the connection state from the
+  live MCP snapshot (for example `connected` or `failed`). It does not call the server to
+  refresh its tool list.
+- Name parity with the upstream servers is not automatically verified. The MCP discovery
+  tests use local fixtures rather than the real mcpAD or Pentester servers. Check the live
+  tool list of the installed upstream version before relying on exact names or counts.
 
-Argus does not claim these servers are installed or connected when they are not. Capability
-inspection (`argus-capabilities`) and `argus doctor` report the live state.
+Argus does not claim these servers are installed or connected when they are not.

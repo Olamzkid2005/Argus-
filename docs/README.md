@@ -8,43 +8,46 @@ Technical documentation and reference for the Argus security assessment platform
 
 ## Current verification snapshot
 
-Verified against source on **2026-12-05** (master, commit `87c7ffcd`). Every number
-below was counted from the tree itself; nothing here is carried over from an
-older report.
+Verified against source on **2027-01-01**. Every number below was counted from
+the tree itself; nothing here is carried over from an older report.
 
-- `docs/` contains **101 files**: 95 Markdown, 2 text, 3 JSON, 1 Python helper,
+- `docs/` contains **336 files**: 242 Markdown, 47 text, 33 JSON, 1 Python helper,
   including **24 ADRs** (`docs/adr/ADR-001.md`–`ADR-024.md`), governance
   material, and `scripts/update-audit-docs.py`.
-- `argus-workers/tools/definitions/` contains **74 YAML tool definitions**;
-  `argus-workers/tool_definitions.py` exposes **82 entries** in `TOOLS`
-  (74 generated from YAML plus 8 tools that exist only as inline registrations:
+- `argus-workers/tools/definitions/` contains **88 YAML tool definitions**;
+  `argus-workers/tool_definitions.py` exposes **96 entries** in `TOOLS`
+  (88 generated from YAML plus 8 tools that exist only as inline registrations:
   `intelligence-engine`, `attack-graph`, `post_exploitation`,
   `credential_replay`, `internal_probe`, `report-generator`,
   `compliance-check`, `ai_surface_detected`). `tool_definitions.py` also carries
-  33 inline `_register()` overrides of YAML entries, 41 inline calls in total.
+  39 inline `_register()` overrides of YAML entries, 47 inline calls in total
+  (the 39 overrides plus the 8 inline-only tools).
 - `Argus-Tui/packages/opencode/src/argus/workflows/tool-definitions.yaml` is a
-  **separate, intentional** TypeScript planning registry with **80 tools**; the
+  **separate, intentional** TypeScript planning registry with **91 tools**; the
   two registries are not generated from each other.
 - `Argus-Tui/packages/opencode/src/argus/shared/capabilities.ts` defines
-  **37 capabilities**.
-- `argus-workers/database/migrations/` contains **48 SQL migrations**
-  (`001_base_schema.sql` … `048_verification_contracts.sql`).
-- The CLI registers **13 commands** in `argus/main.ts` (`assess`, `doctor`,
-  `report`, `resume`, `verify`, `evidence`, `config`, `encryption`,
-  `engagements`, `findings`, `workflows`, `tools`, `skill`); the TUI exposes
-  **17 slash commands** in `argus/tui-commands.ts`.
-- The Python CLI (`argus-workers/cli/main.py`) registers **21 commands** after
-  the execution-timeline addition (`assess`, `scan`, `recon`, `report`, `list`,
-  `init`, `health`, `resume`, `verify`, `trends`, `coverage`,
-  `graph-coverage`, `lifecycle`, `scope`, `surface`, `chain`, `diff`, `triage`,
-  `remember`, `memory-gc`, `timeline`). It is a separate surface from
-  `argus/main.ts`; see `docs/architecture/phase-4-command-surface.md`.
+  **38 capabilities**.
+- `argus-workers/database/migrations/` contains **84 SQL migrations**
+  (`001_base_schema.sql` … `079_freeflow_investigation_tasks.sql`).
+- The CLI registers **18 commands** in `argus/main.ts` (`assess`, `blitz`,
+  `doctor`, `report`, `resume`, `recommend`, `reconcile`, `verify`, `evidence`,
+  `config`, `encryption`, `spec`, `engagements`, `findings`, `workflows`,
+  `tools`, `skill`, `flows`); the TUI exposes **25 slash commands** in
+  `argus/tui-commands.ts`. `flows` is available on both surfaces; `history` is
+  TUI-only because it reads the live session provider.
+- The Python CLI (`argus-workers/cli/main.py`) registers **26 commands**
+  (`assess`, `scan`, `recon`, `report`, `list`, `init`, `health`, `resume`,
+  `verify`, `trends`, `coverage`, `graph-coverage`, `lifecycle`, `scope`,
+  `surface`, `chain`, `diff`, `triage`, `remember`, `memory-gc`, `timeline`,
+  `coordination`, `dashboard`, `supervision`, `spec`, `business-flows`). It is
+  a separate surface from `argus/main.ts`; see
+  `docs/architecture/phase-4-command-surface.md`.
 - `contracts/verification_contracts.json` declares **13 verification contracts**
   (schema version 1); `docs/conformance/requirements.json` tracks **35
   requirements**, **25 control-plane requirements**, and **8 integration
   requirements**.
-- Test inventory: **389 TypeScript test/spec files** under
-  `Argus-Tui/packages/opencode/test` (568 across all packages) and **508 Python test
+- Test inventory: **518 TypeScript test files** under
+  `Argus-Tui/packages/opencode/test` (695 across all packages) and **717 Python test
   modules** under `argus-workers/tests`.
 
 Historical test-run counts recorded in older documents (for example "4,908

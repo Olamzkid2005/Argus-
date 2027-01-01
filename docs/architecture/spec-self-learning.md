@@ -172,18 +172,19 @@ blocking the assessment.
 
 ## Operator visibility
 
-`argus spec list | show <id> | stats | recall <objective>` renders the catalogue,
-one experience with its evidence and applicability, and the aggregate state.
-`--json` everywhere.
+`argus spec list | show <id> | stats | recall <objective> | audit` renders the
+catalogue, one experience with its evidence and applicability, the aggregate
+state, and the catalogue audit report. `--json` everywhere.
 
 Reads are tenant-scoped. The tenant comes from `--engagement-id` (resolved
 through the engagement record, never trusted as given) or, when the local
 catalogue holds exactly one tenant, from that owner. Anything ambiguous is an
 error, never a global read.
 
-The TUI `/spec [list|stats]` command delegates to the same Python CLI
-(`python -m cli.main spec ... --json`) instead of reading SQLite itself, so the
-dashboard always shows the database the worker uses, whichever backend that is.
+The TUI `/spec [list|show <id>|stats|recall <objective>|audit]` command delegates
+to the same Python CLI (`python -m cli.main spec ... --json`) instead of reading
+SQLite itself, so the dashboard always shows the database the worker uses,
+whichever backend that is.
 
 ## Production integration
 

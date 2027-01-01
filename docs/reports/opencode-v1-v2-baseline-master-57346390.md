@@ -133,8 +133,8 @@ writes nothing into the repository and imports no Argus code.
 | `SIGTERM` → exit (ms) | 8.680 | 10.168 | 16.935 | 8.179 | 16.935 | 3.791 |
 | unknown-tool call (ms) | 0.631 | 0.790 | 1.383 | 0.523 | 1.383 | 0.345 |
 
-Tool count is **93** in every listing of every run (15/15 listings identical) — listing is
-deterministic at baseline.
+Tool count is **96** in the current registry (**93** in the archived baseline artifacts;
+15/15 listings identical) — listing is deterministic.
 
 ### 4.2 Load sensitivity (same harness, load 8.7–12.0)
 
@@ -305,7 +305,7 @@ at component level. HOLD #3–#5.**
 4. Improvement #1 must not increase worker count (8 @ 8 workers), RSS (61.3 MB/worker) or shutdown
    latency (8.68 ms median) — those are the baseline values it must beat or match.
 5. Improvement #2 must not regress cold start by more than 10 % (G3) and must keep listing output
-   identical (93 tools, deterministic).
+   identical (96 tools, deterministic).
 
 **Overall:** the baseline is sufficient to start implementations #1 and #2 and is **not** sufficient to
 judge #3–#5 — which is a blocker for those three, not a failure of this task.

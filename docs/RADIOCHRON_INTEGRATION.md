@@ -99,8 +99,9 @@ The existing agent roles carry the Radiochron instructions (no new roles were in
   `radiochron_diagnose_incident`, `radiochron_connectivity_diagnose`). No local state tools.
 - **vuln-scan** — the same read-only diagnostics alongside its scanners. No local state tools, no Twinjar-style
   replay/compare additions.
-- **attacker** — all 17 documented tools (including the local state tools, which only touch Radiochron's local
-  journal/history). Target-bearing diagnostics remain gated by engagement scope and egress allowlist.
+- **attacker** — all 18 documented tools including the Windows-only `wifi_history` (and the local state tools,
+  which only touch Radiochron's local journal/history). Target-bearing diagnostics remain gated by engagement
+  scope and egress allowlist.
 - **verifier** — read-only diagnostics for independent reproduction; local state tools require approval.
 - **reporter / code-refactor** — no Radiochron access.
 
@@ -113,11 +114,15 @@ Agents must check capability state before claiming Radiochron is usable. `argus-
 | `not_configured` | No `mcp.radiochron` entry in the effective configuration. |
 | `disabled` | Configured with `enabled: false`. |
 | `server_unavailable` | MCP server failed to start/connect or is not connected. |
-| `ready` | MCP server is connected and its tools are discoverable. |
+| `ready` | The live MCP snapshot reports the server `connected`. |
 
 The capabilities payload also reports `capabilities.active_wireless_attacks: false` and
-`capabilities.wpa_cracking: false`, plus portable `expected_tools`. Unavailable or failed Radiochron tools are
-never listed or presented as executable.
+`capabilities.wpa_cracking: false`, plus the 17 portable `expected_tools` ids and the
+Windows-only `windows_only_tools` ids. Unavailable or failed Radiochron tools are never listed or
+presented as executable. `expected_tools` is the declared id set from Argus, not a tool list fetched
+from the running server; name parity with the upstream Radiochron package is not automatically
+verified (the discovery tests use a local fixture). `argus doctor` only checks the local
+prerequisites (Node.js 18+ and `npx`); it does not start or query the MCP server.
 
 ## Governance and authorization
 
@@ -160,8 +165,9 @@ Radiochron runs through existing Argus controls; there is no parallel governance
 
 ## Status and troubleshooting
 
-- Inside the TUI, use the `/mcps` dialog (or `argus-capabilities`) to see the `radiochron` server state.
-  `argus doctor` includes a "Radiochron (optional)" check for Node.js 18+ and `npx`.
+- Inside the TUI, use the `/mcps` dialog (or `argus-capabilities`) to see the `radiochron` server connection
+  state from the live MCP snapshot. `argus doctor` only checks local prerequisites (Node.js 18+ and `npx`);
+  it does not query the MCP server.
 - **`server_unavailable` / failed to start** — verify `node --version` (18+) and `which npx`; if `npx` is not on
   the PATH Argus inherits, configure `mcp.radiochron.command` with the full path or launch Argus from an
   environment where `npx` resolves.

@@ -166,3 +166,22 @@ const table = sqliteTable("session", {
   `_notify_offensive_report`. The free-form brief exposes persisted offensive objectives,
   hypotheses and strategies (`offensive_investigation`) and seeds todos from them. `_get_applied`
   only treats `status='applied'` migrations as done, so failed migrations retry.
+
+## Command surfaces (2026-12-27)
+
+- ONE CLI registry: `ARGUS_CLI_COMMANDS` in `src/argus/cli.ts`. Both
+  `src/index.ts` (OpenCode entry) and `src/argus/index.ts` register that list;
+  `src/argus/main.ts` is a thin re-export of `./index` so it cannot drift.
+  `assertCommandRegistryParity()` (`src/argus/commands/registry-check.ts`) runs
+  at startup in dev builds and checks every exported `Argus*Command` is
+  registered, every registered command has a handler, and TUI slashes are unique.
+- `/spec` IS a top-level CLI command: `argus spec` (`ArgusSpecCommand`,
+  `src/argus/cli.ts`). It is also a TUI slash command; the earlier claim that it
+  was "NOT a top-level CLI command" was wrong.
+- TUI-only commands (no top-level CLI equivalent): `/history`, `/repairs`,
+  `/stop`, `/status`, `/workspace`, `/open`, `/help`. `argus --help` lists this
+  split in its epilogue.
+- Plain text typed at the TUI prompt is classified by
+  `src/argus/intent-classifier.ts::classify()`. An assessment-shaped request
+  shows an explicit confirm dialog before any assessment run starts; the chat
+  path is unchanged when the user declines.

@@ -17,8 +17,8 @@
 
 ## B. Architecture
 
-- **Taxonomy** — versioned YAML: 14 domains, 59 objectives (39 supported,
-  11 planned, 9 unsupported). Ids are `DOMAIN.CATEGORY.OBJECTIVE`,
+- **Taxonomy** — versioned YAML: 14 domains, 64 objectives (50 supported,
+  6 planned, 8 unsupported). Ids are `DOMAIN.CATEGORY.OBJECTIVE`,
   deterministic and validated. Deprecation is a `deprecated`/`replaced_by`
   chain resolved by `Taxonomy.resolve`.
 - **Frameworks** — ATT&CK v20.1, WSTG 4.2, ASVS 5.0.0, API Top 10 2023,

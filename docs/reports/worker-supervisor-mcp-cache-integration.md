@@ -211,7 +211,7 @@ harnesses report `contaminated: null` when the load cannot be read (unknown, not
 Raw: `docs/reports/artifacts/mcp-list-cache/` (earlier contaminated runs are kept alongside the
 remediated ones).
 
-### MCP listing cache (real worker, 93 tools)
+### MCP listing cache (real worker, 96 tools)
 
 | Metric | Result |
 |---|---|

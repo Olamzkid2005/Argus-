@@ -64,8 +64,8 @@ Domain (RECON, WEB, API, AUTHN, SESS, AUTHZ, DATA, CRYPTO,
          status                supported | planned | unsupported
 ```
 
-Version 1.0.0 declares 59 objectives across 14 domains: 39 supported, 11
-planned and 9 unsupported. Planned and unsupported objectives are represented
+Version 1.0.0 declares 64 objectives across 14 domains: 50 supported, 6
+planned and 8 unsupported. Planned and unsupported objectives are represented
 explicitly; they are never implied to be testable.
 
 ### 2.1 Stable identifiers

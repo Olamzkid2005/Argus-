@@ -643,7 +643,7 @@ Legend used below:
 | **Phase** | 9 — Security coverage and vulnerability gap analysis |
 | **Existing implementation** | `security_coverage/` (`taxonomy`, `capabilities`, `engine`, `aggregation`, `evidence`, `findings`, `planner`, `repository`, `reporting`, `scope`, `service`); `security_coverage/definitions/{taxonomy,capabilities,frameworks}.yaml`; `database/migrations/049_coverage_objective_states.sql`; `cli/cmd/coverage.py`; `mcp_server` `coverage_report`; `agent/bugbounty_knowledge/`; `tasks/bugbounty.py`; `tools/bugbounty_report_generator.py` |
 | **Execution path** | `CoverageService` → repository rows (`tool_metrics`, `findings`, `verification_results`, annotations) → `CoverageEngine` → four separate dimensions (capability/execution/evidence/verified) → CLI/MCP/report. Planner context: `security_coverage.planner.build_planner_context` (no caller). Bounty: static knowledge files plus report generator; no submission/outcome store. |
-| **Current status** | **Partial.** The 14-domain/59-objective taxonomy and four-dimensional engine are complete and tested. The six S11 failure modes, planner consumption, negative/browser evidence, CVE evidence, bounty accounting and SQLite ledger are missing or partial. |
+| **Current status** | **Partial.** The 14-domain/64-objective taxonomy and four-dimensional engine are complete and tested. The six S11 failure modes, planner consumption, negative/browser evidence, CVE evidence, bounty accounting and SQLite ledger are missing or partial. |
 | **Outstanding gaps** | (a) six agentic failure modes are documented but not mapped; (b) planner context is dead code; (c) negative scan evidence is not persisted for most scanners; (d) browser verification proofs had no Python persistence path (closed later by W1.3 `verification_record`); (e) CVE validation has no coverage integration; (f) bounty outcomes have no records; (g) dashboard has no coverage presentation; (h) local SQLite has no coverage ledger. |
 | **Root cause** | Phase 9 was scoped to derive coverage from existing rows and deliberately not to add new evidence stores. The failure-mode taxonomy and bounty accounting require new data that does not exist. |
 | **Proposed fix** | Add one deterministic `security_coverage/agentic_failure_modes.py` with six mode definitions and a mapping to existing controls, each with `supported/partial/unsupported` and evidence references. Add a separate report section; do not fold it into the four-dimensional score. Wire `build_planner_context` into the planner as descriptive context only. For negative evidence, persist a `scan_evidence` row (tool, target, success, output digest, limitations) only if a real producer exists; otherwise keep the stated limitation. Do not invent browser or bounty records. If bounty accounting is added, require an explicit submission id, platform, status and external reference; a finding without a submission is `unsubmitted`, never `paid`. |
@@ -662,7 +662,7 @@ Legend used below:
 - `security_coverage/definitions/capability-mappings.yaml` maps *security objectives* to
   tools, not agentic failure modes to controls.
 - **The gap is real.** The audit proposes a separate data file and engine section, not an
-  extension of the 59-objective coverage score.
+  extension of the 64-objective coverage score.
 
 **P9-2 — Planner consumption is absent.**
 

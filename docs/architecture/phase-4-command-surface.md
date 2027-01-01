@@ -166,8 +166,8 @@ an *unreadable* journal is still `INCOMPLETE — partial view only` with exit 1.
 
 ## Python and TypeScript surfaces
 
-The TypeScript CLI (`argus/main.ts`, 13 commands) is a separate surface over the same services.
-The eight new commands exist only on the Python surface because they read worker-owned records:
+The TypeScript CLI (`argus/main.ts`, 18 commands) is a separate surface over the same services.
+The worker-owned commands exist only on the Python surface because they read worker-owned records:
 the effective scope authority, the attack graph, the scan-diff engine, the confidence scorer and
 the continuity journal. Re-implementing them in TypeScript would create a second decision or
 reading path for data the workers produce. Where a service is shared, the TS CLI already has its
