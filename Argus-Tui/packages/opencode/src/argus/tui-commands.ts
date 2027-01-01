@@ -40,6 +40,12 @@ export interface TuiCommandContext {
   ) => Promise<void>
   /** Session/message reader for /history. */
   history?: HistoryProvider
+  /** Authoritative session reader used for Free-flow mission eligibility. */
+  readSession?: () => Promise<{ id: string; metadata?: Record<string, unknown> } | undefined>
+  /** Execute one mission cycle through the real Free-flow prompt path. */
+  runMissionCycle?: (input: import("./mission/types").MissionCycleExecutorInput) => Promise<import("./mission/types").MissionCycleResult>
+  /** Post a non-model notice into the session transcript. */
+  notify?: (text: string, record?: import("./mission/types").MissionRecord) => void | Promise<void>
 }
 
 type AssessmentLauncher = (
@@ -179,6 +185,17 @@ const commands: ArgusTuiCommand[] = [
       return requestAssessmentStop()
         ? "Stop requested — the current phase finishes, then Argus stops."
         : "No assessment is running."
+    },
+  },
+  {
+    name: "mission",
+    title: "Persistent mission mode",
+    description: "Run a persistent, intelligence-driven mission in this Free-flow session (/mission start <objective>)",
+    slashes: ["mission"],
+    needsTarget: false,
+    handler: async (args: string, context?: TuiCommandContext) => {
+      const { missionCommand } = await import("./commands/mission")
+      return await missionCommand(args, context)
     },
   },
   {

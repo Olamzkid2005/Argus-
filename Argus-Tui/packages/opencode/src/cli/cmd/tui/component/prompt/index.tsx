@@ -47,6 +47,7 @@ const ARGUS_TUI_COMMANDS = new Set([
   "encrypt",
   "history",
   "repairs",
+  "mission",
 ])
 /**
  * The assessment verb typed at the prompt, if this input is one.
@@ -92,6 +93,26 @@ async function runArgusAssessmentCommand(
 }
 
 import { useSDK } from "@tui/context/sdk"
+
+/** Extract the completed assistant text from a session.prompt response. */
+function missionPromptResult(res: { data?: unknown; error?: unknown }): { ok: boolean; text?: string; error?: string } {
+  if (res.error) {
+    return {
+      ok: false,
+      error: typeof res.error === "string" ? res.error : JSON.stringify(res.error),
+    }
+  }
+  const data = res.data as { parts?: Array<{ type?: string; text?: string }> } | undefined
+  const text = Array.isArray(data?.parts)
+    ? data!.parts
+        .filter((part) => part.type === "text" && typeof part.text === "string")
+        .map((part) => part.text)
+        .join("\n")
+    : undefined
+  return { ok: true, text }
+}
+
+let missionBootstrapStarted = false
 import { useRoute } from "@tui/context/route"
 import { useProject } from "@tui/context/project"
 import { useSync } from "@tui/context/sync"
@@ -765,7 +786,72 @@ export function Prompt(props: PromptProps) {
     },
   }
 
+  /** Resume eligible interrupted missions on TUI start using the real prompt path. */
+  async function bootstrapMissionRecovery() {
+    if (missionBootstrapStarted || process.env.ARGUS_MODE !== "1") return
+    const model = local.model.current()
+    const agentRef = local.agent.current()
+    if (!model || !agentRef) return
+    missionBootstrapStarted = true
+    try {
+      const { configureMissionHost, missionCycleExecutorFromPrompt } = await import("@/argus/mission/host")
+      const { checkMissionEligibility } = await import("@/argus/mission/eligibility")
+      const executor = missionCycleExecutorFromPrompt(async (input) => {
+        try {
+          const res = await sdk.client.session.prompt({
+            sessionID: input.sessionId,
+            ...model,
+            messageID: MessageID.ascending(),
+            agent: agentRef.name,
+            model,
+            variant: local.model.variant.current(),
+            parts: [{ id: PartID.ascending(), type: "text" as const, text: input.text }],
+          })
+          return missionPromptResult(res)
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      })
+      const runtime = configureMissionHost({
+        executor,
+        notify: async (text, record) => {
+          const target = (record as { sessionId?: string } | undefined)?.sessionId ?? props.sessionID
+          if (!target) return
+          const res = await sdk.client.session.prompt({
+            sessionID: target,
+            ...model,
+            messageID: MessageID.ascending(),
+            agent: agentRef.name,
+            model,
+            variant: local.model.variant.current(),
+            noReply: true,
+            parts: [{ id: PartID.ascending(), type: "text" as const, text }],
+          })
+          if (res.error) throw new Error(JSON.stringify(res.error))
+        },
+      })
+      await runtime.recoverOnStartup({
+        eligibilityFor: async (record) => {
+          const res = await sdk.client.session.get({ sessionID: record.sessionId })
+          if (res.error || !res.data) {
+            return { eligible: false, kind: "ordinary" as const, reason: "session metadata unavailable for recovery" }
+          }
+          return checkMissionEligibility({
+            sessionId: record.sessionId,
+            argusMode: process.env.ARGUS_MODE,
+            metadata: res.data.metadata,
+          })
+        },
+      })
+    } catch {
+      // Recovery is best effort; the mission record stays durable for the next
+      // `/mission status` or `/mission resume` invocation.
+      missionBootstrapStarted = false
+    }
+  }
+
   onMount(() => {
+    void bootstrapMissionRecovery()
     const saved = stashed
     stashed = undefined
     if (store.prompt.input) return
@@ -1098,6 +1184,7 @@ export function Prompt(props: PromptProps) {
   }
 
   async function submitInner() {
+    void bootstrapMissionRecovery()
     setWarpNotice(undefined)
 
     // IME: double-defer may fire before onContentChange flushes the last
@@ -1505,6 +1592,42 @@ export function Prompt(props: PromptProps) {
                           `could not bind engagement ${engagementId} to this session: ${JSON.stringify(res.error)}`,
                         )
                       }
+                    },
+                    readSession: async () => {
+                      const res = await sdk.client.session.get({ sessionID })
+                      if (res.error) throw new Error(JSON.stringify(res.error))
+                      if (!res.data) return undefined
+                      return { id: res.data.id, metadata: res.data.metadata }
+                    },
+                    runMissionCycle: async (input) => {
+                      try {
+                        const res = await sdk.client.session.prompt({
+                          sessionID: input.sessionId,
+                          ...selectedModel,
+                          messageID: MessageID.ascending(),
+                          agent: agent.name,
+                          model: selectedModel,
+                          variant,
+                          parts: [{ id: PartID.ascending(), type: "text" as const, text: input.prompt }],
+                        })
+                        return missionPromptResult(res)
+                      } catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+                      }
+                    },
+                    notify: async (text: string, record?: unknown) => {
+                      const target = (record as { sessionId?: string } | undefined)?.sessionId ?? sessionID
+                      const res = await sdk.client.session.prompt({
+                        sessionID: target,
+                        ...selectedModel,
+                        messageID: MessageID.ascending(),
+                        agent: agent.name,
+                        model: selectedModel,
+                        variant,
+                        noReply: true,
+                        parts: [{ id: PartID.ascending(), type: "text" as const, text }],
+                      })
+                      if (res.error) throw new Error(JSON.stringify(res.error))
                     },
                   })
                   void sdk.client.session.prompt({
