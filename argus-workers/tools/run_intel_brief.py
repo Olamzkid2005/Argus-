@@ -576,6 +576,24 @@ def _stagnation_threshold() -> float:
         return 300.0
 
 
+def _stagnation_min_checks() -> int:
+    raw = (os.getenv("ARGUS_STAGNATION_MIN_CHECKS") or "").strip()
+    if not raw:
+        return 3
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 3
+
+
+def _stagnation_disabled() -> bool:
+    raw = (os.getenv("ARGUS_STAGNATION_DISABLED") or "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    enabled = (os.getenv("ARGUS_STAGNATION_ENABLED") or "").strip().lower()
+    return enabled in {"0", "false", "no", "off"}
+
+
 def update_brief_stagnation(
     engagement_id: str,
     fingerprint: str,
@@ -583,14 +601,38 @@ def update_brief_stagnation(
     db_path: Path | str | None = None,
     now_ts: float | None = None,
     review_seconds: float | None = None,
-    min_checks: int = 3,
+    min_checks: int | None = None,
 ) -> dict[str, Any]:
-    """Record one brief fingerprint and return whether progress has stalled."""
+    """Record one brief fingerprint and return whether progress has stalled.
+
+    The result always carries an explicit ``status``:
+    ``stagnant`` (tracking active, no progress), ``progress`` (tracking active,
+    progress observed), ``no_data`` (no check has run yet), ``disabled``
+    (tracking disabled by configuration) or ``unavailable`` (tracking failed).
+    ``detected: false`` is never by itself proof of progress.
+    """
     engagement_id = str(engagement_id or "").strip()
     if not engagement_id or not fingerprint:
-        return {"tracked": False, "detected": False, "checks": 0}
+        return {
+            "tracked": False,
+            "detected": False,
+            "checks": 0,
+            "status": "no_data",
+            "progress_confirmed": False,
+            "reason": "engagement_id and fingerprint are required for a check",
+        }
+    if _stagnation_disabled():
+        return {
+            "tracked": False,
+            "detected": False,
+            "checks": 0,
+            "status": "disabled",
+            "progress_confirmed": False,
+            "reason": "stagnation tracking disabled by configuration",
+        }
     now = float(time.time() if now_ts is None else now_ts)
     threshold = _stagnation_threshold() if review_seconds is None else max(0.0, float(review_seconds))
+    required_checks = _stagnation_min_checks() if min_checks is None else max(1, int(min_checks))
     if db_path is None and not _postgres_mode():
         path = _default_db_path()
     elif db_path is None:
@@ -598,12 +640,19 @@ def update_brief_stagnation(
     else:
         path = Path(db_path)
     if db_path is not None and not path.exists():
-        return {"tracked": False, "detected": False, "checks": 0}
+        return {
+            "tracked": False,
+            "detected": False,
+            "checks": 0,
+            "status": "no_data",
+            "progress_confirmed": False,
+            "reason": f"engagement store not found: {path}",
+        }
     try:
         if path is None:
             from database.connection import db_cursor
 
-            with db_cursor(commit=True) as (_conn, cursor):
+            with db_cursor(commit=True) as cursor:
                 cursor.execute(
                     """SELECT fingerprint, checks, stable_since, stagnation_announced
                        FROM investigation_progress_snapshots WHERE engagement_id = %s""",
@@ -632,7 +681,7 @@ def update_brief_stagnation(
                     checks = int(row[1] or 0) + 1
                     stable_since = float(row[2] or now)
                     already = int(row[3] or 0)
-                    detected = checks >= int(min_checks) and (now - stable_since) >= threshold
+                    detected = checks >= required_checks and (now - stable_since) >= threshold
                     new_event = detected and not already
                     announced = 1 if (detected or already) else 0
                     cursor.execute(
@@ -677,7 +726,7 @@ def update_brief_stagnation(
                     checks = int(row["checks"] or 0) + 1
                     stable_since = float(row["stable_since"] or now)
                     already = int(row["stagnation_announced"] or 0)
-                    detected = checks >= int(min_checks) and (now - stable_since) >= threshold
+                    detected = checks >= required_checks and (now - stable_since) >= threshold
                     new_event = detected and not already
                     announced = 1 if (detected or already) else 0
                     conn.execute(
@@ -708,14 +757,19 @@ def update_brief_stagnation(
             "checks": checks,
             "stable_seconds": stable_seconds,
             "threshold_seconds": threshold,
+            "min_checks": required_checks,
+            "status": "stagnant" if detected else "progress",
+            "progress_confirmed": bool(not detected and checks >= 1),
             "reason": reason,
             "suggestion": suggestion,
         }
-    except Exception as exc:  # noqa: BLE001 - stagnation is advisory
+    except Exception as exc:  # noqa: BLE001 - surface tracker failure, never a clean result
         return {
             "tracked": False,
             "detected": False,
             "checks": 0,
+            "status": "unavailable",
+            "progress_confirmed": False,
             "reason": f"stagnation tracker unavailable: {str(exc)[:160]}",
         }
 
@@ -2172,6 +2226,7 @@ def _supervision_block(
     spec_recall: dict[str, Any],
     db_path: Path | None,
     role: str = "",
+    stagnation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run objective, stagnation, replan and capability activation on the brief.
 
@@ -2252,13 +2307,21 @@ def _supervision_block(
                         if str(item).strip()
                     }
             force_failure_replan = bool(set(failed_tools) - latest_failed)
-        if evaluation.get("detected") or force_failure_replan:
+        # The brief fingerprint tracker is a second stagnation signal. When it
+        # detects stagnation, trigger the same persisted replan path without a
+        # user prompt; cooldown and replan budgets still bound repetition.
+        brief_stagnation = bool(
+            isinstance(stagnation, dict)
+            and (stagnation.get("detected") or stagnation.get("status") == "stagnant")
+        )
+        if evaluation.get("detected") or force_failure_replan or brief_stagnation:
             replan_result = prog_service.replan_investigation(
                 engagement_id,
                 objective=goal_objective,
                 target=target_value,
                 role=role_value,
-                force=force_failure_replan and not evaluation.get("detected"),
+                force=force_failure_replan and not evaluation.get("detected") and not brief_stagnation,
+                external_stagnation=stagnation if brief_stagnation else None,
                 db_path=db_path,
             )
             replan_block = _sanitize_replan_skill_for_role(
@@ -2975,6 +3038,7 @@ def build_brief(
         spec_recall=spec_recall_block,
         db_path=explicit_db_path,
         role=role_value,
+        stagnation=stagnation_block,
     )
     verification_block = _verification_block(
         engagement_id, findings, explicit_db_path

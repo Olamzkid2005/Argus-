@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -714,9 +715,75 @@ def _hypothesis_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
     item = dict(row)
     item["prerequisites"] = load_json(item.get("prerequisites"), [])
     item["suggested_tools"] = load_json(item.get("suggested_tools"), [])
+    for json_field in (
+        "supporting_evidence_refs",
+        "refuting_evidence_refs",
+        "supporting_observation_ids",
+        "refuting_observation_ids",
+        "source_observation_ids",
+        "target_entities",
+        "supporting_criteria",
+        "disconfirming_criteria",
+        "objective_ids",
+        "finding_ids",
+        "supporting_finding_ids",
+        "refuting_finding_ids",
+    ):
+        if json_field in item and isinstance(item.get(json_field), str):
+            item[json_field] = load_json(item.get(json_field), [])
     item["attempts"] = int(item.get("attempts") or 0)
     item["hypothesis_id"] = str(item.get("id") or "")
+    item.setdefault("hypothesis_ref", str(item.get("canonical_key") or item.get("id") or ""))
     return item
+
+
+def _valid_uuid(value: Any) -> str | None:
+    try:
+        return str(uuid.UUID(str(value).strip()))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _resolve_hypothesis_id(
+    engagement_id: str,
+    canonical_key: str,
+    provided: str,
+    *,
+    backend: str,
+) -> tuple[str, str]:
+    """Return (database id, human-readable reference) for a new hypothesis.
+
+    PostgreSQL declares ``hypotheses.id`` as UUID. Never send a prefixed
+    string there: keep the readable reference in ``hypothesis_ref``.
+    """
+    provided = str(provided or "").strip()
+    if provided:
+        valid = _valid_uuid(provided)
+        if valid:
+            return valid, canonical_key or valid
+        if backend == "postgres":
+            stable = str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"argus:hypothesis:{engagement_id}:{canonical_key or provided}",
+                )
+            )
+            return stable, provided
+        # SQLite keeps the caller-provided text id for backward compatibility
+        # with existing local records (for example "hyp-jwt").
+        return provided, provided
+    return str(uuid.uuid4()), canonical_key
+
+
+def _find_hypothesis(db: Any, engagement_id: str, identifier: str) -> dict[str, Any] | None:
+    """Look up a hypothesis by database id or human-readable reference."""
+    return _hypothesis_row(
+        db.one(
+            "SELECT * FROM hypotheses WHERE engagement_id = ? "
+            "AND (id = ? OR hypothesis_ref = ?)",
+            (engagement_id, identifier, identifier),
+        )
+    )
 
 
 def list_hypotheses(
@@ -817,10 +884,16 @@ def upsert_hypothesis(
                 "rejected": str(duplicate.get("status") or "").upper() == "REJECTED",
                 "reason": "canonical duplicate of existing hypothesis",
             }
-        hid = str(hypothesis_id or "").strip() or f"hyp-{new_id('h')}"
+        hid, hypothesis_ref = _resolve_hypothesis_id(
+            engagement_id,
+            canonical_key,
+            hypothesis_id,
+            backend=store.backend,
+        )
         now = now_iso()
         row = {
             "id": hid,
+            "hypothesis_ref": hypothesis_ref,
             "engagement_id": engagement_id,
             "description": description,
             "root_cause_key": None,
@@ -882,21 +955,17 @@ def record_hypothesis_attempt(
         return {"recorded": False, "reason": "engagement_id and hypothesis_id are required"}
     store = store_for(db_path, create=True)
     with store.tx() as db:
-        existing = _hypothesis_row(
-            db.one(
-                "SELECT * FROM hypotheses WHERE engagement_id = ? AND id = ?",
-                (engagement_id, hypothesis_id),
-            )
-        )
+        existing = _find_hypothesis(db, engagement_id, hypothesis_id)
         if existing is None:
             return {"recorded": False, "reason": "hypothesis not found"}
+        resolved_id = str(existing.get("id") or hypothesis_id)
         now = now_iso()
         attempts = int(existing.get("attempts") or 0) + 1
         db.update(
             "hypotheses",
             {"attempts": attempts, "last_tested_at": now, "updated_at": now},
             "id = ?",
-            (hypothesis_id,),
+            (resolved_id,),
         )
         attempt_row = {
             "id": new_id("hatt"),
@@ -968,14 +1037,10 @@ def reject_hypothesis(
     )
     store = store_for(db_path, create=True)
     with store.tx() as db:
-        existing = _hypothesis_row(
-            db.one(
-                "SELECT * FROM hypotheses WHERE engagement_id = ? AND id = ?",
-                (engagement_id, hypothesis_id),
-            )
-        )
+        existing = _find_hypothesis(db, engagement_id, hypothesis_id)
         if existing is None:
             return {"recorded": False, "reason": "hypothesis not found"}
+        resolved_id = str(existing.get("id") or hypothesis_id)
         now = now_iso()
         db.update(
             "hypotheses",
@@ -987,7 +1052,7 @@ def reject_hypothesis(
                 "updated_at": now,
             },
             "id = ?",
-            (hypothesis_id,),
+            (resolved_id,),
         )
         negative = {
             "id": new_id("neg"),
@@ -1026,7 +1091,7 @@ def reject_hypothesis(
             "hypotheses",
             {"attempts": int(existing.get("attempts") or 0) + 1, "last_tested_at": now},
             "id = ?",
-            (hypothesis_id,),
+            (resolved_id,),
         )
         activity = _record_activity_in_session(
             db,
@@ -1088,14 +1153,10 @@ def reopen_hypothesis(
         return {"reopened": False, "reason": "new material evidence fingerprint is required"}
     store = store_for(db_path, create=True)
     with store.tx() as db:
-        existing = _hypothesis_row(
-            db.one(
-                "SELECT * FROM hypotheses WHERE engagement_id = ? AND id = ?",
-                (engagement_id, hypothesis_id),
-            )
-        )
+        existing = _find_hypothesis(db, engagement_id, hypothesis_id)
         if existing is None:
             return {"reopened": False, "reason": "hypothesis not found"}
+        resolved_id = str(existing.get("id") or hypothesis_id)
         if str(existing.get("status") or "").upper() != "REJECTED":
             return {"reopened": False, "reason": "hypothesis is not rejected"}
         previous = str(existing.get("rejected_evidence_fingerprint") or "")
@@ -1114,7 +1175,7 @@ def reopen_hypothesis(
                 "updated_at": now,
             },
             "id = ?",
-            (hypothesis_id,),
+            (resolved_id,),
         )
         activity = _record_activity_in_session(
             db,
@@ -1149,6 +1210,301 @@ def reopen_hypothesis(
         "activity_id": activity.get("id", ""),
         "event_id": event["id"],
     }
+
+
+# ── hypothesis lifecycle and canonical evidence links ─────────────────────
+
+HYPOTHESIS_LIFECYCLE_STATUSES = (
+    "PROPOSED",
+    "UNVERIFIED",
+    "ACTIVE",
+    "TESTING",
+    "SUPPORTED",
+    "CONFIRMED",
+    "REFUTED",
+    "REJECTED",
+    "INCONCLUSIVE",
+    "SUPERSEDED",
+)
+
+_HYPOTHESIS_TRANSITIONS: dict[str, frozenset[str]] = {
+    "PROPOSED": frozenset({"ACTIVE", "TESTING", "INCONCLUSIVE", "SUPERSEDED"}),
+    "UNVERIFIED": frozenset({"PROPOSED", "ACTIVE", "TESTING", "INCONCLUSIVE", "SUPERSEDED", "REJECTED"}),
+    "ACTIVE": frozenset({"TESTING", "INCONCLUSIVE", "SUPERSEDED", "PROPOSED"}),
+    "TESTING": frozenset({"SUPPORTED", "REFUTED", "INCONCLUSIVE", "ACTIVE", "SUPERSEDED"}),
+    "INCONCLUSIVE": frozenset({"ACTIVE", "TESTING", "SUPERSEDED", "REFUTED"}),
+    "SUPPORTED": frozenset({"SUPERSEDED", "ACTIVE", "TESTING"}),
+    "CONFIRMED": frozenset({"SUPERSEDED"}),
+    "REFUTED": frozenset({"SUPERSEDED", "ACTIVE"}),
+    "REJECTED": frozenset({"SUPERSEDED", "UNVERIFIED"}),
+    "SUPERSEDED": frozenset(),
+}
+
+#: Test outcomes that must never be treated as refuting evidence.
+NON_REFUTING_OUTCOMES = frozenset(
+    {"blocked", "unauthorized", "rate_limited", "tool_failure", "timeout", "error"}
+)
+
+
+def allowed_hypothesis_transition(current: str, new: str) -> bool:
+    current_value = str(current or "").strip().upper() or "PROPOSED"
+    new_value = str(new or "").strip().upper()
+    if new_value not in HYPOTHESIS_LIFECYCLE_STATUSES:
+        return False
+    if current_value == new_value:
+        return True
+    return new_value in _HYPOTHESIS_TRANSITIONS.get(current_value, frozenset())
+
+
+def update_hypothesis_status(
+    engagement_id: str,
+    hypothesis_id: str,
+    status: str,
+    *,
+    rationale: str = "",
+    evidence_ref: str = "",
+    task_id: str = "",
+    db_path: Any = None,
+) -> dict[str, Any]:
+    """Apply one validated lifecycle transition and keep its history."""
+    engagement_id = str(engagement_id or "").strip()
+    hypothesis_id = str(hypothesis_id or "").strip()
+    new_status = str(status or "").strip().upper()
+    if not engagement_id or not hypothesis_id:
+        return {"updated": False, "reason": "engagement_id and hypothesis_id are required"}
+    if new_status not in HYPOTHESIS_LIFECYCLE_STATUSES:
+        return {"updated": False, "reason": f"invalid hypothesis status: {status}"}
+    store = store_for(db_path, create=True)
+    with store.tx() as db:
+        existing = _find_hypothesis(db, engagement_id, hypothesis_id)
+        if existing is None:
+            return {"updated": False, "reason": "hypothesis not found"}
+        current = str(existing.get("status") or "PROPOSED").upper()
+        if not allowed_hypothesis_transition(current, new_status):
+            return {
+                "updated": False,
+                "reason": f"invalid hypothesis transition {current} -> {new_status}",
+                "status": current,
+            }
+        resolved_id = str(existing.get("id") or hypothesis_id)
+        now = now_iso()
+        db.update(
+            "hypotheses",
+            {"status": new_status, "updated_at": now},
+            "id = ?",
+            (resolved_id,),
+        )
+        history = {
+            "id": new_id("hhist"),
+            "engagement_id": engagement_id,
+            "hypothesis_id": resolved_id,
+            "from_status": current,
+            "to_status": new_status,
+            "rationale": str(rationale or "")[:2000],
+            "evidence_ref": str(evidence_ref or "")[:1000],
+            "task_id": str(task_id or ""),
+            "created_at": now,
+        }
+        db.insert("hypothesis_history", history)
+        event = emit_event(
+            db,
+            engagement_id,
+            "investigation.hypothesis.status_changed",
+            task_id=task_id,
+            payload={
+                "hypothesis_id": resolved_id,
+                "from_status": current,
+                "to_status": new_status,
+                "rationale": rationale,
+            },
+            evidence_ref=evidence_ref,
+        )
+    return {
+        "updated": True,
+        "hypothesis_id": resolved_id,
+        "status": new_status,
+        "history_id": history["id"],
+        "event_id": event["id"],
+    }
+
+
+def link_hypothesis_evidence(
+    engagement_id: str,
+    hypothesis_id: str,
+    *,
+    direction: str,
+    evidence_ref: str,
+    observation_id: str = "",
+    source_tool: str = "",
+    endpoint: str = "",
+    fingerprint: str = "",
+    notes: str = "",
+    evidence_engagement_id: str = "",
+    db_path: Any = None,
+) -> dict[str, Any]:
+    """Persist a canonical supporting or contradicting evidence link.
+
+    Evidence must reference the same engagement. References already stored in
+    another engagement are rejected rather than silently linked.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    hypothesis_id = str(hypothesis_id or "").strip()
+    clean_direction = str(direction or "").strip().lower()
+    evidence_ref = str(evidence_ref or "").strip()
+    if not engagement_id or not hypothesis_id or not evidence_ref:
+        return {"linked": False, "reason": "engagement_id, hypothesis_id and evidence_ref are required"}
+    if clean_direction not in {"supporting", "contradicting"}:
+        return {"linked": False, "reason": "direction must be supporting or contradicting"}
+    if evidence_engagement_id and str(evidence_engagement_id) != engagement_id:
+        return {"linked": False, "reason": "cross-engagement evidence is not allowed"}
+    observation_id = str(observation_id or "").strip()
+    if evidence_ref.startswith("observation:") and not observation_id:
+        observation_id = evidence_ref.split("observation:", 1)[1]
+    store = store_for(db_path, create=True)
+    with store.tx() as db:
+        existing = _find_hypothesis(db, engagement_id, hypothesis_id)
+        if existing is None:
+            return {"linked": False, "reason": "hypothesis not found"}
+        if observation_id:
+            cross = db.one(
+                "SELECT engagement_id FROM investigation_observations "
+                "WHERE observation_id = ? AND engagement_id <> ? LIMIT 1",
+                (observation_id, engagement_id),
+            )
+            if cross is not None:
+                return {
+                    "linked": False,
+                    "reason": "evidence belongs to a different engagement",
+                }
+        resolved_id = str(existing.get("id") or hypothesis_id)
+        now = now_iso()
+        duplicate = db.one(
+            "SELECT * FROM hypothesis_evidence WHERE engagement_id = ? "
+            "AND hypothesis_id = ? AND direction = ? AND evidence_ref = ?",
+            (engagement_id, resolved_id, clean_direction, evidence_ref),
+        )
+        if duplicate is not None:
+            return {"linked": True, "duplicate": True, "evidence": duplicate}
+        row = {
+            "id": new_id("hev"),
+            "engagement_id": engagement_id,
+            "hypothesis_id": resolved_id,
+            "direction": clean_direction,
+            "evidence_ref": evidence_ref[:1000],
+            "observation_id": observation_id,
+            "source_tool": str(source_tool or "")[:200],
+            "endpoint": str(endpoint or "")[:1000],
+            "fingerprint": str(fingerprint or "")[:256],
+            "notes": str(notes or "")[:2000],
+            "created_at": now,
+        }
+        db.insert("hypothesis_evidence", row)
+        field = (
+            "supporting_evidence_refs"
+            if clean_direction == "supporting"
+            else "refuting_evidence_refs"
+        )
+        refs = list_of_strings(existing.get(field)) if isinstance(existing.get(field), (str, list)) else list(existing.get(field) or [])
+        if evidence_ref not in refs:
+            refs.append(evidence_ref)
+            db.update(
+                "hypotheses",
+                {field: dump_json(refs), "updated_at": now},
+                "id = ?",
+                (resolved_id,),
+            )
+        db.insert(
+            "hypothesis_history",
+            {
+                "id": new_id("hhist"),
+                "engagement_id": engagement_id,
+                "hypothesis_id": resolved_id,
+                "from_status": str(existing.get("status") or ""),
+                "to_status": str(existing.get("status") or ""),
+                "rationale": f"{clean_direction} evidence linked",
+                "evidence_ref": evidence_ref[:1000],
+                "task_id": str(existing.get("task_id") or ""),
+                "created_at": now,
+            },
+        )
+    return {"linked": True, "duplicate": False, "evidence": row, "hypothesis_id": resolved_id}
+
+
+def list_hypothesis_evidence(
+    engagement_id: str,
+    hypothesis_id: str,
+    *,
+    db_path: Any = None,
+) -> list[dict[str, Any]]:
+    engagement_id = str(engagement_id or "").strip()
+    hypothesis_id = str(hypothesis_id or "").strip()
+    if not engagement_id or not hypothesis_id:
+        return []
+    store = store_for(db_path, create=False)
+    with store.tx() as db:
+        existing = _find_hypothesis(db, engagement_id, hypothesis_id)
+        resolved_id = str((existing or {}).get("id") or hypothesis_id)
+        rows = db.execute(
+            "SELECT * FROM hypothesis_evidence WHERE engagement_id = ? "
+            "AND hypothesis_id = ? ORDER BY created_at",
+            (engagement_id, resolved_id),
+        )
+    return [dict(row) for row in rows]
+
+
+def apply_hypothesis_test_outcome(
+    engagement_id: str,
+    hypothesis_id: str,
+    *,
+    outcome: str,
+    evidence_ref: str = "",
+    task_id: str = "",
+    rationale: str = "",
+    db_path: Any = None,
+) -> dict[str, Any]:
+    """Map one executed test outcome to the lifecycle without over-claiming.
+
+    A blocked, unauthorized, rate-limited or failed tool call is recorded as
+    inconclusive and never refutes the hypothesis. A supported outcome is not
+    a confirmed finding; verification remains a separate evidence gate.
+    """
+    clean = str(outcome or "").strip().lower()
+    if clean in NON_REFUTING_OUTCOMES:
+        return update_hypothesis_status(
+            engagement_id,
+            hypothesis_id,
+            "INCONCLUSIVE",
+            rationale=rationale or f"test outcome {clean}: not refuting evidence",
+            evidence_ref=evidence_ref,
+            task_id=task_id,
+            db_path=db_path,
+        )
+    if clean in {"verified", "supported", "confirmed"}:
+        return update_hypothesis_status(
+            engagement_id,
+            hypothesis_id,
+            "SUPPORTED",
+            rationale=rationale or "test produced supporting evidence",
+            evidence_ref=evidence_ref,
+            task_id=task_id,
+            db_path=db_path,
+        )
+    if clean in {"refuted", "rejected", "negative"}:
+        if not str(evidence_ref or "").strip():
+            return {
+                "updated": False,
+                "reason": "refutation requires a canonical evidence reference",
+            }
+        return update_hypothesis_status(
+            engagement_id,
+            hypothesis_id,
+            "REFUTED",
+            rationale=rationale or "test produced contradicting evidence",
+            evidence_ref=evidence_ref,
+            task_id=task_id,
+            db_path=db_path,
+        )
+    return {"updated": False, "reason": f"unknown test outcome: {outcome}"}
 
 
 # ── stagnation evaluation ──────────────────────────────────────────────────
@@ -1821,6 +2177,7 @@ def replan_investigation(
     spec_recall_fn: Callable[..., dict[str, Any]] | None = None,
     db_path: Any = None,
     max_hypothesis_attempts: int | None = None,
+    external_stagnation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Detect stagnation and switch to a materially different strategy.
 
@@ -1858,6 +2215,23 @@ def replan_investigation(
         task_id=task_id,
         db_path=db_path,
     )
+    if isinstance(external_stagnation, dict) and (
+        external_stagnation.get("detected")
+        or str(external_stagnation.get("status") or "") == "stagnant"
+    ):
+        # The brief fingerprint tracker detected stagnation even when the
+        # activity ledger has no matching reason yet. Preserve those reasons
+        # with the activity evidence so the persisted decision is explainable.
+        external_reason = str(external_stagnation.get("reason") or "").strip()
+        if external_reason and external_reason not in (evaluation.get("reasons") or []):
+            evaluation["reasons"] = [*evaluation.get("reasons", []), external_reason]
+            evaluation["reason"] = "; ".join(evaluation["reasons"])
+        evaluation["detected"] = True
+        evaluation["brief_stagnation"] = {
+            "checks": external_stagnation.get("checks"),
+            "stable_seconds": external_stagnation.get("stable_seconds"),
+            "threshold_seconds": external_stagnation.get("threshold_seconds"),
+        }
     if not evaluation.get("detected") and not force:
         try:
             store = store_for(db_path, create=False)

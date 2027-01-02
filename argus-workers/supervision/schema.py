@@ -486,6 +486,38 @@ CREATE INDEX IF NOT EXISTS idx_freeflow_tasks_engagement
     ON freeflow_tasks(engagement_id, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_freeflow_tasks_session
     ON freeflow_tasks(session_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS hypothesis_history (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    hypothesis_id TEXT NOT NULL,
+    from_status TEXT NOT NULL DEFAULT '',
+    to_status TEXT NOT NULL DEFAULT '',
+    rationale TEXT NOT NULL DEFAULT '',
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hypothesis_history_hypothesis
+    ON hypothesis_history(engagement_id, hypothesis_id, created_at);
+
+CREATE TABLE IF NOT EXISTS hypothesis_evidence (
+    id TEXT PRIMARY KEY,
+    engagement_id TEXT NOT NULL,
+    hypothesis_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    evidence_ref TEXT NOT NULL,
+    observation_id TEXT NOT NULL DEFAULT '',
+    source_tool TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hypothesis_evidence_hypothesis
+    ON hypothesis_evidence(engagement_id, hypothesis_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hypothesis_evidence_unique
+    ON hypothesis_evidence(engagement_id, hypothesis_id, direction, evidence_ref);
 """
 
 #: Additive hypothesis columns. Each entry is (name, SQLite/Postgres column type).
@@ -498,6 +530,25 @@ HYPOTHESIS_COLUMNS: tuple[tuple[str, str], ...] = (
     ("reconsideration_conditions", "TEXT NOT NULL DEFAULT ''"),
     ("rejected_evidence_fingerprint", "TEXT NOT NULL DEFAULT ''"),
     ("last_tested_at", "TEXT NOT NULL DEFAULT ''"),
+    ("hypothesis_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("statement", "TEXT NOT NULL DEFAULT ''"),
+    ("security_question", "TEXT NOT NULL DEFAULT ''"),
+    ("suspected_behavior", "TEXT NOT NULL DEFAULT ''"),
+    ("explanation", "TEXT NOT NULL DEFAULT ''"),
+    ("target_entities", "TEXT NOT NULL DEFAULT '[]'"),
+    ("source_observation_ids", "TEXT NOT NULL DEFAULT '[]'"),
+    ("supporting_observation_ids", "TEXT NOT NULL DEFAULT '[]'"),
+    ("refuting_observation_ids", "TEXT NOT NULL DEFAULT '[]'"),
+    ("supporting_evidence_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("refuting_evidence_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("supporting_criteria", "TEXT NOT NULL DEFAULT '[]'"),
+    ("disconfirming_criteria", "TEXT NOT NULL DEFAULT '[]'"),
+    ("uncertainty", "TEXT NOT NULL DEFAULT ''"),
+    ("objective_ids", "TEXT NOT NULL DEFAULT '[]'"),
+    ("created_by", "TEXT NOT NULL DEFAULT ''"),
+    ("family", "TEXT NOT NULL DEFAULT ''"),
+    ("mission_id", "TEXT NOT NULL DEFAULT ''"),
+    ("session_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -556,4 +607,8 @@ def ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_negative_results_hypothesis "
         "ON negative_results(engagement_id, hypothesis_id, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_hypotheses_ref "
+        "ON hypotheses(engagement_id, hypothesis_ref)"
     )

@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -963,10 +964,19 @@ def hypothesis_to_record(
     ]
     evidence_sig = _evidence_signature(source_obs)
     canonical_key = draft.canonical_key(engagement_id, evidence_sig)
-    hypothesis_id = "hyp:" + _digest(engagement_id, canonical_key)
+    hypothesis_ref = "hyp:" + _digest(engagement_id, canonical_key)
+    # The canonical hypotheses table declares a UUID primary key. Keep the
+    # readable reference separate so it is never sent to a UUID column.
+    hypothesis_id = str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"argus:hypothesis:{engagement_id}:{canonical_key}",
+        )
+    )
     now = _now_iso()
     return {
         "hypothesis_id": hypothesis_id,
+        "hypothesis_ref": hypothesis_ref,
         "id": hypothesis_id,
         "engagement_id": engagement_id,
         "statement": draft.statement,
