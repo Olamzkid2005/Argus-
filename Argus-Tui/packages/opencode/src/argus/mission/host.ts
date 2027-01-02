@@ -109,6 +109,9 @@ export function setMissionExecutor(executor: MissionCycleExecutor | undefined): 
 
 export function setMissionNotify(sink: MissionNotify["notify"]): void {
   notify = sink
+  // An injected runtime may have been configured before notifications existed;
+  // attach the transcript sink so lifecycle events actually reach the session.
+  if (runtime && sink) runtime.setEventSink(eventSink)
 }
 
 export function resetMissionHost(): void {
@@ -128,13 +131,20 @@ export function missionCycleExecutorFromPrompt(
 ): MissionCycleExecutor {
   return async (input): Promise<MissionCycleResult> => {
     const result = await prompt({ sessionId: input.sessionId, text: input.prompt, signal: input.signal })
-    if (!result.ok) return { ok: false, error: result.error ?? "prompt cycle failed" }
+    const interrupted = Boolean(result.interrupted || input.signal.aborted)
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: result.error ?? "prompt cycle failed",
+        ...(interrupted ? { interrupted: true } : {}),
+      }
+    }
     return {
       ok: true,
       text: result.text,
       ...(result.toolCalls ? { toolCalls: result.toolCalls } : {}),
       ...(typeof result.tokensEstimate === "number" ? { tokensEstimate: result.tokensEstimate } : {}),
-      ...(result.interrupted || input.signal.aborted ? { interrupted: true } : {}),
+      ...(interrupted ? { interrupted: true } : {}),
     }
   }
 }

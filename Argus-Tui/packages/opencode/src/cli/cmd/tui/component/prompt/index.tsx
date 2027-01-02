@@ -111,7 +111,10 @@ function missionPromptResult(res: { data?: unknown; error?: unknown }): {
   }
   const data = res.data as
     | {
-        info?: { tokens?: { input?: number; output?: number; reasoning?: number } }
+        info?: {
+          tokens?: { input?: number; output?: number; reasoning?: number }
+          error?: { name?: string; data?: { message?: string } }
+        }
         parts?: Array<{
           type?: string
           text?: string
@@ -120,6 +123,11 @@ function missionPromptResult(res: { data?: unknown; error?: unknown }): {
         }>
       }
     | undefined
+  if (data?.info?.error) {
+    const err = data.info.error
+    const detail = err.data?.message ?? ""
+    return { ok: false, error: `${err.name ?? "error"}${detail ? `: ${detail}` : ""}` }
+  }
   const parts = Array.isArray(data?.parts) ? data!.parts : []
   const text = parts
     .filter((part) => part.type === "text" && typeof part.text === "string")

@@ -255,7 +255,26 @@ export class MissionRuntime {
       const lease = this.store.acquireLease(record.id, this.workerId, config.leaseTtlMs)
       if (!lease.acquired) {
         const reason = `execution lease held by ${lease.heldBy ?? "another worker"}`
-        this.terminate(record, "FAILED", reason, "mission.failed", reason)
+        record.blockers.push(reason)
+        if (!this.terminate(record, "FAILED", reason, "mission.failed", reason)) {
+          // terminate() refuses to write while another holder owns the lease.
+          // The mission was never handed to that holder (it is a fresh id), so
+          // persist this worker's failed creation without touching the lease
+          // instead of leaving the record stuck in INITIALIZING.
+          if (!isTerminalStatus(record.status) && canTransition(record.status, "FAILED")) {
+            const now = this.clock.now()
+            transitionMission(record, "FAILED", reason)
+            record.endedAt = record.endedAt ?? now
+            record.inFlight = undefined
+            record.report = buildMissionReport(record, {
+              now,
+              maxCycles: config.maxCycles,
+              toolBudget: config.toolBudget,
+            })
+            this.emit(record, "mission.failed", reason)
+            this.store.save(record)
+          }
+        }
         return record
       }
 
@@ -401,8 +420,18 @@ export class MissionRuntime {
       const reason = `authorization revoked: ${authorization.reason ?? "not authorized"}`
       record.blockers.push(reason)
       this.terminate(record, "FAILED", reason, "mission.authorization_revoked", reason)
-      return record
+      return this.store.get(record.id) ?? record
     }
+    // A user pause/stop/steer (or another worker) can land while the
+    // authorization check is awaiting. Re-read durable state and refuse to
+    // schedule a cycle for a mission that is no longer RUNNING and owned here,
+    // merging control fields so a concurrent steer is never overwritten by the
+    // checkpoint below.
+    const durable = this.store.get(record.id)
+    if (!durable) return record
+    if (durable.status !== "RUNNING" || isTerminalStatus(durable.status)) return durable
+    if (!this.ownsLease(record.id)) return durable
+    this.mergeControlState(record, durable)
     const now = this.clock.now()
     const cycle = record.cycles + 1
     record.cycles = cycle
@@ -494,28 +523,37 @@ export class MissionRuntime {
    * Save cycle changes while preserving any control changes (pause/stop/steer)
    * that landed while async intelligence/verification work was in progress.
    */
+  /**
+   * Copy control fields from the freshest durable record onto the in-memory
+   * working copy so an async cycle can never clobber a concurrent pause,
+   * stop, steer or blocker written by a control command.
+   */
+  private mergeControlState(target: MissionRecord, latest: MissionRecord): void {
+    target.status = latest.status
+    target.statusReason = latest.statusReason
+    target.endedAt = latest.endedAt
+    target.report = latest.report
+    target.pauseIntervals = latest.pauseIntervals
+    target.steering = latest.steering
+    if (latest.recoveryNotes) target.recoveryNotes = latest.recoveryNotes
+    for (const blocker of latest.blockers) {
+      if (!target.blockers.includes(blocker)) target.blockers.push(blocker)
+    }
+    for (const event of latest.events) {
+      if (!target.events.some((item) => item.at === event.at && item.kind === event.kind && item.detail === event.detail)) {
+        target.events.push(event)
+      }
+    }
+    if (target.events.length > 200) target.events = target.events.slice(-200)
+  }
+
   private commitCycle(current: MissionRecord): MissionRecord {
     const latest = this.store.get(current.id)
     if (!latest) return current
     if (!this.ownsLease(current.id)) return latest
     if (isTerminalStatus(latest.status)) return latest
     // Control fields always come from the freshest durable record.
-    current.status = latest.status
-    current.statusReason = latest.statusReason
-    current.endedAt = latest.endedAt
-    current.report = latest.report
-    current.pauseIntervals = latest.pauseIntervals
-    current.steering = latest.steering
-    if (latest.recoveryNotes) current.recoveryNotes = latest.recoveryNotes
-    for (const blocker of latest.blockers) {
-      if (!current.blockers.includes(blocker)) current.blockers.push(blocker)
-    }
-    for (const event of latest.events) {
-      if (!current.events.some((item) => item.at === event.at && item.kind === event.kind && item.detail === event.detail)) {
-        current.events.push(event)
-      }
-    }
-    if (current.events.length > 200) current.events = current.events.slice(-200)
+    this.mergeControlState(current, latest)
     if (latest.status !== "RUNNING") {
       this.emit(
         current,
@@ -885,6 +923,10 @@ export class MissionRuntime {
       return
     }
     this.applyIntelligenceState(record, snapshot)
+    // Bound the verified/evidence collections after post-turn additions too;
+    // the cycle-result trims only run before this method.
+    if (record.verifiedFindings.length > 500) record.verifiedFindings = record.verifiedFindings.slice(-500)
+    if (record.evidenceRefs.length > 1_000) record.evidenceRefs = record.evidenceRefs.slice(-1_000)
 
     // Reconcile objectives from the fresh intelligence snapshot.
     const unverified = snapshot.verification?.unverifiedFindings ?? []
@@ -1301,21 +1343,7 @@ export class MissionRuntime {
       if (lease && lease.holder !== this.workerId) return false
       if (!canTransition(latest.status, status)) return false
       // Preserve control state written while this worker was awaiting async work.
-      record.status = latest.status
-      record.statusReason = latest.statusReason
-      record.endedAt = latest.endedAt
-      record.report = latest.report
-      record.pauseIntervals = latest.pauseIntervals
-      record.steering = latest.steering
-      if (latest.recoveryNotes) record.recoveryNotes = latest.recoveryNotes
-      for (const blocker of latest.blockers) {
-        if (!record.blockers.includes(blocker)) record.blockers.push(blocker)
-      }
-      for (const event of latest.events) {
-        if (!record.events.some((item) => item.at === event.at && item.kind === event.kind && item.detail === event.detail)) {
-          record.events.push(event)
-        }
-      }
+      this.mergeControlState(record, latest)
     }
     try {
       transitionMission(record, status, reason)
@@ -1461,8 +1489,32 @@ export class MissionRuntime {
     const abort = this.aborts.get(id)
     if (abort) abort.abort()
     record.blockers.push(reason)
-    this.terminate(record, "STOPPED", reason, "mission.stopped", reason)
-    return this.store.get(id) ?? record
+    if (this.terminate(record, "STOPPED", reason, "mission.stopped", reason)) {
+      return this.store.get(id) ?? record
+    }
+    // terminate() refuses while another worker holds the lease. An explicit
+    // operator stop must still win: persist the terminal state (a stale owner
+    // can no longer write once the status is terminal) and release the lease
+    // so that owner's heartbeat fails and its loop stops scheduling.
+    const latest = this.store.get(id)
+    if (!latest || isTerminalStatus(latest.status)) return latest ?? record
+    if (!canTransition(latest.status, "STOPPED")) return latest
+    if (!latest.blockers.includes(reason)) latest.blockers.push(reason)
+    transitionMission(latest, "STOPPED", reason)
+    const now = this.clock.now()
+    latest.endedAt = latest.endedAt ?? now
+    latest.inFlight = undefined
+    latest.report = buildMissionReport(latest, {
+      now,
+      maxCycles: this.configFor(latest).maxCycles,
+      toolBudget: this.configFor(latest).toolBudget,
+    })
+    this.emit(latest, "mission.stopped", reason)
+    this.store.save(latest)
+    const lease = this.store.readLease(id)
+    if (lease && lease.holder !== this.workerId) this.store.forceReleaseLease(id)
+    else if (lease) this.store.releaseLease(id, this.workerId)
+    return this.store.get(id) ?? latest
   }
 
   private require(id: string): MissionRecord {
@@ -1490,6 +1542,12 @@ export class MissionRuntime {
     for (const record of this.store.recoverable()) {
       if (record.status === "PAUSED") {
         skipped.push({ id: record.id, reason: "paused by user; not auto-resumed" })
+        continue
+      }
+      if (this.loops.has(record.id)) {
+        // This process already supervises the mission; startup recovery (which
+        // shares the worker id) must never treat a live loop as an orphan.
+        skipped.push({ id: record.id, reason: "already running in this process" })
         continue
       }
       const cfg = this.configFor(record)
@@ -1535,6 +1593,27 @@ export class MissionRuntime {
           continue
         }
         const authorization = await this.intelligence.checkAuthorization(record)
+        // An operator control (stop/pause) can land while eligibility and
+        // authorization are being awaited. Re-read durable state before
+        // transitioning so recovery never revives or overwrites it.
+        const durable = this.store.get(record.id)
+        if (!durable) {
+          skipped.push({ id: record.id, reason: "mission disappeared during recovery" })
+          continue
+        }
+        if (isTerminalStatus(durable.status)) {
+          skipped.push({ id: record.id, reason: `mission became ${durable.status} during recovery` })
+          continue
+        }
+        if (durable.status === "PAUSED") {
+          skipped.push({ id: record.id, reason: "paused by user during recovery; not auto-resumed" })
+          continue
+        }
+        if (!this.ownsLease(record.id)) {
+          skipped.push({ id: record.id, reason: "execution lease was released during recovery" })
+          continue
+        }
+        this.mergeControlState(record, durable)
         if (!authorization.authorized) {
           const reason = `authorization revalidation failed: ${authorization.reason ?? "not authorized"}`
           record.blockers.push(reason)

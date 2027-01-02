@@ -155,6 +155,9 @@ export async function missionCommand(args: string, context?: TuiCommandContext):
       if (!record) return "No mission in this session to resume."
       if (record.status !== "PAUSED") return `Mission ${record.id} is ${record.status}; only a paused mission can be resumed.`
       if (!sessionId) return "Mission resume requires the originating session."
+      if (!runtime.hasExecutor()) {
+        return "Mission resume rejected: no Free-flow execution host is configured for this session, so cycles cannot run."
+      }
       const eligibility = await resolveEligibility(context, sessionId)
       if (!eligibility.eligible) {
         return `Mission resume rejected (${eligibility.kind}): ${eligibility.reason}`

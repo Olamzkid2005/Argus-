@@ -259,6 +259,24 @@ export class MissionStore {
     })
   }
 
+  /**
+   * Release a lease regardless of its holder. Used only by an explicit
+   * operator stop, which must end the mission even when a (possibly stale)
+   * remote worker still holds the lease. Once the durable status is terminal
+   * the old holder can no longer write, and its heartbeat refresh fails.
+   */
+  forceReleaseLease(id: string): boolean {
+    return this.withLeaseLock(id, false, () => {
+      if (!existsSync(this.leasePath(id))) return true
+      try {
+        unlinkSync(this.leasePath(id))
+        return true
+      } catch {
+        return false
+      }
+    })
+  }
+
   leaseIsLive(id: string): boolean {
     const lease = this.readLease(id)
     return Boolean(lease && lease.expiresAt > this.clock.now())
@@ -313,14 +331,18 @@ function lockDirIsStale(lockPath: string): boolean {
     if (existsSync(ownerPath)) {
       try {
         const owner = JSON.parse(readFileSync(ownerPath, "utf-8")) as { pid?: number; host?: string; at?: number }
-        if (owner.host === hostname() && typeof owner.pid === "number" && !isProcessAlive(owner.pid)) return true
-        if (typeof owner.at === "number" && Date.now() - owner.at > 2_000) return true
+        if (owner.host === hostname() && typeof owner.pid === "number") {
+          // Same host: the pid is authoritative. Never steal a lock from a
+          // live process just because it was held for a while.
+          return !isProcessAlive(owner.pid)
+        }
+        if (typeof owner.at === "number" && Date.now() - owner.at > 10_000) return true
       } catch {
         // unreadable owner file: fall through to age check
       }
     }
     const stat = statSync(lockPath)
-    return Date.now() - stat.mtimeMs > 2_000
+    return Date.now() - stat.mtimeMs > 10_000
   } catch {
     return false
   }

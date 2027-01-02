@@ -40,12 +40,14 @@ function stringList(value: unknown, limit = 8): string[] {
   if (!Array.isArray(value)) return []
   return value
     .map((item) => {
-      if (typeof item === "string") return item
+      if (typeof item === "string") return item.trim()
+      if (typeof item === "number" || typeof item === "boolean") return String(item)
       if (item && typeof item === "object") {
         const row = item as Record<string, unknown>
-        return String(row.description ?? row.summary ?? row.title ?? row.intelligence_id ?? "").trim()
+        const picked = row.description ?? row.summary ?? row.title ?? row.intelligence_id
+        return typeof picked === "string" ? picked.trim() : typeof picked === "number" ? String(picked) : ""
       }
-      return String(item ?? "").trim()
+      return ""
     })
     .filter(Boolean)
     .slice(0, limit)

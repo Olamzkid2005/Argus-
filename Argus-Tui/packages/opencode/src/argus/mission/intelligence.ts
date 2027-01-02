@@ -202,6 +202,14 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
       specSubmitter?: (input: { engagementId: string; phrase: string; meaning: string }) => Promise<boolean>
       /** Injectable seam for tests; defaults to the existing closeout accumulation hook. */
       incrementalAccumulator?: (engagementId: string) => Promise<MissionIncrementalContribution>
+      /** Injectable seam for tests; defaults to `lookupRunEngagement`. */
+      lookupEngagement?: (engagementId: string) => {
+        found: boolean
+        target?: string
+        status?: string
+        scope?: { authorized: boolean; source: string; error?: string }
+        error?: string
+      }
     } = {},
   ) {}
 
@@ -381,9 +389,27 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
   async checkAuthorization(mission: MissionRecord): Promise<MissionAuthorizationResult> {
     // The session binding authority validates free-flow engagements against the
     // Python engagement store (`lookupRunEngagement`), not the TS engagement DB.
-    const { lookupRunEngagement } = await import("../engagement/run-context")
     const { targetsMatch } = await import("../engagement/session-binding")
-    const record = lookupRunEngagement(mission.engagementId)
+    let record: {
+      found: boolean
+      target?: string
+      status?: string
+      scope?: { authorized: boolean; source: string; error?: string }
+      error?: string
+    }
+    if (this.options.lookupEngagement) {
+      try {
+        record = this.options.lookupEngagement(mission.engagementId)
+      } catch (error) {
+        return {
+          authorized: false,
+          reason: `engagement lookup unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    } else {
+      const { lookupRunEngagement } = await import("../engagement/run-context")
+      record = lookupRunEngagement(mission.engagementId)
+    }
     if (!record.found) {
       return {
         authorized: false,
@@ -403,7 +429,15 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
       return { authorized: false, reason: `engagement ${mission.engagementId} is ${record.status}` }
     }
     const scope = record.scope
-    if (scope && scope.authorized === false) {
+    if (!scope) {
+      // A found record whose helper omitted the effective-scope snapshot is
+      // authorization-unavailable: fail closed instead of assuming permission.
+      return {
+        authorized: false,
+        reason: `engagement ${mission.engagementId} scope snapshot is unavailable; refusing to continue`,
+      }
+    }
+    if (scope.authorized !== true) {
       return {
         authorized: false,
         reason: `engagement scope denies further work (${scope.source}${scope.error ? `: ${scope.error}` : ""})`,
@@ -575,6 +609,17 @@ function parseIncrementalStep(stdout: string): MissionIncrementalContribution {
   const reason = text(detail.reason) || list(parsed.problems).map(text).filter(Boolean).join("; ") || undefined
   if (status === "completed") {
     return { status: "completed", available, authorized, created, updated, reason, raw: parsed }
+  }
+  if (status === "failed" || status === "error") {
+    return {
+      status: "error",
+      available,
+      authorized,
+      created,
+      updated,
+      reason: reason ?? `Incremental Intelligence accumulation ${status}`,
+      raw: parsed,
+    }
   }
   return {
     status: available === false ? "unavailable" : "skipped",
