@@ -141,7 +141,6 @@ function missionPromptResult(res: { data?: unknown; error?: unknown }): {
     text,
     ...(toolCalls.length ? { toolCalls } : {}),
     ...(tokensEstimate ? { tokensEstimate } : {}),
-    ...(parts.some((part) => part.state?.status === "error") ? { interrupted: false } : {}),
   }
 }
 

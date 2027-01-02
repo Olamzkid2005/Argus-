@@ -328,7 +328,17 @@ export class ProductionMissionIntelligence implements MissionIntelligenceAdapter
     const briefVerified = this.briefVerifiedRefs.get(mission.engagementId) ?? new Set<string>()
     const missing: string[] = []
     for (const ref of refs) {
-      if (briefVerified.has(ref) || briefVerified.has(`finding:${ref}`)) continue
+      if (briefVerified.has(ref) || briefVerified.has(`finding:${ref}`)) {
+        // Even a brief-reported verified finding must not cross engagement
+        // ownership when the local store knows the finding's owner.
+        const briefFindingId = ref.startsWith("finding:") ? ref.slice("finding:".length) : ref
+        const owner = (store as { getFindingEngagementId?: (id: string) => string | null } | undefined)?.getFindingEngagementId?.(briefFindingId)
+        if (owner && owner !== mission.engagementId) {
+          missing.push(ref)
+          continue
+        }
+        continue
+      }
       const findingRef = ref.startsWith("finding:") ? ref.slice("finding:".length) : ref
       const finding = store?.getFinding(findingRef) ?? null
       if (finding) {

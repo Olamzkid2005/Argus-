@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { makeHarness, startMission, verifiedCycle, type Harness } from "./helpers"
 import { ScriptedMissionIntelligence } from "../../../../src/argus/mission/intelligence"
 
@@ -407,5 +408,63 @@ describe("review regressions: concurrency, control races and recovery", () => {
     const harness = track(makeHarness())
     expect(harness.store.get("../../etc/passwd")).toBeUndefined()
     expect(harness.store.get("MSN-ok")?.id).toBeUndefined()
+  })
+
+  test("stop during post-turn intelligence is not overwritten by completion/stagnation", async () => {
+    let runtimeRef: Harness["runtime"] | undefined
+    let missionId = ""
+    const intelligence = new ScriptedMissionIntelligence({
+      completion: { available: true, complete: true, status: "COMPLETED", gaps: [] },
+      verification: { available: true, total: 0, verified: 0, unverified: 0, unverifiedFindings: [] },
+    })
+    let retrievals = 0
+    intelligence.onRetrieve = () => {
+      retrievals += 1
+      if (retrievals === 2) runtimeRef!.stop(missionId)
+    }
+    const harness = track(makeHarness({ intelligence, executor: async () => ({ ok: true }) }))
+    runtimeRef = harness.runtime
+    const record = await startMission(harness, { autoRun: false })
+    missionId = record.id
+    // Verify via a completed root objective would not resurrect the mission.
+    const stored = harness.store.get(record.id)!
+    stored.objectives[0].status = "COMPLETED"
+    stored.objectives[0].verification = { verified: true, checkedAt: harness.clock.now() }
+    stored.evidenceRefs.push("evidence-x")
+    harness.intelligence.verifiedEvidence.add("evidence-x")
+    harness.store.save(stored)
+    await harness.runtime.tick(record.id)
+    const final = harness.store.get(record.id)!
+    expect(final.status).toBe("STOPPED")
+    expect(final.report).toBeDefined()
+    expect(harness.store.leaseIsLive(record.id)).toBe(false)
+  })
+
+  test("a stale lease lock left by a dead process is reclaimed", async () => {
+    const harness = track(makeHarness({ workerId: "worker-a" }))
+    const record = await startMission(harness, { autoRun: false })
+    harness.store.releaseLease(record.id, "worker-a")
+    const lockDir = `${harness.store.leasePath(record.id)}.lock`
+    mkdirSync(lockDir)
+    writeFileSync(join(lockDir, "owner"), JSON.stringify({ pid: 2_147_483_000, host: "host", at: Date.now() }))
+    // Owner host differs but the lock is older than the grace window in this
+    // synthetic case; a dead same-host pid is the common crash case.
+    const ownerFile = join(lockDir, "owner")
+    const owner = JSON.parse(readFileSync(ownerFile, "utf-8"))
+    owner.host = require("node:os").hostname()
+    owner.at = Date.now() - 60_000
+    writeFileSync(ownerFile, JSON.stringify(owner))
+    const lease = harness.store.acquireLease(record.id, "worker-b", 60_000)
+    expect(lease.acquired).toBe(true)
+  })
+
+  test("a tampered mission file whose id does not match its filename is ignored", () => {
+    const harness = track(makeHarness())
+    writeFileSync(
+      join(harness.dir, "MSN-tampered.json"),
+      JSON.stringify({ id: "../../outside", sessionId: "s", createdAt: 0 }),
+    )
+    expect(harness.store.list().some((item) => item.id === "../../outside")).toBe(false)
+    expect(harness.store.get("../../outside")).toBeUndefined()
   })
 })

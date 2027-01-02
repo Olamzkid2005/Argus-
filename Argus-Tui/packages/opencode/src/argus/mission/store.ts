@@ -7,7 +7,7 @@
  * file lease created exclusively with `wx`, so two workers (or two recovered
  * processes) cannot own the same mission.
  */
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import { hostname } from "node:os"
 import { randomUUID } from "node:crypto"
@@ -106,7 +106,11 @@ export class MissionStore {
     for (const file of files) {
       try {
         const parsed = JSON.parse(readFileSync(join(this.baseDir, file), "utf-8")) as MissionRecord
-        if (parsed && typeof parsed.id === "string") records.push(parsed)
+        // The filename and record id must agree; a tampered record whose id
+        // points elsewhere is ignored instead of driving path construction.
+        if (parsed && typeof parsed.id === "string" && parsed.id === file.slice(0, -5) && isValidMissionId(parsed.id)) {
+          records.push(parsed)
+        }
       } catch {
         // A corrupt record must not break listing; it is reported by status
         // recovery instead of crashing the TUI.
@@ -118,6 +122,7 @@ export class MissionStore {
   appendEvent(record: MissionRecord, event: MissionEvent): void {
     record.events.push(event)
     if (record.events.length > 200) record.events = record.events.slice(-200)
+    if (!isValidMissionId(record.id)) return
     let fd: number | undefined
     try {
       const line = `${JSON.stringify({ missionId: record.id, ...event })}\n`
@@ -276,16 +281,48 @@ function sleepSync(ms: number): void {
 }
 
 function acquireLockDir(lockPath: string): void {
-  const deadline = Date.now() + 2_000
+  const deadline = Date.now() + 4_000
   while (true) {
     try {
       mkdirSync(lockPath)
+      writeAtomic(join(lockPath, "owner"), JSON.stringify({ pid: process.pid, host: hostname(), at: Date.now() }))
       return
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if (lockDirIsStale(lockPath)) {
+        try {
+          rmSync(lockPath, { recursive: true, force: true })
+        } catch {
+          // another worker may have reclaimed it first
+        }
+        continue
+      }
       if (Date.now() > deadline) throw new Error(`lease lock timeout: ${lockPath}`)
-      sleepSync(2)
+      sleepSync(4)
     }
+  }
+}
+
+/**
+ * A lease lock left behind by a dead process (or one older than a few seconds
+ * with no live owner) must not wedge the mission forever.
+ */
+function lockDirIsStale(lockPath: string): boolean {
+  try {
+    const ownerPath = join(lockPath, "owner")
+    if (existsSync(ownerPath)) {
+      try {
+        const owner = JSON.parse(readFileSync(ownerPath, "utf-8")) as { pid?: number; host?: string; at?: number }
+        if (owner.host === hostname() && typeof owner.pid === "number" && !isProcessAlive(owner.pid)) return true
+        if (typeof owner.at === "number" && Date.now() - owner.at > 2_000) return true
+      } catch {
+        // unreadable owner file: fall through to age check
+      }
+    }
+    const stat = statSync(lockPath)
+    return Date.now() - stat.mtimeMs > 2_000
+  } catch {
+    return false
   }
 }
 

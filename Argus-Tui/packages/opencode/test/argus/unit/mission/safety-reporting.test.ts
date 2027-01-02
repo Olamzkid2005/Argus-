@@ -279,6 +279,30 @@ describe("BT-46 Partial report", () => {
 })
 
 describe("BT-47 Evidence references", () => {
+  test("a verifier returning verified:false with no missing list cannot promote claimed refs", async () => {
+    const intelligence = new ScriptedMissionIntelligence({
+      completion: { available: true, complete: true, status: "COMPLETED", gaps: [] },
+      verification: { available: true, total: 1, verified: 1, unverified: 0, unverifiedFindings: [] },
+    })
+    intelligence.verifyEvidence = async () => ({ verified: false, missing: [] })
+    const harness = track(
+      makeHarness({
+        intelligence,
+        executor: async () => ({
+          ok: true,
+          findings: [{ id: "f-x", title: "x", verified: true, evidenceRefs: ["ref-x"] }],
+          evidenceRefs: ["ref-x"],
+        }),
+      }),
+    )
+    const record = await startMission(harness, { autoRun: false })
+    await harness.runtime.tick(record.id)
+    const final = harness.store.get(record.id)!
+    expect(final.verifiedFindings).toHaveLength(0)
+    expect(final.evidenceRefs).not.toContain("ref-x")
+    expect(final.status).toBe("RUNNING")
+  })
+
   test("executor-claimed evidence that fails verification is never persisted or used for completion", async () => {
     const intelligence = new ScriptedMissionIntelligence({
       completion: { available: true, complete: true, status: "COMPLETED", gaps: [] },

@@ -82,6 +82,7 @@ export function configureMissionHost(
   if (options.runtime) {
     runtime = options.runtime
     if (options.executor) runtime.setExecutor(options.executor)
+    if (options.notify !== undefined) runtime.setEventSink(eventSink)
     return runtime
   }
   const intelligence = options.intelligence ?? new ProductionMissionIntelligence()

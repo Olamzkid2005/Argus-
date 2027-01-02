@@ -206,7 +206,9 @@ export class MissionRuntime {
     const conflict = this.store.activeForSession(eligibility.sessionId)
     if (conflict) throw new MissionConflictError(conflict.id)
 
-    const config = input.config ? this.setConfig(input.config) : this.config
+    const config = resolveMissionConfig(
+      input.config ? { ...(this.configOverrides ?? {}), ...input.config } : this.configOverrides,
+    )
     const now = this.clock.now()
     const record: MissionRecord = {
       id: this.store.newMissionId(),
@@ -331,7 +333,6 @@ export class MissionRuntime {
         const cfg = this.configFor(record)
         if (!this.store.refreshLease(missionId, this.workerId, cfg.leaseTtlMs)) {
           this.emit(record, "mission.lease_lost", "execution lease is no longer held by this worker")
-          this.store.save(record)
           return
         }
         const stop = await this.preCycleGate(record)
@@ -477,7 +478,13 @@ export class MissionRuntime {
 
     if (latest.status === "RUNNING") {
       const stalled = await this.evaluateProgress(latest, result, cycle)
-      if (stalled) return this.store.get(latest.id) ?? latest
+      if (stalled) {
+        const after = this.store.get(latest.id)
+        // A real terminal transition from terminate() is already persisted;
+        // otherwise fall through so commitCycle records the cycle result while
+        // preserving any concurrent pause/steer.
+        if (!after || isTerminalStatus(after.status)) return after ?? latest
+      }
     }
 
     return this.commitCycle(latest)
@@ -503,6 +510,12 @@ export class MissionRuntime {
     for (const blocker of latest.blockers) {
       if (!current.blockers.includes(blocker)) current.blockers.push(blocker)
     }
+    for (const event of latest.events) {
+      if (!current.events.some((item) => item.at === event.at && item.kind === event.kind && item.detail === event.detail)) {
+        current.events.push(event)
+      }
+    }
+    if (current.events.length > 200) current.events = current.events.slice(-200)
     if (latest.status !== "RUNNING") {
       this.emit(
         current,
@@ -572,7 +585,19 @@ export class MissionRuntime {
         }
       }
       record.attempts[signature] = attempt
+      // Bound the attempts map so unique tool signatures cannot grow without
+      // limit over a long mission.
+      const attemptKeys = Object.keys(record.attempts)
+      if (attemptKeys.length > 200) {
+        const oldest = attemptKeys
+          .map((key) => ({ key, at: record.attempts[key].lastAt }))
+          .sort((a, b) => a.at - b.at)
+          .slice(0, attemptKeys.length - 200)
+        for (const entry of oldest) delete record.attempts[entry.key]
+      }
     }
+    if (record.verifiedFindings.length > 500) record.verifiedFindings = record.verifiedFindings.slice(-500)
+    if (record.evidenceRefs.length > 1_000) record.evidenceRefs = record.evidenceRefs.slice(-1_000)
     if (typeof result.tokensEstimate === "number" && result.tokensEstimate > 0) {
       record.metrics.modelTokensEstimate += result.tokensEstimate
     }
@@ -687,7 +712,9 @@ export class MissionRuntime {
     if (refs.length === 0) return []
     const verification = await this.intelligence.verifyEvidence(record, refs)
     const missing = verification.missing ?? []
-    const verified = refs.filter((ref) => !missing.includes(ref) && (verification.verified || !missing.length))
+    // Trust the verifier's boolean alone; missing:[] with verified:false must
+    // never promote claimed references.
+    const verified = verification.verified ? refs.filter((ref) => !missing.includes(ref)) : []
     if (!verification.verified) {
       record.events.push({
         at: this.clock.now(),
@@ -976,6 +1003,8 @@ export class MissionRuntime {
 
   private async evaluateCompletion(record: MissionRecord, snapshot: MissionIntelligenceState): Promise<void> {
     if (record.status !== "RUNNING") return
+    const fresh = this.store.get(record.id)
+    if (!fresh || fresh.status !== "RUNNING" || isTerminalStatus(fresh.status)) return
     if (!allRequiredObjectivesComplete(record)) return
     const complete = await this.verifyCompletionGate(record, snapshot)
     if (!complete.ok) {
@@ -990,17 +1019,15 @@ export class MissionRuntime {
       return
     }
     record.completionRationale = complete.rationale ?? "all required objectives independently verified"
-    try {
-      this.terminate(
-        record,
-        "COMPLETED",
-        record.completionRationale,
-        "mission.completed",
-        record.completionRationale,
-      )
-    } catch (error) {
-      if (!(error instanceof InvalidMissionTransitionError)) throw error
-    }
+    // terminate() re-checks durable state and ownership, so a concurrent
+    // stop/pause during the async gate is never overwritten.
+    this.terminate(
+      record,
+      "COMPLETED",
+      record.completionRationale,
+      "mission.completed",
+      record.completionRationale,
+    )
   }
 
   private async verifyCompletionGate(
@@ -1049,6 +1076,8 @@ export class MissionRuntime {
     result: MissionCycleResult,
     cycle: number,
   ): Promise<boolean> {
+    const fresh = this.store.get(record.id)
+    if (!fresh || fresh.status !== "RUNNING" || isTerminalStatus(fresh.status)) return true
     const now = this.clock.now()
     const signature = this.progressSignature(record)
     const progressed = signature !== record.lastSignature
@@ -1251,7 +1280,12 @@ export class MissionRuntime {
 
   // ── Finalization and reporting ───────────────────────────────────────
 
-  /** Transition to a terminal state, persist the report, then publish the event. */
+  /**
+   * Transition to a terminal state, persist the report, then publish the
+   * event. Re-reads durable state first and refuses to write if another worker
+   * owns the lease, a control command already made the mission terminal, or the
+   * transition would clobber a concurrent pause/steer.
+   */
   private terminate(
     record: MissionRecord,
     status: MissionStatus,
@@ -1259,14 +1293,45 @@ export class MissionRuntime {
     kind: string,
     detail: string,
     data?: Record<string, unknown>,
-  ): void {
-    transitionMission(record, status, reason)
+  ): boolean {
+    const latest = this.store.get(record.id)
+    if (latest) {
+      if (isTerminalStatus(latest.status)) return false
+      const lease = this.store.readLease(record.id)
+      if (lease && lease.holder !== this.workerId) return false
+      if (!canTransition(latest.status, status)) return false
+      // Preserve control state written while this worker was awaiting async work.
+      record.status = latest.status
+      record.statusReason = latest.statusReason
+      record.endedAt = latest.endedAt
+      record.report = latest.report
+      record.pauseIntervals = latest.pauseIntervals
+      record.steering = latest.steering
+      if (latest.recoveryNotes) record.recoveryNotes = latest.recoveryNotes
+      for (const blocker of latest.blockers) {
+        if (!record.blockers.includes(blocker)) record.blockers.push(blocker)
+      }
+      for (const event of latest.events) {
+        if (!record.events.some((item) => item.at === event.at && item.kind === event.kind && item.detail === event.detail)) {
+          record.events.push(event)
+        }
+      }
+    }
+    try {
+      transitionMission(record, status, reason)
+    } catch (error) {
+      if (error instanceof InvalidMissionTransitionError) return false
+      throw error
+    }
     this.finalize(record)
     this.emit(record, kind, detail, data)
     this.store.save(record)
+    return true
   }
 
   private finalize(record: MissionRecord): void {
+    const lease = this.store.readLease(record.id)
+    if (lease && lease.holder !== this.workerId) return
     const now = this.clock.now()
     if (!record.endedAt) record.endedAt = now
     record.report = buildMissionReport(record, {
@@ -1276,7 +1341,7 @@ export class MissionRuntime {
     })
     record.inFlight = undefined
     this.store.save(record)
-    this.store.releaseLease(record.id, this.workerId)
+    if (lease) this.store.releaseLease(record.id, this.workerId)
   }
 
   report(id: string): { report: MissionReport; text: string } {
@@ -1428,7 +1493,13 @@ export class MissionRuntime {
         continue
       }
       const cfg = this.configFor(record)
-      const lease = this.store.acquireLease(record.id, this.workerId, cfg.leaseTtlMs)
+      let lease: ReturnType<MissionStore["acquireLease"]> | undefined
+      try {
+        lease = this.store.acquireLease(record.id, this.workerId, cfg.leaseTtlMs)
+      } catch (error) {
+        skipped.push({ id: record.id, reason: `recovery lease error: ${this.errorMessage(error)}` })
+        continue
+      }
       if (!lease.acquired) {
         skipped.push({ id: record.id, reason: `lease held by ${lease.heldBy ?? "another worker"}` })
         continue
