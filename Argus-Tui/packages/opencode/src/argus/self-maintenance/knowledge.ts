@@ -237,3 +237,47 @@ export async function recordRepairLesson(
     }
   }
 }
+
+/**
+ * Record a verified mission observation in engagement SPEC.
+ *
+ * Reuses the same `argus spec remember` CLI path and allowlisted environment
+ * as repair lessons; the Python SPEC service keeps tenant resolution,
+ * redaction and scope isolation. Never called for unverified observations.
+ */
+export async function recordVerifiedSpecNote(
+  input: { engagementId: string; phrase: string; meaning: string },
+  options: RecordLessonOptions = {},
+): Promise<boolean> {
+  const engagementId = input.engagementId.trim()
+  const phrase = redactSecrets(input.phrase, 200)
+  const meaning = redactSecrets(input.meaning, 1_500)
+  if (!engagementId || !phrase || !meaning) return false
+  const runner = options.runner ?? defaultSpecRunner()
+  const python = options.pythonCommand ?? resolveDefaultPython()
+  const workersDir = options.workersDir ?? resolve(PROJECT_ROOT, "argus-workers")
+  const argv = [
+    python,
+    "-m",
+    "cli.main",
+    "spec",
+    "remember",
+    "--phrase",
+    phrase,
+    "--meaning",
+    meaning,
+    "--engagement-id",
+    engagementId,
+    "--json",
+  ]
+  try {
+    const result = await runner(argv, {
+      cwd: workersDir,
+      timeoutMs: options.timeoutMs ?? 20_000,
+      env: buildSpecEnv(process.env),
+    })
+    return result.exitCode === 0
+  } catch {
+    return false
+  }
+}
