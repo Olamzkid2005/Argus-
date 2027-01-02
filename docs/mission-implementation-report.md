@@ -173,7 +173,7 @@ paused, steered, resumed, recovered, stopped) and durable mission records under
 - Current base after final rebase: `242e53617d25a48c12a2bfcd5c4257bfad51ee88`
 - Branch: `feat/freeflow-persistent-mission-mode`
 - Worktree: `/Users/mac/Documents/Argus-mission-worktree`
-- Commits after final rebase: `87422cc9` (mission mode), `d22f6178` (Incremental Intelligence contribution), plus the lease-heartbeat fix and this report update.
+- Commits after final rebase: see `git log --oneline origin/master..HEAD` (mission mode, Incremental Intelligence contribution, lease heartbeat, review fixes and report updates).
 - Push status: pushed to `origin/feat/freeflow-persistent-mission-mode`; master untouched.
 
 ## I. Pre-approval verification addendum
@@ -211,7 +211,7 @@ After final rebase: `bun run typecheck` exit 0; mission/TUI/freeflow/capabilitie
   "encountered no owning tenant; cross-engagement SPEC recall is refused" — honest
   governance refusal, not a claimed contribution.
 - Tests cover verified submission + accumulation, governed skip propagation, unverified
-  exclusion, once-only submission across cycles, and report rendering (mission suite 80 pass).
+  exclusion, once-only submission across cycles, and report rendering (mission suite 84 pass).
 
 ### 3. Combined-test failures (root cause)
 
@@ -246,7 +246,7 @@ The capabilities failure seen on base `ed42df85` was fixed by upstream `242e5361
 - That long real-model turn exposed and fixed a lease-heartbeat defect: the lease was
   only renewed between cycles, so a cycle longer than the 60s TTL appeared stale in
   `/mission status`. `runtime.ts` now renews the lease on a heartbeat timer while a
-  cycle is in flight; regression test added; mission suite 80 pass, 0 fail.
+  cycle is in flight; regression test added; mission suite 84 pass, 0 fail.
 - Evidence captures: `/tmp/argus-mission-real/evidence/`.
 
 ### 5. Independent review findings and fixes
@@ -297,3 +297,33 @@ SPEC/II/graph; corrupt mission JSON files are skipped on list (not quarantined);
 secondary record events are persisted on the record without also being appended to the
 event ledger; control commands from a second process rely on the same whole-record
 commit discipline as the owning worker.
+
+### 6. Second review pass — additional fixes
+
+A focused re-review verified the lease/verification/identity fixes and found two
+remaining critical/high paths, both fixed:
+
+- **Stale `terminate()`/`finalize()` during async post-turn work** — terminal
+  transitions now re-read durable state, require current lease ownership, reject
+  invalid transitions, and preserve concurrent pause/steer/control fields and events
+  before saving. `finalize()` refuses to save or release a lease it does not own.
+  `evaluateCompletion`/`evaluateProgress` also re-check durable RUNNING state before
+  transitioning, and a paused cycle records its completed cycle through
+  `commitCycle` instead of being dropped. Regression tests cover pause and stop
+  during post-turn intelligence and completion attempts.
+- **Crash-safety of the lease lock directory** — the lock now records owner pid/host/
+  timestamp and reclaims stale locks (dead same-host pid or age > 2s) so a crash
+  holding the lock cannot permanently wedge a mission. Tampered mission JSON whose id
+  does not match its filename is ignored; event-ledger writes validate the id.
+- **Fail-closed verification result** — `verifiedRefs` trusts only
+  `verifyEvidence.verified` (a `verified:false, missing:[]` result can no longer promote
+  claimed refs), covered by a regression test.
+- **Bounds and isolation** — `attempts`, `verifiedFindings` and `evidenceRefs` are
+  bounded; `commitCycle` merges concurrent control events; `start()` no longer mutates
+  the process-wide config when a per-mission override is provided; lease acquisition
+  errors during recovery are isolated per record; the injected-runtime host path
+  attaches the event sink when notifications are configured; dead response logic in
+  `missionPromptResult` was removed; brief-verified refs also honor local engagement
+  ownership.
+
+Mission suite now: 84 pass, 0 fail.
