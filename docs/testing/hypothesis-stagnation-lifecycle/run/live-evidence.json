@@ -1,0 +1,156 @@
+{
+  "database_backend": "sqlite (local mode)",
+  "engagement_id": "d35b0204-2278-4aa2-b685-9a34acbe8959",
+  "steps": {
+    "automatic_replan": {
+      "decision_id": "replan-5f0331dc-6423-4480-b900-4981d8c515db",
+      "decisions_persisted": 1,
+      "failed_strategy": {
+        "failed_tools": [
+          "httpx"
+        ]
+      },
+      "replanned": true,
+      "selected_strategy": {
+        "capabilities": [
+          "jwt_analysis",
+          "api_probing",
+          "finding_verification"
+        ],
+        "domain": "authentication",
+        "expected_evidence": "reproducible authentication bypass proof on a concrete request",
+        "hypothesis": "Cross-endpoint authentication matrix: Apply the same authentication test across each discovered API version and endpoint with fresh authorized identities, comparing status, length and body semantics (focus: Find authentication weaknesses on the target)",
+        "hypothesis_id": "0e02fc7c-1b16-4747-a1c5-a5a7452f45ab",
+        "methodology": "Apply the same authentication test across each discovered API version and endpoint with fresh authorized identities, comparing status, length and body semantics",
+        "name": "Cross-endpoint authentication matrix",
+        "objective": "Find authentication weaknesses on the target",
+        "selected_at": "2027-01-02T14:01:07.009522+00:00",
+        "skill_id": "recon-osint/external-osint-arsenal--offensive-osint",
+        "skill_loaded": true,
+        "skill_missing_dependencies": [],
+        "skill_name": "offensive-osint",
+        "spec_experience_ids": [],
+        "strategy_fingerprint": "a482d72dd3f46bdc8c449b9a",
+        "strategy_key": "auth_cross_endpoint_matrix",
+        "target": "https://app.example.test",
+        "tool_reasons": [
+          {
+            "reason": "declares capability api_probing",
+            "tool": "api-spec"
+          },
+          {
+            "reason": "declares capability api_probing",
+            "tool": "arjun"
+          },
+          {
+            "reason": "declares capability finding_verification",
+            "tool": "finding_verifier"
+          }
+        ],
+        "tools": [
+          "api-spec",
+          "arjun",
+          "finding_verifier"
+        ]
+      },
+      "trigger_reason": "repeated identical unsuccessful test 4 times without new evidence (httpx|login|same); same tool httpx used 4 times on the same investigation angle for hypothesis 62730ff6-e312-5dac-b7cd-75d79742fa9e; three consecutive tool execution failures prevented progress; no new material progress for 964857s across 2 activity event(s); no new findings, flag states, assets or hypotheses for 1s across 2 brief checks"
+    },
+    "failure_recovery": {
+      "disabled": {
+        "checks": 0,
+        "detected": false,
+        "progress_confirmed": false,
+        "reason": "stagnation tracking disabled by configuration",
+        "status": "disabled",
+        "tracked": false
+      },
+      "recovered": {
+        "checks": 1,
+        "detected": false,
+        "min_checks": 2,
+        "new_event": false,
+        "progress_confirmed": true,
+        "reason": "",
+        "stable_seconds": 0.0,
+        "status": "progress",
+        "suggestion": "",
+        "threshold_seconds": 0.0,
+        "tracked": true
+      }
+    },
+    "hypothesis_generation": {
+      "evidence_refs": [
+        "evidence/obs-1.json"
+      ],
+      "hypothesis_id": "62730ff6-e312-5dac-b7cd-75d79742fa9e",
+      "hypothesis_ref": "hyp:33d5999b408d0212caa5ae84",
+      "statement": "partner may be able to access a resource belonging to alice at /api/partner/v1/profile.",
+      "status": "PROPOSED"
+    },
+    "progress_after_replan": {
+      "activity_detected": false,
+      "brief_status": "progress",
+      "checks": 1
+    },
+    "replan_loop_safeguard": {
+      "decisions_after_second_call": 1,
+      "replanned": false
+    },
+    "restart_persistence": {
+      "evidence": [
+        {
+          "direction": "supporting",
+          "ref": "evidence/obs-1.json"
+        }
+      ],
+      "hypotheses": [
+        {
+          "id": "0e02fc7c-1b16-4747-a1c5-a5a7452f45ab",
+          "ref": "hyp-673f63c952800a0b",
+          "status": "UNVERIFIED"
+        },
+        {
+          "id": "62730ff6-e312-5dac-b7cd-75d79742fa9e",
+          "ref": "hyp-b92f16d4c335746d",
+          "status": "SUPPORTED"
+        }
+      ],
+      "stagnation_checks": [
+        1
+      ]
+    },
+    "stagnation_detection": {
+      "activity_evaluation": {
+        "detected": true,
+        "failed_tools": [
+          "httpx"
+        ],
+        "reasons": [
+          "repeated identical unsuccessful test 4 times without new evidence (httpx|login|same)",
+          "same tool httpx used 4 times on the same investigation angle for hypothesis 62730ff6-e312-5dac-b7cd-75d79742fa9e",
+          "three consecutive tool execution failures prevented progress",
+          "no new material progress for 190s across 6 activity event(s)"
+        ]
+      },
+      "brief_tracker": {
+        "checks": 2,
+        "detected": true,
+        "min_checks": 2,
+        "new_event": true,
+        "progress_confirmed": false,
+        "reason": "no new findings, flag states, assets or hypotheses for 1s across 2 brief checks",
+        "stable_seconds": 1.0,
+        "status": "stagnant",
+        "suggestion": "Change strategy: test a different endpoint, identity or parameter, mark the blocked lead, and move to another hypothesis.",
+        "threshold_seconds": 0.0,
+        "tracked": true
+      }
+    },
+    "supervision_evidence_verification": {
+      "attempts": 1,
+      "finding_created": false,
+      "linked_evidence_ref": "evidence/obs-1.json",
+      "status": "SUPPORTED"
+    }
+  }
+}

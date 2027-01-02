@@ -334,6 +334,7 @@ CREATE INDEX IF NOT EXISTS idx_inv_observations_kind ON investigation_observatio
 
 CREATE TABLE IF NOT EXISTS investigation_hypotheses (
     hypothesis_id TEXT NOT NULL,
+    hypothesis_ref TEXT NOT NULL DEFAULT '',
     engagement_id TEXT NOT NULL,
     statement TEXT NOT NULL,
     suspected_behavior TEXT NOT NULL DEFAULT '',
@@ -913,6 +914,12 @@ class InvestigationRepository:
                                 "next_retry_at": "TEXT",
                                 "lease_owner": "TEXT NOT NULL DEFAULT ''",
                                 "lease_expires_at": "TEXT",
+                            },
+                        ),
+                        (
+                            "investigation_hypotheses",
+                            {
+                                "hypothesis_ref": "TEXT NOT NULL DEFAULT ''",
                             },
                         ),
                     ):
@@ -3566,6 +3573,7 @@ class InvestigationRepository:
         now_iso = to_iso(now)
         columns = (
             "hypothesis_id",
+            "hypothesis_ref",
             "engagement_id",
             "statement",
             "suspected_behavior",
@@ -3590,6 +3598,7 @@ class InvestigationRepository:
         )
         values = [
             hypothesis_id,
+            str(hypothesis.get("hypothesis_ref") or ""),
             engagement_id,
             statement,
             str(hypothesis.get("suspected_behavior") or ""),
