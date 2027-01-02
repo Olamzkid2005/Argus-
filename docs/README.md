@@ -32,7 +32,7 @@ the tree itself; nothing here is carried over from an older report.
 - The CLI registers **18 commands** in `argus/main.ts` (`assess`, `blitz`,
   `doctor`, `report`, `resume`, `recommend`, `reconcile`, `verify`, `evidence`,
   `config`, `encryption`, `spec`, `engagements`, `findings`, `workflows`,
-  `tools`, `skill`, `flows`); the TUI exposes **25 slash commands** in
+  `tools`, `skill`, `flows`); the TUI exposes **26 slash commands** in
   `argus/tui-commands.ts`. `flows` is available on both surfaces; `history` is
   TUI-only because it reads the live session provider.
 - The Python CLI (`argus-workers/cli/main.py`) registers **26 commands**

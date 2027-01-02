@@ -889,7 +889,7 @@ TUI slash surface (17 commands), migration count (48), capabilities enum (37),
 and the TUI/report/visualizer/composite-engine sections above.
 
 **Re-counted 2027-01-01:** 88 YAML tool definitions / 96 registered tools
-(`tool_definitions.TOOLS`), 18 CLI commands (`src/argus/cli.ts`), 25 TUI slash commands, 84 SQL
+(`tool_definitions.TOOLS`), 18 CLI commands (`src/argus/cli.ts`), 26 TUI slash commands, 84 SQL
 migration files (`001_base_schema.sql`–`079_freeflow_investigation_tasks.sql`), and 38
 `Capability` enum members (`src/argus/shared/capabilities.ts`). The 2026-12-05 and 2026-12-16
 figures are historical.
