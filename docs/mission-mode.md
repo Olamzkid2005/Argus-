@@ -28,6 +28,12 @@ is derived from authoritative runtime/session state (`ARGUS_MODE=1` and the vali
 `Session.metadata["argus.engagement"]` binding with `source: "freeform"`), never from
 the command text.
 
+An unbound Free-flow session can start with `/mission start <objective>` directly. When
+the objective names a target URL or host, the command opens a free-flow engagement for
+that target and binds it to the session through the session-binding authority. Eligibility
+is then re-checked from the resulting session metadata. A session with no binding and no
+target in the objective is still rejected.
+
 Rejected with an explicit reason, with no mode conversion:
 
 - `/assess` sessions (`source: "assess"`)

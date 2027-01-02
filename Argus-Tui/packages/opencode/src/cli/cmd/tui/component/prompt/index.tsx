@@ -1656,6 +1656,33 @@ export function Prompt(props: PromptProps) {
                         )
                       }
                     },
+                    ensureEngagement: async (target) => {
+                      const { createRunEngagement } = await import("@/argus/engagement/run-context")
+                      const { ctfLobbyTargetError, ENGAGEMENT_METADATA_KEY } = await import(
+                        "@/argus/engagement/session-binding"
+                      )
+                      const lobbyError = ctfLobbyTargetError(target)
+                      if (lobbyError) throw new Error(lobbyError)
+                      const created = createRunEngagement(target)
+                      if (!created) throw new Error(`could not open an engagement for target '${target}'`)
+                      const res = await sdk.client.session.update({
+                        sessionID,
+                        metadata: {
+                          [ENGAGEMENT_METADATA_KEY]: {
+                            engagementId: created.engagementId,
+                            target: created.target,
+                            boundAt: Date.now(),
+                            source: "freeform",
+                          },
+                        },
+                      })
+                      if (res.error) {
+                        throw new Error(
+                          `could not bind engagement ${created.engagementId} to this session: ${JSON.stringify(res.error)}`,
+                        )
+                      }
+                      return created
+                    },
                     readSession: async () => {
                       const res = await sdk.client.session.get({ sessionID })
                       if (res.error) throw new Error(JSON.stringify(res.error))

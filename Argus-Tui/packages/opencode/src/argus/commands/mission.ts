@@ -12,7 +12,13 @@
  *
  * Free-flow eligibility is resolved from authoritative session metadata and
  * ARGUS_MODE; the command text alone never unlocks mission mode.
+ *
+ * An unbound Free-flow session can open its engagement from the first
+ * `/mission start` prompt when the objective names a target. The opening goes
+ * through the session-binding authority; eligibility is re-checked from the
+ * resulting session metadata before the mission starts.
  */
+import { extractFreeflowTarget } from "../investigation/freeflow"
 import { checkMissionEligibility } from "../mission/eligibility"
 import { getMissionRuntime, setMissionExecutor, setMissionNotify } from "../mission/host"
 import { missionCycleExecutorFromPrompt } from "../mission/host"
@@ -34,7 +40,9 @@ export const MISSION_HELP = [
   "  /mission report [mission-id]              Display the current or final mission report",
   "",
   "Eligibility: `/mission` is available only inside an Argus Free-flow session bound to an",
-  "engagement (source=freeform). It is rejected inside /assess and ordinary OpenCode conversations.",
+  "engagement (source=freeform). In an unbound session, `/mission start <objective>` opens a",
+  "free-flow engagement when the objective names a target URL or host. It is rejected inside",
+  "/assess and ordinary conversations without a target.",
 ].join("\n")
 
 function usage(line: string): string {
@@ -94,9 +102,25 @@ export async function missionCommand(args: string, context?: TuiCommandContext):
       if (!sessionId) {
         return "Mission rejected: no session is associated with this command. Start a Free-flow session bound to an engagement first."
       }
-      const eligibility = await resolveEligibility(context, sessionId)
+      let eligibility = await resolveEligibility(context, sessionId)
+      if (!eligibility.eligible && eligibility.kind === "ordinary") {
+        const target = extractFreeflowTarget(rest)
+        if (target && context?.ensureEngagement) {
+          try {
+            await context.ensureEngagement(target)
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            return `Mission rejected: could not open a free-flow engagement for target '${target}': ${detail}\nNo mode switch was performed; the session remains unchanged.`
+          }
+          eligibility = await resolveEligibility(context, sessionId)
+        }
+      }
       if (!eligibility.eligible) {
-        return `Mission rejected (${eligibility.kind}): ${eligibility.reason}\nNo mode switch was performed; the session remains unchanged.`
+        const hint =
+          eligibility.kind === "ordinary"
+            ? "\nAdd a target URL or host to the objective so the engagement can be opened, for example: /mission start <objective> for https://<target>"
+            : ""
+        return `Mission rejected (${eligibility.kind}): ${eligibility.reason}\nNo mode switch was performed; the session remains unchanged.${hint}`
       }
       if (!runtime.hasExecutor()) {
         return "Mission rejected: no Free-flow execution host is configured for this session, so cycles cannot run."

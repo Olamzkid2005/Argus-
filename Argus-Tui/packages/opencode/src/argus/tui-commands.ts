@@ -36,8 +36,10 @@ export interface TuiCommandContext {
   bindEngagement?: (
     engagementId: string,
     target: string,
-    source?: "assess" | "recon" | "blitz",
+    source?: "assess" | "recon" | "blitz" | "freeform",
   ) => Promise<void>
+  /** Open a free-form engagement for target and bind it to the originating session. */
+  ensureEngagement?: (target: string) => Promise<{ engagementId: string; target: string }>
   /** Session/message reader for /history. */
   history?: HistoryProvider
   /** Authoritative session reader used for Free-flow mission eligibility. */

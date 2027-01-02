@@ -83,6 +83,36 @@ describe("BT-03 ordinary OpenCode isolation", () => {
     expect(harness.store.list()).toHaveLength(0)
   })
 
+  test("opens a free-flow engagement from the first prompt when the objective names a target", async () => {
+    harness = makeHarness()
+    configureMissionHost({ runtime: harness.runtime, reset: true })
+    const metadata: Record<string, unknown> = {}
+    const context = {
+      sessionID: "ses_plain",
+      readSession: async () => ({ id: "ses_plain", metadata }),
+      ensureEngagement: async (target: string) => {
+        const engagementId = "ENG-abc123-1"
+        metadata["argus.engagement"] = {
+          engagementId,
+          target,
+          boundAt: 1_700_000_000_000,
+          source: "freeform",
+        }
+        return { engagementId, target }
+      },
+    }
+    const output = await mission(
+      "start Find all flags at https://50078e79f6f97aef36dd.ctfbox.net/",
+      context,
+    )
+    expect(output).toContain("Mission MSN-")
+    expect(output).toContain("status: RUNNING")
+    const record = harness.store.latestForSession("ses_plain")
+    expect(record).toBeDefined()
+    expect(record!.target).toBe("https://50078e79f6f97aef36dd.ctfbox.net/")
+    await harness.runtime.wait(record!.id)
+  })
+
   test("rejects when session metadata cannot be read (fail closed)", async () => {
     harness = makeHarness()
     configureMissionHost({ runtime: harness.runtime, reset: true })
